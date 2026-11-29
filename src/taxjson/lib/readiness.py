@@ -93,8 +93,9 @@ def build(*, run_state: Iterable[str] = (), unknown_cost: int = 0,
           unsettled_compensation: Iterable[str] = ()) -> Dict[str, Any]:
     """{"complete": bool, "issues": [{"kind", "detail", "count"?}]}.
     `covers_by_hand`: the `unbacked_cover` buys are among the
-    `unknown_cost` rows (a Canadian run reports each by hand: CA-ACB-11,
-    CA-OPT-12), so they are said once, as `unbacked-cover` (TJ-5437)."""
+    `unknown_cost` rows (both engines report each by hand: CA-ACB-11,
+    CA-OPT-12, US-BASIS-04), so they are said once, as `unbacked-cover`
+    (TJ-5437, TJ-5369). Other unknown-cost rows keep their own issue."""
     issues: List[Dict[str, Any]] = []
     if covers_by_hand:
         unknown_cost = max(int(unknown_cost) - int(unbacked_cover), 0)

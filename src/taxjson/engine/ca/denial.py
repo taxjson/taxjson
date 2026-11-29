@@ -12,9 +12,8 @@ import functools
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Mapping, Optional, Set, Tuple
 from datetime import datetime, timedelta
 
-from taxjson.lib.corporate_timeline import event_sort_key
-
 from taxjson.model import money as M
+from taxjson.rules.corporate import is_share_exchange
 from taxjson.lib.option_symbols import is_option_symbol, parse_option_expiry
 from taxjson.lib.contract_size import option_contract_size
 from taxjson.lib.row_types import LOT_MOVE_TYPE, OWN_MOVE_TYPE
@@ -46,14 +45,16 @@ def _sl_same_fn(run: _CanadaRun, tx: TaxTransaction) -> Callable[[str, Any], boo
     property to loss row `tx`'s (`SplitTimeline.identical`), one answer
     per pair: the class joins a rename's target whole, and the target's
     own rows before the split window of the rename are another security
-    (CA-ACB-RENAME, backlog TJ-2699)."""
+    (CA-ACB-RENAME, backlog TJ-2699). An elected exchange keeps the
+    acquired company's shares distinct from the acquirer's (TJ-4992)."""
     memo: Dict[Tuple[str, Any], bool] = {}
 
     def same(sym: str, date: Any) -> bool:
         k = (sym, date)
         v = memo.get(k)
         if v is None:
-            v = memo[k] = run.split_timeline.identical(
+            timeline = run._sl_idx.exchange_identity or run.split_timeline
+            v = memo[k] = timeline.identical(
                 tx.symbol, tx.date, sym, date)
         return v
     return same
@@ -114,7 +115,8 @@ def _sl_trigger_scan(*, loss: Dict[str, Any], pas: _SLPass, run: _CanadaRun) -> 
         # silently disallow the entire loss. Same exclusion
         # for TRANSFER (informational), OPENING_BALANCE
         # (synthetic), and the bookkeeping actions: the index
-        # holds BUYSELL and ASSIGN rows only (_SLIndexes.build).
+        # holds BUYSELL and ASSIGN rows plus the received shares of a
+        # declared exchange, never the SPLIT ratio (_SLIndexes.build).
         # A transfer-in at its book value (an arrival) and an
         # opening balance (a positions report's snapshot) are
         # not purchases: never a replacement, never "acquired
@@ -230,7 +232,8 @@ def _sl_row_loss_units(t: TaxTransaction, q: float, *, rec: _SLLoss, run: _Canad
     TJ-1873)."""
     d = run.get_sort_date(t)
     pre = _sl_pre_exists(t, d, run=run)
-    return q * run.split_timeline.lineage_factor(
+    timeline = run._sl_idx.exchange_identity or run.split_timeline
+    return q * timeline.lineage_factor(
         t.symbol, d, rec.tx.symbol, rec.loss_sort,
         from_inclusive=pre, ref_inclusive=rec.loss_pre)
 
@@ -245,7 +248,8 @@ def _sl_call_units(t: TaxTransaction, q: float, *, pas: _SLPass, rec: _SLLoss,
     pre = _sl_pre_exists(t, d, run=run)
     _und = _sl_call_und(pas._cls_root, t.symbol)
     assert _und is not None, "a call trigger's underlying parses (_SLIndexes.build_calls)"
-    return q * option_contract_size(t) * run.split_timeline.lineage_factor(
+    timeline = run._sl_idx.exchange_identity or run.split_timeline
+    return q * option_contract_size(t) * timeline.lineage_factor(
         _und, d, rec.tx.symbol,
         rec.loss_sort, from_inclusive=pre, ref_inclusive=rec.loss_pre)
 
@@ -486,6 +490,7 @@ def _sl_window_trace(*, disallowed_qty: float, held: _SLHeld, pas: _SLPass, rec:
     part in the denial, sorted as the main pass applied them. Reporting only: no
     figure depends on it. Moved out of the allocation as it was (backlog TJ-1875);
     keyword-only: what the allocation hands it."""
+    from taxjson.engine.ca.share_exchange import acquisition_scope
     window_start_dt = rec.loss_date - timedelta(days=30)
     window_end_dt = rec.loss_date + timedelta(days=30)
     win_txs: List[Dict[str, Any]] = []
@@ -501,7 +506,8 @@ def _sl_window_trace(*, disallowed_qty: float, held: _SLHeld, pas: _SLPass, rec:
     _wscan = list({id(t): t for t in (
         (_wrows.within(rec.loss_date.toordinal(), 30)
          if _wrows is not None else [])
-        + rec.call_triggers)}.values())
+        + rec.call_triggers + [t for t in rec.potential_triggers
+                              if t.id in run._sl_idx.exchanges])}.values())
     _wscan.sort(key=lambda t: pas._sl_book_pos[id(t)])
     # The running tally of the identical property after each balance row,
     # in the loss's units: the day-30 holding's own view, in the walk's
@@ -561,6 +567,9 @@ def _sl_window_trace(*, disallowed_qty: float, held: _SLHeld, pas: _SLPass, rec:
             'affiliated': t.id in run.affiliated_ids,
             'role': role,
             'running_bal': _tally.get(t.id),
+            **({'source_tx_id': run._sl_idx.exchange_sources[t.id].id,
+                'acquisition_scope': acquisition_scope(run, t.id),
+                'acquisition': 'share_exchange'} if t.id in run._sl_idx.exchanges else {}),
         })
     # Processing order, so the running balance reads in
     # the order the main pass applied the rows (A2-0965).
@@ -887,7 +896,8 @@ def _sl_mk_adjust(trg: TaxTransaction, amt: Decimal, *, land: Dict[RowId, TaxTra
     # acquisition; A2-0555). Sorted "cost adjustments
     # last" it landed after every trade at the
     # trigger's moment.
-    _after, _landed = (_last_fill.id if _pre_loss else trg.id), False
+    _source = run._sl_idx.exchange_sources.get(trg.id, trg)
+    _after, _landed = (_last_fill.id if _pre_loss else _source.id), False
     # No long position there at some point before day
     # 30: where the position held at day 30 begins
     # instead (the substituted property, s.54; TJ-2711).
@@ -1195,14 +1205,16 @@ def _sl_class_balances(pas: _SLPass, run: _CanadaRun, c: str) -> _ClassBalances:
     rows (`pas._sl_bal_cell` holds the rows by class once built)."""
     if not pas._sl_bal_cell:
         bal: Dict[str, List[TaxTransaction]] = {}
-        for t in pas.current_tx_list:
+        rows = sorted((*pas.current_tx_list, *run._sl_idx.exchange_balances.values()),
+                      key=lambda t: pas._pos.get(id(t), -1))
+        for t in rows:
             # Owned property only: a short futures leg (or
             # a broker-marked share short, TJ-0721) is an
             # obligation, never a holding, so it does not
             # net the long units held at day 30 down
             # (TJ-0651; any other short stays signed).
-            if (t.action in ('BUYSELL', 'ASSIGN', 'TRANSFER',
-                             'OPENING_BALANCE')
+            if ((t.action in ('BUYSELL', 'ASSIGN', 'TRANSFER',
+                             'OPENING_BALANCE') or t.id in run._sl_idx.exchange_balances)
                     and _ca_row_pool_key(run, t) == t.symbol):
                 bal.setdefault(run.row_cls(t), []).append(t)
                 pas._sl_bal_sym.setdefault(t.symbol, []).append(t)
@@ -1264,8 +1276,7 @@ def _superficial_loss_pass(*, it: _CanadaIteration, run: _CanadaRun) -> Tuple[bo
     # loss's trigger, so the +ADJUST landed on a SHORT pool and
     # inflated its opening proceeds — a deferred LOSS became a
     # phantom GAIN with no warning.
-    _bal_before: Dict[RowId, float] = {}
-    _running: Dict[Tuple[str, str], float] = {}
+    from taxjson.engine.ca.share_exchange import replacement_balances, place_acquisition_facts
     # A class-share option root names its class line (SAMPLD for
     # SAMPLD.B.TO — CA-SL-05; A2-0015/0016).
     _cls_root = class_root_aliases(t.symbol for t in run.all_txs)
@@ -1277,56 +1288,13 @@ def _superficial_loss_pass(*, it: _CanadaIteration, run: _CanadaRun) -> Tuple[bo
     # the new symbol used the un-bumped basis.
     _renames: _Renames = {}
     for _t in it.current_tx_list:
-        if _t.action == 'SPLIT':
+        if _t.action == 'SPLIT' and not is_share_exchange(_t):
             _new_sym = (_t.symbol_new or '').strip()
             if _new_sym and _new_sym != _t.symbol:
                 _renames[_t.symbol] = (_ca_ev_key(run, _t), _new_sym)
 
-    # Phase-aware ordering (round-six settle-straddle fuzzer): the naive (date, time,
-    # id) sort placed a settle-lagged row AFTER a same-date SPLIT, so its pre-split
-    # quantity was applied to an already-scaled balance (phantom shares in the running
-    # position; the cover-vs-opening gate misfired both ways). Every other balance
-    # walk orders through the phase ladder; this one must too. No content-hash rung
-    # (audit S069-16): current_tx_list is already in main-pass order, so the stable
-    # sort keeps the main pass's tie order (its fixed rungs, then the export's row
-    # order, CA-DATE-14); a one-cent price change used to flip two same-moment rows
-    # here, and with them a superficial-loss denial.
-    for _t in sorted(it.current_tx_list,
-                     key=lambda x: event_sort_key(
-                         x, profile='ca_balance',
-                         date_of=run.get_sort_date)):
-        # Keyed by (holder, RAW symbol): a rename-split
-        # scales/moves only the named symbol's shares (in
-        # every account — the event is corporate-wide), never
-        # target-symbol shares acquired pre-rename. The holder
-        # of every TAXABLE row is the taxpayer's one s.47 pool
-        # (all taxable accounts of a blended pass together — a
-        # sale in account B draws on A's shares there, so B's
-        # rebuy is an acquisition, not a cover: audit S069-15);
-        # sheltered and affiliated rows keep their own account.
-        # A short futures leg is its own position (lib/futures
-        # engine_pool_key): a short opened in one account never
-        # covers, nor is covered by, a long held in another
-        # (TJ-0651). Every other row: its symbol.
-        _k = ((_t.account
-               if (_t.id in run.sheltered_ids
-                   or _t.id in run.affiliated_ids)
-               else '\x00taxable'), _ca_row_pool_key(run, _t))
-        _bal_before[_t.id] = _running.get(_k, 0.0)
-        if _t.action in ('BUYSELL', 'ASSIGN', 'TRANSFER',
-                         'OPENING_BALANCE'):
-            _running[_k] = _running.get(_k, 0.0) + _t.quantity
-        elif _t.action == 'SPLIT':
-            _dst_sym = (getattr(_t, 'symbol_new', '')
-                        or '').strip() or _t.symbol
-            for _kk in list(_running):
-                if _kk[1] != _t.symbol:
-                    continue
-                _moved = _running.pop(_kk) * _t.quantity
-                _dk = (_kk[0], _dst_sym)
-                _running[_dk] = _running.get(_dk, 0.0) + _moved
-
-    _open_memo: Dict[int, float] = {}
+    _bal_before = replacement_balances(run, it)
+    _open_memo = place_acquisition_facts(run, it)
     # Skip wash-sale detection entirely when disabled. The main loop
     # has already produced realized gains assuming no disallowance,
     # so converging on iteration 1 with no virtual txs is correct.
@@ -1366,7 +1334,8 @@ def _superficial_loss_pass(*, it: _CanadaIteration, run: _CanadaRun) -> Tuple[bo
     _ledgers: Dict[int, Tuple[Dict[RowId, float], Dict[Any, float], Dict[str, Any]]] = {}
     if run._sl_idx.trg is None:
         run._sl_idx.build(all_txs=run.all_txs, rows_of_cls=run._rows_of_cls,
-                      get_sort_date=run.get_sort_date, short_routed=run._short_routed)
+                      get_sort_date=run.get_sort_date, row_cls=run.row_cls,
+                      short_routed=run._short_routed)
     if run._sl_idx.call is None and any(
             _l.get('direction', 'LONG') == 'LONG'
             and not is_option_symbol(_l['tx'].symbol)

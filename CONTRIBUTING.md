@@ -92,7 +92,7 @@ caught only by your private denylist, so fill it in.
 Mark a genuine false positive with a `# pii-ok` (or `pii-ok:`) comment on that
 line — the bare word does not count; bypass knowingly with
 `git push --no-verify`. Fixtures must be synthetic: fake account ids
-(`U1234567`, `99900001`), made-up ISINs, no real statements.
+(`U1234567`, `99900099`), made-up ISINs, no real statements.
 A pull request (and a push to `main`) gets the same check in CI with the
 generic patterns: every commit it adds (patch, message, author and
 committer identities), so
@@ -327,7 +327,11 @@ crash or a stderr line part-way shows other bytes; a changed binding
 read only on lines no command ran; a difference only some data shows (no
 row, one item, an empty last column, a longer line, a text of under four
 characters, an exception no input raises); and an UNREACHABLE entry,
-which waives every rule of its line. Its patching stopped there. The
+which originally waived every rule of its line. TJ-4824 now requires
+`[BASE ]src/taxjson/PATH:LINE :: KIND :: TEXT :: REASON`: each entry
+waives only its named requirement kind, with the other checks on that
+line still required. Old unscoped entries are refused. This hardening
+does not establish equivalence for inputs absent from the recordings. The
 byte proof is a regression check (main against step 15's combined tip),
 not a proof; each step 15 commit is proved by structure, by AST checks
 kept with the step's records: a move by inlining each new function back

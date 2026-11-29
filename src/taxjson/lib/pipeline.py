@@ -43,7 +43,6 @@ from taxjson.lib.transfer_windows import (_ATTEST_BLESS_PAD_DAYS,
 from taxjson.lib.json_input import is_disposition
 from taxjson.model.result import gains_json
 from taxjson.lib.stage_msg import emit_line, say
-from taxjson.lib.share_exchange_windows import say_share_exchanges
 from taxjson.lib.tt_format import MANUAL_TRANSFER_DECLARATION
 from taxjson.lib.missing_history import (
     detect_missing_history,
@@ -1124,18 +1123,18 @@ ATTENTION_SHORT = "warning: ATTENTION: short: "
 
 
 def _say_unbacked_covers(transactions, country, registered) -> None:
-    """The ATTENTION of each share purchase of a Canadian book that the
+    """The ATTENTION of each share purchase that the
     broker marks as closing a short (RBC "COVER SHORT.", IB code C) with
     units the account's short cannot back (lib/unbacked_close; CA-ACB-11,
     backlog TJ-5349), as the books report them: by hand, out of the
     totals, no long added. By detect_unbacked_covers, which keeps a
     marked short apart from the shares held. A sale's is the `short:`
-    line (prepare_books), an option's lib/option_close_check's. Any other
-    country: nothing (the US engine books by position)."""
-    from taxjson.lib.country import is_canada
+    line (prepare_books), an option's lib/option_close_check's. Without
+    a known country no engine treatment is inferred."""
+    from taxjson.lib.country import marked_close_decides
     from taxjson.lib.missing_history import detect_unbacked_covers
     from taxjson.lib.unbacked_close import ATTENTION_UNBACKED
-    if country is None or not is_canada(country):
+    if not marked_close_decides(country):
         return
     for c in detect_unbacked_covers(transactions, country=country,
                                     registered_accounts=registered or None):
@@ -1150,12 +1149,12 @@ def _say_unbacked_covers(transactions, country, registered) -> None:
 
 
 def _going_short(candidates, country) -> list:
-    """The pairs the closing NOTE lists as going short: in a Canadian
-    book, not one whose sale the broker marks closing (said above as
+    """The pairs the closing NOTE lists as going short: exclude a known
+    country's sale that the broker marks closing (said above as
     reported by hand; it adds no short, and the NOTE's cost=unknown line
     is not its answer: backlog TJ-5379)."""
-    from taxjson.lib.country import is_canada
-    if country is None or not is_canada(country):
+    from taxjson.lib.country import marked_close_decides
+    if not marked_close_decides(country):
         return candidates
     return [c for c in candidates if not c.broker_says_closing]
 
@@ -1164,13 +1163,12 @@ def _say_closing_sales(candidates, country) -> None:
     """The `short:` ATTENTION of each share position the broker codes a
     sale of CLOSING (IB code C) with nothing held: what it sold was bought
     before the data, not a short (audit S013-00). What the books do with
-    it: a Canadian run reports it by hand and adds no short
-    (lib/unbacked_close; CA-ACB-11, backlog TJ-5349); the US engine books
-    by position."""
-    from taxjson.lib.country import is_canada
+    it: Canadian and US runs report it by hand and add no short
+    (lib/unbacked_close; CA-ACB-11, US-BASIS-04)."""
+    from taxjson.lib.country import marked_close_decides
     from taxjson.lib.option_symbols import is_option_symbol
-    by_hand = country is not None and is_canada(country)
-    # (Canada: no line is offered. The run's own reading is the line's,
+    by_hand = marked_close_decides(country)
+    # (A known country: no line is offered. The run's own reading is the line's,
     # and a line dated before a documented purchase would put that
     # purchase's units at an unknown cost too: TJ-5379.)
     rest = ("reported by hand, out of the totals, and adds no short, until "
@@ -2078,7 +2076,7 @@ def _ca_stock_dividend_cost_lines(transactions, req, warn_year) -> List[Tuple[An
     return out
 
 
-def _gains_with_stock_dividend_lines(rules, sd_lines, transactions, **kw):
+def _gains_with_stock_dividend_lines(rules, sd_lines, transactions, order_request=None, **kw):
     """`rules.compute_gains`, with Canada's $0-cost stock dividend lines (`sd_lines`) said
     before the engine's own lines, as they always were, less those of the rows the engine
     booked on a short (its `stock_dividends_owed`): such a row has no cost to add
@@ -2088,7 +2086,10 @@ def _gains_with_stock_dividend_lines(rules, sd_lines, transactions, **kw):
     US-STKDIV-06), the one reading of those rows the views that replay the books take
     (lib/missing_history owed_stock_dividends, TJ-5281)."""
     if not sd_lines:
-        return rules.compute_gains(transactions, **kw)
+        results = rules.compute_gains(transactions, **kw)
+        from taxjson.lib.untimed_trade_order import warn_order_sensitivity
+        warn_order_sensitivity(rules, transactions, results, order_request, kw)
+        return results
     import contextlib
     import io
     held = io.StringIO()
@@ -2106,6 +2107,8 @@ def _gains_with_stock_dividend_lines(rules, sd_lines, transactions, **kw):
                 emit_line(_line)
         if held.getvalue():     # (one call: a line's indented detail stays with it)
             emit_line(held.getvalue().rstrip("\n"))
+    from taxjson.lib.untimed_trade_order import warn_order_sensitivity
+    warn_order_sensitivity(rules, transactions, results, order_request, kw)
     return results
 
 
@@ -2129,8 +2132,7 @@ def run_gains(transactions, sheltered_transactions=(),
                         "required)")
     tax_date = req.effective_tax_date()
 
-    # The sheltered context's netted transfer clusters (default policy):
-    # listed below when one sits inside a loss's window.
+    # Sheltered netted transfers are listed when inside a loss's window.
     _netted_moves: list = []
     if books_prepared:
         missing_history_log = []
@@ -2163,7 +2165,7 @@ def run_gains(transactions, sheltered_transactions=(),
     # year's warning in this year's .sum DIAGNOSTICS (audit S070-04).
     rules.emit_replacement_stderr = False
     results = _gains_with_stock_dividend_lines(
-        rules, _sd_lines, transactions,
+        rules, _sd_lines, transactions, order_request=req,
         sheltered_transactions=sheltered_transactions,
         affiliated_transactions=affiliated_transactions,
         cross_asset=req.cross_asset,
@@ -2527,8 +2529,6 @@ def run_gains(transactions, sheltered_transactions=(),
     # in-kind contribution or a purchase after all.
     if _loss_rule:
         _ctx = list(transactions) + list(sheltered_transactions) + list(affiliated_transactions or [])
-        # A share exchange booked as a rename is no purchase either: Canada's limit, said (docs/limits.md, TJ-4992).
-        say_share_exchanges(clean_txs, _ctx, req.country)
         _xw = transfers_in_loss_windows(clean_txs, _ctx, req.country, moves=_netted_moves)
         if _xw:
             results['transfers_in_loss_windows'] = _xw

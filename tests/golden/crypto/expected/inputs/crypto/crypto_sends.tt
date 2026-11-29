@@ -2,6 +2,9 @@
 # Source: inputs/crypto/sends.json (your decisions) — `tjs crypto-sends crypto` lists them.
 # Each line is a crypto send that left your ownership: a gift or a payment is a
 # disposition at fair market value (a gift: ITA s.69(1)(b)).
+# A gift is booked at fair value for a recipient who is not your spouse or common-law partner. A gift to a
+# spouse or common-law partner is not modelled: the gift decision does not apply the cost rollover or election
+# out. See docs/limits.md.
 
 # cb-20241015T110000-ETH-0.5: gift — Coinbase Send 2024-10-15 11:00:00 of 0.5 ETH
 #   fair value 3510 CAD per ETH: Coinbase spot price 2600 USD x Bank of Canada USD/CAD 1.35 (2024-10-15)

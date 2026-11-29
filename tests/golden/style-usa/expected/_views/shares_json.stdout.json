@@ -42,15 +42,6 @@
     },
     {
       "accounts": {
-        "margin": -50.0
-      },
-      "cost": -999.0,
-      "qty": -50.0,
-      "symbol": "OLDCO.US",
-      "unknown_cost": false
-    },
-    {
-      "accounts": {
         "margin": 100.0
       },
       "cost": 5001.0,

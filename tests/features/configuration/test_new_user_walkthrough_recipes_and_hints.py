@@ -390,7 +390,7 @@ class TestInitDemo(unittest.TestCase):
         self.assertIn("SAMPG.US", _cli("find-missing-history", cwd=self.year,
                                        env=env).stdout)
         sp = _cli("spinoffs", cwd=self.year, env=env).stdout
-        self.assertIn("PARNT.US -> SPNCO.US", sp)
+        self.assertIn("PARNT.US → SPNCO.US", sp)
         self.assertIn("taxable_deemed_dividend", sp)
         self.assertIn("NVDA.US", _cli("wash-sales", cwd=self.year,
                                       env=env).stdout)

@@ -1,3 +1,5 @@
 NOTE: 1 unmatched TRANSFER row(s) in the --sheltered context kept as custody moves: their shares count as held; none is a purchase or a sale for the wash-sale walk (transfers_as_acquisitions = false).
 note: KELPQ options: the export does not state the contract size, so 100 shares per contract is ASSUMED where it matters (an exercise or assignment, replacement shares); for a mini or an adjusted series add `MULT KELPQ N` to ticker.map.
 NOTE: 1 unmatched TRANSFER row(s) in the --sheltered context kept as custody moves: their shares count as held; none is a purchase or a sale for the wash-sale walk (transfers_as_acquisitions = false).
+warning: 1 disposition(s) with an unknown cost (no purchase in your files) are EXCLUDED from the ledger (2024)
+  See manual_reporting_required in the gains output; their years' nets are incomplete until resolved.

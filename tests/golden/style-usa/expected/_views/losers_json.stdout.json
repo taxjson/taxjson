@@ -78,7 +78,7 @@
   "side_total_gain": -241.75,
   "side_total_gain_sheltered": 0.0,
   "side_total_gain_taxable": -241.75,
-  "tainted_skipped": 0,
+  "tainted_skipped": 1,
   "total_gain": 329.25,
   "total_gain_sheltered": 0.0,
   "total_gain_taxable": 329.25

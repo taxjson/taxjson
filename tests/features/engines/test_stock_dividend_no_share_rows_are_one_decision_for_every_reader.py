@@ -110,10 +110,12 @@ class TestTheDecisionFromTheRowsAlone(unittest.TestCase):
         dated = _div(ex_date='2025-03-20')
         opening = _row('o', '2025-03-28', 100, type='opening', lot_date='2024-01-08')
         late = dict(opening, lot_date='2025-03-26')
-        move = _row('mi', '2025-03-28', 100, action='TRANSFER', type='lot_move')
+        move = _row('mi', '2025-03-28', 100, action='TRANSFER', type='lot_move',
+                    description='own-account move #1: other -> m (synthetic)')
         for name, extra, us in (("an opening lot dated before", opening, []),
                                 ("an opening lot bought after", late, ['d']),
-                                ("a lot moved in", move, [])):
+                                ("a lot moved in", move, []),
+                                ("an unmatched rejected move", dict(move, description=''), ['d'])):
             with self.subTest(name):
                 self.assertEqual(_gone(SHORT + [extra, dated], entitled_lots=True), us)
                 # (Canada's pool has no lot dates: the account's position alone)

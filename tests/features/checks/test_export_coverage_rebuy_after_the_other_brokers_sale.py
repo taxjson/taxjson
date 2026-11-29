@@ -63,7 +63,7 @@ class TestTJ1287LaterRebuyAtTheOtherBroker(unittest.TestCase):
         self.assertEqual(spent_of("SYN.TO"), [0.0, 0.0])
         self.assertEqual(spent_of("SYN.TO", open_close="C"), [0.0, 0.0])
         self.assertEqual(spent_of("SYN.TO", open_close="O"), [-1.0, 1.0])
-        self.assertEqual(spent_of("SYN.TO", open_close="C;O"), [-1.0, 1.0])
+        self.assertEqual(spent_of("SYN.TO", open_close="C;O"), [0.0, 0.0])
         self.assertEqual(spent_of("SYN260116C00010000"), [-1.0, 1.0])
 
 

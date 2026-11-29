@@ -448,15 +448,14 @@ class TestMoveIntoAShortAccountClosesTheShort(unittest.TestCase):
         self.assertEqual(lot['date'], '2025-01-02')
         # The line: what closed the short and what moved, the term, the
         # figure as booked at the move (a later wash-sale add can change
-        # the row: backlog TJ-3463), and that the term read the
-        # delivered lot only (TJ-3449).
+        # the row: backlog TJ-3463), and the taxpayer-wide term test.
         self.assertEqual(res['_stderr'].count(
             'ZZQ: 10 moved from b to c on 2025-03-03, where c was short 5: '
             '5 of them close the short that day at their own basis (a '
             'cover on Form 8949, short-term: a gain of 10.00, as booked at '
             'the move, before any later wash-sale add), and the other 5 '
-            'move as lots. The term reads the lot delivered only (§1233): '
-            'your other holdings of the security were not read for it. A '
+            'move as lots. The term includes your taxable holdings of the same security '
+            'and the quantity limits of §1233. A '
             'constructive sale while the account held both (§1259) is not '
             'modelled.'), 1)
         self.assertNotIn('conservation', res['_stderr'])
@@ -483,7 +482,9 @@ class TestMoveIntoAShortAccountClosesTheShort(unittest.TestCase):
         self.assertEqual(self._covers(res), [
             ('c', '2025-03-03', 'SHORT', 4.0, -48.0, -40.0, 8.0,
              'SHORT_TERM')])
-        self.assertEqual(_lots(res, 'b', 'ZZQ'), [(6.0, 60.0, 0.0)])
+        # One unit remains reserved for the still-open short; five
+        # were outside §1233's quantity limit and keep their period.
+        self.assertEqual(_lots(res, 'b', 'ZZQ'), [(1.0, 10.0, 0.0), (5.0, 50.0, 0.0)])
         self.assertEqual(_lots(res, 'c', 'ZZQ'), [(-1.0, -12.0, 0.0)])
 
     @rule(R.US_BASIS_05, R.US_HOLD_01)
@@ -640,8 +641,8 @@ class TestMoveIntoAShortAccountClosesTheShort(unittest.TestCase):
                 ] + _move('2025-03-03', 'ZZQ', 10, 'b', 'c') + [
                 tx('BUYSELL', '2025-03-10', 'ZZQ', -10, 150.0, account='a')]
         res = _engine(book)
-        [loss] = [t for t in res['transactions'] if t['account'] == 'a']
-        self.assertAlmostEqual(loss['disallowed_amount'], 50.0, places=6)
+        losses = [t for t in res['transactions'] if t['account'] == 'a']
+        self.assertAlmostEqual(sum(t['disallowed_amount'] for t in losses), 50.0, places=6)
         [cover] = [t for t in res['transactions']
                    if t.get('direction') == 'SHORT']
         self.assertEqual((round(cover['proceeds'], 6), round(cover['gain'], 6),

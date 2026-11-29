@@ -9,7 +9,7 @@ from __future__ import annotations
 from taxjson.lib import loss_overrides as _LO
 from taxjson.lib.stage_msg import emit_line
 from typing import (
-    TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, TypeAlias,
+    TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, TypeAlias,
     Union, cast,
 )
 from datetime import datetime, timedelta
@@ -26,15 +26,14 @@ from taxjson.engine.rows import (
 from taxjson.engine.us.lot_store import _us_ov_take, _us_insert_lots
 from taxjson.engine.us.run import _RepIndex
 from taxjson.engine.us.terms import held_more_than_one_year, outside_1091, _US_MONEY_EPSILON
+from taxjson.engine.us.terms import _us_split_covers as _us_split_covers
 
 if TYPE_CHECKING:
     from taxjson.lib.corporate_timeline import SplitTimeline
     from taxjson.model.transaction import TaxTransaction
     from taxjson.engine.rows import RowId
-    from taxjson.engine.splits import _RenameKey
     from taxjson.engine.us.lot_store import _IKey, _USLot
     from taxjson.engine.us.run import _USRun
-    from taxjson.engine.us.terms import _AcctRatios
     from taxjson.engine.us.trades import _GainRow
 
 
@@ -75,24 +74,6 @@ _RepEntry: TypeAlias = Dict[str, Any]
 # (a spin-off's child, in whole) says nothing of the shares' use.
 _US_LOT_USED = 'wash_used'
 
-
-def _us_split_covers(tx: TaxTransaction, seen_groups: Set[_RenameKey], *,
-                     _acct_ratios: _AcctRatios) -> Optional[Callable[[str], bool]]:
-    """Which accounts a SPLIT row applies to: None for every
-    account (one event, one ratio); else a predicate over the
-    account name — the accounts whose delivered ratio is this
-    row's, plus, for the event's first row met, the accounts
-    holding the symbol with no row of their own (they keep the
-    first ratio, as the Canada fold does)."""
-    ent = _acct_ratios.get(tx.id)
-    if ent is None:
-        return None
-    key, ratio_of = ent
-    r = M.units(float(tx.quantity or 0), 9)
-    accts = {a for a, ra in ratio_of.items() if M.units(ra, 9) == r}
-    first = key not in seen_groups
-    seen_groups.add(key)
-    return lambda a: a in accts or (first and a not in ratio_of)
 
 def _us_get_sort_date(tx: TaxTransaction) -> str:
     # TRADE date, deliberately NOT settlement: the IRS recognizes
@@ -545,11 +526,13 @@ def _us_apply_held_long(run: _USRun, rep: _RepRecord, match_qty: float, uf: floa
                         _lots.insert(_li + 1, _rem)
                         break
             _us_set_ref(run, rep, 'lot_ref', _rem)
+    if _tack_lot is not None:
+        _tacked_eff = max(_tacked_eff, _tack_lot.get('_1233_reset', ''))
     if _tacked_eff < rep['effective_acq_date']:
         rep['effective_acq_date'] = _tacked_eff
     if (_tack_lot is not None
             and _tacked_eff < _tack_lot['effective_acq_date']):
-        _tack_lot['effective_acq_date'] = _tacked_eff
+        _tack_lot['effective_acq_date'] = max(_tacked_eff, _tack_lot.get('_1233_reset', ''))
     if not (rep['is_sheltered'] or rep.get('is_affiliated')):
         # (A taxable replacement sold before the loss has no
         # capacity left and is never a candidate: US-WASH-21.)
@@ -913,7 +896,7 @@ def _us_apply_left_replacement(run: _USRun, rep: _RepRecord, ch: _LeftChunk, mat
         lot_['wash_deferred'] = lot_.get('wash_deferred', Decimal(0)) + share
         lot_[_US_LOT_USED] = True
         if _tack and _tack < cast("str", lot_.get('effective_acq_date', lot_['date'])):
-            lot_['effective_acq_date'] = _tack
+            lot_['effective_acq_date'] = max(_tack, lot_.get('_1233_reset', ''))
     return {'date': ch['sale_tx'].date, 'amount': M.of(amt_d),
             'left_by': ch['sale_tx'].id}
 
@@ -964,10 +947,14 @@ def _us_add_to_row(entry: _GainRow, amt: Decimal, q: float, rep: _RepRecord,
     entry['cost'] += amt
     entry['raw_gain'] -= amt
     entry['gain'] -= amt
+    if entry.get('short_holding_terms'):
+        entry['term'] = entry['short_holding_terms']['loss' if entry['raw_gain'] < 0 else 'gain']
     _tack = _eff0 = None
     # (a cover a moved lot closed is a short's row too: TJ-3424)
     if not short and entry.get('direction') != 'SHORT':
         _tack = _us_tacked_date(rep['date'], loss_tx, loss_lot)
+        if _tack and entry.get('holding_period_reset'):
+            _tack = max(_tack, entry['holding_period_reset'])
         try:
             _eff0 = (datetime.strptime(entry['date'], '%Y-%m-%d')
                      - timedelta(days=int(entry.get('days_held') or 0))

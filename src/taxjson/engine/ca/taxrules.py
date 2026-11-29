@@ -69,6 +69,27 @@ class SplitStraddlesSettlementError(ValueError):
     correctly against the post-split pool."""
 
 
+def _replacement_trigger(run: _CanadaRun, identity: RowId,
+                         book: Dict[Any, Any]) -> Dict[str, Any]:
+    """The actual replacement quantity, including an exchange's source row."""
+    row = run._sl_idx.exchanges.get(identity) or book.get(identity)
+    if row is None:
+        return {}
+    out = {
+        'trigger_tx_id': identity, 'trigger_date': row.date,
+        'trigger_qty': row.quantity, 'trigger_price': row.price,
+        'trigger_account': row.account,
+        'trigger_sheltered': identity in run.sheltered_ids,
+        'trigger_affiliated': identity in run.affiliated_ids,
+    }
+    if identity in run._sl_idx.exchanges:
+        from taxjson.engine.ca.share_exchange import acquisition_scope
+        out['trigger_kind'] = 'share_exchange'
+        out['trigger_scope'] = acquisition_scope(run, identity)
+        out['trigger_source_tx_id'] = run._sl_idx.exchange_sources[identity].id
+    return out
+
+
 def _stock_dividend_lines(run: _CanadaRun, transactions: List[TaxTransaction],
                           gone: Dict[RowId, Dict[str, Any]]) -> None:
     """Say the line of each stock dividend row booked as no shares (`gone`), now that the
@@ -674,23 +695,14 @@ class CanadaTaxRules(TaxRules):
             # trigger buy and the ACB-adjust virtual transaction.
             if g['disallowed'] > _MILLI:
                 trigger_id = run.loss_to_trigger.get(g['tx_id'])
-                trigger_tx = None
-                if trigger_id:
-                    trigger_tx = _book_row_of.get(trigger_id)
                 adj_vtx = next(iter(_adj_out.of(g['tx_id'])), None)
                 wash_trigger: Dict[str, Any] = {
                     'is_full_disallowance': abs(g['taxable_gain']) < _CENT,
                     'loss_raw_gain': g['gain'],
                     'disallowed_amount': g['disallowed'],
                 }
-                if trigger_tx is not None:
-                    wash_trigger['trigger_tx_id'] = trigger_id
-                    wash_trigger['trigger_date'] = trigger_tx.date
-                    wash_trigger['trigger_qty'] = trigger_tx.quantity
-                    wash_trigger['trigger_price'] = trigger_tx.price
-                    wash_trigger['trigger_account'] = trigger_tx.account
-                    wash_trigger['trigger_sheltered'] = trigger_id in run.sheltered_ids
-                    wash_trigger['trigger_affiliated'] = trigger_id in run.affiliated_ids
+                if trigger_id:
+                    wash_trigger.update(_replacement_trigger(run, trigger_id, _book_row_of))
                 if adj_vtx is not None:
                     wash_trigger['adjust_amount'] = adj_vtx.net_amount
                     wash_trigger['adjust_date'] = adj_vtx.date

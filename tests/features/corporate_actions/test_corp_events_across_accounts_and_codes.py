@@ -266,13 +266,13 @@ class TestTJ1323RatioOfBothAccounts(unittest.TestCase):
             + _buy("2024-01-09", 100, 100, _TWO)
             + _dis(100, 10, _ONE) + _dis(100, 10, _TWO))
         self.assertIn("20.0-for-200.0, ratio 0.1,", pending)
-        self.assertIn("0.1 new per share (20 for 200)", view)
+        self.assertIn("  20 for 200  ", view)
 
     def test_control_one_account(self):
         pending, view = self._texts(
             _buy("2024-01-08", 200, 200, _ONE) + _dis(200, 20, _ONE))
         self.assertIn("20.0-for-200.0, ratio 0.1,", pending)
-        self.assertIn("0.1 new per share (20 for 200)", view)
+        self.assertIn("  20 for 200  ", view)
 
     def test_the_event_id_keeps_one_accounts_count(self):
         def ev(all_accounts):

@@ -645,15 +645,17 @@ def _id_conflicts(events: List[Dict[str, Any]]) -> List[str]:
     return out
 
 
-def _id_kept(events: List[Dict[str, Any]]) -> Set[int]:
+def _id_kept(events: List[Dict[str, Any]],
+             copies: Dict[int, Dict[str, Any]]) -> Set[int]:
     """The events that carry a broker's id which `dedup_across_files`
     keeps, by `id()`: of one book, kind and id (`_id_key`), a file's
     events alike in content and description are one, and each is the
     copy of an event another file holds when their content agrees
     (`_id_differs`), the one of the same description first; what is left
     is kept (an event more of the id that only the newer file holds,
-    whatever its description). A kept event takes its copies' rows
-    (`_line_also`: a .tt line's `row=` may name any of them)."""
+    whatever its description). `copies` maps every identified source
+    event to its retained event, including copies whose descriptions
+    differ; ID-less rows may match any of those observed descriptions."""
     groups: Dict[Tuple, Dict[str, List[Dict[str, Any]]]] = {}
     for e in events:
         k = _id_key(e)
@@ -665,8 +667,10 @@ def _id_kept(events: List[Dict[str, Any]]) -> Set[int]:
         for mine in files.values():
             left: List[Dict[str, Any]] = []
             for e in mine:
-                if not any(not _id_differs(x, e) and x.get("desc") == e.get("desc")
-                           for x in left):
+                hit = next((x for x in left if not _id_differs(x, e)
+                            and x.get("desc") == e.get("desc")), None)
+                copies[id(e)] = hit if hit is not None else e
+                if hit is None:
                     left.append(e)
             free = list(kept)
             for exact in (True, False):
@@ -678,12 +682,102 @@ def _id_kept(events: List[Dict[str, Any]]) -> Set[int]:
                         rest.append(e)
                         continue
                     free = [x for x in free if x is not hit]
-                    if e.get("line_where") and e["line_where"] != hit.get("line_where"):
-                        hit.setdefault("_line_also", []).append(e["line_where"])
+                    copies[id(e)] = hit
                 left = rest
             kept.extend(left)
+            for e in mine:
+                copies[id(e)] = copies[id(copies[id(e)])]
         keep.update(id(e) for e in kept)
     return keep
+
+
+def _match_copies(mine: List[Dict[str, Any]], choices: Dict[int, List[int]],
+                  reserved: Set[int]) -> Dict[int, int]:
+    """Match a file's ID-less rows to distinct available identified events.
+
+    An alternating path can move an earlier match when an ID has several
+    observed descriptions. Walk it iteratively: repeated identical rows
+    in a large export must not exhaust Python's recursion limit.
+    """
+    assigned: Dict[int, int] = {}
+    owner: Dict[int, int] = {}
+    for e in sorted(mine, key=lambda e: (repr(_identity(e)), str(e.get("line_where", "")))):
+        queue = [id(e)]
+        previous: Dict[int, int] = {}
+        end: Optional[int] = None
+        at = 0
+        while at < len(queue) and end is None:
+            source = queue[at]
+            at += 1
+            for target in choices[source]:
+                if target in reserved or target in previous:
+                    continue
+                previous[target] = source
+                if target not in owner:
+                    end = target
+                    break
+                queue.append(owner[target])
+        while end is not None:
+            source = previous[end]
+            old = assigned.get(source)
+            assigned[source] = end
+            owner[end] = source
+            end = old
+    return assigned
+
+
+def _bare_copies(events: List[Dict[str, Any]], copies: Dict[int, Dict[str, Any]],
+                 fee_bundles: Dict[int, Tuple[Tuple[str, int], ...]]) -> None:
+    """Associate ID-less observations, reserving IDs already in their file.
+
+    A source file's distinct rows cannot consume the same event. After
+    matching identified events, the remaining ID-less rows keep the
+    maximum per-file multiplicity and the existing filename tie-break.
+    """
+    if not any(_id_key(e) is None for e in events):
+        return
+    targets = {id(e): e for e in copies.values()}
+    candidate_ids: Dict[Tuple[Any, ...], Set[int]] = {}
+    target_order: Dict[int, Tuple[str, str, str, str]] = {}
+    target_fees: Dict[int, Set[Tuple[Tuple[str, int], ...]]] = {}
+    reserved: Dict[str, Set[int]] = {}
+    bare: Dict[str, List[Dict[str, Any]]] = {}
+    for e in events:
+        file = e.get("file", "")
+        if _id_key(e) is None:
+            bare.setdefault(file, []).append(e)
+            continue
+        target_id = id(copies[id(e)])
+        candidate_ids.setdefault(_identity(e), set()).add(target_id)
+        order = (repr(_id_key(e)), repr(_identity(e)), file, str(e.get("line_where", "")))
+        target_order[target_id] = min(target_order.get(target_id, order), order)
+        if id(e) in fee_bundles:
+            target_fees.setdefault(target_id, set()).add(fee_bundles[id(e)])
+        reserved.setdefault(file, set()).add(target_id)
+    # The same observation multiset must choose the same matches even
+    # when exports list those rows, or the input files, in another order.
+    candidates = {k: sorted(ids, key=target_order.__getitem__) for k, ids in candidate_ids.items()}
+    unmatched: Dict[Tuple[Any, ...], Dict[str, List[Dict[str, Any]]]] = {}
+    for file, mine in bare.items():
+        # Two otherwise equal conversions can be distinguished by their
+        # attached commissions. Matching the wrong one changes which fee
+        # survives with its conversion (TJ-5478). A missing fee states no
+        # amount; where both copies state fees, the bundles must agree.
+        choices = {id(e): [target for target in candidates.get(_identity(e), [])
+                           if id(e) not in fee_bundles or target not in target_fees
+                           or fee_bundles[id(e)] in target_fees[target]] for e in mine}
+        matched = _match_copies(mine, choices, reserved.get(file, set()))
+        for e in mine:
+            if id(e) in matched:
+                copies[id(e)] = targets[matched[id(e)]]
+            else:
+                unmatched.setdefault(_identity(e), {}).setdefault(file, []).append(e)
+    for files in unmatched.values():
+        keep_file = max(files, key=lambda f: (len(files[f]), f))
+        kept = files[keep_file]
+        for mine in files.values():
+            for e, target in zip(mine, kept):
+                copies[id(e)] = target
 
 
 def dedup_across_files(events: List[Dict[str, Any]],
@@ -713,22 +807,30 @@ def dedup_across_files(events: List[Dict[str, Any]],
     bad = _id_conflicts(events)
     if bad:
         raise CashIdConflict(bad)
-    id_kept = _id_kept(events)
+    # A conversion's commission is kept with its own conversion, and
+    # also distinguishes otherwise identical ID-less conversions.
+    conv_of: Dict[Tuple, Dict[str, Any]] = {}
+    for e in events:
+        if e["kind"] == "FXCONV" and e.get("where"):
+            conv_of.setdefault((e.get("label", ""), e.get("file", ""),
+                                e.get("book"), str(e["where"])), e)
+    fee_parts: Dict[int, List[Tuple[str, int]]] = {}
+    for e in events:
+        if e["kind"] == "FLOW" and e.get("_fee_of"):
+            conv = conv_of.get((e.get("label", ""), e.get("file", ""),
+                                e.get("book"), str(e["_fee_of"])))
+            if conv is not None:
+                fee_parts.setdefault(id(conv), []).append((e["currency"], M.units(e["amount"], 2)))
+    fee_bundles = {key: tuple(sorted(parts)) for key, parts in fee_parts.items()}
+    copies: Dict[int, Dict[str, Any]] = {}
+    _id_kept(events, copies)
+    _bare_copies(events, copies, fee_bundles)
     per: Dict[Tuple, Dict[str, int]] = {}
-    # The ID-less events per identity and file, and the IDs per identity.
-    bare: Dict[Tuple, Dict[str, int]] = {}
-    ids: Dict[Tuple, set] = {}
     settles: Dict[Tuple, Dict[str, str]] = {}
     for e in events:
         k = _identity(e)
         f = per.setdefault(k, {})
         f[e.get("file", "")] = f.get(e.get("file", ""), 0) + 1
-        bid = str(e.get("_broker_id") or "")
-        if bid:
-            ids.setdefault(k, set()).add(bid)
-        else:
-            b = bare.setdefault(k, {})
-            b[e.get("file", "")] = b.get(e.get("file", ""), 0) + 1
         if e["kind"] in ("FXCONV", "CASHMOVE", "FLOW"):
             settles.setdefault(k, {}).setdefault(
                 e.get("file", ""), str(e.get("settle") or e["date"]))
@@ -746,22 +848,11 @@ def dedup_across_files(events: List[Dict[str, Any]],
                 f"with different settlement dates ({said}) — kept once, "
                 f"dated {by_file[max(per[k], key=lambda f: (per[k][f], f))]}"
                 f"; check which file is right")
-    # The ID-less copies kept: those of the file holding the most,
-    # beyond the events the IDs already account for.
-    keep_n = {k: max(0, max(v.values()) - len(ids.get(k, ())))
-              for k, v in bare.items()}
-    keep_file = {k: max(v, key=lambda f: (v[f], f))
-                 for k, v in bare.items()}
     # A conversion's commission (a FLOW with `_fee_of`, the broker's row
     # of its conversion) is kept with its own conversion: deduplicated
     # apart, the file tie-break kept one file's fee and the other
     # file's conversion, and the fee then matched no kept conversion
     # (backlog TJ-0860).
-    conv_of: Dict[Tuple, Dict[str, Any]] = {}
-    for e in events:
-        if e["kind"] == "FXCONV" and e.get("where"):
-            conv_of.setdefault((e.get("label", ""), e.get("file", ""),
-                                e.get("book"), str(e["where"])), e)
     out: List[Dict[str, Any]] = []
     kept: set = set()
     fees: List[Tuple[int, Dict[str, Any], Dict[str, Any]]] = []
@@ -772,50 +863,36 @@ def dedup_across_files(events: List[Dict[str, Any]],
         if conv is not None:
             fees.append((i, e, conv))
             continue
-        k = _identity(e)
-        if _id_key(e) is not None:
-            if id(e) not in id_kept:
-                continue
-        else:
-            if e.get("file", "") != keep_file[k]:
-                continue
-            if keep_n[k] <= 0:
-                continue
-            keep_n[k] -= 1
+        if copies[id(e)] is not e:
+            continue
         out.append(e)
         kept.add(id(e))
-    _note_copies(events, kept)
     if fees:
         pos = {id(e): i for i, e in enumerate(events)}
         for i, e, conv in fees:
             if id(conv) in kept:
                 out.append(e)
+                kept.add(id(e))
         out.sort(key=lambda e: pos[id(e)])
+    _note_copies(events, copies, kept)
     return out
 
 
-def _note_copies(events: List[Dict[str, Any]], kept: set) -> None:
+def _note_copies(events: List[Dict[str, Any]], copies: Dict[int, Dict[str, Any]],
+                 kept: Set[int]) -> None:
     """Each event `dedup_across_files` kept takes the rows of its copies
-    in the other files as `_line_also`: the n-th copy an export holds of
-    an event is the n-th kept one. A .tt CASHMOVE line may name its row
+    in the other files as `_line_also`, using the associations made
+    while selecting those events. A .tt CASHMOVE line may name its row
     in any of the exports (`row=`, `_rows_of`): the copy that is kept
     changes when an overlapping export is added, and a line that named
-    the other was refused (review round 4). Events without a row of
-    their own (`line_where`) are left as they are; one with a broker's
-    id takes its copies' rows where it is kept (`dedup_across_files`)."""
-    by: Dict[Tuple, List[Dict[str, Any]]] = {}
+    the other was refused (review round 4, TJ-5478)."""
     for e in events:
-        if id(e) in kept and e.get("line_where") and not e.get("_broker_id"):
-            by.setdefault(_identity(e), []).append(e)
-    nth: Dict[Tuple, int] = {}
-    for e in events:
-        if id(e) in kept or not e.get("line_where") or e.get("_broker_id"):
+        target = copies[id(e)]
+        if e is target or id(target) not in kept or not target.get("line_where"):
             continue
-        k = _identity(e)
-        n = nth.get((k, e.get("file", "")), 0)
-        nth[(k, e.get("file", ""))] = n + 1
-        if n < len(by.get(k, ())):
-            by[k][n].setdefault("_line_also", []).append(e["line_where"])
+        for row in _rows_of(e):
+            if row not in _rows_of(target):
+                target.setdefault("_line_also", []).append(row)
 
 
 def _d(s: str) -> _date:

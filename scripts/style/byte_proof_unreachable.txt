@@ -2,14 +2,16 @@
 # or show as the reach gate asks (scripts/style/byte_proof.py `reach_gate`,
 # `read_unreachable`). One line each:
 #
-#   src/taxjson/PATH:LINE :: TEXT :: REASON         a line of HEAD
-#   BASE src/taxjson/PATH:LINE :: TEXT :: REASON    a line of BASE the diff
+#   src/taxjson/PATH:LINE :: KIND :: TEXT :: REASON       a line of HEAD
+#   BASE src/taxjson/PATH:LINE :: KIND :: TEXT :: REASON  a line of BASE the diff
 #                                                   deletes or replaces
 #
 # LINE the line's number in that tree, TEXT the line (its indent aside),
-# REASON why no recorded command runs it, takes its branches both ways,
-# runs it in two iterations of a loop or shows its text. An entry excuses
-# that one line, every rule of it, and only while LINE still holds TEXT; an
-# entry that names another line or gives no reason refuses. Add a command
+# KIND is exactly one of line, rows, entered, module, branch, loop,
+# default, never, text, opened. REASON explains why no recorded command
+# meets that requirement. An entry excuses only its KIND on that line,
+# only while LINE still holds TEXT. Other requirements remain in force;
+# old entries with no KIND, unknown kinds and entries with no reason fail.
+# Add a command
 # line that reaches the line first (EXTRA_COMMANDS, OPTION_LINES, `--argv`):
 # an entry here is a line whose bytes the proof never sees.

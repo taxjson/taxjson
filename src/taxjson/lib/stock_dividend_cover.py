@@ -32,33 +32,15 @@ from datetime import date
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from taxjson.lib.row_types import (OPENING_TYPE, REORG_356_TYPE,
-                                   SPINOFF_355_TYPE, TRANSFER_BOOK_VALUE_TYPE,
-                                   TRANSFER_CUSTODY_TYPE, is_stock_dividend)
+from taxjson.lib.row_types import OPENING_TYPE, is_stock_dividend
+from taxjson.lib.stock_dividend_positions import (
+    NetPositions as NetPositions, _CARRIED_TYPES, _f, _units,
+)
 
 # A row with no entitlement date is named (never dropped) where the
 # account bought a short back within this many days before it.
 NEAR_COVER_DAYS = 90
 _EPS = 1e-9
-# Units that arrive with a date of their own (the US engine's lots keep
-# it): an opening's lot date is on the row; the others' dates are not.
-_CARRIED_TYPES = (OPENING_TYPE, TRANSFER_BOOK_VALUE_TYPE, TRANSFER_CUSTODY_TYPE,
-                  SPINOFF_355_TYPE, REORG_356_TYPE)
-
-
-def _f(row: Any, name: str, default: Any = '') -> Any:
-    """A row's field, dict or TaxTransaction."""
-    v = row.get(name) if isinstance(row, dict) else getattr(row, name, None)
-    return default if v is None else v
-
-
-def _units(row: Any) -> float:
-    try:
-        return float(_f(row, 'quantity', 0.0) or 0.0)
-    except (TypeError, ValueError):
-        return 0.0
-
-
 def entitlement_date(row: Any) -> str:
     """A stock dividend row's entitlement date: its ex-dividend date,
     else its record date ('' with neither)."""
@@ -104,26 +86,6 @@ def _carried(row: Any) -> Optional[str]:
     return None
 
 
-class NetPositions:
-    """An account's units of one security as one netted position: short
-    below 0, held above. The US engine's reading (its lots net), and the
-    default. Canada's engine keeps a broker-marked short in a pool of its
-    own while the account is long (CA-DISP-04): its books are read
-    through engine/ca/router `MarkedPositions`, the walk's own router, so
-    the predicate has one copy."""
-
-    def __init__(self) -> None:
-        self._units = 0.0
-
-    def before(self, row: Any) -> Tuple[float, float]:
-        """(units short, units held) before `row`."""
-        return max(-self._units, 0.0), max(self._units, 0.0)
-
-    def walk(self, row: Any, owed: bool = False) -> None:
-        """Book `row` (`owed`: a stock dividend a short still open makes
-        good: the short grows)."""
-        if _f(row, 'action') != 'SPLIT':
-            self._units += -_units(row) if owed else _units(row)
 
 
 # A row before a stock dividend, as the decision reads it: (trade date,
@@ -134,7 +96,8 @@ _Seen = Tuple[str, float, float, bool, Any, Optional[str], str]
 
 def no_share_rows(rows: Iterable[Any], *, entitled_lots: bool,
                   pooled: bool = False, positions: Callable[[], Any] = NetPositions,
-                  registered: bool = False
+                  registered: bool = False,
+                  split_accounts: Optional[Dict[Any, Optional[Callable[[str], bool]]]] = None
                   ) -> Tuple[Dict[Any, Dict[str, Any]], Dict[Any, Dict[str, Any]]]:
     """(the stock dividend rows that book no shares, the undated ones a
     short covered in the days before may owe): row id -> the facts.
@@ -178,10 +141,23 @@ def no_share_rows(rows: Iterable[Any], *, entitled_lots: bool,
     history, which the run says ("cannot be short"), so the rule never
     applies and both dicts are empty. The caller knows it as the gains
     run does: a main book that is not taxable (lib/pipeline
-    `engine_options`' `registered_book`)."""
+    `engine_options`' `registered_book`).
+
+    `split_accounts`: the US engine's prepared split-account predicates,
+    keyed by row id. A raw netted book prepares the same predicates and
+    corporate-event order through its US helper. Canada's marked reader
+    retains its own event handling."""
     rows = list(rows)
     if registered or not any(is_stock_dividend(r) and _units(r) > 0 for r in rows):
         return {}, {}
+    netted = positions is NetPositions
+    if netted:
+        from taxjson.engine.us.terms import _us_stock_dividend_book
+        raw_book = split_accounts is None
+        rows, split_accounts = _us_stock_dividend_book(rows, pooled, split_accounts)
+        if raw_book:
+            from taxjson.engine.us.close import _us_move_rows_for_reader
+            rows = _us_move_rows_for_reader(rows, pooled, split_accounts, no_share_rows)
     renames = _renames(rows)
     books: Dict[Tuple[str, str], List[Tuple[Tuple[str, str, int], Any]]] = {}
     changes: Dict[str, List[Tuple[Tuple[str, str, int], Any]]] = {}
@@ -208,20 +184,32 @@ def no_share_rows(rows: Iterable[Any], *, entitled_lots: bool,
             continue
         # (the security's splits and ticker changes, each once, whichever
         # account's rows carry them)
-        events = {(at[0], str(_f(r, 'symbol')), str(_f(r, 'symbol_new') or '')): (at, r)
-                  for at, r in changes.get(key[1], ())}
-        book = sorted(books[key] + list(events.values()), key=lambda x: x[0])
+        events = changes.get(key[1], [])
+        if not netted:
+            events = list({(at[0], str(_f(r, 'symbol')), str(_f(r, 'symbol_new') or '')): (at, r)
+                           for at, r in events}.values())
+        book = sorted(books[key] + events, key=lambda x: x[0])
         pos = positions()
         seen: List[_Seen] = []
         for (day, _time, _n), r in book:
             if _f(r, 'action') == 'SPLIT':
+                covers = (split_accounts or {}).get(_f(r, 'id', None))
+                if not pooled and covers is not None and not covers(key[0]):
+                    continue
+                if netted:
+                    # Preserve the entitlement-date position before a
+                    # later split changes its denomination. A reverse
+                    # split reduces owed units but is never a purchase
+                    # covering the short.
+                    short, held = pos.before_split(r)
+                    seen.append((day, short, held, False, _f(r, 'id', None), None, day))
                 pos.walk(r)
                 continue
             short, held = pos.before(r)
             if not (is_stock_dividend(r) and _units(r) > 0):
                 pos.walk(r)
                 seen.append((day, short, held, pos.before(r)[0] < short - _EPS,
-                             _f(r, 'id', None), _carried(r),
+                             _f(r, 'id', None), _carried(r) if pos.before(r)[1] > held + _EPS else None,
                              str(_f(r, 'date_settle') or day)[:10]))
                 continue
             fact = _decide(r, seen, short, entitled_lots)

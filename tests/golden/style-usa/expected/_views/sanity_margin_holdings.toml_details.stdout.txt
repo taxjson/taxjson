@@ -1,20 +1,21 @@
 SANITY — taxjson positions (basis: wash-adjusted) vs external holdings TOML (paired check)
 
-  accounts:  margin  (8 combined position(s))  [paired]
+  accounts:  margin  (7 combined position(s))  [paired]
   file:      holdings.toml
-  result:    1 discrepancy(ies)
+  result:    2 discrepancy(ies)
 
   - account crypto not included (3 position(s) unchecked)
   - account roth not included (2 position(s) unchecked)
 
 ISSUE: MISSING_IN_HOLDINGS = not in the broker's file; MISSING_IN_TAXJSON = not in the books.
-ACCOUNTS  SYMBOL    ISSUE         TAXJSON  HOLDINGS  DIFF
----------------------------------------------------------
-margin    SAMPA.US  QTY_MISMATCH      100        90   +10
+ACCOUNTS  SYMBOL    ISSUE               TAXJSON  HOLDINGS  DIFF
+---------------------------------------------------------------
+margin    OLDCO.US  MISSING_IN_TAXJSON        0       -50   +50
+margin    SAMPA.US  QTY_MISMATCH            100        90   +10
 
-1 discrepancy(ies).
+2 discrepancy(ies).
 
-COST — books vs the reports' cost: 7 compared, 4 within tolerance, 3 differ (informational: a broker's book value is not your ACB/basis; never changes the exit code).
+COST — books vs the reports' cost: 6 compared, 3 within tolerance, 3 differ (informational: a broker's book value is not your ACB/basis; never changes the exit code).
 
 ACCOUNTS  SYMBOL   QTY  CUR    BROKER     BOOKS     DIFF  REASON
 ---------------------------------------------------------------------

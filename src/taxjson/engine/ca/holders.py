@@ -18,6 +18,7 @@ from taxjson.lib.option_symbols import _FUTURES_PREFIX_RE, is_option_symbol, par
 from taxjson.model.transaction import TaxTransaction
 from taxjson.engine.premium_ledger import _AssignPremiumLedger
 from taxjson.engine.rows import not_a_purchase
+from taxjson.rules.corporate import is_share_exchange
 
 from taxjson.engine.ca.indexes import WashPlace, _DatedRows, _ClassBalances, _WashAdjustIndex
 from taxjson.engine.ca.router import _MarkedShortRouter
@@ -48,6 +49,13 @@ class _SLIndexes:
     call: Optional[Dict[str, "_DatedRows"]] = None
     sym: Optional[Dict[str, "_DatedRows"]] = None
     book_pos: Optional[Dict[int, int]] = None
+    # Received shares, separate from their one accounting SPLIT. The IDs
+    # distinguish holders; exchange_sources retains the actual event.
+    exchanges: Dict[RowId, TaxTransaction] = _dc_field(default_factory=dict)
+    exchange_balances: Dict[RowId, TaxTransaction] = _dc_field(default_factory=dict)
+    exchange_opening: Dict[RowId, float] = _dc_field(default_factory=dict)
+    exchange_sources: Dict[RowId, TaxTransaction] = _dc_field(default_factory=dict)
+    exchange_identity: Optional[SplitTimeline] = None
     # A pool's rows in one loss's window with the walk's units after each
     # (`_sl_pool_rows`), by (window, pool, tolerance); whether a trigger's
     # position is sold out before day 30 (`_sl_sold_out`), by (window,
@@ -60,6 +68,7 @@ class _SLIndexes:
 
     def build(self, *, all_txs: List[TaxTransaction], rows_of_cls: Dict[str, List[TaxTransaction]],
               get_sort_date: Callable[[TaxTransaction], str],
+              row_cls: Callable[[TaxTransaction], str],
               short_routed: AbstractSet[RowId] = frozenset()) -> None:
         """`trg`, `sym` and `book_pos` from the book (the first pass).
         `short_routed`: the rows the walk routed to a short pool (the
@@ -72,9 +81,12 @@ class _SLIndexes:
         # never replaces, in any account (CA-SL-07, CA-OPT-12; backlog
         # TJ-3227). A share short's cover is read as it was.
         trg: Dict[str, _DatedRows] = {}
-        for _c, _rows in rows_of_cls.items():
+        candidates = {c: list(rows) for c, rows in rows_of_cls.items()}
+        for fact in self.exchanges.values():
+            candidates.setdefault(row_cls(fact), []).append(fact)
+        for _c, _rows in candidates.items():
             _cand = [t for t in _rows
-                     if t.action in ('BUYSELL', 'ASSIGN')
+                     if (t.action in ('BUYSELL', 'ASSIGN') or t.id in self.exchanges)
                      and not not_a_purchase(t)
                      and not (t.id in short_routed and is_option_symbol(t.symbol))]
             if _cand:
@@ -88,6 +100,13 @@ class _SLIndexes:
         self.sym = {_s: _DatedRows(_r, get_sort_date)
                     for _s, _r in _sym_rows.items()}
         self.book_pos = {id(t): i for i, t in enumerate(all_txs)}
+        for identity, fact in self.exchange_balances.items():
+            self.book_pos[id(fact)] = self.book_pos[id(self.exchange_sources[identity])]
+        if any(is_share_exchange(t) for t in all_txs):
+            # The acquired company's OLD shares are not identical to the
+            # acquirer's NEW shares. Only actual renames bridge this test.
+            self.exchange_identity = SplitTimeline.from_transactions(
+                [t for t in all_txs if not is_share_exchange(t)], date_of=get_sort_date)
 
     def build_calls(self, *, all_txs: List[TaxTransaction],
                     get_sort_date: Callable[[TaxTransaction], str],

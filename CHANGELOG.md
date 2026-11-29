@@ -3,6 +3,74 @@
 ## Unreleased
 
 
+## v3.1.0 (2026-11-29)
+
+### Changed
+
+- `tjs spinoffs` shows a table per account, as `tjs journals` does: a row per
+  spin-off, then one line per flag's reason or cash in lieu, and what each election
+  means once. Its `--json` and exit codes are unchanged.
+
+### Fixed
+
+- The same-day stock-order check gives each day its own budget of orders, tries fills
+  alike but for their id and clock as one, and replays only the rows tied to the day's
+  security where those give the book's figures: one busy day no longer leaves the
+  later days "could not verify", and a book of many securities is no longer run whole
+  for each order tried. The rows replayed in all are bounded (48 times the book's
+  rows); the days past that are named in one closing line.
+- A Canadian run no longer stops with "the taxable books hold the old shares but
+  contain no exchange row" when a registered account books a merger as a share
+  exchange and the taxable books sell all their old shares that day (a taxable
+  disposition, or rows written by hand).
+- The crypto transfer matcher's exact search no longer gives up on a busy few days
+  of round amounts: it forgets arrivals no later send can take and searches fifteen
+  times further before it stops.
+
+- Canadian elected share exchanges now contribute actual received-share acquisitions
+  to the superficial-loss test, with holder-specific denial and ACB placement;
+  pure renames and splits remain non-acquisitions (TJ-4992).
+- IB income can use account-wide dated evidence across exports when agreeing
+  bracketing snapshots and continuous activity prove the listing held (TJ-5200).
+  Incomplete history remains flagged (TJ-5011).
+- US stock-short terms now read the taxpayer's supplied taxable lots across accounts,
+  with section 1233 quantity limits and affected holding-period restarts (TJ-3450).
+  Review Form 8949 categories and later sales after rerunning (docs/upgrading.md).
+- Crypto transfers optimize ordinary, split and combined matches together, preventing
+  an earlier greedy match from inventing a network-fee disposal (TJ-5484). Excessive
+  ambiguity stops calculation; transfer listing and decision editing remain available.
+- RBC option OPEN/CLOSE ordering reconciles overlapping exports and days split between
+  exports, retaining repeated fills and identical ordering keys for copies (TJ-5364).
+- Stock days whose exports supply no times warn when bounded alternate-order replays
+  change annual gains, denied losses or held cost, or cannot establish an answer
+  (TJ-5350). The actual books keep the export order.
+- US broker CLOSE rows consume the account's backed position; an unbacked remainder
+  requires manual reporting with unknown opening basis instead of becoming a new
+  position (TJ-5369). Readiness reports each manual cover once; export-coverage
+  checks use the same CLOSE decision at the statement boundary. `.tt` retains
+  OPEN/CLOSE and no-clock evidence (TJ-5476).
+- US stock-dividend and wash-sale scans share the main engine's sheltered split scope,
+  without importing sheltered trades into taxable holdings (TJ-5480).
+- Canadian crypto gift output states that its fair-market-value treatment covers
+  non-spouse gifts; spouse/common-law-partner rollover and election handling remain
+  unsupported (TJ-5475).
+- The developer PII check catches labelled account numbers using the publisher's
+  rule, including mixed synthetic and other references on one line (TJ-4971).
+  Byte-proof unreachable waivers name exactly one requirement kind, so a waived
+  branch cannot hide an uncovered loop or text requirement (TJ-4824).
+- US stock dividends after a split or ticker change: the check for a short already
+  covered now follows the changed quantities, so a partial cover does not discard the
+  dividend obligation or leave a phantom long holding after the final cover (TJ-5477).
+  Re-run affected projects; gains and remaining holdings can change (docs/upgrading.md).
+- Cash exports with and without broker IDs: adding an overlapping export now preserves
+  an existing `CASHMOVE row=FILE:LINE` declaration's source. An ID-less row beside
+  an identified row of the same content in one export remains a separate event
+  (TJ-5478). Re-run the project and check `tjs fx-cash --ledger v2`.
+- `tjs tax-logic` now describes the `.tt` format's existing `settled=` and `traded=`
+  date tokens for both countries, instead of saying trade and settlement always share
+  one date (TJ-5481). Calculation behavior is unchanged.
+
+
 ## v3.0.0 (2026-11-27)
 
 ### Added

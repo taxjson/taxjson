@@ -5,6 +5,83 @@
   "events": [
     {
       "account": "margin",
+      "cost": 0.0,
+      "date": "2024-04-01",
+      "date_settle": "2024-04-03",
+      "days_held": 0,
+      "deemed": false,
+      "direction": "LONG",
+      "disallowed_amount": 0.0,
+      "failures": [],
+      "fx": {
+        "book_net": 999.0,
+        "computed_net": 999.0,
+        "from": "USD",
+        "native": true,
+        "nominal_net": 999.0,
+        "priced_by_fill": false,
+        "ties": true,
+        "to": "USD"
+      },
+      "gain": 999.0,
+      "grant": false,
+      "id": "6ea95d433d0170f6",
+      "is_option": false,
+      "is_wash_sale": false,
+      "manual_reporting": true,
+      "mapping": "unchanged",
+      "permanently_disallowed": 0.0,
+      "proceeds": 999.0,
+      "qty": 50.0,
+      "raw_gain": 999.0,
+      "replacements": [],
+      "sources": [
+        {
+          "file": "margin_ib.json (ib_demo.csv, ib_extra.csv)",
+          "row": {
+            "account": "margin",
+            "action": "BUYSELL",
+            "broker_basis": "600.00 USD",
+            "commission": 0.0,
+            "corp_election": "",
+            "corp_event_id": "",
+            "currency": "USD",
+            "date": "2024-04-01",
+            "date_settle": "2024-04-03",
+            "description": "OLDCO",
+            "fee": 1.0,
+            "gross_amount": 1000.0,
+            "id": "6ea95d433d0170f6",
+            "net_amount": 999.0,
+            "open_close": "C",
+            "price": 20.0,
+            "proceeds": 0.0,
+            "quantity": -50.0,
+            "source": "ib_extra.csv",
+            "source_account": "4a8fee2110",
+            "symbol": "OLDCO.US",
+            "symbol_new": "",
+            "time": "10:00:00",
+            "type": ""
+          }
+        }
+      ],
+      "symbol": "OLDCO.US",
+      "term": "SHORT_TERM",
+      "tie_out": {
+        "manual": true,
+        "mismatched": [],
+        "records": 1,
+        "ties": null
+      },
+      "trace": [
+        "# --- FIFO CALCULATION TRACE: OLDCO.US ---",
+        "# 2024-04-01 SELL-CLOSE    50.0000 | Against Lot: 2024-04-01 (eff 2024-04-01) | Cost:     0.0000 | Proceeds:   999.0000 | RawGain:   999.0000 | AllowedGain:   999.0000"
+      ],
+      "warnings": []
+    },
+    {
+      "account": "margin",
       "cost": 20001.0,
       "date": "2024-06-18",
       "date_settle": "2024-06-20",
@@ -1273,9 +1350,9 @@
   ],
   "failed": false,
   "manual_reporting": {
-    "events": 0,
-    "proceeds": 0,
-    "qty": 0
+    "events": 1,
+    "proceeds": 999.0,
+    "qty": 50.0
   },
   "not_audited": [],
   "pool_other_rows": {

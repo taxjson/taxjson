@@ -737,14 +737,11 @@
   "src/taxjson/engine/ca/denial.py::_sl_allocate": [
    261
   ],
-  "src/taxjson/engine/ca/denial.py::_superficial_loss_pass": [
-   185
-  ],
   "src/taxjson/engine/ca/solve.py::_ca_solve": [
    325
   ],
   "src/taxjson/engine/ca/taxrules.py::CanadaTaxRules._finish": [
-   414
+   405
   ],
   "src/taxjson/engine/ca/taxrules.py::CanadaTaxRules._prepare": [
    346
@@ -762,13 +759,13 @@
    151
   ],
   "src/taxjson/engine/us/prepare.py::_us_scan_events": [
-   281
+   279
   ],
   "src/taxjson/engine/us/taxrules.py::USATaxRules._finish": [
    192
   ],
   "src/taxjson/engine/us/taxrules.py::USATaxRules._prepare": [
-   370
+   355
   ],
   "src/taxjson/engine/us/trades.py::_us_walk_buy": [
    458
@@ -780,7 +777,7 @@
    181
   ],
   "src/taxjson/engine/us/walk.py::_us_walk_rows": [
-   232
+   203
   ],
   "src/taxjson/engine/us/walk.py::_us_walk_spinoff": [
    173
@@ -850,9 +847,6 @@
   ],
   "src/taxjson/lib/crypto_sends.py::coinbase_pool_flows": [
    158
-  ],
-  "src/taxjson/lib/crypto_sends.py::match_transfers": [
-   151
   ],
   "src/taxjson/lib/crypto_sends.py::usd_pool": [
    192
@@ -927,7 +921,7 @@
    190
   ],
   "src/taxjson/lib/pipeline.py::run_gains": [
-   452
+   449
   ],
   "src/taxjson/lib/positions_reports.py::_read_ib": [
    190
@@ -996,10 +990,10 @@
    393
   ],
   "src/taxjson/lib/tax_logic.py::_canada": [
-   2771
+   2768
   ],
   "src/taxjson/lib/tax_logic.py::_usa": [
-   2019
+   2008
   ],
   "src/taxjson/lib/ticker_map_rules.py::_parse_map_text": [
    255

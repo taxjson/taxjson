@@ -53,71 +53,63 @@ class TestListMarksMissingHistory(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         suspects = {f"QOPN{sx}", f"QPAS{sx}", f"QXYZ{sx}", f"QRGL{sx}",
                     f"QRGT{sx}"}
-        if country == "canada":
-            # Every such sale is coded closing by the broker: a Canadian
-            # run reports it by hand and adds no short (CA-ACB-11, backlog
-            # TJ-5349), so no position is left to mark; the real short is
-            # the one short position. `tjs find-missing-history` lists
-            # the pairs as before.
-            self._check_canada(root, sx, suspects)
-            return
+        # Both engines report broker-marked closes by hand, without
+        # inventing holdings. QABC's later purchase and QSHO's genuine
+        # short retain their own quantities and costs.
         for extra in ((), ("--date", "2025-12-31")):
             doc = json.loads(_tj(root, "list", "--json", *extra).stdout)
-            got = {x["symbol"]: x["missing_history_suspect"]
-                   for x in doc["rows"]}
-            self.assertEqual({s for s, v in got.items() if v}, suspects,
-                             (extra, got))
-            self.assertFalse(got[f"QSHO{sx}"])
-            # the existing keys are unchanged
-            self.assertIn("deferred_wash", doc["rows"][0])
+            got = {x["symbol"]: x for x in doc["rows"]}
+            self.assertEqual(set(got), {f"QABC{sx}", f"QSHO{sx}"}, (extra, got))
+            self.assertFalse(suspects & set(got), got)
+            self.assertEqual((got[f"QABC{sx}"]["qty"], got[f"QABC{sx}"]["cost"]),
+                             (50.0, 226.0))
+            self.assertEqual((got[f"QSHO{sx}"]["qty"], got[f"QSHO{sx}"]["cost"]),
+                             (-10.0, -79.0))
+            for row in got.values():
+                self.assertFalse(row["missing_history_suspect"])
+                self.assertEqual(row["deferred_wash"], 0.0)
+        earlier = json.loads(_tj(root, "list", "--json", "--date", "2025-03-01").stdout)
+        self.assertEqual([(x["symbol"], x["qty"]) for x in earlier["rows"]],
+                         [(f"QABC{sx}", 50.0)])
         r = _tj(root, "list")
         self.assertEqual(r.returncode, 0, r.stderr)
         line = next(ln for ln in r.stdout.splitlines()
-                    if f"QPAS{sx}" in ln)
-        self.assertTrue(line.rstrip().endswith("missing history?"), line)
-        line = next(ln for ln in r.stdout.splitlines()
                     if f"QSHO{sx}" in ln)
         self.assertNotIn("missing history", line)
-        r = _tj(root, "list", "--negative")
-        out = r.stdout
-        a = out.index("Short positions (1):")
-        b = out.index("Missing history (a sale with no purchase in your "
-                      "files) (5):")
-        self.assertLess(a, b)
-        self.assertIn(f"QSHO{sx}", out[a:b])
-        self.assertNotIn(f"QSHO{sx}", out[b:])
-        for sym in suspects:
-            self.assertIn(sym, out[b:])
-        # The fixes in full: --details (Essentials first); the default
-        # view names the command.
-        self.assertIn("tjs find-missing-history", out)
-        out = _tj(root, "list", "--negative", "--details").stdout
-        self.assertIn("`tjs find-missing-history --write-missing-history "
-                      "--all-history`", " ".join(out.split()))
-        # find-missing-history reports the same pairs, the real short
-        # apart.
+        for extra in ((), ("--details",)):
+            r = _tj(root, "list", "--negative", *extra)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn(f"QSHO{sx}", r.stdout)
+            self.assertIn("1 position(s)", r.stdout)
+            self.assertNotIn("Missing history (a sale with no purchase", r.stdout)
+            for sym in suspects | {f"QABC{sx}"}:
+                self.assertNotIn(sym, r.stdout)
+        # The historical evidence remains available, separate from the
+        # actual holdings and from the broker-marked genuine short.
         fmh = _tj(root, "find-missing-history", "--year", "2025").stdout
         trunc = fmh.split("TRUNCATED HISTORY", 1)[1]
-        for sym in suspects:
+        for sym in suspects | {f"QABC{sx}"}:
             self.assertIn(sym, trunc)
         self.assertNotIn(f"QSHO{sx}", trunc)
         self.assertIn(f"QSHO{sx}", fmh.split("TRUNCATED HISTORY", 1)[0])
-
-    def _check_canada(self, root, sx, suspects):
-        doc = json.loads(_tj(root, "list", "--json").stdout)
-        got = {x["symbol"]: x["missing_history_suspect"] for x in doc["rows"]}
-        self.assertEqual({s for s, v in got.items() if v}, set(), got)
-        self.assertFalse(suspects & set(got), got)
-        self.assertFalse(got[f"QSHO{sx}"])
-        out = _tj(root, "list", "--negative").stdout
-        self.assertIn(f"QSHO{sx}", out)
-        self.assertIn("1 position(s)", out)
-        self.assertNotIn("Missing history (a sale with no purchase", out)
-        fmh = _tj(root, "find-missing-history", "--year", "2025").stdout
-        trunc = fmh.split("TRUNCATED HISTORY", 1)[1]
-        for sym in suspects:
-            self.assertIn(sym, trunc)
-        self.assertIn("As the run applies it", " ".join(trunc.split()))
+        self.assertIn("tjs find-missing-history --write-purchases", fmh)
+        if country == "canada":
+            self.assertIn("As the run applies it", " ".join(trunc.split()))
+        # Current-year taxable QXYZ is manual; earlier and sheltered
+        # suspect sales, and the genuine open short, enter no form gain.
+        r = _tj(root, "form-export", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        form = json.loads(r.stdout)
+        manual, = form["manual_reporting_required"]
+        self.assertEqual((manual["symbol"], manual["direction"], manual["qty"],
+                          manual["proceeds"]), (f"QXYZ{sx}", "LONG", 10.0, 499.0))
+        self.assertEqual(manual["unknown_cost_from"], [
+            {"account": "margin", "date": "2025-05-01", "marked_close": True,
+             "quantity": 10.0, "symbol": f"QXYZ{sx}"}])
+        self.assertNotIn("gain", manual)
+        self.assertEqual(form["manual_proceeds"], 499.0)
+        self.assertEqual(form["gain_unrounded"], 18.0)
+        self.assertIn("NOT in the form rows or totals", r.stderr)
 
 
 if __name__ == "__main__":

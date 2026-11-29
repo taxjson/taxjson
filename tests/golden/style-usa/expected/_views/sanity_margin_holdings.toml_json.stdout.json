@@ -8,8 +8,8 @@
   "complete": true,
   "cost": {
     "accounts_not_compared": [],
-    "compared": 7,
-    "matched": 4,
+    "compared": 6,
+    "matched": 3,
     "not_compared": 0,
     "rows": [
       {
@@ -47,23 +47,6 @@
         ],
         "status": "differs",
         "symbol": "NVDA.US"
-      },
-      {
-        "accounts": [
-          "margin"
-        ],
-        "basis": "filing books (FIFO lots, wash-adjusted)",
-        "books_cost": -999.0,
-        "broker_cost": -999.0,
-        "cost_currency": "USD",
-        "cost_kind": "average cost",
-        "diff": 0.0,
-        "explained": false,
-        "note": "",
-        "quantity": -50.0,
-        "reasons": [],
-        "status": "match",
-        "symbol": "OLDCO.US"
       },
       {
         "accounts": [
@@ -204,6 +187,15 @@
       "accounts": [
         "margin"
       ],
+      "holdings_qty": -50.0,
+      "issue": "MISSING_IN_TAXJSON",
+      "symbol": "OLDCO.US",
+      "taxjson_qty": 0.0
+    },
+    {
+      "accounts": [
+        "margin"
+      ],
       "holdings_qty": 90.0,
       "issue": "QTY_MISMATCH",
       "symbol": "SAMPA.US",
@@ -224,6 +216,15 @@
       "as_of": null,
       "clean": false,
       "discrepancies": [
+        {
+          "accounts": [
+            "margin"
+          ],
+          "holdings_qty": -50.0,
+          "issue": "MISSING_IN_TAXJSON",
+          "symbol": "OLDCO.US",
+          "taxjson_qty": 0.0
+        },
         {
           "accounts": [
             "margin"

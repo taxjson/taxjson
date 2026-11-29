@@ -59,7 +59,11 @@
 # matching is case-insensitive, and a run of 4+ literal digits in a
 # denylist pattern also matches with spaces or dashes between the digits
 # (1234 5678, 1234-5678). --identity reads "Name <email>" lines and
-# applies the denylist and the e-mail allowlist. Exit 1 naming the
+# applies the denylist and the e-mail allowlist. Labelled account/acct
+# number/no/# values of six or more digits also use the publisher's
+# account_number rule: at most two distinct digits or a strictly
+# ascending/descending sequence is a placeholder (TJ-4971).
+# Exit 1 naming the
 # file:line of every hit (in --diff the new file's line; a path part that
 # would itself be refused stays masked), its content masked. Mark a genuine false positive with a
 # COMMENT marker on that line — `# pii-ok`, `// pii-ok`, `<!-- pii-ok`
@@ -869,6 +873,36 @@ ssn_filter() {
   }'
 }
 
+# The publisher's account_number rule (TJ-4971), kept separate from the
+# older broker/CSV shapes so their existing protections stay in place.
+# Apply the placeholder test to each labelled value, not the whole line.
+account_number_filter() {
+  LC_ALL=C awk '
+  function real_number(d,   seen, i, c, count, up, down, delta) {
+    count = 0; up = 1; down = 1
+    for (i = 1; i <= length(d); i++) {
+      c = substr(d, i, 1)
+      if (!(c in seen)) { seen[c] = 1; count++ }
+      if (i > 1) {
+        delta = (c + 0) - (substr(d, i - 1, 1) + 0)
+        if (delta != 1) up = 0
+        if (delta != -1) down = 0
+      }
+    }
+    return count > 2 && !up && !down
+  }
+  {
+    s = tolower($0); keep = 0
+    while (match(s, /(^|[^a-z0-9_])(account|acct)[[:space:]]*(number|no\.?|#)["\047]?[[:space:]]*[:=#]?[[:space:]]*["\047]?[0-9][0-9][0-9][0-9][0-9][0-9]+/)) {
+      part = substr(s, RSTART, RLENGTH)
+      s = substr(s, RSTART + RLENGTH)
+      sub(/^[^0-9]*/, "", part)
+      if (real_number(part)) { keep = 1; break }
+    }
+    if (keep) print
+  }'
+}
+
 # Keep a line when a value after a key / secret / token name looks random
 # (see the generic credential check below).
 entropy_filter() {
@@ -1001,6 +1035,10 @@ report "IB account id (U + 7-8 digits)"                  '(^|[^A-Za-z0-9])[Uu][0
 # 'Account Number / Numéro de compte:,,,,,,,,NNNNNNNN' (Webull) puts a
 # bilingual label and CSV padding between the two.
 report "8-digit number next to the word account"        '[Aa]ccount[^0-9]{0,20}[0-9]{8}|[Aa]ccount [Nn](umber|o\.?)[^0-9]{0,40}[0-9]{8}' '9990[0-9]{4,}|1234567[89]'
+CI="-i"
+report "labelled account number (publisher account_number rule)" \
+  '\b(account|acct)[[:space:]]*(number|no\.?|#)["'"'"']?[[:space:]]*[:=#]?[[:space:]]*["'"'"']?[0-9]{6,}' '' account_number_filter
+CI=""
 report "home directory path"                            '/home/[a-z][a-z0-9_-]+|/Users/[A-Za-z][A-Za-z0-9_-]+' ''
 fi
 # Identities are published too (author / committer / tagger): the e-mail

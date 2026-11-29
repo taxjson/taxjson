@@ -98,16 +98,16 @@ class TestOneLineMessages(_Runs):
                 self.assertLessEqual(len(lines), FR.CONCISE_BUDGET, tail)
                 # Every warning class, one line each, its command named.
                 flat = "\n".join(lines)
-                # (the sale the broker codes closing, OLDCO's: a Canadian
-                # run reports it by hand, at an unknown cost: TJ-5349)
-                for phrase in (("Warning: NOT in the totals: 1 sale with "
-                                "no purchase (GHOSTQ.TO)",
-                                "Warning: NOT in the totals: 1 sale at an "
-                                "unknown cost: OLDCO.US 2024-04-03 in margin")
-                               if country == "canada" else
-                               ("Warning: NOT in the totals: 2 sales with "
-                                "no purchase",)):
-                    self.assertIn(phrase, flat)
+                # Both engines report broker-marked OLDCO by hand; the
+                # unmarked GHOSTQ sale remains the missing-purchase case.
+                suffix, tax_day = (("TO", "2024-04-03") if country == "canada"
+                                   else ("US", "2024-04-01"))
+                self.assertEqual(
+                    [ln for ln in lines if ln.startswith("Warning: NOT in the totals:")],
+                    [f"Warning: NOT in the totals: 1 sale with no purchase (GHOSTQ.{suffix}) "
+                     "— `tjs find-missing-history`",
+                     "Warning: NOT in the totals: 1 sale at an unknown cost: "
+                     f"OLDCO.US {tax_day} in margin"])
                 self.assertIn("transfer-in kept out with no cost (XYZQ.US) "
                               "— `tjs transfers`", flat)
                 self.assertIn("not checked against the broker's holdings "

@@ -443,17 +443,16 @@ class TestTheDayOrder(_OrderSaid, unittest.TestCase):
         self.assertEqual(len(_times(txs, CALL, "2025-06-10")), 2)
         self.assertIn(f"note: rbc_a.csv: {NOTE % CALL}", err)
 
-    def test_a_day_in_two_exports_keeps_the_file_order(self):
-        # No Account column: the day is in both downloads, each copy of
-        # it read as its file lists it (a renumbered copy would no longer
-        # be the other's duplicate).
+    def test_a_day_in_two_exports_has_one_order_for_both_copies(self):
+        # No Account column: both copies get the same clock, preserving
+        # their duplicate identity while OPEN precedes its CLOSE.
         day = _write(D6, 3, acct=None) + _buy_back(D6, 3, acct=None)
         txs, err, _ = parse_files(
             {"a.csv": _write(D10, 3, "1.60", acct=None) + day,
              "b.csv": _interest(DEC, None) + _buy_back(D12, 3, "1.10", None)
              + _write(D10, 3, "1.60", acct=None) + day}, header=HDR_NOACCT)
-        self.assertEqual(_times(txs, CALL), sorted(BOUGHT_FIRST * 2))
-        self.assertNotIn("open/close order", err)
+        self.assertEqual(_times(txs, CALL), sorted(WROTE_FIRST * 2))
+        self.proven(err, 2)
 
     def test_a_day_with_an_assignment_row_keeps_the_file_order(self):
         # 06-20: a write and its buy-back, and the 06-02 write assigned.

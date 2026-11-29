@@ -387,6 +387,8 @@ class TestSettledDate(_RoundTrip):
                 self.assertEqual(_v2_year(back, year, basis),
                                  _v2_year(rows, year, basis))
 
+    @rule(R.CA_DATE_13)
+    @rule(R.US_DATE_10)
     def test_a_trade_basis_trade_keeps_both_dates(self):
         rows = [_row(action="BUYSELL", date="2025-12-30",
                      date_settle="2025-12-31", symbol="SAMPL.US",

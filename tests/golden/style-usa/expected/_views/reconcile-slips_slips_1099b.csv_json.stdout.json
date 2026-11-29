@@ -4,7 +4,7 @@
     "ambiguous_listing": 0,
     "mismatch": 1,
     "missing_from_computed": 1,
-    "missing_from_slip": 3,
+    "missing_from_slip": 4,
     "no_slip_expected": 1,
     "ok": 2,
     "unknown_proceeds": 0
@@ -24,6 +24,11 @@
       "detail": "",
       "status": "OK",
       "symbol": "NVDA"
+    },
+    {
+      "detail": "computed 1.0 disposition(s), proceeds 1,000.00 \u2014 no slip row (missing slip, or a non-slip disposition like a corp action)",
+      "status": "MISSING_FROM_SLIP",
+      "symbol": "OLDCO.US"
     },
     {
       "detail": "proceeds off by +10.00 (slip 5,610.00 vs computed gross 5,600.00 / net 5,599.00)",

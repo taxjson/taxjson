@@ -3,8 +3,8 @@
 ======================================================================
 OK: <merged>: 30 transactions validated.
 NOTE: 1 unmatched TRANSFER row(s) in the --sheltered context kept as custody moves: their shares count as held; none is a purchase or a sale for the wash-sale walk (transfers_as_acquisitions = false).
-warning: ATTENTION: short: OLDCO.US (margin): the broker codes the sale on 2024-04-01 CLOSING (IB code C, IB Basis 600.00 USD), but the data holds no position to close — it is booked as a new short until the missing purchase is supplied (`tjs find-missing-history --write-missing-history` writes its .tt OPENING cost=unknown line).
-NOTE: 2 (symbol, account) pair(s) go short in this data: GHOSTQ.US/margin, OLDCO.US/margin. 0 are in retirement (IRA) accounts. If any of these are sales of shares bought before your files start (no purchase in the data) rather than real short trades, open the units held before the data with .tt OPENING cost=unknown lines: `tjs find-missing-history --write-missing-history` in a project writes them (`tjs run` reads them).
+warning: ATTENTION: short: OLDCO.US (margin): the broker codes the sale on 2024-04-01 CLOSING (IB code C, IB Basis 600.00 USD), but the data holds no position to close — it is reported by hand, out of the totals, and adds no short, until the missing purchase is supplied (the earlier export, or a .tt purchase line: `tjs find-missing-history --write-purchases` drafts one from the broker's own cost).
+NOTE: 1 (symbol, account) pair(s) go short in this data: GHOSTQ.US/margin. 0 are in retirement (IRA) accounts. If any of these are sales of shares bought before your files start (no purchase in the data) rather than real short trades, open the units held before the data with .tt OPENING cost=unknown lines: `tjs find-missing-history --write-missing-history` in a project writes them (`tjs run` reads them).
 note: KELPQ options: the export does not state the contract size, so 100 shares per contract is ASSUMED where it matters (an exercise or assignment, replacement shares); for a mini or an adjusted series add `MULT KELPQ N` to ticker.map.
 warning: ATTENTION: ib_demo.csv: the statement has no Cash Report — parsed money is NOT reconciled against IB's own totals. Include the Cash Report section in the export (Flex: add it to the query).
 warning: ATTENTION: ib_extra.csv: the statement has no Cash Report — parsed money is NOT reconciled against IB's own totals. Include the Cash Report section in the export (Flex: add it to the query).
@@ -69,6 +69,12 @@ GRAND TOTAL (GAIN+DIV+PIL):            307.50 USD
 TOTAL TRADING FEES PAID:                55.80 USD
   (OPTION TRADING FEES):                 6.00 USD
 
+MANUAL REPORTING REQUIRED — 1 sale(s) with no purchase in your files (unknown cost, .tt OPENING cost=unknown), proceeds 999.00 USD: NOT in the rows or totals above. Report each by hand once its cost is known (`tjs find-missing-history`).
+SYMBOL    DATE        UNITS  PROCEEDS  ACCOUNT
+----------------------------------------------
+OLDCO.US  2024-04-01     50    999.00  margin
+
+
 INCOME SUMMARY — USD, year 2024, sorted by ticker
 
 SYMBOL                            GROSS DIV              PIL          TAX W/H       NET INCOME
@@ -90,7 +96,6 @@ TICKER                        QTY  COST/SHARE    TOTAL COST  CUR
 ----------------------------------------------------------------
 GHOSTQ.US                     -40     14.7512       -590.05  USD
 NVDA.US                        10    143.3000       1433.00  USD
-OLDCO.US                      -50     19.9800       -999.00  USD
 PARN.US                       100     50.0100       5001.00  USD
 QZQ.US                        100     26.0200       2602.00  USD
 QZQ250117C00040000.US          -1      1.4900       -149.00  USD

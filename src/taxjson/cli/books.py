@@ -167,7 +167,7 @@ def cmd_crypto_sends(args: argparse.Namespace) -> None:
         _price_fn = CS.yahoo_usd_price(root)
         report = CS.build_report(root, cfg, files, _price_fn,
                                  want=acct if args.write else names,
-                                 exports_only=True)
+                                 exports_only=True, review_unresolved=not args.write)
         for w in getattr(_price_fn, "attention", ()):
             _view_msg("warning", f"crypto id: {w}")
         if args.write:
@@ -213,7 +213,7 @@ def _crypto_sends_set(args: argparse.Namespace, root: Path, cfg: Dict[str, Any],
     saved to its sends.json."""
     from taxjson.lib import crypto_sends as CS
     light = CS.build_report(root, cfg, files, None, want=acct,
-                            with_pool=False, exports_only=True)
+                            with_pool=False, exports_only=True, review_unresolved=True)
     adoc = light["accounts"][acct]
     by_id = {s["id"]: s for s in adoc["sends"]}
     fee_ids = {f["id"]: f for f in adoc["network_fees"]}
@@ -321,6 +321,41 @@ def _crypto_sends_set(args: argparse.Namespace, root: Path, cfg: Dict[str, Any],
                  f"({_sends_json_shown(root, acct)})")
 
 
+def _crypto_sends_intro(doc: Any, report: Dict[str, Any], usa: bool,
+                        details: bool) -> None:
+    from taxjson.lib import crypto_sends as CS
+    if report.get("matching_problem"):
+        decisions = "payment" if usa else "gift|payment"
+        doc.message("warning", report["matching_problem"], details=[
+            "The sends below are for review; their arrivals are unresolved. "
+            "No inferred network fee or stablecoin gain is shown. "
+            f"For a known disposal, use `--set ID={decisions} --unpair` "
+            "to exclude it from matching. Writing and running remain blocked "
+            "until matching can complete."])
+    if usa:
+        doc.para("A move to your own wallet is not a sale (self); a "
+                 "payment is a sale at fair market value. A gift is not a "
+                 "sale for a US donor, and taxjson cannot book it yet: self "
+                 "keeps the coins and their basis (docs/limits.md)."
+                 if details else
+                 "self: a move to your own wallet, no sale; payment: a sale "
+                 "at fair market value. A gift cannot be booked yet: self "
+                 "keeps the coins and their basis.")
+    else:
+        doc.para("A move to your own wallet is not a sale (self); a gift "
+                 "or a payment is a disposition at fair market value."
+                 if details else
+                 "self: a move to your own wallet, no sale; gift or "
+                 "payment: a disposition at fair market value.")
+        if any(s.get("decision") == "gift"
+               for account in report["accounts"].values()
+               for s in account["sends"]):
+            doc.message("warning", CS.CANADIAN_GIFT_LIMIT if details else
+                        "Gift uses fair value for non-spouse recipients; cost "
+                        "rollover or election out for a spouse or common-law "
+                        "partner is unsupported.")
+
+
 def _print_crypto_sends(root: Path, report: Dict[str, Any],
                         details: bool = False) -> None:
     """The crypto-sends listing in the house layout (docs/output-style.md):
@@ -340,30 +375,17 @@ def _print_crypto_sends(root: Path, report: Dict[str, Any],
     # counted the gain twice).
     _v2 = str(settings.fx_cash_ledger or "v1"
               ).strip().lower() == "v2"
-    doc = Doc("CRYPTO SENDS — outgoing transfers that did not arrive in "
+    doc = Doc("CRYPTO SENDS — outgoing transfers awaiting pairing review"
+              if report.get("matching_problem") else
+              "CRYPTO SENDS — outgoing transfers that did not arrive in "
               "another of your crypto accounts")
-    if _usa:
-        # A US donor's gift is not a disposition (the recipient takes
-        # over the basis); `gift` is refused (COMMAND_COUNTRY).
-        doc.para("A move to your own wallet is not a sale (self); a "
-                 "payment is a sale at fair market value. A gift is not a "
-                 "sale for a US donor, and taxjson cannot book it yet: self "
-                 "keeps the coins and their basis (docs/limits.md)."
-                 if details else
-                 "self: a move to your own wallet, no sale; payment: a sale "
-                 "at fair market value. A gift cannot be booked yet: self "
-                 "keeps the coins and their basis.")
-    else:
-        doc.para("A move to your own wallet is not a sale (self); a gift "
-                 "or a payment is a disposition at fair market value."
-                 if details else
-                 "self: a move to your own wallet, no sale; gift or "
-                 "payment: a disposition at fair market value.")
+    _crypto_sends_intro(doc, report, _usa, details)
     fx_by_year: Dict[str, float] = {}
     last = None
     for acct, adoc in report["accounts"].items():
         sends = adoc["sends"]
-        doc.section(f"{acct} — {len(sends)} unmatched send(s), "
+        label = "send(s) to review" if report.get("matching_problem") else "unmatched send(s)"
+        doc.section(f"{acct} — {len(sends)} {label}, "
                     f"{adoc['undecided']} undecided")
         if details or adoc["matched"]:
             doc.para(f"{adoc['matched']} matched to an arrival (self-"

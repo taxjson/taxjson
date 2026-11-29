@@ -639,35 +639,82 @@ def _hang(d, text: str, indent: str = "", hang: str = "  ") -> None:
 
 def render_spinoffs(doc: Dict[str, Any],
                     width_: Optional[int] = None) -> List[str]:
-    """The spin-offs in the house layout (docs/output-style.md): each
-    event's headline, its figures as aligned `label:  value` lines and
-    its notes as `- ` items; the last line says whether any needs
+    """The spin-offs in the house layout (docs/output-style.md), as `tjs journals`
+    shows its journals: a table per account (a row per spin-off: its election, the
+    value per share used and what was booked, `!` after a flagged one's election), then
+    one `- ` item per thing to know about a spin-off (its flags and their reason, its
+    cash in lieu); what an election means is
+    said once, however many spin-offs took it; the last line says whether any needs
     attention."""
     from taxjson.lib.out import Doc, Verbatim
     items, stale = doc["spinoffs"], doc["stale"]
-    d = Doc(f"SPIN-OFFS ({len(items)})", width_=width_)
-    d.blank()
+    d = Doc(f"SPIN-OFFS: {len(items)} in the books" if items else "SPIN-OFFS",
+            width_=width_)
     if not items:
+        d.blank()
         d.para("None in the books.")
-    for k, s in enumerate(items):
-        if k:
+    broker = any(s.get("value_from_broker") and s["fmv_per_share"] for s in items)
+    if items:
+        d.blank()
+        d.legend(f"INCOME and COST (of the NEW shares) in {items[0]['currency']}; "
+                 "HELD: the new shares held now.")
+        marks = (["* the broker's value."] if broker else []) + (
+            ["! flagged: its line below says why."]
+            if any(s["flags"] for s in items) else [])
+        if marks:
+            d.legend(" ".join(marks))
+    by_acct: Dict[str, List[Dict[str, Any]]] = {}
+    for s in items:
+        by_acct.setdefault(s["account"], []).append(s)
+    meanings: List[str] = []
+    for acct in sorted(by_acct):
+        rows = by_acct[acct]
+        # (a registered account's "no tax effect": said once, on its heading)
+        apart = list(dict.fromkeys(w for s in rows for w in s["why"]
+                                   if w.endswith(": no tax effect")))
+        d.section(f"ACCOUNT {acct} ({len(rows)})"
+                  + "".join(f", {w}" for w in apart))
+        body = []
+        for s in rows:
+            ratio = s["ratio"]
+            if "(" in ratio and ratio.endswith(")"):
+                ratio = ratio[ratio.rindex("(") + 1:-1]
+            value = (f"{M.shown(s['fmv_per_share'], 2):,.2f} "
+                     f"{s.get('fmv_currency') or s['currency']}"
+                     + ("*" if s.get("value_from_broker") else "")
+                     if s["fmv_per_share"] else "0")
+            body.append([s["date"], f"{s['parent']} → {s['child']}", ratio,
+                         s["election"] + (" !" if s["flags"] else ""),
+                         value, f"{M.shown(s['income'], 2):,.2f}",
+                         f"{s['new_qty']:g}",
+                         f"{M.shown(s['new_cost'], 2):,.2f}",
+                         f"{s['held_now']:g}"])
+        d.table(["DATE", "PARENT → CHILD", "RATIO", "ELECTION", "VALUE/SHARE",
+                 "INCOME", "NEW", "COST", "HELD"], body, aligns="<<<<>>>>>",
+                key=(0, 1), indent="  ")
+        notes = []
+        for s in rows:
+            head = (f"{s['date']} {s['parent']} → {s['child']}"
+                    + (f" [{', '.join(s['flags'])}]" if s["flags"] else ""))
+            if s.get("cash_in_lieu"):
+                notes.append(f"{head}: cash in lieu: {s['cash_in_lieu']}"
+                             f"{_parts_text(s)}")
+            for why in s["why"]:
+                if why in apart:
+                    continue
+                if why in (_FMV_ELECTIONS.get(s["election"]),
+                           _ALLOC_ELECTIONS.get(s["election"])):
+                    # What the election means: once, however many took it.
+                    if (line := f"{s['election']}: {why}") not in meanings:
+                        meanings.append(line)
+                else:
+                    notes.append(f"{head}: {why}")
+        if notes:
             d.blank()
-        tag = f" [{', '.join(s['flags'])}]" if s["flags"] else ""
-        _hang(d, f"{s['date']}  {s['account']}  {s['parent']} -> "
-               f"{s['child']}  {s['ratio']}{tag}", "", "  ")
-        fmv = (f"{M.shown(s['fmv_per_share'], 2):,.2f} "
-               f"{s.get('fmv_currency') or s['currency']}/share"
-               + (" (the broker's value)" if s.get("value_from_broker")
-                  else "")
-               if s["fmv_per_share"] else "0")
-        d.kv([("election", s["election"]), ("value used", fmv),
-              ("booked", f"income {M.shown(s['income'], 2):,.2f} {s['currency']}, "
-                         f"{s['new_qty']:g} new shares costing "
-                         f"{M.shown(s['new_cost'], 2):,.2f} {s['currency']}")]
-             + ([("cash in lieu", s["cash_in_lieu"] + _parts_text(s))]
-                if s.get("cash_in_lieu") else [])
-             + [("held now", f"{s['held_now']:g}")], "  ")
-        d.items(s["why"], "  ")
+            d.items(notes, "  ")
+    if meanings:
+        d.blank()
+        d.items(meanings, "  ")
     n = sum(1 for s in items if set(s["flags"]) - {"TWO-SOURCES"})
     if stale:
         d.blank()

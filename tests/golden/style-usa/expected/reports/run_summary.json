@@ -8,11 +8,6 @@
       "account": "margin",
       "sales": 1,
       "symbol": "GHOSTQ.US"
-    },
-    {
-      "account": "margin",
-      "sales": 1,
-      "symbol": "OLDCO.US"
     }
   ],
   "no_purchase_in_sum": [],
@@ -34,14 +29,35 @@
     },
     {
       "account": "margin",
-      "positions": 8
+      "positions": 7
     },
     {
       "account": "roth",
       "positions": 2
     }
   ],
-  "unknown_cost_sales": [],
+  "unknown_cost_sales": [
+    {
+      "account": "margin",
+      "currency": "USD",
+      "date": "2024-04-01",
+      "direction": "LONG",
+      "kind": "sale",
+      "proceeds": 999.0,
+      "qty": 50.0,
+      "sources": [
+        {
+          "account": "margin",
+          "date": "2024-04-01",
+          "marked_close": true,
+          "quantity": 50.0,
+          "symbol": "OLDCO.US",
+          "where": null
+        }
+      ],
+      "symbol": "OLDCO.US"
+    }
+  ],
   "year": 2024,
   "zero_cost_declared": [],
   "zero_cost_held": [],

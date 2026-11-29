@@ -19,6 +19,7 @@ from taxjson.parsers.toolbox.descriptions import (FILL_MARK_RE, ISSUER_ROC_KEY, 
                                                   PIL_LABEL_RETURN_OF_CAPITAL,
                                                   _parse_div_qty_rate)
 from taxjson.parsers.toolbox.money import money_close
+from taxjson.parsers.toolbox.ib_holdings import StatementHoldings, holding_dates
 from taxjson.parsers.toolbox.masking import mask_id
 from taxjson.parsers.protocol import Outcome, Row, builds
 from taxjson.model.evidence import (add_broker_lot, add_commission_refund, broker_lot,
@@ -179,7 +180,8 @@ def _split_known_ext(symbol: str):
     return (m.group(1), m.group(2)) if m else (symbol or '', None)
 
 
-def _listing_replay(transactions: List[Dict[str, Any]], open_qty=None):
+def _listing_replay(transactions: List[Dict[str, Any]], open_qty=None,
+                    *, known_opening=None, quantities=False):
     """held_on(root, ext, day) -> bool for _reattribute_income_to_holdings:
     whether the statement shows a position in listing ROOT.EXT on `day`.
 
@@ -206,7 +208,8 @@ def _listing_replay(transactions: List[Dict[str, Any]], open_qty=None):
     (`C`, not `O`) covers it: neither asks for units held before the
     statement (backlog TJ-0660). A listing with no trade, transfer or
     arrival is no dated evidence: held on every day (it cannot be
-    excluded)."""
+    excluded). `known_opening` uses a prior snapshot directly; `quantities`
+    exposes its replay for checking a later snapshot (TJ-5200)."""
     ev: Dict[tuple, list] = {}
     for n, t in enumerate(transactions):
         root, ext = _split_known_ext(t.get('symbol'))
@@ -252,7 +255,6 @@ def _listing_replay(transactions: List[Dict[str, Any]], open_qty=None):
         evs.sort(key=lambda e: e[:3])
     opening: Dict[tuple, float] = {}
     busy: set = set()
-
     def _evidence(lst, seen=()) -> bool:
         for _d, _o, _s, kind, val, _sh in ev.get(lst, ()):
             if kind == 'q':
@@ -261,14 +263,15 @@ def _listing_replay(transactions: List[Dict[str, Any]], open_qty=None):
                     and _evidence(val[0], seen + (lst,)):
                 return True
         return False
-
     def _inflow(val, day) -> float:
         src, ratio = val
-        if src in busy or not _evidence(src):
+        if src in busy or (known_opening is None and not _evidence(src)):
             return 0.0                   # a cycle, or nothing dated
         return _qty(src, day, strict=True) * ratio
 
     def _opening(lst) -> float:
+        if known_opening is not None:
+            return float(known_opening.get(f"{lst[0]}.{lst[1]}", 0.0))
         if lst in opening:
             return opening[lst]
         busy.add(lst)
@@ -326,7 +329,7 @@ def _listing_replay(transactions: List[Dict[str, Any]], open_qty=None):
         if not _evidence((root, ext)):
             return True              # no dated evidence: cannot exclude
         return abs(_qty((root, ext), day)) > 1e-9
-    return held_on
+    return _qty if quantities else held_on
 
 
 # An ISIN's shape: two letters, nine letters or digits, a check digit. A
@@ -433,7 +436,7 @@ def _reattribute_income_to_holdings(transactions: List[Dict[str, Any]],
                                     isins_by_root=None,
                                     mismatches=None, open_qty=None,
                                     ambiguous=None, undated=None,
-                                    elsewhere=None) -> None:
+                                    elsewhere=None, dated_holdings=None) -> None:
     """Rewrite each DIVIDEND/TAX suffix to match the position held for the same
     ticker in this file, correcting ISIN-vs-listing mismatches. Leaves the
     ISIN-derived suffix untouched when the account holds no position for that
@@ -500,7 +503,7 @@ def _reattribute_income_to_holdings(transactions: List[Dict[str, Any]],
     as above)}."""
     held, own, named, fb = _ib_listings_named(
         transactions, extra_held, fallback_held)
-    if not held:
+    if not held and dated_holdings is None:
         return
     _held_on = _listing_replay(transactions, open_qty)
     def _room(root, e, day) -> bool:
@@ -529,15 +532,17 @@ def _reattribute_income_to_holdings(transactions: List[Dict[str, Any]],
         if ext is None:
             continue
         day = t.get('date') or ''
+        proven = dated_holdings(root, day) if dated_holdings else None
         mine = own.get(root) or set()
         cost = is_roc_adjust or bool(t.get(ISSUER_ROC_KEY))
         split = False
-        suffixes = held.get(root)
+        suffixes = held.get(root) if proven is None else proven
         if suffixes and len(suffixes) > 1:
-            on_day = {e for e in suffixes if _held_on(root, e, day)}
+            on_day = (proven if proven is not None else
+                      {e for e in suffixes if _held_on(root, e, day)})
             if len(on_day) == 1:
                 suffixes = on_day
-            elif root in fb and undated is not None:
+            elif proven is None and root in fb and undated is not None:
                 split = True
             elif ambiguous is not None:
                 ambiguous.add((t.get('symbol'), t.get('date')))
@@ -551,7 +556,8 @@ def _reattribute_income_to_holdings(transactions: List[Dict[str, Any]],
                         mismatches.add((t.get('symbol'), row_isin,
                                         f"{root}.{want}"))
                     continue
-                if (not cost or (want in mine and _held_on(root, want, day))
+                if (proven is not None or not cost
+                        or (want in mine and _held_on(root, want, day))
                         or _room(root, want, day)):
                     # (a cost row stays off a listing neither this
                     # statement's rows show held that day nor another
@@ -561,7 +567,8 @@ def _reattribute_income_to_holdings(transactions: List[Dict[str, Any]],
             continue
         at = _split_known_ext(t.get('symbol'))[1]
         others = (named.get(root) or set()) - {at}
-        shown = at in mine and _held_on(root, at, day)
+        shown = (at in proven if proven is not None else
+                 at in mine and _held_on(root, at, day))
         if at != ext and not shown and not _room(root, at, day):
             others = others | {ext}      # (its ISIN's listing is another)
         moved = cost and at != ext and not shown and not others
@@ -3259,6 +3266,20 @@ def _ib_fold_refund(t: Dict[str, Any], amount: float) -> None:
         t['net_amount'] = M.units(t['net_amount'] + amount, 10)
 
 
+@dataclass
+class _IbIncome:
+    """The small subset of row state needed after cross-file corrections."""
+    pre: Dict[str, Any]
+    open_position_syms: set
+    open_position_qty: Dict[str, float]
+    header_maps: Dict[str, Dict[str, int]]
+    isin_fallback: set
+    period_end: str
+    snapshot_valid: bool
+    rows: list
+    pending: bool = True
+
+
 @dataclass(eq=False)                    # compared and hashed by identity (TJ-2445)
 class _IbParse:
     """One statement's parse state (set up by IbBrokerage.read): the file and the
@@ -3340,6 +3361,7 @@ class _IbParse:
     # statement's copy of the row may have put it on another listing
     # (`_ib_cross_income_listings`, backlog TJ-5011).
     listed_income: List[Dict[str, Any]] = field(default_factory=list)
+    income: List[_IbIncome] = field(default_factory=list)
     # `Ca` rows whose original never appeared: offered to the account's
     # other statements (`resolve_unmatched_ca`; audit S059-04).
     unmatched_ca: List[Dict[str, Any]] = field(default_factory=list)
@@ -3491,6 +3513,7 @@ class _IbRows:
     # no trade rows, and disambiguates interlisted same-ticker names).
     open_position_syms: set = field(default_factory=set)
     open_position_qty: Dict[str, float] = field(default_factory=dict)
+    snapshot_valid: bool = True
     # Year-end dividend accruals. IB accrues a declared dividend
     # ('Po' code) and reverses the accrual ('Re') once the cash
     # actually posts into the Dividends section. We do NOT treat an
@@ -3715,6 +3738,39 @@ def _ib_income_key(tx: Dict[str, Any]) -> tuple:
             tx.get('isin') or tuple(tx.get('isins') or ()),
             _norm_ccy(tx.get('currency')), str(tx.get('net_amount')),
             str(tx.get('gross_amount')), tx.get('description') or '')
+
+
+def _ib_finish_dated_income(files) -> None:
+    """Place income after account-scoped cancellations and refunds (TJ-5200).
+
+    Only known single-account statements contribute. An unresolved corporate
+    action or a malformed position snapshot cannot establish absence. Parsers
+    without the caller's reconcile promise already finished income normally.
+    """
+    statements = []
+    blocked = set()
+    for _path, ex, txs in files:
+        accounts = ex.statement_accounts()
+        if len(accounts) != 1 or not ex._ib.income:
+            continue
+        info = ex._ib.income[0]
+        account = next(iter(accounts))
+        if ex._ib.unhandled_ca_tickers or ex._ib.unbooked_ca:
+            blocked.add(account)
+        statements.append(StatementHoldings(
+            account, ex._ib.period_start, info.period_end,
+            [t for t in txs if t.get('action') in _POSITION_ACTIONS | {'SPLIT'}],
+            (info.open_position_qty if info.snapshot_valid
+             and 'Open Positions' in info.header_maps else None),
+            'Trades' in info.header_maps))
+    held = holding_dates([s for s in statements if s.account not in blocked],
+                         _listing_replay, _split_known_ext)
+    for _path, ex, _txs in files:
+        if ex._ib.income and ex._ib.income[0].pending:
+            accounts = ex.statement_accounts()
+            account = next(iter(accounts)) if len(accounts) == 1 else ''
+            ex._ib_place_income(ex._ib.income[0],
+                                dated_holdings=partial(held, account))
 
 
 def _ib_cross_income_listings(files) -> None:
@@ -5565,6 +5621,10 @@ class IbBrokerage(BaseBrokerage):
             _book_conid_renames(parsed)
             _ib_share_stated_settle(parsed)
             _ib_number_executions(parsed)
+            files = [(p, ex, txs) for p, ex, txs in parsed
+                     if isinstance(ex, IbBrokerage)]
+            _ib_finish_dated_income(files)
+            _ib_cross_income_listings(files)
         finally:
             for _p, ex, _t in parsed:
                 flush = getattr(ex, 'ca_side_effects', None)
@@ -5623,7 +5683,6 @@ class IbBrokerage(BaseBrokerage):
         _ib_cross_held_cas(files)                # 3b / 4b. the Ca rows a parse held
         _ib_cross_xfer_cas(files)                # 4. Transfers `Ca` cancellations
         _ib_cross_refunds(files)                 # 5. commission refunds
-        _ib_cross_income_listings(files)         # 6. one income row, one listing
 
     # ------------------------------------------------------------ helpers
 
@@ -6282,8 +6341,12 @@ class IbBrokerage(BaseBrokerage):
             symbol = row[header_map['Symbol']]
             qty_raw = row[header_map['Quantity']]
         except (KeyError, IndexError):
+            rs.snapshot_valid = False
             return Outcome.skip(f"malformed {section} row")
         if discr != 'Summary' or asset_cat != 'Stocks':
+            if discr == 'Lot' and asset_cat == 'Stocks':
+                # A lots-only section is not an empty position snapshot.
+                rs.snapshot_valid = False
             # Lot rows, option/futures summaries, subtotals:
             # nothing the holdings seed needs.
             return Outcome.nonevent(f"{section} row (not a stock "
@@ -6296,6 +6359,7 @@ class IbBrokerage(BaseBrokerage):
                 return Outcome.nonevent(f"{section} zero-quantity "
                                         f"row")
         except ValueError:
+            rs.snapshot_valid = False
             return Outcome.skip(f"malformed {section} row")
         self._check_symbol_tag(_strip_ib_ext(symbol.strip()),
                                shown_name(st.path))
@@ -8897,11 +8961,33 @@ class IbBrokerage(BaseBrokerage):
                 f"it before filing so the income is captured.")
 
     def _ib_finish_income(self, rs: "_IbRows") -> None:
+        """Keep neutral income facts until the account's position corrections.
+
+        Characterization runs before reconciliation and may replace a foreign
+        ROC's dictionary contents. Keep its neutral facts and original row
+        identity, so placement still says the issuer's designation and line,
+        without restoring or reapplying a country's characterization.
+        """
+        st = self._ib
+        info = _IbIncome(rs.pre, rs.open_position_syms, rs.open_position_qty,
+                         rs.header_maps, rs.isin_fallback, rs.statement_period_end,
+                         rs.snapshot_valid,
+                         [(t, dict(t)) for t in st.transactions
+                          if t.get('action') in _INCOME_ACTIONS
+                          or (t.get('action') == 'ADJUST' and t.get('type') == 'roc')])
+        st.income.append(info)
+        if not self.defer_ca_messages:
+            self._ib_place_income(info)
+
+    def _ib_place_income(self, info: "_IbIncome", *, dated_holdings=None) -> None:
         """The dividend and withholding-tax rows bound to the listing held for their
         ticker (`_ib_finish`; `_reattribute_income_to_holdings`): the ambiguous and
         mismatched ones said."""
         ctx = self.account_context
         st = self._ib
+        neutral = {id(original): copied for original, copied in info.rows}
+        originals = {id(copied): original for original, copied in info.rows}
+        txs = [neutral.get(id(t), t) for t in st.transactions]
         # Bind each dividend/withholding-tax row to the listing actually held
         # for its ticker (fixes ISIN-country vs listing-exchange mismatches on
         # dual-listed names). Runs after the full file is parsed so it sees
@@ -8910,17 +8996,18 @@ class IbBrokerage(BaseBrokerage):
         _ambiguous: set = set()
         _undated: list = []
         _reattribute_income_to_holdings(
-            st.transactions, extra_held=rs.open_position_syms,
+            txs, extra_held=info.open_position_syms,
             fallback_held=(ctx or {}).get('held'),
             elsewhere=(None if ctx is None else
                        _ib_held_elsewhere(ctx, Path(st.path).name,
                                           self.statement_accounts())),
             isins_by_root={**(ctx or {}).get('stock_isins', {}),
-                           **rs.pre['stock_isins']},
+                           **info.pre['stock_isins']},
             mismatches=_isin_mismatch,
-            open_qty=(rs.open_position_qty if 'Open Positions' in rs.header_maps
+            open_qty=(info.open_position_qty if 'Open Positions' in info.header_maps
                       else None),
-            ambiguous=_ambiguous, undated=_undated)
+            ambiguous=_ambiguous, undated=_undated,
+            dated_holdings=dated_holdings)
         # A row whose listing no dated row of the statement shows held,
         # the account's exports naming another: what is known is that the
         # account may have held either; the run flags a cost row placed so
@@ -8945,26 +9032,32 @@ class IbBrokerage(BaseBrokerage):
         # domicile and no market: booked on evidence of the listing, else
         # refused (TJ-5016).
         _ib_settle_assumed_listings(
-            st.transactions, rs.isin_fallback,
-            set(rs.open_position_syms) | set((ctx or {}).get('held') or ()) | {
-                t.get('symbol') for t in st.transactions
+            txs, info.isin_fallback,
+            set(info.open_position_syms) | set((ctx or {}).get('held') or ()) | {
+                t.get('symbol') for t in txs
                 if t.get('action') in _POSITION_ACTIONS}
             | _ib_corp_holdings(st),
-            rs.open_position_syms, rs.pre.get('fii_all'),
-            {**(ctx or {}).get('stock_isins', {}), **rs.pre['stock_isins']},
+            info.open_position_syms, info.pre.get('fii_all'),
+            {**(ctx or {}).get('stock_isins', {}), **info.pre['stock_isins']},
             _project_map_names([st.path]), shown_name(st.path))
-        _ib_stamp_security_ids(st.transactions, rs.pre)
+        _ib_stamp_security_ids(txs, info.pre)
         # Each income and cost row as the account's other statements may
         # hold it too (`_ib_cross_income_listings`), and the rows' lines
         # dropped.
-        for _t in st.transactions:
+        for _t in txs:
             _n = _t.pop('_line', None)
             if (_t.get('action') in _INCOME_ACTIONS
                     or (_t.get('action') == 'ADJUST'
                         and _t.get('type') == 'roc')):
+                original = originals[id(_t)]
+                original.update({k: _t[k] for k in ('symbol', 'isin', 'isins', 'security_type')
+                                 if k in _t})
+                original.pop('_line', None)
+                original.pop('_isin', None)
                 st.listed_income.append({
-                    'tx': _t, 'line': _n, 'marked': id(_t) in _marked,
+                    'tx': original, 'line': _n, 'marked': id(_t) in _marked,
                     'key': _ib_income_key(_t)})
+        info.pending = False
         for _sym, _isin, _held in sorted(_isin_mismatch):
             emit_line(f"warning: {shown_name(st.path)}: income on {_sym} (ISIN {_isin}) "
                   f"was NOT moved to the held listing {_held}: that "

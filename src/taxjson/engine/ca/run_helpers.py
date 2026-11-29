@@ -111,7 +111,8 @@ def _sl_wpos(pas: _SLPass, run: _CanadaRun) -> Dict[RowId, int]:
     """Each row's processing position in this pass, for the window's order
     (A2-0965): built by the first denied loss that lists its window."""
     if not pas._wpos_cell:
-        pas._wpos_cell.append({t.id: pas._pos.get(id(t), -1) for t in run.all_txs})
+        pas._wpos_cell.append({t.id: pas._pos.get(id(t), -1)
+                              for t in (*run.all_txs, *run._sl_idx.exchanges.values())})
     return pas._wpos_cell[0]
 
 

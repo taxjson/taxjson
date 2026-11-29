@@ -23,7 +23,7 @@ from taxjson.engine.consts import _ZERO, _HALF_CENT, _MINUS_HALF_CENT
 from taxjson.engine.journal import _is_listing_journal
 from taxjson.engine.rows import _currency_mismatch_advice, not_a_purchase
 from taxjson.engine.us.lot_store import _lot_wash_held, _us_real_stamp
-from taxjson.engine.us.terms import _LOT_EVENT_TYPES
+from taxjson.engine.us.terms import _LOT_EVENT_TYPES, _us_taxable_events
 from taxjson.engine.us.wash import _us_note, _us_rkey_on, _us_rep_units_factor
 
 if TYPE_CHECKING:
@@ -325,7 +325,9 @@ def _us_stkdiv_units(held: float, shares: float, epsilon: float) -> float:
 
 def _us_no_share_rows(all_events: List[TaxTransaction], sheltered_ids: Set[RowId],
                       affiliated_ids: Set[RowId], per_account_basis: bool,
-                      registered_book: bool = False) -> Dict[RowId, Dict[str, Any]]:
+                      registered_book: bool = False, *,
+                      _split_covers: Optional[Callable[[TaxTransaction, Set[_RenameKey]], Optional[Callable[[str], bool]]]] = None
+                      ) -> Dict[RowId, Dict[str, Any]]:
     """The stock dividend rows of the taxable books that book no shares, each the
     obligation of a short covered before it (US-STKDIV-06): row id -> the facts, with the
     row's delivered cost and how much of it the cover has booked. THE decision is
@@ -335,16 +337,39 @@ def _us_no_share_rows(all_events: List[TaxTransaction], sheltered_ids: Set[RowId
     (backlog TJ-5282: a second test in the walk booked a row on a lot the pre-pass did
     not see, and a loss was allowed with no word). Never in a registered book
     (`registered_book`): such an account is never short."""
+    book = _us_taxable_events(_us_replacement_events(all_events), sheltered_ids, affiliated_ids)
+    groups: Set[_RenameKey] = set()
+    split_accounts = ({e.id: _split_covers(e, groups)
+                       for e in book if e.action == 'SPLIT'}
+                      if _split_covers is not None else None)
     gone, _ = no_share_rows(
-        [e for e in all_events
-         if e.id not in sheltered_ids and e.id not in affiliated_ids],
-        entitled_lots=True, pooled=not per_account_basis, registered=registered_book)
+        book, entitled_lots=True, pooled=not per_account_basis, registered=registered_book,
+        split_accounts=split_accounts)
     return {i: dict(f, cost=max(M.of(f['cost']), _ZERO), booked=_ZERO)   # (a cost is above 0)
             for i, f in gone.items()}
 
 
+def _us_replacement_events(events: List[TaxTransaction]) -> List[TaxTransaction]:
+    """An automatic opening and its CLOSE are one manual-only disposition.
+
+    Neither is a replacement or a pooled position change. Reading each
+    separately would offset another account's holding and invent a purchase.
+    """
+    from taxjson.lib.unbacked_close import is_unbacked_opening
+    closes = {str(t.id).removesuffix('#open') for t in events if is_unbacked_opening(t)}
+    return [t for t in events if not is_unbacked_opening(t) and str(t.id) not in closes]
+
+
+def _us_opened_units(row: TaxTransaction, position: float,
+                     decisions: Optional[Dict[RowId, float]]) -> float:
+    """Use the broker-intent walk's opening portion when it decided the trade."""
+    held = max(0.0, -position if row.quantity > 0 else position)
+    quantity = abs(row.quantity)
+    return (decisions or {}).get(row.id, quantity - min(quantity, held))
+
+
 def _us_scan_events(*, _nkey: Callable[[str, str], _IKey], _rep_key: Callable[[str, str], str], _split_covers: Callable[[TaxTransaction, Set[_RenameKey]], Optional[Callable[[str], bool]]], affiliated_ids: Set[RowId], all_events: List[TaxTransaction], epsilon: float,
-                       non_capital: Callable[[str, str], bool], per_account_basis: bool, registered_book: bool, sheltered_ids: Set[RowId]) -> Tuple[Dict[str, List[_RepRecord]], Dict[str, List[_RepRecord]], List[Tuple[TaxTransaction, str, Optional[str], float]], Dict[RowId, Dict[str, Any]]]:
+                       non_capital: Callable[[str, str], bool], per_account_basis: bool, registered_book: bool, sheltered_ids: Set[RowId], opening_units: Optional[Dict[RowId, float]] = None) -> Tuple[Dict[str, List[_RepRecord]], Dict[str, List[_RepRecord]], List[Tuple[TaxTransaction, str, Optional[str], float]], Dict[RowId, Dict[str, Any]]]:
     """The replacement scan over the book's events in order (the pre-pass of the US engine's
     preamble): every buy, cover, split, option and corporate row of the taxable, sheltered
     and affiliated books; returns the long and short replacement candidates, the context
@@ -361,7 +386,7 @@ def _us_scan_events(*, _nkey: Callable[[str, str], _IKey], _rep_key: Callable[[s
     # capacity of that account's replacement records by it (TJ-0492).
     _other_stkdivs: List[Tuple[TaxTransaction, str, Optional[str], float]] = []
     net_qty_state: Dict[_IKey, float] = {}
-    stkdiv_after_cover = _us_no_share_rows(all_events, sheltered_ids, affiliated_ids, per_account_basis, registered_book)
+    stkdiv_after_cover = _us_no_share_rows(all_events, sheltered_ids, affiliated_ids, per_account_basis, registered_book, _split_covers=_split_covers)
 
     # Context (sheltered/affiliated) books' running balances, keyed
     # (account, symbol) — partitions an other-scope SELL into its
@@ -372,7 +397,7 @@ def _us_scan_events(*, _nkey: Callable[[str, str], _IKey], _rep_key: Callable[[s
     other_qty_state: Dict[Tuple[str, str], float] = {}
 
     _pre_split_groups: Set[_RenameKey] = set()      # _split_covers, the pre-pass
-    for ev in all_events:
+    for ev in _us_replacement_events(all_events):
         if (ev.action == 'TRANSFER'
                 and (ev.id in sheltered_ids or ev.id in affiliated_ids)
                 and abs(ev.quantity or 0.0) >= epsilon):
@@ -556,10 +581,9 @@ def _us_scan_events(*, _nkey: Callable[[str, str], _IKey], _rep_key: Callable[[s
                 # acquires nothing (audit S070-10 — the full
                 # quantity permanently denied taxable losses).
                 _oprev = other_qty_state.get((ev.account, sym), 0.0)
-                open_qty = ev.quantity - min(ev.quantity,
-                                             max(0.0, -_oprev))
+                open_qty = _us_opened_units(ev, _oprev, opening_units)
             else:
-                open_qty = ev.quantity - min(ev.quantity, max(0.0, -prev))
+                open_qty = _us_opened_units(ev, prev, opening_units)
             if open_qty > epsilon:
                 long_replacements.setdefault(_rep_key(sym, ev.date), []).append({
                     'tx': ev,
@@ -583,8 +607,7 @@ def _us_scan_events(*, _nkey: Callable[[str, str], _IKey], _rep_key: Callable[[s
                 # short-cover loss — inconsistent with both the
                 # taxable partition below and the Canada engine.
                 _oprev = other_qty_state.get((ev.account, sym), 0.0)
-                open_qty = abs(ev.quantity) - min(abs(ev.quantity),
-                                                  max(0.0, _oprev))
+                open_qty = _us_opened_units(ev, _oprev, opening_units)
                 if open_qty > epsilon and is_sheltered_ev:
                     # A registered account cannot open a short: a
                     # sheltered sale exceeding its recorded balance
@@ -605,7 +628,7 @@ def _us_scan_events(*, _nkey: Callable[[str, str], _IKey], _rep_key: Callable[[s
                           f"matching.")
                     open_qty = 0.0
             else:
-                open_qty = abs(ev.quantity) - min(abs(ev.quantity), max(0.0, prev))
+                open_qty = _us_opened_units(ev, prev, opening_units)
             if open_qty > epsilon:
                 short_replacements.setdefault(_rep_key(sym, ev.date), []).append({
                     'tx': ev,

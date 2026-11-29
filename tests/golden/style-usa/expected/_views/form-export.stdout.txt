@@ -29,5 +29,11 @@ TOTALS — SCHEDULE D PART I
 
 PART II — LONG-TERM: no dispositions
 
-! 2 sales with no purchase in your files NOT in these rows — tjs find-missing-history
+MANUAL REPORTING REQUIRED — 1 sale(s) with no purchase in your files
+! Not in the rows or totals above: report each by hand — tjs find-missing-history
+SYMBOL    DATE        UNITS  PROCEEDS  ACCOUNT
+----------------------------------------------
+OLDCO.US  2024-04-01     50    999.00  margin
+
+! 1 sale with no purchase in your files NOT in these rows — tjs find-missing-history
 Code W: wash sale, (g) the loss added back; check the 8949 box for each part — tjs form-export --details

@@ -71,6 +71,64 @@ class Rule:
 
 RuleSection = Tuple[str, List[Rule]]
 
+_TT_DATES = (
+    "A .tt transaction line's date is both its trade and settlement date unless "
+    "`settled=YYYY-MM-DD` supplies the settlement date, or "
+    "`traded=YYYY-MM-DD` supplies the trade date on a line led by settlement "
+    "(never both tokens). `taxjson-convert-tt` leads trades with the project's "
+    "tax_date and preserves the other date in that token. Income, withholding "
+    "and fee lines lead with their pay date and accept settled=, not traded=. "
+    "OPENING has its separate snapshot and acquisition dates.")
+
+_UNTIMED_ORDER = (
+    " For stock trades explicitly marked as having no broker clock (RBC, or "
+    "a .tt no_clock=file token), bounded replays compare permutations of "
+    "each mixed day, starting buy-first and sell-first. The export's order stays, but "
+    "an ATTENTION names a day that changes annual gains, loss denials or "
+    "held cost, or that the bounded replay could not verify. Equal readings "
+    "are quiet; this check does not establish the actual trade order.")
+
+_CA_EXCHANGE_ACQUISITION = (
+    " An elected share exchange booked as a cost carry-over (CA-CORP-04; a "
+    "registered account's merger) acquires the received shares on the exchange "
+    "date, in the units actually received. These shares can replace a loss on "
+    "the received property when held at day 30. A pure ticker change or split "
+    "acquires nothing; the acquired company's old shares and the acquirer's "
+    "shares remain distinct property.")
+
+_US_SHORT_HOLDING = (
+    " For stock shorts, the same-security taxable lots in all supplied own "
+    "accounts determine the section 1233 quantities: a gain is short-term up "
+    "to the young holdings at short-open plus acquisitions before close; a "
+    "loss is long-term up to holdings older than one year at short-open. "
+    "Affected young lots restart their holding period at the earlier short "
+    "close or their own disposal, in acquisition order up to the short's "
+    "quantity. Splits, renames and own lot moves preserve these allocations; "
+    "a wash holding-period carry cannot predate the restart. Spouse/affiliated "
+    "ownership, puts treated as shorts and arbitrage exceptions are not "
+    "modelled; ordinary written options retain their section 1234 treatment. "
+    "The security identity is the one established by the books and ticker.map.")
+
+_CA_GIFT_SCOPE = (
+    "Moving coins between your own wallets is not a sale. A gift to someone "
+    "other than your spouse or common-law partner, or a payment in crypto, "
+    "is a sale at fair value. A gift to a spouse or common-law partner is "
+    "not modelled; the gift decision does not implement the cost rollover "
+    "or election out (docs/limits.md).")
+
+_CRYPTO_MATCH_LIMIT = (
+    " If competing transfer groups cannot be resolved within the matching "
+    "limit, the run stops for review instead of inferring a network fee.")
+
+_US_CLOSE_EVIDENCE = (
+    "The broker's CLOSE code never opens a new position in a share or "
+    "option trade: backed units close normally under FIFO, while the "
+    "unbacked part closes an automatic unknown-cost or unknown-proceeds "
+    "opening and is reported by hand, outside the totals. A C;O order "
+    "with nothing to close at its start is unknown as a whole; with "
+    "backing it may open the excess. Futures and assignment rows keep "
+    "their separate handling. ")
+
 # The settings each country's text branches on, with every value that
 # changes a statement. catalog() renders every combination. YEAR stands
 # for "a year is set": variants() renders it as the sample project year.
@@ -933,7 +991,7 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
                  "precedes those clocked later; a trade stands at its settlement "
                  "date, so one settling after the adjustment's day follows it. The "
                  "generic importer's other rows keep its date format's time (an "
-                 "opening row: 00:00:00); a .tt ADJUST line the time written on it."),
+                 "opening row: 00:00:00); a .tt ADJUST line the time written on it." + _UNTIMED_ORDER),
             Rule(R.CA_DATE_18,
                  "Rows of ONE account at one moment that come from "
                  "different input files follow the files' name order "
@@ -1018,10 +1076,7 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
                  keys=("corporate_distributions",)),
             Rule(R.CA_DATE_12, _tz_rule_text(s),
                  keys=("local_timezone",)),
-            Rule(R.CA_DATE_13,
-                 "A .tt line has one date, used as both its trade and its "
-                 "settle date; `taxjson-convert-tt` writes a book's rows "
-                 "with the project's tax_date."),
+            Rule(R.CA_DATE_13, _TT_DATES),
         ]),
         ("Currency", [
             Rule(R.CA_FX_01,
@@ -1240,8 +1295,8 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
                  "bought gives way to the other, and one bought and sold out keeps its purchase, as "
                  "one symbol does), and the "
                  "superficial-loss rule treats OLD before the date and NEW after it as "
-                 "identical property; NEW's own trades before the date are another "
-                 "security (shares a merger brought OLD into), except within a week "
+                 "identical property for a pure ticker change. An elected share exchange acquires distinct received property (CA-SL-07). For a pure rename, NEW's own trades before the date are another "
+                 "security (an existing independent NEW position), except within a week "
                  "before it (a broker booking the new ticker early). A trade in OLD "
                  "after the date is a different security unless the declaration says "
                  "it is the renamed shares (`late=fold`, booked as NEW); `late=separate` "
@@ -2060,9 +2115,10 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
                  "wash-reviewed step stays open until you decide them.",
                  cont=True),
             Rule(R.CA_SL_07,
-                 "Only purchases count: writing an option or shorting again never replaces, including "
-                 "after a loss on covering a short; nor does buying back a written option, in any account: "
-                 "it closes an obligation (CA-OPT-12) and acquires nothing. A share short's cover replaces only by the shares it buys past the short. Nor do the shares a share-exchange merger brings when it is booked as a cost carry-over (CA-CORP-04; a registered account's merger): the books carry it as a rename, so nothing is denied for it, and the run names each one whose shares arrive inside a loss's 30-day window, in any of your accounts, while the shares are still held at the end of day 30 (ATTENTION, at the end of the run) for you to review."),
+                 "Only acquisitions of long property count: writing an option or shorting again never "
+                 "replaces, including after a loss on covering a short; buying back a written option "
+                 "closes an obligation (CA-OPT-12) and acquires nothing. A share short's cover replaces "
+                 "only by shares bought past the short." + _CA_EXCHANGE_ACQUISITION),
             Rule(R.CA_SL_08,
                  "CRA's formula, for each sale on its own: denied units = the least of "
                  "the units sold, the units acquired in the window and the units held "
@@ -2083,20 +2139,21 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
                  "counts once however often its series was bought and sold in the "
                  "window. The denied part is loss x (those units / units sold)."),
             Rule(R.CA_SL_09,
-                 "The denied amount is added to the ACB of the replacements held at the end of day 30 (a "
-                 "purchase whose position is sold out again before day 30 is no replacement; the others take it "
-                 "in CA-SL-10's order, each up to what it opened) (a purchase under an old ticker inside the "
+                 "The denied amount is added to the ACB of the replacements held at the end of day 30 (an "
+                 "acquisition whose position is sold out again before day 30 is no replacement; the others take it "
+                 "in CA-SL-10's order, each up to what it opened) (an acquisition under an old ticker inside the "
                  "window is a replacement like any other: it takes the addition on the old ticker's pool and a "
                  "later rename or merger carries it into the symbol) from their acquisition, or the loss sale if "
                  "later: a sale listed after it at the same moment uses the raised ACB, a sale from that "
                  "position between then and day 30 carries its pro-rata share as from any pool (its own loss can "
                  "be denied again), and it comes back when they are sold. If the replacement is in a sheltered "
                  "account, that part is lost for good; one bought by an affiliated person (--affiliated) is "
-                 "denied on your return too, and that person adds it to their own ACB (s.53(1)(f))."),
+                 "denied on your return too, and that person adds it to their own ACB (s.53(1)(f)). "
+                 "For an exchange after the loss, the addition lands immediately after its event, including an existing destination pool; an earlier exchange's addition follows the loss sale."),
             Rule(R.CA_SL_19,
-                 "When no purchase opened the position held at day 30 (the shares bought in "
+                 "When no acquisition opened the position held at day 30 (the shares bought in "
                  "the window were sold out again by day 30, by the loss sale itself or after "
-                 "it, and the shares held then came by a rename or a merger from an old "
+                 "it, and the shares held then came by a pure rename from an old "
                  "ticker where they were bought before the window, by an opening balance, a "
                  "listing journal or a move of your own), the denied amount waits, from the "
                  "loss sale or that sell-out, on the symbol's pool while it holds no long "
@@ -2104,12 +2161,12 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
                  "a short's, CA-SL-07) and is added, once, to the long position it next "
                  "opens.", cont=True),
             Rule(R.CA_SL_10,
-                 "Replacements are matched in acquisition order: purchases after "
-                 "the sale first, then earlier ones, latest first. Purchases at the "
+                 "Replacements are matched in acquisition order: acquisitions after "
+                 "the sale first, then earlier ones, latest first. Acquisitions at the "
                  "same moment go to your taxable accounts first, then sheltered, "
                  "then affiliated, then in the export's row order (accounts in name "
-                 "order); a purchase listed after a sale at the same moment is a "
-                 "purchase after it; one between two fills of a sale is a purchase "
+                 "order); an acquisition listed after a sale at the same moment is a "
+                 "acquisition after it; one between two fills of a sale is an acquisition "
                  "before it (the sale's moment is its last losing fill)."),
             (Rule(R.CA_SL_12,
                   "A loss on buying back a written option (or, under "
@@ -2724,9 +2781,7 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
             Rule(R.CA_CRYPTO_04,
                  "A trade fee taken in a coin reduces the coins bought or "
                  "adds to the coins sold.", cont=True),
-            Rule(R.CA_CRYPTO_05,
-                 "Moving coins between your own wallets is not a sale. A "
-                 "gift or a payment in crypto is a sale at fair value."),
+            Rule(R.CA_CRYPTO_05, _CA_GIFT_SCOPE),
             Rule(R.CA_CRYPTO_06,
                  "A send that arrives on another of your exchanges (or the "
                  "same exchange in another crypto account) from 10 minutes "
@@ -2735,7 +2790,7 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
                  "or two sends landing as one deposit — is treated as your "
                  "own move. Sends and arrivals are paired to pair the most "
                  "sends, then lose the fewest coins, then the closest in "
-                 "time. A Kraken Hybrid Earn withdrawal is never paired (the "
+                 "time." + _CRYPTO_MATCH_LIMIT + " A Kraken Hybrid Earn withdrawal is never paired (the "
                  "coins stay on Kraken: your own, decided automatically). A "
                  "saved gift or payment for a send that pairs is not booked "
                  "and is warned about (`run --strict` stops) until you "
@@ -3653,7 +3708,7 @@ def _usa(s: Dict[str, Any]) -> List[RuleSection]:
                  "or earlier (every trade of an export with no clock) and precedes "
                  "those clocked later. The generic importer's other rows keep its "
                  "date format's time (an opening row: 00:00:00); a .tt ADJUST line "
-                 "the time written on it."),
+                 "the time written on it." + _UNTIMED_ORDER),
             Rule(R.US_DATE_17,
                  "Rows of ONE account at one moment that come from "
                  "different input files follow the files' name order "
@@ -3670,10 +3725,7 @@ def _usa(s: Dict[str, Any]) -> List[RuleSection]:
             Rule(R.US_INC_DATE_ROC,
                  "A return of capital (nondividend distribution) lowers "
                  "basis on the date it is paid."),
-            Rule(R.US_DATE_10,
-                 "A .tt line has one date, used as both its trade and its "
-                 "settle date; `taxjson-convert-tt` writes a book's rows "
-                 "with the project's tax_date."),
+            Rule(R.US_DATE_10, _TT_DATES),
             Rule(R.US_DATE_11, _tz_rule_text(s),
                  keys=("local_timezone",)),
             Rule(R.US_INC_DATE_RIC,
@@ -3770,7 +3822,7 @@ def _usa(s: Dict[str, Any]) -> List[RuleSection]:
                  "trade stays a separate fee, with a note.", cont=True),
             Rule(R.US_HOLD_01,
                  "Long-term when held more than one year, otherwise "
-                 "short-term"),
+                 "short-term." + _US_SHORT_HOLDING),
             Rule(R.US_HOLD_02, "(Rev. Rul. 66-7 for month-end purchases).",
                  cont=True),
             Rule(R.US_HOLD_03, "A stand-alone short sale is short-term.",
@@ -4265,13 +4317,10 @@ def _usa(s: Dict[str, Any]) -> List[RuleSection]:
                  "is short the security close that short first, on the "
                  "move's date at their own basis: a cover row (Form "
                  "8949), named in a Warning on every run, and only the "
-                 "rest move as lots. The cover is long-term only when "
-                 "the lot delivered was held more than one year on the "
-                 "day of the short sale (§1233(b), §1233(d); Reg. "
-                 "§1.1233-1(a)(3)), only that lot looked at, not your "
-                 "other holdings of the security that day (the line "
-                 "says so; Form 8949 shows the date that lot was "
-                 "acquired); units the sender did not hold close what "
+                 "rest move as lots. The delivered lot supplies the default "
+                 "term, overridden by the taxable-lot section 1233 quantities "
+                 "and holding-period restarts in US-HOLD-01. Form 8949 shows "
+                 "the delivered lot's acquisition date. Units the sender did not hold close what "
                  "is left of the short at an unknown cost (a row for "
                  "manual reporting, the sender short by them); a loss on "
                  "it is under the wash-sale rule like any cover's; "
@@ -4412,12 +4461,7 @@ def _usa(s: Dict[str, Any]) -> List[RuleSection]:
                  "opening lot first) are listed for manual reporting and "
                  "add no long. `--write-missing-history` drafts that line "
                  "for a buy the broker codes as closing (IB code C, RBC "
-                 "COVER SHORT.) with no short held. The US books go by "
-                 "position, not by the broker's open/close mark: until the "
-                 "line or the short sale is added such a buy is a "
-                 "purchase like any other, in the basis of later sales, "
-                 "and the run and the readiness record flag it "
-                 "(`unbacked-cover`). A "
+                 "COVER SHORT.) with no short held. " + _US_CLOSE_EVIDENCE + "A "
                  "loss within 30 days "
                  "(trade dates) of such a sale, or such a sale at a loss "
                  "with a purchase in that window, is flagged for a manual "
@@ -5108,7 +5152,7 @@ def _usa(s: Dict[str, Any]) -> List[RuleSection]:
                  "coins sent — also as two deposits, or two sends landing "
                  "as one deposit — is treated as your own move; sends and "
                  "arrivals are paired to pair the most sends, then lose the "
-                 "fewest coins, then the closest in time, and a Kraken "
+                 "fewest coins, then the closest in time." + _CRYPTO_MATCH_LIMIT + " A Kraken "
                  "Hybrid Earn withdrawal is never paired. Basis stays per "
                  "account; a move paired between two of your taxable "
                  "crypto accounts carries the coins that arrived — the "

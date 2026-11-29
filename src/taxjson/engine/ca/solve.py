@@ -81,8 +81,9 @@ def _place_wash_adjusts(stream: List[TaxTransaction],
     # or a landing row (`_sl_pool_rows`: a position change of the pool, an
     # opening balance included), every one placed after by identity, never
     # left to the ADJUST's own sort key (TJ-2766).
+    from taxjson.rules.corporate import is_share_exchange
     losses = {t.id for t in stream
-              if t.action in _SL_WASH_AFTER_ACTIONS}
+              if t.action in _SL_WASH_AFTER_ACTIONS or is_share_exchange(t)}
     after: Dict[RowId, List[TaxTransaction]] = {}
     for t in moved:
         _w = wash_place[t.id].after
@@ -94,7 +95,7 @@ def _place_wash_adjusts(stream: List[TaxTransaction],
         if id(t) in placed:
             continue
         out.append(t)
-        if t.action in _SL_WASH_AFTER_ACTIONS and t.id in after:
+        if (t.action in _SL_WASH_AFTER_ACTIONS or is_share_exchange(t)) and t.id in after:
             out.extend(after.pop(t.id))
     return out
 

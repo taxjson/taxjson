@@ -18,8 +18,43 @@
     }
   ],
   "manual_cover_cost": 0.0,
-  "manual_proceeds": 0.0,
-  "manual_reporting_required": [],
+  "manual_proceeds": 999.0,
+  "manual_reporting_required": [
+    {
+      "account": "margin",
+      "acquired_date": "2024-04-01",
+      "commission": 0.0,
+      "currency": "USD",
+      "date": "2024-04-01",
+      "date_settle": "2024-04-03",
+      "days_held": null,
+      "direction": "LONG",
+      "disallowed_amount": 0.0,
+      "fee": 1.0,
+      "id": "6ea95d433d0170f6",
+      "is_option": false,
+      "is_wash_sale": false,
+      "permanently_disallowed": 0.0,
+      "proceeds": 999.0,
+      "qty": 50.0,
+      "raw_gain": 999.0,
+      "replacement_lot_ids": [],
+      "symbol": "OLDCO.US",
+      "term": "SHORT_TERM",
+      "unknown_cost_from": [
+        {
+          "account": "margin",
+          "date": "2024-04-01",
+          "marked_close": true,
+          "quantity": 50.0,
+          "symbol": "OLDCO.US"
+        }
+      ],
+      "wash_replacements": null,
+      "wash_trigger": null,
+      "wash_window": null
+    }
+  ],
   "part_I": [
     {
       "account": "margin",
@@ -260,8 +295,14 @@
     "complete": false,
     "issues": [
       {
-        "count": 2,
-        "detail": "2 sale(s) with no purchase in the files are in no total",
+        "count": 1,
+        "detail": "1 sale(s) with an unknown cost are not in the totals",
+        "fix": "tjs find-missing-history; report them by hand once their cost is known",
+        "kind": "unknown-cost"
+      },
+      {
+        "count": 1,
+        "detail": "1 sale(s) with no purchase in the files are in no total",
         "fix": "tjs find-missing-history",
         "kind": "no-purchase"
       }

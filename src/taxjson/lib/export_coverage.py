@@ -351,9 +351,11 @@ def open_positions(rows: Iterable[Dict[str, Any]], day: date,
     run's expired-options check covers a missing expiry row). A short
     share position is left out: with no purchase in the data it is
     missing history (find-missing-history), not a sign of a short
-    export."""
+    export. Broker-marked CLOSE units use the engine's CloseWalk decision:
+    unbacked units add no position at this export's historical boundary."""
     from taxjson.lib.option_symbols import is_option_symbol
     from taxjson.lib.corporate_timeline import split_copies
+    from taxjson.lib.unbacked_close import CloseWalk
     rows = list(rows)
     # One split reported twice is ONE event; positions here are keyed by
     # symbol, so the event is too (split_copies, CA-CORP-12).
@@ -368,6 +370,7 @@ def open_positions(rows: Iterable[Dict[str, Any]], day: date,
             dated.append(r)
     dated.sort(key=lambda r: _moment(r, split_at_open))
     pos: Dict[str, float] = {}
+    closes = CloseWalk()
     for r in dated:
         sym = str(r.get("symbol") or "").upper()
         if not sym:
@@ -386,7 +389,11 @@ def open_positions(rows: Iterable[Dict[str, Any]], day: date,
             else:
                 pos[sym] = held * (q if q > _EPS else 1.0)
             continue
-        pos[sym] = pos.get(sym, 0.0) + q
+        prev = pos.get(sym, 0.0)
+        if str(r.get("action")) == "BUYSELL":
+            unbacked = closes.read((r.get("account"), sym), r, prev).unbacked
+            q -= unbacked if q > 0 else -unbacked
+        pos[sym] = prev + q
     out = []
     for sym, q in sorted(pos.items()):
         if abs(q) <= 1e-6:
@@ -832,6 +839,7 @@ def _spend_own_units(rows: List[Dict[str, Any]], spent: Dict[int, float],
     from taxjson.lib.option_symbols import is_option_symbol
     from taxjson.lib.corporate_timeline import split_copies
     from taxjson.lib.missing_history import broker_short_marker
+    from taxjson.lib.unbacked_close import CloseWalk
     dup = split_copies(rows)
     walk = sorted((r for r in rows
                    if str(r.get("action") or "") in _POSITION_ACTIONS
@@ -840,6 +848,8 @@ def _spend_own_units(rows: List[Dict[str, Any]], spent: Dict[int, float],
                   key=lambda r: _moment(r, split_at_open))
     # {symbol: [[id(row), its units still open, today's units per unit]]}
     lots: Dict[str, List[List[Any]]] = {}
+    positions: Dict[str, float] = {}
+    closes = CloseWalk()
     for r in walk:
         sym = str(r.get("symbol") or "").upper()
         try:
@@ -850,13 +860,21 @@ def _spend_own_units(rows: List[Dict[str, Any]], spent: Dict[int, float],
             continue
         if str(r.get("action")) == "SPLIT":
             moved = lots.pop(sym, [])
+            ratio = q if q > _EPS else 1.0
             for lot in moved:
-                lot[2] *= q if q > _EPS else 1.0
-            new = str(r.get("symbol_new") or "").upper()
-            lots.setdefault(new or sym, []).extend(moved)
+                lot[2] *= ratio
+            new = str(r.get("symbol_new") or "").upper() or sym
+            held = positions.pop(sym, 0.0) * ratio
+            positions[new] = positions.get(new, 0.0) + held
+            lots.setdefault(new, []).extend(moved)
             continue
         here = lots.setdefault(sym, [])
+        prev = positions.get(sym, 0.0)
         left = q
+        if str(r.get("action")) == "BUYSELL":
+            unbacked = closes.read((r.get("account"), sym), r, prev).unbacked
+            left -= unbacked if left > 0 else -unbacked
+        accepted = left
         while here and abs(left) > 1e-9 and (here[0][1] > 0) != (left > 0):
             lot = here[0]
             take = min(abs(left), abs(lot[1] * lot[2]))
@@ -867,6 +885,7 @@ def _spend_own_units(rows: List[Dict[str, Any]], spent: Dict[int, float],
             left -= way * take
             if abs(lot[1]) <= 1e-9:
                 here.pop(0)
+        positions[sym] = prev + accepted - left
         # A sale of no units of its own opens no lot for a later buy to
         # close (backlog TJ-1287), unless it writes an option or the broker
         # marks it a short.
@@ -876,6 +895,9 @@ def _spend_own_units(rows: List[Dict[str, Any]], spent: Dict[int, float],
                     description=str(r.get("description") or ""), quantity=left,
                     open_close=r.get("open_close")))):
             here.append([id(r), left, 1.0])
+            positions[sym] += left
+        if not here:
+            positions[sym] = 0.0
 
 
 def closed_later(held: List[Tuple[str, float]],
@@ -899,6 +921,7 @@ def closed_later(held: List[Tuple[str, float]],
     .tt sale of 10 never closes 10 at each of two brokers (backlog
     TJ-0932)."""
     from taxjson.lib.corporate_timeline import split_copies
+    from taxjson.lib.unbacked_close import CloseWalk
     if spent is None:
         spent = {}
     dup = split_copies(later)
@@ -909,6 +932,7 @@ def closed_later(held: List[Tuple[str, float]],
     by_other: List[str] = []
     for sym, q in held:
         left = q
+        closes = CloseWalk()
         # What is left of the units held at the end: a later purchase of
         # the same side may be sold first, but it is no more of them
         # (backlog TJ-1314).
@@ -932,6 +956,10 @@ def closed_later(held: List[Tuple[str, float]],
             avail = rq - spent.get(id(r), 0.0)
             if abs(avail) <= 1e-9 or (avail > 0) != (rq > 0):
                 continue                # spent on another position
+            if str(r.get("action")) == "BUYSELL":
+                unbacked = closes.read((r.get("account"), cur),
+                    {**r, "quantity": avail}, left).unbacked
+                avail -= unbacked if avail > 0 else -unbacked
             if (avail > 0) != (left > 0) and abs(avail) > abs(left):
                 avail = -left           # closes this one; the rest stays
             spent[id(r)] = spent.get(id(r), 0.0) + avail

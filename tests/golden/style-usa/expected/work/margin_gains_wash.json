@@ -59,16 +59,6 @@
       "account": "margin",
       "currency": "USD",
       "deferred_wash": 0.0,
-      "last_acq_date": "2024-04-01",
-      "position_start_date": "2024-04-01",
-      "qty": -50.0,
-      "symbol": "OLDCO.US",
-      "total_cost": -999.0
-    },
-    {
-      "account": "margin",
-      "currency": "USD",
-      "deferred_wash": 0.0,
       "last_acq_date": "2024-04-15",
       "position_start_date": "2024-04-15",
       "qty": -40.0,
@@ -147,16 +137,6 @@
       "account": "margin",
       "currency": "USD",
       "deferred_wash": 0.0,
-      "last_acq_date": "2024-04-01",
-      "position_start_date": "2024-04-01",
-      "qty": -50.0,
-      "symbol": "OLDCO.US",
-      "total_cost": -999.0
-    },
-    {
-      "account": "margin",
-      "currency": "USD",
-      "deferred_wash": 0.0,
       "last_acq_date": "2024-04-15",
       "position_start_date": "2024-04-15",
       "qty": -40.0,
@@ -174,7 +154,42 @@
       "total_cost": -149.0
     }
   ],
-  "manual_reporting_required": [],
+  "manual_reporting_required": [
+    {
+      "account": "margin",
+      "acquired_date": "2024-04-01",
+      "commission": 0.0,
+      "currency": "USD",
+      "date": "2024-04-01",
+      "date_settle": "2024-04-03",
+      "days_held": null,
+      "direction": "LONG",
+      "disallowed_amount": 0.0,
+      "fee": 1.0,
+      "id": "6ea95d433d0170f6",
+      "is_option": false,
+      "is_wash_sale": false,
+      "permanently_disallowed": 0.0,
+      "proceeds": 999.0,
+      "qty": 50.0,
+      "raw_gain": 999.0,
+      "replacement_lot_ids": [],
+      "symbol": "OLDCO.US",
+      "term": "SHORT_TERM",
+      "unknown_cost_from": [
+        {
+          "account": "margin",
+          "date": "2024-04-01",
+          "marked_close": true,
+          "quantity": 50.0,
+          "symbol": "OLDCO.US"
+        }
+      ],
+      "wash_replacements": null,
+      "wash_trigger": null,
+      "wash_window": null
+    }
+  ],
   "metadata": {
     "account": "margin",
     "blended": true,
@@ -480,6 +495,15 @@
       "proceeds": 0.0,
       "qty": 200.0,
       "symbol": "QZQ.US"
+    }
+  ],
+  "unbacked_close_openings": [
+    {
+      "account": "margin",
+      "close": "6ea95d433d0170f6",
+      "date": "2024-04-01",
+      "quantity": 50.0,
+      "symbol": "OLDCO.US"
     }
   ],
   "wash_sales": [

@@ -45,6 +45,47 @@ def _readiness(root, *cmd):
 
 
 class TestCli(unittest.TestCase):
+    def test_manual_covers_do_not_hide_other_unknown_cost_sales(self):
+        """A partial C cover is one issue; an unrelated manual sale remains."""
+        for country, currency in (("canada", "CAD"), ("usa", "USD")):
+            with self.subTest(country=country), tempfile.TemporaryDirectory() as td:
+                rows = (
+                    "OPENING 2024-01-02 OTHER.US 2 cost=unknown\n"
+                    f"BUYSELL 2024-02-02 10:00:00 SYN.US -2 {currency} 12 24 0 open_close=O\n"
+                    f"BUYSELL 2024-02-05 10:00:00 SYN.US 3 {currency} 10 30 0 open_close=C\n"
+                    f"BUYSELL 2024-03-04 10:00:00 OTHER.US -2 {currency} 15 30 0 open_close=C\n")
+                root = project(td, "p", {"margin/trades.tt": rows}, country=country)
+                tj(root, "run", "--no-input")
+                for command in ("sum", "estimate", "form-export"):
+                    with self.subTest(command=command):
+                        options = ("--province", "ON") if country == "canada" and command == "estimate" else ()
+                        readiness = _readiness(root, command, *options)
+                        self.assertFalse(readiness["complete"])
+                        self.assertEqual({issue["kind"]: issue["count"]
+                                          for issue in readiness["issues"]},
+                                         {"unknown-cost": 1, "unbacked-cover": 1})
+                summary = json.loads(tj(root, "sum", "--json").stdout)
+                self.assertEqual(summary["unknown_cost_routed"], 2)
+                self.assertEqual(summary["totals"]["realized"], 4)
+
+    def test_us_manual_cover_readiness_keeps_account_scope(self):
+        """Another account's documented short cannot answer a C-only buy."""
+        with tempfile.TemporaryDirectory() as td:
+            cover = "BUYSELL 2024-02-05 10:00:00 SYN.US 1 USD 10 10 0 open_close=C\n"
+            backed = "BUYSELL 2024-02-02 10:00:00 SYN.US -1 USD 12 12 0 open_close=O\n" + cover
+            root = project(td, "p", {"margin/trades.tt": cover, "other/trades.tt": backed},
+                           country="usa", extra_accounts='[accounts.other]\ntype = "taxable"\n')
+            tj(root, "run", "--no-input")
+            for scope in ((), ("margin",)):
+                readiness = _readiness(root, "sum", *scope)
+                self.assertEqual([(issue["kind"], issue["count"])
+                                  for issue in readiness["issues"]], [("unbacked-cover", 1)])
+            self.assertEqual(_readiness(root, "sum", "other"), {"complete": True, "issues": []})
+            clean = project(td, "clean", {"margin/trades.tt": backed}, country="usa")
+            tj(clean, "run", "--no-input")
+            for command in ("sum", "estimate", "form-export"):
+                self.assertEqual(_readiness(clean, command), {"complete": True, "issues": []})
+
     def test_clean_books_are_complete(self):
         with tempfile.TemporaryDirectory() as td:
             root = project(td, "p", {"margin/qt.csv": QT_ROWS})

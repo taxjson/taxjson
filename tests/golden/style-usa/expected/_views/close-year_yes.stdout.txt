@@ -6,7 +6,7 @@ CLOSED 2024 — wash-adjusted, 3 taxable account(s)
   Income:              452.29
   Lock:                filed/2024.json — commit it with your records
   Frozen:              the project's own inputs/; reports as filed: filed/2024/reports/
-  Year-end positions:  equity 8, crypto 3; trades settling in 2025: 0
+  Year-end positions:  equity 7, crypto 3; trades settling in 2025: 0
 
 CARRIED INTO 2025
   Capital loss carryover into 2025:  short-term 0.00, long-term 0.00

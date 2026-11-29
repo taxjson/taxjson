@@ -41,7 +41,7 @@ from taxjson.engine.replacement import (
 from taxjson.engine.taxrules import TaxRules
 from taxjson.engine.us.lot_store import _us_ikey
 from taxjson.engine.us.run import _RepIndex, _USRun
-from taxjson.engine.us.terms import _per_account_rename_ratios, _US_EPSILON
+from taxjson.engine.us.terms import _per_account_rename_ratios, _US_EPSILON, _us_taxable_events
 from taxjson.engine.us.option_scan import detect_option_replacement_matches
 from taxjson.engine.us.wash import (
     _us_split_covers, _us_get_sort_date, _us_non_capital, _us_dust_noise, _us_rep_key, _us_nkey,
@@ -54,12 +54,17 @@ from taxjson.engine.us.prepare import (
     _us_disposition_groups, _us_paid_in_lieu, _us_plan_payments, _us_dividend_entries,
 )
 from taxjson.engine.us.walk import _us_walk_rows
+from taxjson.engine.us.close import _us_close_rows
+from taxjson.engine.us.moves import move_pairs, balance_rows
+from taxjson.lib.unbacked_close import _unbacked_openings
+from taxjson.lib.stock_dividend_cover import no_share_rows
 
 if TYPE_CHECKING:
     from decimal import Decimal
 
     from taxjson.engine.rows import RowId, RuleTable
     from taxjson.engine.us.lot_store import _USInventory, _USLotsNow
+    from taxjson.engine.us.short_holding import ShortHolding
     from taxjson.engine.us.trades import _GainRow
 
 
@@ -122,16 +127,13 @@ class USATaxRules(TaxRules):
     - A SELL exceeding long inventory closes longs FIFO; leftover qty
       opens a new short lot.
 
+    - §1233(b)/(d): own taxable holdings of the same dated security
+      determine a short's term, subject to the quantity limits. Affected
+      young holdings restart at the earlier short close or disposition.
+
     Out of scope (v1) — to be added when a use case exists:
-    - §1233(b)(1) anti-conversion: substantially identical property
-      held NOT more than 1 year at the short sale (or acquired while the
-      short is open) → gain on closing the short = SHORT_TERM.
-    - §1233(b)(2) that long's holding period restarts when the short
-      closes (or the long is sold).
-    - §1233(d): substantially identical property held MORE than 1 year
-      at the short sale → a loss on closing the short = LONG_TERM.
-      (Each needs "substantially identical" reasoning beyond a simple
-      symbol match.)
+    - §1233 spouse holdings, put options treated as shorts, arbitrage
+      exceptions and substantial identity beyond the mapped security.
     - §1259 constructive sale of appreciated long when hedged by short.
     - §1091(e)(1): a SALE of substantially identical stock within ±30
       days of a short-cover loss does not disallow it (only a re-short
@@ -235,6 +237,7 @@ class USATaxRules(TaxRules):
         _us_say_retests(_run)
 
         res = self._finish(lots=lots, run=_run)
+        res.update(_unbacked_openings(_run.taxable_sorted))
         # The rows booked on a short, as the Canadian engine's result names its own
         # (CA-STKDIV-02): the gains file keeps them for the views (backlog TJ-5281).
         if (_owed := _us_owed_ids(_run)):
@@ -341,6 +344,11 @@ class USATaxRules(TaxRules):
             key=lambda x: event_sort_key(x, profile='us_main',
                                          date_of=get_sort_date),
         )
+        _move_effects: Dict[RowId, TaxTransaction] = {}
+        _opening_units: Dict[RowId, float] = {}
+        all_events = _us_close_rows(all_events, sheltered_ids, affiliated_ids,
+            per_account_basis=per_account_basis, registered_book=registered_book,
+            split_covers=_split_covers, non_capital=non_capital, move_effects=_move_effects, opening_units=_opening_units, classify=no_share_rows)
         # A lot's acquisition time, by its source row's id (lots carry
         # the id, not the time): the rename merge orders same-date lots
         # by it.
@@ -384,12 +392,14 @@ class USATaxRules(TaxRules):
 
         long_replacements, short_replacements, _other_stkdivs, stkdiv_after_cover = _us_scan_events(
             _nkey=_nkey, _rep_key=_rep_key, _split_covers=_split_covers,
-            affiliated_ids=affiliated_ids, all_events=all_events, epsilon=epsilon,
+            affiliated_ids=affiliated_ids, all_events=balance_rows(all_events, _move_effects), epsilon=epsilon,
             non_capital=non_capital, per_account_basis=per_account_basis,
-            registered_book=registered_book, sheltered_ids=sheltered_ids)
+            registered_book=registered_book, sheltered_ids=sheltered_ids, opening_units=_opening_units)
 
         # === MAIN PASS STATE ===
         inventory_long: _USInventory = {}
+        short_holding: Dict[int, ShortHolding] = {}
+        short_holding_active: set[int] = set()
         inventory_short: _USInventory = {}
         realized_gains: List[Dict[str, Any]] = []
         wash_sale_records: List[Dict[str, Any]] = []
@@ -397,13 +407,10 @@ class USATaxRules(TaxRules):
         symbol_currency = _us_symbol_currencies(affiliated_transactions=affiliated_transactions,
                                                 sheltered_transactions=sheltered_transactions,
                                                 transactions=transactions)
-        # When an option closes via ASSIGN/exercise, the premium is rolled
-        # into the underlying stock's basis/proceeds rather than recognized
-        # as a separate gain (IRS Pub 550). Key: underlying symbol, value:
-        # negative of the would-be gain on the option close, matching the
-        # Canada engine's sign convention (so SELL adds, BUY subtracts).
-        # (The staging ledger itself is built below, once the main
-        # pass's sorted stream exists — see _AssignPremiumLedger.)
+        # An assigned option's premium rolls into the underlying basis/proceeds
+        # (IRS Pub 550). Its staged value is the negative would-be gain, so SELL
+        # adds and BUY subtracts, as in Canada. _AssignPremiumLedger is built
+        # below once the main pass's sorted stream exists.
 
         # Each replacement list's index (TJ-0238): the scans below read
         # the records of a date window, of one row id, or holding one
@@ -454,10 +461,7 @@ class USATaxRules(TaxRules):
             (t.account, t.symbol) for t in transactions
             if not is_option_symbol(t.symbol)
             and t.action in ('BUYSELL', 'ASSIGN')}
-        taxable_sorted = sorted(
-            transactions,
-            key=lambda x: event_sort_key(x, profile='us_main',
-                                         date_of=get_sort_date))
+        taxable_sorted = _us_taxable_events(all_events, sheltered_ids, affiliated_ids)
         # A leg dated before its option row gets the option moved in
         # front of it (A2-0051/0195).
         _assign_pairs = _pair_assign_legs(
@@ -500,24 +504,7 @@ class USATaxRules(TaxRules):
         # Own-account custody moves (US-BASIS-05): each TRANSFER lot_move
         # leg -> its other leg (out of one account, into another: same
         # symbol, moment, quantity and description).
-        _move_pair: Dict[RowId, TaxTransaction] = {}
-        _move_ins = [t for t in taxable_sorted
-                     if t.action == 'TRANSFER' and t.type == LOT_MOVE_TYPE
-                     and (t.quantity or 0.0) > 0]
-        for _o in taxable_sorted:
-            if not (_o.action == 'TRANSFER' and _o.type == LOT_MOVE_TYPE
-                    and (_o.quantity or 0.0) < 0):
-                continue
-            for _i in _move_ins:
-                if (_i.id not in _move_pair and _i.account != _o.account
-                        and _i.symbol == _o.symbol and _i.date == _o.date
-                        and (_i.time or '') == (_o.time or '')
-                        and _i.description == _o.description
-                        and abs(_i.quantity + _o.quantity)
-                        <= 1e-9 * max(1.0, abs(_i.quantity))):
-                    _move_pair[_o.id] = _i
-                    _move_pair[_i.id] = _o
-                    break
+        _move_pair = move_pairs(taxable_sorted)
 
         # A native book's journals between two listings (TJ-0361):
         # one leg books the pair (_carry_lots).
@@ -600,6 +587,7 @@ class USATaxRules(TaxRules):
             realized_gains=realized_gains,
             rules=rules,
             short_replacements=short_replacements,
+            short_holding=short_holding, short_holding_active=short_holding_active,
             split_timeline=split_timeline,
             symbol_currency=symbol_currency,
             taxable_sorted=taxable_sorted,

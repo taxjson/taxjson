@@ -23,7 +23,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple, NamedTuple
+from typing import Any, Dict, List, Optional, Tuple, NamedTuple
 
 from taxjson.lib.row_types import STOCK_DIVIDEND
 # The description helpers Questrade read through RBC's privates until
@@ -1197,11 +1197,11 @@ class RbcAccountContext:
     listings: Dict[str, Dict[str, _Listing]]           # symbol → cur → line
     messages: List[str] = field(default_factory=list)
     # The days `_order_by_open_close` could not prove, each (date, series,
-    # file index, the day's rows, their open/close order, the words for
+    # file index, its rows' shared open/close slots, the words for
     # it): left in the file's order; the parse states each row's time in
     # the open/close order as a fact (`open_close_time`) and the country's
     # reading of it is characterize/no_clock_order's.
-    unproven: List[Tuple[str, str, int, List['RbcRow'], List['RbcRow'], str]] = \
+    unproven: List[Tuple[str, str, int, Dict[int, int], str]] = \
         field(default_factory=list)
     emitted: bool = False
     # file → ids of its reorganization legs that belong to an event
@@ -1507,9 +1507,9 @@ def _option_row_symbol(ctx: RbcAccountContext, helper: Any,
 def _option_series(ctx: RbcAccountContext, helper: Any,
                    live: List[Tuple[int, RbcRow]]
                    ) -> Tuple[Dict[Tuple[str, str], List[Tuple[int, RbcRow]]],
-                              Set[int]]:
-    """The account's option rows by (broker account, series), and the
-    rows the run books only once although two exports hold them: with no
+                              Dict[int, int]]:
+    """The account's option rows by (broker account, series), and each
+    duplicate row's representative: with no
     Account column `_plan_overlaps` matches nothing, and the run's
     cross-file dedup drops a row whose id a row of another export has
     (an RBC row's id is its content and its intra-day time, `k`)."""
@@ -1523,12 +1523,12 @@ def _option_series(ctx: RbcAccountContext, helper: Any,
             (fi, r))
         if not _norm_account(r.account):
             blank.setdefault((fi, _row_content_key(r), r.k), []).append(r)
-    seen: Dict[Tuple[Tuple[Any, ...], int], int] = {}
-    copies: Set[int] = set()
+    seen: Dict[Tuple[Tuple[Any, ...], int], List[RbcRow]] = {}
+    copies: Dict[int, int] = {}
     for (_fi, key, k), rs in sorted(blank.items(), key=lambda x: x[0][0]):
-        have = seen.get((key, k), 0)
-        copies.update(id(r) for r in rs[:have])
-        seen[(key, k)] = max(have, len(rs))
+        kept = seen.setdefault((key, k), [])
+        copies.update((id(r), id(original)) for r, original in zip(rs, kept))
+        kept.extend(rs[len(kept):])
     return series, copies
 
 
@@ -1626,10 +1626,12 @@ def _order_by_open_close(ctx: RbcAccountContext, helper: Any,
     OPEN / CLOSE CONTRACT words can say otherwise: a CLOSE buy-back read
     before the same day's OPEN write it closes was the close of nothing
     held (backlog TJ-5348). Per broker account and series, on a day whose
-    rows of it are Buy / Sell rows of one export, an OPEN row of the
+    rows of it are Buy / Sell rows from one or more exports, an OPEN row of the
     other direction goes just before a CLOSE row that the position
     before it cannot back, as many as the close needs
-    (`_open_close_moves`); otherwise the file order stays. Every reader
+    (`_open_close_moves`); otherwise the file order stays. Days spanning
+    exports are planned on retained rows, with every copy given the
+    same resulting clock so its duplicate identity survives. Every reader
     then sees one order (lib/unbacked_close: on a day with no clock the
     day's own OPEN rows back a CLOSE first; backlog TJ-5349).
 
@@ -1647,7 +1649,7 @@ def _order_by_open_close(ctx: RbcAccountContext, helper: Any,
     the one the position cannot back."""
     from taxjson.lib.option_symbols import parse_option_expiry
     series, copies = _option_series(ctx, helper, live)
-    notes: List[Tuple[str, str, int, str, bool]] = []
+    notes: List[Tuple[str, str, int, str]] = []
     for (acct, sym), rows in sorted(series.items()):
         plans = _series_plans(rows, copies)
         if not plans:
@@ -1660,14 +1662,23 @@ def _order_by_open_close(ctx: RbcAccountContext, helper: Any,
             + timedelta(days=_EXPIRY_POSTED_DAYS)).strftime('%Y-%m-%d')
         proven = _order_proven(ctx, acct, booked, plans, end)
         stated = _stated_end(ctx, acct, end) if proven else None
-        for d, (fi, day, order, moves) in sorted(plans.items()):
-            words = '; '.join(_moved_words(c, t) for c, t in moves)
-            if not proven:
-                ctx.unproven.append((d, sym, fi, day, order, words + _unproven_words(
-                    sym, expiry, end, order, moves)))
-                continue
-            _renumber(day, order)
-            notes.append((d, sym, fi, words + _stated_words(stated, ctx.files[fi])))
+        for d, (_fi, day, order, moves) in sorted(plans.items()):
+            words = '; '.join(_moved_words(c, t) for c, t in moves) or (
+                "the day's rows from separate exports in one shared order")
+            slots = _slots(day, order)
+            by_file: Dict[int, Dict[int, int]] = {}
+            for fi, r in rows:
+                if r.date == d:
+                    k = slots[copies.get(id(r), id(r))]
+                    by_file.setdefault(fi, {})[id(r)] = k
+                    if proven:
+                        r.k = k
+            for fi, own_slots in sorted(by_file.items()):
+                if not proven:
+                    ctx.unproven.append((d, sym, fi, own_slots, words + _unproven_words(
+                        sym, expiry, end, order, moves)))
+                else:
+                    notes.append((d, sym, fi, words + _stated_words(stated, ctx.files[fi])))
     for d, sym, fi, words in sorted(notes):
         ctx.exports[ctx.files[fi]].notes.append(_ORDER_SAID % (sym, d, words))
 
@@ -1684,9 +1695,9 @@ def _unproven_of(ctx: RbcAccountContext, key: str) -> Tuple[Dict[int, int], List
     (characterize/no_clock_order; backlog TJ-5438)."""
     slots: Dict[int, int] = {}
     said: List[str] = []
-    for d, sym, fi, day, order, words in sorted(ctx.unproven, key=lambda x: x[:3]):
+    for d, sym, fi, own_slots, words in sorted(ctx.unproven, key=lambda x: x[:3]):
         if ctx.files[fi] == key:
-            slots.update(_slots(day, order))
+            slots.update(own_slots)
             said.append(_ORDER_SAID % (sym, d, words))
     return slots, said
 
@@ -1735,34 +1746,39 @@ def _unproven_words(sym: str, expiry: str, end: str, order: List[RbcRow],
             f"reported by hand).")
 
 
-def _series_plans(rows: List[Tuple[int, RbcRow]], copies: Set[int]
+def _series_plans(rows: List[Tuple[int, RbcRow]], copies: Dict[int, int]
                   ) -> Dict[str, Tuple[int, List[RbcRow], List[RbcRow],
                                        List[Tuple[RbcRow, List[RbcRow]]]]]:
     """{date: (its export, the day's rows in the readers' order, their
-    new order, the moves)} for each day of one series whose rows are Buy
-    / Sell rows of one export and are put in the open/close order, from
-    the position the rows before the day hold."""
+    new order, the moves)} for a series' retained Buy / Sell rows across
+    exports, from the position the rows before the day hold."""
     days: Dict[str, List[Tuple[int, RbcRow]]] = {}
     for fi, r in rows:
-        days.setdefault(r.date, []).append((fi, r))
+        if id(r) not in copies:
+            days.setdefault(r.date, []).append((fi, r))
     plans = {}
     held = 0.0                          # the position before the day
     for d in sorted(days):
-        day = days[d]
-        if len({fi for fi, _r in day}) == 1 and all(
+        day = sorted(days[d], key=lambda item: (item[1].k, item[0], item[1].order))
+        if all(
                 r.cls == 'trade' and rbc_trade_side(r) in ('buy', 'sell')
                 for _fi, r in day):
-            plan = _open_close_moves([r for _fi, r in day], held)
+            ordered = [r for _fi, r in day]
+            plan = _open_close_moves(ordered, held)
+            if (plan is None and len({fi for fi, _r in day}) > 1
+                    and len({r.k for r in ordered}) < len(ordered)
+                    and any(_contract_code(r.desc) == 'C' for r in ordered)):
+                plan = (ordered, ordered, [])
             if plan:
                 plans[d] = (day[0][0],) + plan
-        held += sum(_signed_qty(r) for _fi, r in day if id(r) not in copies)
+        held += sum(_signed_qty(r) for _fi, r in day)
     return plans
 
 
 def _open_close_moves(rows: List[RbcRow], held: float
                       ) -> Optional[Tuple[List[RbcRow], List[RbcRow],
                                           List[Tuple[RbcRow, List[RbcRow]]]]]:
-    """One day's rows of one series (one export, Buy / Sell rows), from
+    """One day's retained rows of one series (Buy / Sell rows), from
     the position `held` before the day: walked in the readers' order (the
     intra-day number, a tie the file's), each CLOSE row the position
     cannot back takes the OPEN rows of the other direction after it, in
@@ -1770,7 +1786,7 @@ def _open_close_moves(rows: List[RbcRow], held: float
     close moves whole), and they go just before it; nothing else moves.
     (the rows in the readers' order, the new order, [(the CLOSE row, the
     OPEN rows put before it)]), or None when nothing moves."""
-    rows = sorted(rows, key=lambda r: (r.k, r.order))
+    rows = sorted(rows, key=lambda r: r.k)
     order = list(rows)
     moves: List[Tuple[RbcRow, List[RbcRow]]] = []
     pos, i = held, 0
@@ -1828,13 +1844,6 @@ def _slots(rows: List[RbcRow], order: List[RbcRow]) -> Dict[int, int]:
         k = max(s, k + 1)
         out[id(r)] = k
     return out
-
-
-def _renumber(rows: List[RbcRow], order: List[RbcRow]) -> None:
-    """The day's rows given those numbers (`_slots`)."""
-    by_id = _slots(rows, order)
-    for r in order:
-        r.k = by_id[id(r)]
 
 
 def _moved_words(close: RbcRow, taken: List[RbcRow]) -> str:

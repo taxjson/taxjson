@@ -898,18 +898,17 @@ def expired_open(transactions: List[TaxTransaction], year: int,
     tax rule: in either country the missing row keeps a written
     premium or a long option's cost out of the year it belongs to
     (S066-15 — a US project had no such check at all). A trade the broker
-    marks CLOSE with nothing it closes opens no position in a Canadian
-    book (lib/unbacked_close, CA-OPT-12). The US books go by position
-    (`country` given and not Canada): there it is a position, flagged
-    `broker_closing`: the missing row is its opening, not an expiry."""
-    from taxjson.lib.country import is_canada
-    by_position = country is not None and not is_canada(country)
+    marks CLOSE with nothing it closes opens no position in Canadian or
+    US books (lib/unbacked_close, CA-OPT-12, US-BASIS-04)."""
+    from taxjson.lib.country import marked_close_decides, is_usa
+    by_position = country is not None and not marked_close_decides(country)
+    profile = 'us_main' if country is not None and is_usa(country) else 'ca_main'
     _date_of = date_basis_of(tax_date)
     rows = sorted((t for t in transactions
                    if t.action in ("BUYSELL", "ASSIGN", "SPLIT",
                                    "OPENING_BALANCE", "TRANSFER")
                    and is_option_symbol(t.symbol or "")),
-                  key=lambda x: event_sort_key(x, profile="ca_main",
+                  key=lambda x: event_sort_key(x, profile=profile,
                                                date_of=_date_of))
     # One split reported twice is ONE event per account (CA-CORP-12).
     rows = dedupe_split_events(rows, per_account=True)

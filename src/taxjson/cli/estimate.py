@@ -978,7 +978,7 @@ def _sum_json(args: argparse.Namespace, m: SumModel) -> None:
             run_state=_run_state or (), unknown_cost=tainted_routed,
             no_purchase=len(_uncovered),
             unbacked_cover=len(_unanswered_covers(root, cfg, m.account_names)),
-            covers_by_hand=not _is_us, conservation=_conservation,
+            covers_by_hand=True, conservation=_conservation,
             in_kind_unbooked=len(_ik_unbooked),
             unconsumed_premium=_unconsumed,
             unsettled_compensation=_unsettled_comp),

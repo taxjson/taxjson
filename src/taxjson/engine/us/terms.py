@@ -7,7 +7,7 @@ Moved from lib/core.py (PLAN step 10).
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Dict, List, Tuple, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple, TypeAlias, cast
 from datetime import datetime
 
 from taxjson.model import money as M
@@ -26,6 +26,18 @@ if TYPE_CHECKING:
 # A multi-ratio merger's rows on a per-account basis: row id -> (the
 # event's key, {account: that account's delivered ratio}).
 _AcctRatios: TypeAlias = Dict["RowId", Tuple["_RenameKey", Dict[str, float]]]
+
+
+def _us_taxable_events(events: List[TaxTransaction], sheltered_ids: Set[RowId],
+                       affiliated_ids: Set[RowId]) -> List[TaxTransaction]:
+    """Taxable rows plus security-wide splits, in the caller's event order.
+
+    US-CORP-01/13: a split discovered in a context book transforms taxable
+    holdings too. Deduplication and account-ratio selection happen before this
+    scope filter; context trades and income never enter the taxable walk.
+    """
+    return [e for e in events if e.action == 'SPLIT'
+            or (e.id not in sheltered_ids and e.id not in affiliated_ids)]
 
 
 def held_more_than_one_year(acq_date_str: str, disp_date_str: str) -> bool:
@@ -105,6 +117,59 @@ def _per_account_rename_ratios(taxable: List[TaxTransaction],
         for _li, _i, t in rows:
             out[t.id] = (key, ratio_of)
     return out
+
+
+def _us_split_covers(tx: TaxTransaction, seen_groups: Set[_RenameKey], *,
+                     _acct_ratios: _AcctRatios) -> Optional[Callable[[str], bool]]:
+    """Which accounts a SPLIT row applies to: None for every
+    account (one event, one ratio); else a predicate over the
+    account name — the accounts whose delivered ratio is this
+    row's, plus, for the event's first row met, the accounts
+    holding the symbol with no row of their own (they keep the
+    first ratio, as the Canada fold does)."""
+    ent = _acct_ratios.get(tx.id)
+    if ent is None:
+        return None
+    key, ratio_of = ent
+    r = M.units(float(tx.quantity or 0), 9)
+    accts = {a for a, ra in ratio_of.items() if M.units(ra, 9) == r}
+    first = key not in seen_groups
+    seen_groups.add(key)
+    return lambda a: a in accts or (first and a not in ratio_of)
+
+
+def _us_stock_dividend_book(
+        rows: List[Any], pooled: bool,
+        split_accounts: Optional[Dict[Any, Optional[Callable[[str], bool]]]] = None
+        ) -> Tuple[List[Any], Dict[Any, Optional[Callable[[str], bool]]]]:
+    """The no-share reader's US corporate events (TJ-5477).
+
+    An engine call supplies its prepared account predicates. A raw book
+    (distribution presizing) uses the same rename, ratio, deduplication
+    and ordering helpers as the engine; no second split policy.
+    """
+    from taxjson.lib.corporate_timeline import (dedupe_split_events,
+                                               event_sort_key, renames_at_open)
+    from taxjson.engine.splits import _fold_per_account_rename_ratios
+
+    names = TaxTransaction.__dataclass_fields__
+    book = [TaxTransaction(**{k: v for k, v in r.items()
+                              if k in names and v is not None})
+            if isinstance(r, dict) else r for r in rows]
+    if split_accounts is None:
+        book = renames_at_open([book])[0]
+        if pooled:
+            book, _, _ = _fold_per_account_rename_ratios(
+                book, [], [], profile='us_main', date_of=lambda t: t.date)
+        ratios = _per_account_rename_ratios(book, [], []) if not pooled else {}
+        groups: Set[_RenameKey] = set()
+        split_accounts = {
+            t.id: _us_split_covers(t, groups, _acct_ratios=ratios)
+            for t in sorted(book, key=lambda t: event_sort_key(t, profile='us_main'))
+            if t.action == 'SPLIT'}
+    return (sorted(dedupe_split_events(book),
+                   key=lambda t: event_sort_key(t, profile='us_main')),
+            split_accounts)
 
 
 def spin_entitlement(ex_date: str, parent_qty: float, before: float, held: float) -> str:

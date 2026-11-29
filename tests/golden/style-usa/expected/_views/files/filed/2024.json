@@ -34,7 +34,7 @@
       "proceeds": 30885.05,
       "realized": -107.5,
       "st_gain": -107.5,
-      "tainted": 0
+      "tainted": 1
     },
     "qt": {
       "disallowed": 0.0,
@@ -390,7 +390,7 @@
     "proceeds": 40531.31,
     "realized": 329.25,
     "st_gain": 329.25,
-    "tainted": 0
+    "tainted": 1
   },
   "year": 2024,
   "year_end": {
@@ -421,11 +421,6 @@
         "acb": 1433.0,
         "deferred": 82.0,
         "qty": 10.0
-      },
-      "OLDCO.US": {
-        "acb": -999.0,
-        "deferred": 0.0,
-        "qty": -50.0
       },
       "PARN.US": {
         "acb": 5001.0,
@@ -530,16 +525,6 @@
           "deferred": 82.0,
           "holding_start": "2024-07-25",
           "qty": 10.0
-        }
-      ],
-      "OLDCO.US": [
-        {
-          "account": "margin",
-          "basis": -999.0,
-          "date": "2024-04-01",
-          "deferred": 0.0,
-          "holding_start": "2024-04-01",
-          "qty": -50.0
         }
       ],
       "PARN.US": [

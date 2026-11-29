@@ -186,25 +186,10 @@ class TestBuyPastAShortLine(unittest.TestCase):
 
 
 class TestUnbackedCover(unittest.TestCase):
-    """TJ-0844: a buy the broker codes closing with no short held is said
-    until the user answers it; the answer is a .tt short line."""
+    """A broker-marked cover with no short is reported by hand until its
+    missing opening is supplied; it never becomes a new long."""
 
     _SYM = {"canada": "SYN.TO", "usa": "SYN.US"}
-
-    def _flagged(self, country, cost, gain):
-        with tempfile.TemporaryDirectory() as td:
-            root = _ib_project(td, country, {"margin": _COVER_THEN_LONG})
-            r = tj(root, "run", "--no-input")
-            self.assertIn("1 cover of a short opened before your files",
-                          r.stdout)
-            # The figures do not move until the user answers.
-            self.assertEqual(_sale(root), [(10.0, cost, gain)])
-            self.assertEqual(_issues(root), ["unbacked-cover"])
-            self.assertIn("unbacked-cover", [
-                i["kind"] for i in json.loads(
-                    tj(root, "sum", "--json").stdout)["readiness"]["issues"]])
-            self.assertIn("1 cover of a short opened before your files",
-                          tj(root, "form-export").stdout)
 
     @rule(R.CA_ACB_11)
     def test_canada_the_brokers_mark_takes_the_cover_out(self):
@@ -256,8 +241,49 @@ class TestUnbackedCover(unittest.TestCase):
                          books(""))
 
     @rule(R.US_BASIS_04)
-    def test_usa_flagged_figures_unchanged(self):
-        self._flagged("usa", 500.0, 200.0)
+    def test_usa_the_brokers_mark_takes_the_cover_out(self):
+        """TJ-5369: the unmatched C buy adds no long to the later FIFO sale.
+        Its unknown short proceeds require manual reporting."""
+        with tempfile.TemporaryDirectory() as td:
+            root = _ib_project(td, "usa", {"margin": _COVER_THEN_LONG})
+            r = tj(root, "run", "--no-input")
+            self.assertIn("NOT in the totals: 1 buy closing a short sold "
+                          "before your files", r.stdout)
+            self.assertNotIn("booked as a new long", r.stdout)
+            self.assertNotIn("exports for margin end", r.stdout)
+            self.assertEqual(_sale(root), [(10.0, 600.0, 100.0)])
+            doc = _gains_doc(root)
+            self.assertEqual(doc["summary"]["total_gain"], 100.0)
+            self.assertEqual(doc["inventory"], [])
+            self.assertEqual(doc["inventory_year_end"], [])
+            manual, = doc["manual_reporting_required"]
+            self.assertEqual((manual["direction"], manual["qty"], manual["proceeds"]),
+                             ("SHORT", 10.0, -500.0))
+            self.assertNotIn("cost", manual)
+            self.assertNotIn("gain", manual)
+            self.assertEqual(manual["unknown_cost_from"], [
+                {"account": "margin", "symbol": "SYN.US", "date": "2025-02-03",
+                 "quantity": -10.0, "marked_close": True}])
+            form_run = tj(root, "form-export", "--json")
+            form = json.loads(form_run.stdout)
+            self.assertEqual(form["part_I_totals"],
+                             {"adjustment": 0.0, "cost": 600.0,
+                              "gain": 100.0, "proceeds": 700.0})
+            self.assertEqual(form["manual_cover_cost"], 500.0)
+            self.assertEqual(form["manual_proceeds"], 0.0)
+            self.assertIsNone(form["manual_reporting_required"][0]["short_sale_proceeds"])
+            self.assertIn("NOT in the form rows or totals", form_run.stderr)
+            summary = json.loads(tj(root, "sum", "--json").stdout)
+            self.assertEqual(summary["totals"]["realized"], 100.0)
+            self.assertEqual(summary["unknown_cost_routed"], 1)
+            for view in (form, summary):
+                self.assertEqual([i["kind"] for i in view["readiness"]["issues"]],
+                                 ["unbacked-cover"])
+                issue, = [i for i in view["readiness"]["issues"]
+                          if i["kind"] == "unbacked-cover"]
+                self.assertEqual(issue["count"], 1)
+                self.assertIn("gain or loss is in no total", issue["detail"])
+            self.assertIn("No open positions", tj(root, "list").stdout)
 
     def _answered(self, country):
         with tempfile.TemporaryDirectory() as td:

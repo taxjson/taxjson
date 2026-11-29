@@ -1,8 +1,5 @@
-"""A share-exchange merger booked as a cost carry-over is a rename in the
-books, so the superficial-loss rule does not count the shares it brings
-(CA-SL-07): the run names each one whose shares arrive inside a loss's
-30-day window, at its end, and denies nothing for it (docs/limits.md;
-backlog TJ-4992, TJ-4410). A ticker change says nothing.
+"""A share exchange booked as a cost carry-over acquires its received
+shares for the superficial-loss rule (TJ-4992). A ticker change does not.
 
 Synthetic data only; account labels and tickers are made up.
 """
@@ -17,8 +14,7 @@ from _qa_project import tj
 from tax_rules import rule
 from taxjson.rules import ids as R
 from taxjson.lib import corp_actions as CA
-from taxjson.lib import out
-from taxjson.lib import share_exchange_windows as SEW
+from taxjson.rules import corporate as CORP
 from taxjson.lib.pipeline import GainsRequest, run_gains
 from taxjson.model.transaction import TaxTransaction
 from _support.ib_merger_election import _SSL_RGLD_CSV
@@ -60,43 +56,35 @@ def _run(middle, sheltered=()):
     return gains, [ln for ln in err.getvalue().splitlines() if 'share exchange' in ln]
 
 
-class TestTheRunNamesTheExchange(unittest.TestCase):
+class TestTheRunCountsTheExchange(unittest.TestCase):
     @rule(R.CA_SL_07)
-    def test_an_exchange_inside_the_window_is_named_and_nothing_is_denied(self):
+    def test_an_exchange_inside_the_window_defers_the_loss(self):
         gains, said = _run([_exchange('2025-01-25')])
-        # The limit: the loss stays allowed, the later sale has no gain.
-        self.assertEqual(gains, [('2025-01-20', NEW, -20.0), ('2025-04-01', NEW, 0.0)])
-        self.assertEqual(len(said), 1)
-        line = said[0]
-        self.assertTrue(line.startswith(SEW.ATTENTION_SHARE_EXCHANGE + f"{NEW}: "), line)
-        for word in ('the 2025-01-20 loss', 'the 2025-01-25 exchange of OLD.TO (a)',
-                     'The OLD.TO shares became SYQ.TO shares', 'docs/limits.md',
-                     'the loss in a stays allowed in full', 'Review the loss',
-                     f'`tjs elections a --set {EVENT}=ignore`',
-                     'a sale of the OLD.TO shares at their cost and a purchase '
-                     'of the SYQ.TO shares at that cost'):
-            self.assertIn(word, line)
+        self.assertEqual(gains, [('2025-01-20', NEW, 0.0), ('2025-04-01', NEW, -20.0)])
+        self.assertEqual(said, [])
 
     @rule(R.CA_SL_07)
-    def test_an_exchange_before_the_loss_is_named_too(self):
+    def test_an_exchange_before_the_loss_is_counted_too(self):
         # 200 shares at 150 after the exchange: 100 sold for 60, a loss of 15.
         book = ([_tr(*r) for r in _HEAD[:2]] + [_exchange('2025-01-10')]
                 + [_tr('2025-01-20', NEW, -100, 60)])
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            run_gains(book, req=GainsRequest(country='canada', year=2025, taxable=True))
-        self.assertIn('the 2025-01-10 exchange of OLD.TO (a)', err.getvalue())
+            result = run_gains(book, req=GainsRequest(country='canada', year=2025, taxable=True))
+        self.assertEqual(result['transactions'][0]['disallowed_amount'], 15)
+        self.assertNotIn('share exchange:', err.getvalue())
 
     @rule(R.CA_SL_07)
-    def test_a_registered_accounts_exchange_is_named(self):
+    def test_a_registered_accounts_exchange_denies_the_loss(self):
         own = [_tr('2024-11-06', OLD, 100, -50, acct='plan'),
                _exchange('2025-01-25', election='sheltered_default', acct='plan')]
         book = [_tr('2024-11-07', NEW, 100, -100), _tr('2025-01-20', NEW, -100, 80)]
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            run_gains(book, own, req=GainsRequest(country='canada', year=2025,
+            result = run_gains(book, own, req=GainsRequest(country='canada', year=2025,
                                                   taxable=True))
-        self.assertIn('the 2025-01-25 exchange of OLD.TO (plan)', err.getvalue())
+        self.assertEqual(result['transactions'][0]['permanently_disallowed'], 20)
+        self.assertNotIn('share exchange:', err.getvalue())
 
     @rule(R.CA_SL_01, R.CA_SL_09)
     def test_the_remedy_booked_by_hand_is_counted(self):
@@ -120,8 +108,9 @@ class TestControls(unittest.TestCase):
     def test_an_exchange_outside_the_window_says_nothing(self):
         _gains, said = _run([_exchange('2025-02-20')])       # day 31
         self.assertEqual(said, [])
-        _gains, said = _run([_exchange('2025-02-19')])       # day 30
-        self.assertEqual(len(said), 1)
+        gains, said = _run([_exchange('2025-02-19')])       # day 30
+        self.assertEqual(gains[0][2], 0)
+        self.assertEqual(said, [])
 
     def test_nothing_held_at_day_30_says_nothing(self):
         # (review X2) The received shares and the rest sold at a loss after
@@ -132,12 +121,13 @@ class TestControls(unittest.TestCase):
         with contextlib.redirect_stderr(err):
             run_gains(book, req=GainsRequest(country='canada', year=2025, taxable=True))
         self.assertNotIn('share exchange', err.getvalue())
-        # Sold out only after day 30: held at day 30, so it is said.
+        # Sold out only after day 30: held at day 30, so it is denied.
         book[-1:] = [_tr('2025-01-20', NEW, -100, 60), _tr('2025-03-03', NEW, -100, 60)]
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            run_gains(book, req=GainsRequest(country='canada', year=2025, taxable=True))
-        self.assertEqual(err.getvalue().count('share exchange: '), 1)
+            result = run_gains(book, req=GainsRequest(country='canada', year=2025, taxable=True))
+        self.assertGreater(result['transactions'][0]['disallowed_amount'], 0)
+        self.assertNotIn('share exchange:', err.getvalue())
 
     def test_a_gain_says_nothing(self):
         book = [_tr('2024-11-06', OLD, 100, -50), _tr('2024-11-07', NEW, 100, -100),
@@ -156,26 +146,27 @@ class TestControls(unittest.TestCase):
         self.assertNotIn('share exchange', err.getvalue())
 
 
-class TestTheElectionsAndTheTopic(unittest.TestCase):
+class TestTheElections(unittest.TestCase):
     def test_the_elections_are_the_merger_carry_overs(self):
         # The Canadian merger's cost carry-over and a registered account's
         # default: what lib/corp_actions stamps on the SPLIT row.
         rollover = [name for name, _text in CA.CANADA_MERGER.options
                     if name.startswith('rollover')]
-        self.assertEqual(SEW.SHARE_EXCHANGE_ELECTIONS,
+        self.assertEqual(CORP.SHARE_EXCHANGE_ELECTIONS,
                          frozenset(rollover + [CA.SHELTERED_DEFAULT]))
-        self.assertNotIn(CA.NAME_CHANGE.options[0][0], SEW.SHARE_EXCHANGE_ELECTIONS)
+        self.assertNotIn(CA.NAME_CHANGE.options[0][0], CORP.SHARE_EXCHANGE_ELECTIONS)
 
-    def test_the_topic_is_shown_and_the_line_is_marked_for_the_end_of_the_run(self):
-        self.assertIn('share exchange', out.ATTENTION_TOPICS)
-        self.assertIn(out.END_OF_RUN_MARK, SEW.ATTENTION_SHARE_EXCHANGE)
+    def test_a_symbol_change_alone_is_no_acquisition(self):
+        for election in ('rename', ''):
+            self.assertFalse(CORP.is_share_exchange(_exchange('2025-01-25', election)))
 
 
 class TestInAProject(unittest.TestCase):
     """An IB share merger elected as a rollover, nine days after a loss on
-    the acquirer's shares: said mid-run and again at the end of the run."""
+    the acquirer's shares: deferred automatically into the acquired shares."""
 
-    def test_the_run_ends_with_the_exchange(self):
+    @rule(R.CA_SL_07, R.CA_SL_09)
+    def test_the_run_counts_the_exchange(self):
         buy = ('Trades,Data,Order,Stocks,CAD,ABG,"2025-02-05, 09:31:00",1600,15.90,0,'
                '-25440.0,-1,0,0,0,O\n')
         self.assertIn(buy, _SSL_RGLD_CSV)
@@ -201,15 +192,9 @@ class TestInAProject(unittest.TestCase):
             tj(root, 'run', '--no-input')
             r = tj(root, 'run', '--no-input')
             text = ' '.join((r.stdout + r.stderr).split())
-            head = ('Share exchange: ABH.TO: the 2025-10-10 loss is not tested '
-                    'against the 2025-10-22 exchange of ABG.TO (margin)')
-            done = text.index('Before you trust these numbers')
-            self.assertIn(f'Warning: {head}', text[:done])
-            self.assertIn(f'Warning: [margin] {head}', text[done:])
-            self.assertIn(f'`tjs elections margin --set {event}=ignore`', text[done:])
-            # Nothing is denied: the loss is in the year's figure.
+            self.assertNotIn('loss is not tested against', text)
             fe = json.loads(tj(root, 'form-export', '--json').stdout)
-            self.assertAlmostEqual(fe['gain_unrounded'], -5002.0, places=2)
+            self.assertAlmostEqual(fe['gain_unrounded'], 0.0, places=2)
 
 
 _IBH = ('Statement,Header,Field Name,Field Value\n'
@@ -225,8 +210,7 @@ _MERGER = _SSL_RGLD_CSV.replace('(ABH.CAD, ', '(ABH, ')
 
 class TestTwoAccounts(unittest.TestCase):
     """The loss in one account, the exchange in another: only the pooled
-    pass sees both. Its notice reaches the console and the closing list
-    (review X3, X4)."""
+    pass sees both and computes the denial (review X3, X4)."""
 
     def _end_of_run(self, accounts, files, elect=None):
         with tempfile.TemporaryDirectory() as d:
@@ -252,28 +236,26 @@ class TestTwoAccounts(unittest.TestCase):
             r = tj(root, 'run', '--no-input')
             text = ' '.join((r.stdout + r.stderr).split())
             done = text.index('Before you trust these numbers')
-            return text[:done], text[done:]
+            filed = json.loads(tj(root, 'form-export', '--json').stdout)
+            return text[:done], text[done:], filed
 
-    def _assert_said(self, mid, end, where):
-        head = ('Share exchange: ABH.TO: the 2025-10-10 loss is not tested against '
-                f'the 2025-10-22 exchange of ABG.TO ({where})')
-        self.assertEqual(mid.count(f'Warning: {head}'), 1, mid)
-        self.assertEqual(end.count(head), 1, end)
-        self.assertIn('Review the loss for the rule', end)
+    def _assert_counted(self, mid, end, filed):
+        self.assertNotIn('loss is not tested against', mid + end)
+        self.assertAlmostEqual(filed['gain_unrounded'], 0, places=2)
 
     @rule(R.CA_SL_07)
     def test_two_taxable_accounts(self):
-        mid, end = self._end_of_run(
+        result = self._end_of_run(
             {'margin': 'taxable', 'other': 'taxable'},
             {'margin/ib_events.csv': _MERGER, 'other/ib.csv': _LOSS}, elect='margin')
-        self._assert_said(mid, end, 'margin')
+        self._assert_counted(*result)
 
     @rule(R.CA_SL_07)
     def test_a_registered_accounts_merger_and_a_taxable_loss(self):
-        mid, end = self._end_of_run(
+        result = self._end_of_run(
             {'margin': 'taxable', 'tfsa': 'sheltered'},
             {'tfsa/ib_events.csv': _MERGER, 'margin/ib.csv': _LOSS})
-        self._assert_said(mid, end, 'tfsa')
+        self._assert_counted(*result)
 
 
 if __name__ == '__main__':

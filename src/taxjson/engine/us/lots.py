@@ -83,8 +83,9 @@ def _us_delivered_long(delivered: Optional[Dict[str, Any]], short_lot: _USLot) -
     A lot held a year or less that day, or bought after it, makes a
     gain short-term (§1233(b)(1)) and starts its own holding period
     again at the close (§1233(b)(2)), so a loss is short-term too.
-    Only the delivered lot is looked at, not other holdings of the
-    security. Any other cover is short-term, as before."""
+    This is the delivered-lot default; short_holding applies the
+    taxpayer's other taxable holdings and quantity limits to it.
+    A cash purchase delivered immediately defaults to short-term."""
     acq = (delivered or {}).get('acq')
     if not acq:
         return False

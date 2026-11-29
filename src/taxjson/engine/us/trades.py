@@ -29,6 +29,7 @@ from taxjson.engine.us.wash import (
     _us_run_retests, _us_outside_1091, _us_flag_futures_loss, _us_note_rules,
 )
 from taxjson.engine.us.lots import _us_plan_disposition, _us_delivered_long
+from taxjson.engine.us import short_holding
 
 if TYPE_CHECKING:
     from taxjson.model.transaction import TaxTransaction
@@ -118,7 +119,8 @@ def _us_walk_buy(*, ikey: _IKey, is_option_assign: bool, run: _USRun, symbol: st
     # --- buy-to-close: pop short lots FIFO ---
     while qty_remaining > run.epsilon and run.inventory_short[ikey]:
         short_lot = run.inventory_short[ikey][0]
-        if short_lot['qty'] <= qty_remaining + run.epsilon:
+        taking = short_holding.cover_quantity(run, short_lot, min(qty_remaining, short_lot['qty']))
+        if short_lot['qty'] <= taking + run.epsilon:
             if (short_lot['qty'] - qty_remaining
                     > run._dust_noise(short_lot['qty'])):
                 run._us_dust_absorbed.append(
@@ -144,7 +146,7 @@ def _us_walk_buy(*, ikey: _IKey, is_option_assign: bool, run: _USRun, symbol: st
                 # of real losses in taxable-only chains.
                 r['remaining_qty'] = 0.0
         else:
-            chunk_qty = qty_remaining
+            chunk_qty = taking
             chunk_open_proceeds_d = (D(chunk_qty) / D(short_lot['qty'])) * short_lot['proceeds']
             short_lot['qty'] -= chunk_qty
             short_lot['proceeds'] -= chunk_open_proceeds_d
@@ -290,12 +292,9 @@ def _us_walk_buy(*, ikey: _IKey, is_option_assign: bool, run: _USRun, symbol: st
                 replacement_ids.append(rep['tx'].id)
                 wash_reps.append(_wr)
 
-        # Stand-alone shorts: holding period is conventionally
-        # zero — gain on close is SHORT_TERM per §1222.
-        # §1233(b)(1) (a long held ≤1yr at short-open makes a
-        # gain short-term) and §1233(d) (a long held >1yr makes
-        # a loss long-term) are not implemented in v1.
-        is_long_term = _us_delivered_long(delivered, short_lot)
+        short_terms = short_holding.cover_terms(run, short_lot, chunk_qty,
+            tx.date, _us_delivered_long(delivered, short_lot))
+        is_long_term = short_terms[1 if raw_gain < 0 else 0]
         acq_for_holding = cast("str", short_lot.get('effective_open_date', short_lot['date']))
         try:
             days_held = (datetime.strptime(tx.date, '%Y-%m-%d') -
@@ -356,6 +355,7 @@ def _us_walk_buy(*, ikey: _IKey, is_option_assign: bool, run: _USRun, symbol: st
                                                  / tx_qty_abs)),
             is_option_sym=is_option_symbol(symbol), symbol=symbol, tx=tx,
             tx_qty_abs=tx_qty_abs, ov_share=ov_share)
+        short_holding.note_row(entry, short_lot, short_terms)
         # A short sale closed at a LOSS is realized when the
         # shares are delivered to close it (Reg. §1.1233-1
         # (a)(1); Rev. Rul. 2002-44, Situation 1): a cover
@@ -529,6 +529,7 @@ def _us_walk_buy(*, ikey: _IKey, is_option_assign: bool, run: _USRun, symbol: st
             rep_record['pending_matches'] = []
         # (the exercised replacement units' shares: TJ-2737, TJ-3430)
         _us_name_delivered_lots(run, ikey, _new_lots, tx, _taken.chunks)
+        short_holding.acquire(run, tx)
         if run.trace:
             symbol_traces[symbol].append(
                 f"# {tx.date} BUY-OPEN  {qty_remaining:10.4f} @ {M.shown(tx.price, 4):10.4f} | "
@@ -544,10 +545,7 @@ def _us_walk_sell(*, ikey: _IKey, is_option_assign: bool, run: _USRun, symbol: s
     wash match against the replacement index booked (the disallowed amount into the
     replacement lot's basis), the call-option note said once; what remains opens a
     short lot (its replacement capacity, the timeline)."""
-    # ============================================================
-    # SELL path: first close any existing longs FIFO; if leftover
-    # quantity remains, open a new short lot.
-    # ============================================================
+    # Existing longs close FIFO; excess units open a short.
     qty_remaining = tx_qty_abs
 
     # Pull any pending option-assignment premium for this stock symbol.
@@ -568,6 +566,7 @@ def _us_walk_sell(*, ikey: _IKey, is_option_assign: bool, run: _USRun, symbol: s
 
     # --- sell-to-close: pop long lots FIFO ---
     while qty_remaining > run.epsilon and run.inventory_long[ikey]:
+        short_holding.before_long_sale(run, run.inventory_long[ikey], qty_remaining, symbol, tx.date)
         lot = run.inventory_long[ikey][0]
         if lot['qty'] <= qty_remaining + run.epsilon:
             if lot['qty'] - qty_remaining > run._dust_noise(lot['qty']):
@@ -769,6 +768,7 @@ def _us_walk_sell(*, ikey: _IKey, is_option_assign: bool, run: _USRun, symbol: s
             # A lot an own move brought, its basis in the
             # blended pass (backlog TJ-0279).
             entry['own_move_from'] = [lot['moved_from']]
+        short_holding.note_row(entry, lot)
         if chunk_wd_cut:
             entry['deferred_loss_cut'] = M.of(chunk_wd_cut)
             if option_adj_sell < 0 and not _call_said:
@@ -839,6 +839,7 @@ def _us_walk_sell(*, ikey: _IKey, is_option_assign: bool, run: _USRun, symbol: s
                if option_source_sell else {}),
         }
         run.inventory_short[ikey].append(short_lot)
+        short_holding.open_short(run, tx, short_lot)
         if rep_record is not None:
             _us_set_ref(run, rep_record, 'short_lot_ref', short_lot)
             # Share for share (audit A2-0206): only the matched
@@ -971,6 +972,7 @@ def _us_deliver_to_short(run: _USRun, row: TaxTransaction, kb: _IKey, drawn: Lis
             continue
         tainted = f is None or bool(c.get('tainted'))
         cover = replace(row, quantity=c['qty'])
+        short_holding.dispose(run, c, row.date)
         before = {id(e) for e in run.realized_gains}
         _us_walk_buy(ikey=kb, is_option_assign=False, run=run,
                      symbol=row.symbol, symbol_traces=symbol_traces,

@@ -13,4 +13,5 @@ crypto                8     4       1     50.0%   473.00   118.61     -1.43     
 TOTAL                15     6       6     40.0%  -574.15   128.57   -224.26       199.00       -519.90           0.57
 
 Denied by the wash-sale rule (NOT subtracted above): 903.40 USD over 3 disposition(s).
+1 disposition(s) with an unknown cost are not counted — tjs find-missing-history
 More: tjs stats --details (how the trades are counted)

@@ -65,6 +65,11 @@ DECISIONS = ("self", "gift", "payment")
 ARRIVAL_DECISIONS = ("new", "return")
 ARRIVAL_PREFIX = "in-"
 DISPOSING = ("gift", "payment")
+CANADIAN_GIFT_LIMIT = (
+    "A gift is booked at fair value for a recipient who is not your spouse "
+    "or common-law partner. A gift to a spouse or common-law partner is "
+    "not modelled: the gift decision does not apply the cost rollover or "
+    "election out. See docs/limits.md.")
 # The sends.json schema from which its ids number sends alike to the
 # second in the broker's id order (migrate_saved_ids; backlog TJ-1057).
 IDS_BY_BROKER_ID = 2
@@ -520,158 +525,244 @@ def _sidecar_inputs(side: Path) -> Optional[set]:
     return set(names)
 
 
+# Joint split/combined matching is a set-packing problem. Keep a hard work
+# bound: an unproved partial answer must never create a network-fee sale.
+_MATCH_GROUP_WORK = 3000000
+_MATCH_GROUP_SENDS = 128
+
+
+class TransferMatchingLimit(RefusedDecision):
+    """Too many competing transfer groups to establish a safe match."""
+
+
+class _TransferMatcher:
+    """One coin's disjoint 1:1, 1:2 and 2:1 groups, optimized together."""
+
+    def __init__(self, outs, ins):
+        self.outs, self.ins = outs, ins
+        self.groups = []
+        self.work = 0
+        # Quantity-independent eligibility, including both endpoints of a
+        # combined transfer. Cache the expensive date/account checks.
+        self.seconds = [[_fits(o, r, -o["quantity"]) for r in ins]
+                        for o in outs]
+
+    def _tick(self):
+        self.work += 1
+        if self.work > _MATCH_GROUP_WORK:
+            self._refuse()
+
+    def _refuse(self):
+        raise TransferMatchingLimit(
+            f"Too many competing {self.outs[0]['symbol']} transfers to pair "
+            "reliably. Automatic matching stopped; no inferred network "
+            "fees were accepted. Review the transfers and sends.json "
+            "decisions before running again.")
+
+    def _add(self, sends, arrivals, seconds):
+        sent = math.fsum(-self.outs[i]["quantity"] for i in sends)
+        received = math.fsum(self.ins[j]["quantity"] for j in arrivals)
+        if (received > sent * (1 + 1e-9) + 1e-12
+                or received < sent * (1 - MATCH_MAX_LOSS)):
+            return
+        self.groups.append((sends, arrivals,
+                            (0.0, max(0.0, sent - received), seconds)))
+
+    def _quantity_pairs(self, choices, lower, upper):
+        """Only inspect pairs whose sum can fit; dense equal-value books
+        with no possible split stay on the ordinary assignment path."""
+        from bisect import bisect_left, bisect_right
+        choices = sorted(choices)
+        quantities = [q for q, _ in choices]
+        for index, (q, a) in enumerate(choices):
+            # Subtraction can move an inclusive boundary one float step
+            # past a pair whose actual sum fits. _add checks that sum.
+            slack = math.ulp(lower) + math.ulp(upper) + math.ulp(q)
+            lo = bisect_left(quantities, lower - q - slack, index + 1)
+            hi = bisect_right(quantities, upper - q + slack, lo)
+            for _, b in choices[lo:hi]:
+                self._tick()
+                yield a, b
+
+    def _candidates(self):
+        for i, o in enumerate(self.outs):
+            sent = -o["quantity"]
+            possible = [(r["quantity"], j) for j, r in enumerate(self.ins)
+                        if self.seconds[i][j] is not None]
+            for _, j in possible:
+                self._add((i,), (j,), self.seconds[i][j])
+            for a, b in self._quantity_pairs(
+                    possible, sent * (1 - MATCH_MAX_LOSS),
+                    sent * (1 + 1e-9) + 1e-12):
+                ra, rb = self.ins[a], self.ins[b]
+                if (ra["account"], ra["exchange"]) != (
+                        rb["account"], rb["exchange"]):
+                    continue
+                last = max((a, b), key=lambda j: _dt(self.ins[j]))
+                self._add((i,), tuple(sorted((a, b))), self.seconds[i][last])
+        for j, r in enumerate(self.ins):
+            received = r["quantity"]
+            possible = [(-o["quantity"], i) for i, o in enumerate(self.outs)
+                        if self.seconds[i][j] is not None]
+            for a, b in self._quantity_pairs(
+                    possible, (received - 1e-12) / (1 + 1e-9),
+                    received / (1 - MATCH_MAX_LOSS)):
+                if self.outs[a]["account"] != self.outs[b]["account"]:
+                    continue
+                self._add(tuple(sorted((a, b))), (j,),
+                          self.seconds[a][j] + self.seconds[b][j])
+
+    def _components(self):
+        """Independent components share no send or actual arrival."""
+        parents = list(range(len(self.outs) + len(self.ins)))
+
+        def find(index):
+            while parents[index] != index:
+                parents[index] = parents[parents[index]]
+                index = parents[index]
+            return index
+
+        for sends, arrivals, _ in self.groups:
+            nodes = (*sends, *(len(self.outs) + j for j in arrivals))
+            first = find(nodes[0])
+            for node in nodes[1:]:
+                parents[find(node)] = first
+        components = {}
+        for index, (sends, _, _) in enumerate(self.groups):
+            components.setdefault(find(sends[0]), []).append(index)
+        return components.values()
+
+    def _individual(self, indices):
+        """Preserve polynomial assignment for components with no splits."""
+        sends = sorted({self.groups[k][0][0] for k in indices})
+        arrivals = sorted({self.groups[k][1][0] for k in indices})
+        by_pair = {(self.groups[k][0][0], self.groups[k][1][0]): k
+                   for k in indices}
+        costs = []
+        for row, i in enumerate(sends):
+            costs.append([self.groups[by_pair[i, j]][2]
+                          if (i, j) in by_pair else None for j in arrivals]
+                         + [(1.0, 0.0, 0.0) if row == k else None
+                            for k in range(len(sends))])
+        return [by_pair[sends[k], arrivals[j]]
+                for k, j in enumerate(_assign(costs)) if j < len(arrivals)]
+
+    def _combined(self, indices):
+        from functools import lru_cache
+        sends = sorted({i for k in indices for i in self.groups[k][0]})
+        arrivals = sorted({j for k in indices for j in self.groups[k][1]})
+        if len(sends) > _MATCH_GROUP_SENDS:
+            self._refuse()
+        sbits = {i: 1 << k for k, i in enumerate(sends)}
+        abits = {j: 1 << k for k, j in enumerate(arrivals)}
+        choices = {bit: [] for bit in sbits.values()}
+        for k in indices:
+            outgoing, incoming, cost = self.groups[k]
+            smask = sum(sbits[i] for i in outgoing)
+            amask = sum(abits[j] for j in incoming)
+            for i in outgoing:
+                choices[sbits[i]].append((smask, amask, cost, k))
+        # The arrivals any send from the k-th on could still take: an
+        # arrival no later send can use is no part of what is left to
+        # decide, so two states that differ only there are one (the sends
+        # are in time order and a transfer's window is short: this keeps
+        # the states few on a book of many transfers over many days).
+        later = [0] * (len(sends) + 1)
+        for k in range(len(sends) - 1, -1, -1):
+            later[k] = later[k + 1]
+            for _, amask, _, _ in choices[1 << k]:
+                later[k] |= amask
+        for options in choices.values():
+            options.sort(key=lambda option: (option[2], option[3]))
+
+        @lru_cache(None)
+        def solve(left, used):
+            self._tick()
+            if not left:
+                return (0.0, 0.0, 0.0), ()
+            bit = left & -left
+            relevant = later[bit.bit_length()]
+            best, selected = (math.inf, 0.0, 0.0), ()
+            for smask, amask, cost, k in choices[bit]:
+                self._tick()
+                if smask & left != smask or amask & used:
+                    continue
+                rest = left ^ smask
+                tail, chosen = solve(rest, (used | amask) & relevant if rest else 0)
+                total = tuple(a + b for a, b in zip(cost, tail))
+                if total < best:
+                    best, selected = total, (k, *chosen)
+                    if best == (0.0, 0.0, 0.0):
+                        return best, selected
+            rest = left ^ bit
+            tail, chosen = solve(rest, used & relevant if rest else 0)
+            unmatched = (tail[0] + 1, tail[1], tail[2])
+            if unmatched < best:
+                best, selected = unmatched, chosen
+            return best, selected
+
+        return solve((1 << len(sends)) - 1, 0)[1]
+
+    def match(self):
+        self._candidates()
+        selected = []
+        for indices in self._components():
+            if all(len(self.groups[k][0]) == len(self.groups[k][1]) == 1
+                   for k in indices):
+                selected.extend(self._individual(indices))
+            else:
+                selected.extend(self._combined(indices))
+        paired = {}
+        for k in selected:
+            sends, arrivals, _ = self.groups[k]
+            parts = [self.ins[j] for j in arrivals]
+            received = math.fsum(r["quantity"] for r in parts)
+            sent = math.fsum(-self.outs[i]["quantity"] for i in sends)
+            for i in sends:
+                if len(sends) == len(parts) == 1:
+                    paired[id(self.outs[i])] = parts[0]
+                else:
+                    paired[id(self.outs[i])] = dict(
+                        parts[0], quantity=received * -self.outs[i]["quantity"] / sent,
+                        parts=parts)
+        return paired
+
+
 def match_transfers(rows: List[Dict[str, Any]],
                     unpaired: Iterable[Tuple[str, str]] = ()
                     ) -> Tuple[List[Dict[str, Any]],
                                List[Tuple[Dict[str, Any], Dict[str, Any]]]]:
-    """(unmatched sends, [(send, arrival)]). Each send is paired with at
-    most one arrival and vice versa: same coin, another exchange or
-    account, from MATCH_BEFORE before to MATCH_AFTER after the send,
-    arrival <= sent and within the network-fee loss.
+    """(unmatched sends, [(send, arrival)]), optimized per coin.
 
-    The pairing is a minimum-loss ASSIGNMENT per coin, not first come
-    first served (re-audit A2-0078 / A2-0239): as many sends as possible
-    are paired, then the fewest coins lost, then the closest in time —
-    a send never takes an arrival that fits another send better.
-    Leftovers then try a split: one send that landed as two deposits,
-    or two sends that landed as one (A2-1006); the arrival returned
-    for those is a synthetic row whose ``parts`` are the real ones.
-    Last, a pair that lost coins takes a leftover arrival that brings
-    it closer to what was sent, as a split (backlog TJ-0526).
+    One send to one/two arrivals and two sends to one arrival compete
+    together: most sends matched, then fewest coins lost, then closest
+    in time (CA-CRYPTO-06 / US-CRYPTO-05; TJ-5484). No original row is
+    spent twice. A combined arrival is apportioned to its two sends;
+    synthetic arrivals retain their actual source rows in ``parts``.
 
-    Never paired: a Kraken Hybrid Earn move (the coins stay on Kraken,
-    A2-0573) and a send the owner unpaired (``unpaired``: (account,
-    send id) pairs saved with ``--unpair``, A2-0004)."""
+    Split arrivals share an account/exchange; combined sends share an
+    account. Every leg meets the same coin, account and time criteria.
+    Hybrid Earn and explicitly unpaired sends never participate.
+    Intractable competing groups raise TransferMatchingLimit rather
+    than accepting an unproved result and inventing a network fee.
+    """
     if any("sid" not in r for r in rows if r["quantity"] < 0):
         assign_send_ids(rows)
     unpaired = set(unpaired)
     outs = sorted((r for r in rows if r["quantity"] < 0),
                   key=lambda r: (_dt(r), r["exchange"], r["symbol"]))
-    # Arrivals keep the evidence order: on a full tie the first wins.
+    # Arrivals retain evidence order as the final tie-break.
     ins = [r for r in rows if r["quantity"] > 0 and not is_hybrid_earn(r)]
     pairable = [o for o in outs if not is_hybrid_earn(o)
                 and (o["account"], o.get("sid")) not in unpaired]
-    paired: Dict[int, Dict[str, Any]] = {}
-    used: set = set()
-    for sym in sorted({o["symbol"] for o in pairable}):
-        so = [o for o in pairable if o["symbol"] == sym]
-        si = [r for r in ins if r["symbol"] == sym]
-        if not si:
-            continue
-        # A cost is (sends left unpaired, coins lost, seconds apart),
-        # compared in that order (_assign): one more pair beats any
-        # loss, and the smallest loss beats any closeness in time. A
-        # weighted sum (loss x 1000 / largest send + time / window) let
-        # 99.99 received at once beat an exact 100 received the next day
-        # (audit 2026-10-24 A46). The extra column k is send k staying
-        # unpaired.
-        costs = []
-        for k, o in enumerate(so):
-            row = []
-            for r in si:
-                secs = _fits(o, r, r["quantity"])
-                row.append(None if secs is None else
-                           (0.0, -o["quantity"] - r["quantity"], secs))
-            row += [(1.0, 0.0, 0.0) if j == k else None
-                    for j in range(len(so))]
-            costs.append(row)
-        for k, j in enumerate(_assign(costs)):
-            if 0 <= j < len(si):
-                paired[id(so[k])] = si[j]
-                used.add(id(si[j]))
-    # Splits, on what is left: one send -> two arrivals, then two
-    # sends -> one arrival (each send gets its share of the arrival).
-    free_in = [r for r in ins if id(r) not in used]
-    for o in pairable:
-        if id(o) in paired:
-            continue
-        q_out, best = -o["quantity"], None
-        cand = [r for r in free_in if id(r) not in used
-                and r["quantity"] < q_out
-                and _fits(o, r, q_out) is not None]
-        for a in range(len(cand)):
-            for b in range(a + 1, len(cand)):
-                q = cand[a]["quantity"] + cand[b]["quantity"]
-                last = max(cand[a], cand[b], key=_dt)
-                secs = _fits(o, last, q)
-                if secs is None:
-                    continue
-                key = (q_out - q, secs)
-                if best is None or key < best[0]:
-                    best = (key, cand[a], cand[b])
-        if best:
-            _k, a, b = best
-            used.update((id(a), id(b)))
-            paired[id(o)] = dict(a, quantity=a["quantity"] + b["quantity"],
-                                 parts=[a, b])
-    left = [o for o in pairable if id(o) not in paired]
-    for r in free_in:
-        if id(r) in used:
-            continue
-        best = None
-        for x in range(len(left)):
-            for y in range(x + 1, len(left)):
-                o1, o2 = left[x], left[y]
-                if id(o1) in paired or id(o2) in paired:
-                    continue
-                if o1["account"] != o2["account"]:
-                    continue
-                both = dict(o1, quantity=o1["quantity"] + o2["quantity"])
-                secs = _fits(both, r, r["quantity"])
-                if secs is None or _fits(dict(o2, quantity=both["quantity"]),
-                                         r, r["quantity"]) is None:
-                    continue
-                key = (-both["quantity"] - r["quantity"], secs)
-                if best is None or key < best[0]:
-                    best = (key, o1, o2)
-        if best:
-            _k, o1, o2 = best
-            used.add(id(r))
-            tot = -(o1["quantity"] + o2["quantity"])
-            for o in (o1, o2):
-                paired[id(o)] = dict(r, quantity=r["quantity"]
-                                     * -o["quantity"] / tot, parts=[r])
-    # A one-to-one pair that lost coins, completed by an arrival still
-    # free: one send that landed as two deposits (100 sent, 95 + 5
-    # arrived) was paired with the 95 by the assignment, which takes one
-    # arrival per send, and the 5 left over became a network fee sold
-    # (backlog TJ-0526). An arrival nothing else took that brings the
-    # pair closer to what was sent joins it as a split, when it landed
-    # in the same account. Every send that could take it alone has
-    # been paired already (the assignment pairs the most sends).
-    order = {id(r): k for k, r in enumerate(ins)}
-    for o in pairable:
-        r = paired.get(id(o))
-        if r is None or "parts" in r:
-            continue
-        q_out = -o["quantity"]
-        loss = q_out - r["quantity"]
-        if loss <= 1e-12:
-            continue
-        best = None
-        for r2 in free_in:
-            if (id(r2) in used
-                    or (r2["account"], r2["exchange"])
-                    != (r["account"], r["exchange"])
-                    or _fits(o, r2, q_out) is None):
-                continue
-            q = r["quantity"] + r2["quantity"]
-            secs = _fits(o, max(r, r2, key=_dt), q)
-            if secs is None or q_out - q >= loss - 1e-12:
-                continue
-            key = (q_out - q, secs)
-            if best is None or key < best[0]:
-                best = (key, r2)
-        if best:
-            r2 = best[1]
-            used.add(id(r2))
-            a, b = sorted((r, r2), key=lambda x: order[id(x)])
-            paired[id(o)] = dict(a, quantity=a["quantity"] + b["quantity"],
-                                 parts=[a, b])
-    unmatched = [o for o in outs if id(o) not in paired]
-    pairs = [(o, paired[id(o)]) for o in outs if id(o) in paired]
-    return unmatched, pairs
-
+    paired = {}
+    for symbol in sorted({o["symbol"] for o in pairable}):
+        so = [o for o in pairable if o["symbol"] == symbol]
+        si = [r for r in ins if r["symbol"] == symbol]
+        if si:
+            paired.update(_TransferMatcher(so, si).match())
+    return ([o for o in outs if id(o) not in paired],
+            [(o, paired[id(o)]) for o in outs if id(o) in paired])
 
 def arrival_rows(arrival: Dict[str, Any]) -> List[Dict[str, Any]]:
     """The real sidecar rows behind a paired arrival (a split arrival
@@ -1775,12 +1866,25 @@ def wanted_accounts(want: Any) -> Optional[Tuple[str, ...]]:
     return tuple(dict.fromkeys(out))
 
 
+def _report_pairing(rows, unpaired, review_unresolved):
+    try:
+        unmatched, pairs = match_transfers(rows, unpaired)
+        return unmatched, pairs, {}
+    except TransferMatchingLimit as error:
+        if not review_unresolved:
+            raise
+        # Listing and editing decisions must remain possible. This is
+        # review evidence only: the run and --write keep strict matching.
+        return ([r for r in rows if r["quantity"] < 0], [],
+                {"matching_problem": str(error)})
+
+
 def build_report(root: Path, cfg: Dict[str, Any],
                  broker_files: Optional[Dict[str, List[Tuple[str, Path]]]]
                  = None,
                  usd_price=None, want: Any = None,
                  with_pool: bool = True,
-                 exports_only: bool = False) -> Dict[str, Any]:
+                 exports_only: bool = False, review_unresolved: bool = False) -> Dict[str, Any]:
     """Everything `crypto-sends` shows, per crypto account.
     `broker_files` ({acct: [(broker, csv)]}) feeds the stablecoin pool;
     None skips it (the checklist needs only the decisions).
@@ -1808,11 +1912,11 @@ def build_report(root: Path, cfg: Dict[str, Any],
                     for a, p in man_paths.items()}
     unpaired = {(a, sid) for a, d in all_decisions.items()
                 for sid, rec in d.items() if rec.get("unpair")}
-    unmatched, pairs = match_transfers(rows, unpaired)
+    unmatched, pairs, problem = _report_pairing(rows, unpaired, review_unresolved)
     rates = Rates(load_rates(cache / "to_base.csv", base), base)
     ids: Dict[int, str] = {id(s): s["sid"] for s in unmatched}
     pool = None
-    if with_pool and broker_files is not None and base != "USD" and any(
+    if with_pool and not problem and broker_files is not None and base != "USD" and any(
             is_cash_stablecoin(s["symbol"], s["exchange"])
             for s in unmatched):
         # The sends the owner decided `self` (or Hybrid Earn's, self
@@ -1825,7 +1929,7 @@ def build_report(root: Path, cfg: Dict[str, Any],
         ).get("decision") == "new"}
         pool = usd_pool(account_pool_flows(broker_files, accts), rows,
                         pairs, ids, rates, kept=kept, fresh=fresh)
-    out: Dict[str, Any] = {"base_currency": base, "country": country,
+    out: Dict[str, Any] = {**problem, "base_currency": base, "country": country,
                            "accounts": {}}
     paired_in = {id(r) for _o, i in pairs for r in arrival_rows(i)}
     wanted = wanted_accounts(want)
@@ -2142,6 +2246,9 @@ def render_tt(account: str, entries: List[Dict[str, Any]],
                "gift or a payment is a",
                "# disposition at fair market value (a gift: ITA "
                "s.69(1)(b))."]
+        if any(e.get("decision") == "gift" for e in entries):
+            from textwrap import wrap
+            why += ["# " + line for line in wrap(CANADIAN_GIFT_LIMIT, width=110)]
     if any(e.get("network_fee") for e in entries):
         why += ["# A `-fee` line is the network fee hidden in a send that "
                 "arrived short on",

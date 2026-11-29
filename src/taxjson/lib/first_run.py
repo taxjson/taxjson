@@ -226,18 +226,17 @@ def unanswered_covers(txs: Sequence[TaxTransaction], year: Any, *,
                       cache: Optional[Path] = None) -> List[UnbackedCover]:
     """Buys in taxable accounts, through the tax year, that the broker
     codes as closing a short the data does not hold and no .tt short line
-    answers (TJ-0844). The US books carry each as a new long, in the cost
-    of later sales, so a cover before the year still counts. A Canadian
-    run reports each by hand in its own year and adds no long (CA-ACB-11,
-    CA-OPT-12; backlog TJ-5349): the year's own covers, options too."""
+    answers (TJ-0844). Canadian and US books report each by hand in its
+    own year and add no long (CA-ACB-11, US-BASIS-04): the year's own
+    covers, options too. A walk without a country keeps earlier covers."""
     ys = str(year) if year is not None else ""
     shorts = [r for rows in logged_openings(cache).values() for r in rows
               if r.quantity < 0]
-    from taxjson.lib.country import is_canada
-    by_hand = country is not None and is_canada(country)
+    from taxjson.lib.country import marked_close_decides
+    by_hand = marked_close_decides(country)
     return [c for c in detect_unbacked_covers(
                 drop_answered_covers(txs, shorts, country), date_basis=date_basis,
-                # (a Canadian book reports an option's too: CA-OPT-12)
+                # Both countries report an option's unbacked close too.
                 include_options=by_hand,
                 journal_symbols=journal or set(),
                 registered_accounts=sheltered or None, country=country)

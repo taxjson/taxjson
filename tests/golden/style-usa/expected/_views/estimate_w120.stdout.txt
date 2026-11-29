@@ -13,5 +13,6 @@ ESTIMATE ONLY, not filing numbers: taxable accounts only; [ ] says how an amount
   Capital loss carryovers in:  0.00 — no close-year lock before 2024 and none entered: see `tjs carryover`
 
 Assumes single filer, standard deduction, qualified dividends; no state tax, no §988 FX
-! 2 sales with no purchase NOT in these totals, or a short — tjs find-missing-history
+! 1 sale with an unknown cost NOT in these totals: report them by hand — tjs form-export
+! 1 sale with no purchase NOT in these totals, or a short (GHOSTQ.US) — tjs find-missing-history
 More: tjs estimate --details (assumptions); the return's lines: tjs sum

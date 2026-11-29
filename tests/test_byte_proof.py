@@ -1497,8 +1497,9 @@ class TestTheReachGate(_Project):
     their children (sys.monitoring; a data file by its open). A changed
     line no command reaches is named, the most specific first; the same
     change with a command line that reaches it passes; a line listed in
-    UNREACHABLE by its number and text passes while that line holds the
-    text, and refuses once it does not; a `# before:` command's lines do
+    UNREACHABLE by its number, requirement kind and text excuses that
+    kind while the line holds the text, and refuses once it does not;
+    a `# before:` command's lines do
     not count; a recording not traced, traced as the other side, or of
     another tree, is refused."""
 
@@ -1587,19 +1588,19 @@ class TestTheReachGate(_Project):
 
     def test_a_listed_line_passes_while_it_holds_its_text(self):
         """TJ-4636: an entry names one line of HEAD (or, `BASE `, of BASE) by
-        its number and its text, and excuses that line only."""
+        its number, kind and text, and excuses that requirement only."""
         base, head = self.tree("base", _ZZ_BASE, "a = 1\n"), self.tree("head", _ZZ_HEAD, "a = 2\n")
         listed = head / BP.UNREACHABLE
         listed.parent.mkdir(parents=True)
         listed.write_text("# made up\n"
-                          f'{BP.SRC}/zz_mod.py:7 :: return "oth" + "er" :: made up: no line passes 0\n'
-                          f"{BP.SRC}/zz_mod.py:10 :: def never(): :: made up: never called\n"
-                          f'{BP.SRC}/zz_mod.py:11 :: return "nev" + "er" :: made up: never called\n'
-                          f"{BP.SRC}/zz.toml:1 :: a = 2 :: made up: read by no command\n"
-                          f'BASE {BP.SRC}/zz_mod.py:7 :: return "other" :: made up: no line passes 0\n'
-                          f"BASE {BP.SRC}/zz_mod.py:10 :: def never(): :: made up: never called\n"
-                          f'BASE {BP.SRC}/zz_mod.py:11 :: return "never" :: made up: never called\n'
-                          f"BASE {BP.SRC}/zz.toml:1 :: a = 1 :: made up: read by no command\n")
+                          f'{BP.SRC}/zz_mod.py:7 :: line :: return "oth" + "er" :: made up: no line passes 0\n'
+                          f"{BP.SRC}/zz_mod.py:10 :: entered :: def never(): :: made up: never called\n"
+                          f'{BP.SRC}/zz_mod.py:11 :: line :: return "nev" + "er" :: made up: never called\n'
+                          f"{BP.SRC}/zz.toml:1 :: opened :: a = 2 :: made up: read by no command\n"
+                          f'BASE {BP.SRC}/zz_mod.py:7 :: line :: return "other" :: made up: no line passes 0\n'
+                          f"BASE {BP.SRC}/zz_mod.py:10 :: entered :: def never(): :: made up: never called\n"
+                          f'BASE {BP.SRC}/zz_mod.py:11 :: line :: return "never" :: made up: never called\n'
+                          f"BASE {BP.SRC}/zz.toml:1 :: opened :: a = 1 :: made up: read by no command\n")
         one = {"b": ["sum"]}
         a, b = self.pair("", base, head, one)
         code, lines = BP.compare(a, b, trees=(base, head))
@@ -1614,16 +1615,16 @@ class TestTheReachGate(_Project):
         self.assertIn(f'{BP.UNREACHABLE}:4: `return "nev" + "er"` is not line 11 of {BP.SRC}/zz_mod.py', lines)
         self.assertNotIn(f"{BP.SRC}/zz_mod.py:10: a function whose body changed, never called: def never():", lines)
         # an entry by its text alone, with no reason, or not of src/taxjson
-        for bad in (f"{BP.SRC}/zz.toml:1 :: a = 2 ::  ", "zz.toml:1 :: a = 2 :: made up",
+        for bad in (f"{BP.SRC}/zz.toml:1 :: a = 2 ::  ", "zz.toml:1 :: opened :: a = 2 :: made up",
                     f"{BP.SRC}/zz.toml :: a = 2 :: made up", f"{BP.SRC}/zz.toml:1 :: a = 2",
-                    f"HEAD {BP.SRC}/zz.toml:1 :: a = 2 :: made up"):
+                    f"HEAD {BP.SRC}/zz.toml:1 :: opened :: a = 2 :: made up"):
             with self.subTest(bad=bad):
                 listed.write_text(bad + "\n")
                 self.assertEqual(BP.read_unreachable(head, {"HEAD": BP.src_files(head)}),
-                                 (set(), [f"{BP.UNREACHABLE}:1: not `[BASE ]{BP.SRC}/PATH:LINE :: TEXT :: REASON`"]))
-        listed.write_text(f"{BP.SRC}/zz_mod.py:2 :: x = a :: b :: the text holds the separator\n")
+                                 (set(), [f"{BP.UNREACHABLE}:1: not `[BASE ]{BP.SRC}/PATH:LINE :: KIND :: TEXT :: REASON`"]))
+        listed.write_text(f"{BP.SRC}/zz_mod.py:2 :: line :: x = a :: b :: the text holds the separator\n")
         self.assertEqual(BP.read_unreachable(head, {"HEAD": {"zz_mod.py": b"x = 1\n    x = a :: b\n"}}),
-                         ({("HEAD", "zz_mod.py", 2)}, []))
+                         ({("HEAD", "zz_mod.py", 2, "line")}, []))
 
 
 # The reach gate's soundness cases (TJ-4629 to TJ-4636, Fable's fourth
@@ -1859,12 +1860,12 @@ _CASES = {
         head=_ODD.replace("refused", "REFUSED"), calls=["m.main(0)"], shows="m.main(1)", code=4,
         unreachable=f"{BP.SRC}/m.py :: return :: made up: a(7) is never passed\n",
         said=[f"{_M}:10: a changed line: return",
-              f"{BP.UNREACHABLE}:1: not `[BASE ]{BP.SRC}/PATH:LINE :: TEXT :: REASON`"]),
+              f"{BP.UNREACHABLE}:1: not `[BASE ]{BP.SRC}/PATH:LINE :: KIND :: TEXT :: REASON`"]),
     "c30b each entry excuses its own line (TJ-4636)": dict(
         base=_ODD.replace('"Error: refused")\n            return', '"Error: refused")\n            raise SystemExit(3)'),
         head=_ODD.replace("refused", "REFUSED"), calls=["m.main(0)"], shows="m.main(1)", code=4,
-        unreachable=f"{BP.SRC}/m.py:5 :: return :: made up: a(7) is never passed\n"
-                    f'{BP.SRC}/m.py:9 :: print("Error: REFUSED") :: made up: no call passes 1\n',
+        unreachable=f"{BP.SRC}/m.py:5 :: line :: return :: made up: a(7) is never passed\n"
+                    f'{BP.SRC}/m.py:9 :: line :: print("Error: REFUSED") :: made up: no call passes 1\n',
         said=[f"{_M}:10: a changed line: return", f'{_M}:9 (BASE): a changed line: print("Error: refused")'],
         unsaid=[f'{_M}:9: a changed line: print("Error: REFUSED")']),
     "c31 the coding cookie (TJ-4635)": dict(
@@ -1872,6 +1873,14 @@ _CASES = {
         head=b'# -*- coding: utf-8 -*-\ndef main(v):\n    print(len("\xc3\xa9") if v else "x")\n',
         calls=["m.main(0)"], shows="m.main(1)", code=4,
         said=[f'{_M}:3: {_BRANCH}: print(len("\xe9") if v else "x")']),
+    "c32 a branch waiver cannot excuse an untested loop (TJ-4824)": dict(
+        base='def main(v):\n    for x in v:\n        if x:\n            print("yes")\n',
+        head='def main(v):\n    for x in v:\n        if x > 0:\n            print("yes")\n',
+        calls=["m.main([1])"], shows="m.main([-1])", code=4,
+        unreachable=f"{BP.SRC}/m.py:3 :: branch :: if x > 0: :: only positive rows in this recording\n"
+                    f"BASE {BP.SRC}/m.py:3 :: branch :: if x: :: only positive rows in this recording\n",
+        said=[f"{_M}:3: a changed line in a loop, never run in two iterations of one entry of it: if x > 0:"],
+        unsaid=["not line 3", "a changed branch not taken both ways"]),
     "M0 a pure move into a helper, both arms run: passes": dict(
         base='''
         def main(rows):
@@ -2080,6 +2089,21 @@ class TestTheGateIsSound(_Project):
 
 
 class TestTheReachRules(unittest.TestCase):
+    def test_unreachable_entry_names_one_requirement_kind(self):
+        """TJ-4824: missing branch coverage cannot waive a loop or text check."""
+        with tempfile.TemporaryDirectory() as folder:
+            tree = Path(folder)
+            target = tree / BP.UNREACHABLE
+            target.parent.mkdir(parents=True)
+            files = {"HEAD": {"m.py": b"if x:\n    print(x)\n"}}
+            target.write_text(f"{BP.SRC}/m.py:1 :: branch :: if x: :: one arm unavailable\n")
+            self.assertEqual(BP.read_unreachable(tree, files), ({("HEAD", "m.py", 1, "branch")}, []))
+            for kind in ("", "*", "branch,loop", "unknown"):
+                target.write_text(f"{BP.SRC}/m.py:1 :: {kind} :: if x: :: unavailable\n")
+                entries, problems = BP.read_unreachable(tree, files)
+                self.assertEqual(entries, set())
+                self.assertTrue(problems)
+
     """What a changed line of src/taxjson needs (TJ-4624, TJ-4629 to
     TJ-4635, `file_requirements`): on each side, its own line where an
     instruction is, in each code object on it; else the innermost part of
@@ -2327,19 +2351,19 @@ class K:
                                   ("HEAD", "branch", "a changed branch not taken both ways")})
 
     def test_an_entry_names_one_line(self):
-        """TJ-4636: an entry excuses the one line it names (HEAD's, or with
-        `BASE ` BASE's), while that line holds its text: another line of
-        the same text is not excused."""
+        """TJ-4636: an entry excuses its kind on the named line (HEAD's,
+        or `BASE ` BASE's), while that line holds its text: another line
+        of the same text is not excused."""
         with tempfile.TemporaryDirectory() as d:
             tree = Path(d)
             (tree / BP.UNREACHABLE).parent.mkdir(parents=True)
-            (tree / BP.UNREACHABLE).write_text(f"{BP.SRC}/m.py:3 :: return :: made up\n"
-                                               f"BASE {BP.SRC}/m.py:2 :: return 1 :: made up\n"
-                                               f"{BP.SRC}/m.py:2 :: return :: made up\n")
+            (tree / BP.UNREACHABLE).write_text(f"{BP.SRC}/m.py:3 :: line :: return :: made up\n"
+                                               f"BASE {BP.SRC}/m.py:2 :: line :: return 1 :: made up\n"
+                                               f"{BP.SRC}/m.py:2 :: line :: return :: made up\n")
             files = {"HEAD": {"m.py": b"def f():\n    x = 1\n    return\n    return\n"},
                      "BASE": {"m.py": b"def f():\n    return 1\n"}}
             self.assertEqual(BP.read_unreachable(tree, files),
-                             ({("HEAD", "m.py", 3), ("BASE", "m.py", 2)},
+                             ({("HEAD", "m.py", 3, "line"), ("BASE", "m.py", 2, "line")},
                               [f"{BP.UNREACHABLE}:3: `return` is not line 2 of {BP.SRC}/m.py"]))
 
     def test_a_file_not_python_needs_its_open(self):

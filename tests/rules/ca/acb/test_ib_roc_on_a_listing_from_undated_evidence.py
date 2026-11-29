@@ -681,6 +681,19 @@ class TestOnePaymentInTwoExports(_Case):
 
 class TestNoAttentionWhereTheListingIsKnown(_Case):
     @rule(R.CA_ACB_06)
+    def test_split_exports_with_bracketing_snapshots_match_the_combined_books(self):
+        files = dict(_SPLIT, **{
+            'opening.csv': _head('December 31, 2024 - December 31, 2024') + _OP_H,
+            'closing.csv': _HEAD + _OP_H + _op('USD', 5)})
+        root, said, doc = self._run(files)
+        self.assertEqual(self._roc_listing(root), ['QZRX.US'])
+        self.assertEqual(self._deemed(doc), [])
+        self.assertEqual(self._held(doc), [('QZRX.US', 5.0, 60.75)])
+        self.assertNotIn('undated listing', said)
+        strict = cli(root, 'run', '--no-input', '--strict')
+        self.assertEqual(strict.returncode, 0, strict.stdout + strict.stderr)
+
+    @rule(R.CA_ACB_06)
     def test_one_statement_books_it_on_the_listing_held(self):
         root, said, doc = self._run(_COMBINED)
         self.assertEqual(self._roc_listing(root), ["QZRX.US"])

@@ -831,8 +831,8 @@ def _brokerage_clean_row(extractor: Any, t: Any, valid_keys: set[str], dropped_k
     # How the export marks a short account's trades (CA-DISP-04), on trade rows.
     if getattr(extractor, 'SHORT_MARKS', '') and clean.get('action') == 'BUYSELL':
         clean['short_marks'] = extractor.SHORT_MARKS
-    # A source with no time of day, on the rows that carry its open/close words (TJ-5349).
-    if getattr(extractor, 'NO_CLOCK', '') and clean.get('open_close') \
+    # All trades from a source without a clock need order-sensitivity checks (TJ-5350).
+    if getattr(extractor, 'NO_CLOCK', '') \
             and clean.get('action') in ('BUYSELL', 'ASSIGN'):
         clean['no_clock'] = extractor.NO_CLOCK
     return _row_line, t, clean

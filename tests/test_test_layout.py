@@ -163,7 +163,7 @@ FEATURE_AREAS = {
     "transfers": ("Transfers, crypto sends and opening balances",),
     "missing_history": ("Missing purchase history",),
     "model": ("The model: rows, records and money",),
-    "engines": ("The gains engines",),
+    "engines": ("The gains engines", "Evidence shared by engines and their views"),
     "gains_run": ("The gains run and the wash passes",),
     "reports": ("Per-account reports",),
     "output": ("Output style and messages",),

@@ -1,10 +1,13 @@
-SPIN-OFFS (1)
+SPIN-OFFS: 1 in the books
 
-2024-06-03  margin  PARN.US -> SPNC.US  0.1 new per share (1 for 10)
-  election:    taxable_distribution_301
-  value used:  25.00 USD/share (the broker's value)
-  booked:      income 250.00 USD, 10 new shares costing 250.00 USD
-  held now:    10
-  - §301 distribution: income equal to the new shares' fair market value, which is also their cost
+INCOME and COST (of the NEW shares) in USD; HELD: the new shares held now.
+* the broker's value.
+
+ACCOUNT margin (1)
+  DATE        PARENT → CHILD     RATIO     ELECTION                  VALUE/SHARE  INCOME  NEW    COST  HELD
+  ---------------------------------------------------------------------------------------------------------
+  2024-06-03  PARN.US → SPNC.US  1 for 10  taxable_distribution_301   25.00 USD*  250.00   10  250.00    10
+
+  - taxable_distribution_301: §301 distribution: income equal to the new shares' fair market value, which is also their cost
 
 Every taxable spin-off is booked with a value.

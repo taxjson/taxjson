@@ -65,18 +65,6 @@
     },
     {
       "account": "margin",
-      "cost": -999.0,
-      "cost_per_share": 19.98,
-      "deferred_wash": 0.0,
-      "last_acq_date": "2024-04-01",
-      "missing_history_suspect": true,
-      "qty": -50.0,
-      "since": "2024-04-01",
-      "symbol": "OLDCO.US",
-      "unknown_cost": false
-    },
-    {
-      "account": "margin",
       "cost": 5001.0,
       "cost_per_share": 50.01,
       "deferred_wash": 0.0,
@@ -162,9 +150,9 @@
   ],
   "schema_version": 1,
   "totals": {
-    "book_cost": 18628.45,
+    "book_cost": 19627.45,
     "deferred_wash": 802.9,
-    "positions": 13,
+    "positions": 12,
     "unknown_cost_positions": 0
   },
   "year": "2024"

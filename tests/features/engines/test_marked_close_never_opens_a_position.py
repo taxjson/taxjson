@@ -762,23 +762,23 @@ class TestOneStoryPerRow(_Projects):
                 self.assertEqual(doc['tainted_skipped'], 1)
 
 
-class TestTheUsBooksGoByPosition(_Projects):
-    """The US engine reads no open/close mark (backlog TJ-5369): its
-    figures and its words are as they were."""
+class TestTheUsBooksHonorMarkedCloses(_Projects):
+    """US broker-marked closes agree with the inventory and diagnostics."""
 
     US = ('[settings]\nlocal_timezone = "America/New_York"\nyear = 2025\n'
           'country = "usa"\nbase_currency = "USD"\nsource_currencies = ["CAD"]\n'
           '[accounts.margin]\ntype = "taxable"\n')
 
-    def test_an_rbc_day_no_export_proves_keeps_the_file_order(self):
+    def test_an_rbc_day_uses_the_brokers_open_close_order(self):
         body = RBC_HEAD + _INTEREST + _BUY_0612 + _WRITE_0606 + _BUY_0606
         us = self.project('us_day', {'rbc_2025.csv': body}, toml=self.US)
         said = self.said('us_day')
-        self.assertNotIn('open/close order', said)
+        self.assertIn('open/close order', said)
+        self.assertIn('reported by hand', said)
         rows = json.loads((us / 'work' / 'margin_base.json').read_text())['transactions']
         day = sorted((t['time'], t['quantity']) for t in rows if t['date'] == '2025-06-06')
-        self.assertEqual([q for _t, q in day], [3.0, -3.0])        # the buy-back first
-        # the same export in a Canadian project: the write first, and said
+        self.assertEqual([q for _t, q in day], [-3.0, 3.0])
+        # Both engines consume the broker's evidence in the same order.
         ca = self.project('ca_day', {'rbc_2025.csv': body})
         rows = json.loads((ca / 'work' / 'margin_base.json').read_text())['transactions']
         day = sorted((t['time'], t['quantity']) for t in rows if t['date'] == '2025-06-06')
@@ -791,14 +791,14 @@ class TestTheUsBooksGoByPosition(_Projects):
         from taxjson.characterize import characterize_rows
         said = []
         for country, times in (('canada', ['09:30:00', '09:30:01']), (None, ['09:30:01', '09:30:00']),
-                               ('usa', ['09:30:01', '09:30:00'])):
+                               ('usa', ['09:30:00', '09:30:01'])):
             rows = [{'time': '09:30:01', 'open_close_time': '09:30:00'},
                     {'time': '09:30:00', 'open_close_time': '09:30:01'}]
             characterize_rows(rows, country=country, open_close_days=['the day'],
                               attention=lambda w, c=country: said.append((c, w)))
             self.assertEqual([r['time'] for r in rows], times)
             self.assertFalse(any('open_close_time' in r for r in rows))
-        self.assertEqual(said, [('canada', 'the day')])      # (no country: nothing is guessed)
+        self.assertEqual(said, [('canada', 'the day'), ('usa', 'the day')])
 
     def test_a_phantom_long_past_expiry_is_no_loss_to_book(self):
         from datetime import date
@@ -808,8 +808,7 @@ class TestTheUsBooksGoByPosition(_Projects):
                              time='10:00:00', symbol='QZQ251219C00030000.US', quantity=3,
                              price=1.1, net_amount=333.0, currency='USD', account='margin',
                              open_close='C')
-        us, = expired_open([buy], 2025, today=date(2026, 3, 1), country='usa')
-        self.assertEqual((us['side'], us['quantity'], us['broker_closing']), ('long', 3.0, True))
+        self.assertEqual(expired_open([buy], 2025, today=date(2026, 3, 1), country='usa'), [])
         self.assertEqual(expired_open([buy], 2025, today=date(2026, 3, 1), country='canada'), [])
 
 

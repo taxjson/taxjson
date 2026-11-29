@@ -5032,13 +5032,6 @@ def stage_blended_wash_pass(names: List[str],
     # back (US-BASIS-05): on the console, and --strict stops.
     echo_attention_lines(combined_wash, prefix="own-account move: ",
                          once=True)
-    # A share exchange inside a loss's window whose two rows are in two
-    # accounts (the loss in one, the exchange in another or in a registered
-    # account) is seen only here (TJ-4992): on the console, and in the
-    # closing list (lib/first_run.parser_warnings reads the mirror below).
-    from taxjson.lib.share_exchange_windows import ATTENTION_SHARE_EXCHANGE
-    echo_attention_lines(combined_wash, once=True,
-                         prefix=ATTENTION_SHARE_EXCHANGE[len(ATTENTION_PREFIX) + 1:])
     # A covered short's stock dividend whose cover closes no short in the
     # books pooled across accounts (another account holds the shares): its
     # delivered cost is not in the figures filed. Said only by this pass

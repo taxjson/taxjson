@@ -1376,8 +1376,9 @@ def detect_unbacked_covers(
     # (`_long_by_its_broker`), so the netted `run` understates what a
     # marked cover has to close (TJ-4993).
     marked: Dict[Tuple[str, str], float] = {}
-    from taxjson.lib.country import is_canada
+    from taxjson.lib.country import is_canada, marked_close_decides
     canada = country is not None and is_canada(country)
+    by_hand = marked_close_decides(country)
     orders = OrderStarts()
     out: List[UnbackedCover] = []
     transactions = list(transactions)
@@ -1439,9 +1440,8 @@ def detect_unbacked_covers(
             continue
         if unbacked <= 1e-9:
             continue
-        if canada:
-            # The Canadian books open nothing for them (CA-ACB-11,
-            # CA-OPT-12; backlog TJ-5349): no long a later sale closes.
+        if by_hand:
+            # No long a later sale closes (CA-ACB-11, US-BASIS-04).
             run[key] -= unbacked
         out.append(UnbackedCover(
             symbol=tx.symbol, account=tx.account,
@@ -1458,25 +1458,25 @@ def read_marked_closes(transactions: Iterable[TaxTransaction],
                        country: Optional[str] = None,
                        partly: Optional[Set[Tuple[str, str]]] = None
                        ) -> List[TaxTransaction]:
-    """`transactions` as a Canadian run books the trades the broker marks
-    CLOSE (lib/unbacked_close; CA-ACB-11, CA-OPT-12; backlog TJ-5349), for
+    """`transactions` as a Canadian or US run books broker-marked
+    CLOSE trades (lib/unbacked_close; CA-ACB-11, US-BASIS-04), for
     the walks that ask what the totals lack: a marked sale's unbacked
     units get the opening of unknown cost the run gave them (an
     OPENING_BALANCE row on the sale's date), so the sale is no sale with
     no purchase; a marked purchase's unbacked units leave the row, so
     they are no long a later sale closes. Each account's own netted
     position, its splits and renames followed; futures are left alone
-    (lib/futures books them). Any other country: the rows as they are
-    (the US engine books by position). `partly`: a set that takes the
+    (lib/futures books them). Without a country: the rows as they are.
+    `partly`: a set that takes the
     (SYMBOL, account) of each such trade the account's own position
     backs in part: the run reports its other units by hand, and an
     OPENING cost=unknown line for them would put the documented units at
     an unknown cost too (backlog TJ-5379)."""
     from dataclasses import replace
-    from taxjson.lib.country import is_canada
+    from taxjson.lib.country import marked_close_decides
     from taxjson.lib.unbacked_close import CloseWalk
     out: List[Any] = list(transactions)
-    if country is None or not is_canada(country):
+    if not marked_close_decides(country):
         return out
     pos: Dict[Tuple[str, str], float] = {}
     closes = CloseWalk()
@@ -3162,8 +3162,8 @@ def openings_from_log(doc: Dict[str, Any], account: str
                         "symbol": e.get("anchor_symbol") or e.get("symbol"),
                         "quantity": float(e["opening_qty"]),
                         "net_amount": 0.0, "account": account})
-    # The openings a Canadian run gave marked CLOSE rows' unbacked units
-    # (lib/unbacked_close OPENINGS_KEY; CA-ACB-11, CA-OPT-12).
+    # The openings given marked CLOSE rows' unbacked units
+    # (lib/unbacked_close OPENINGS_KEY; CA-ACB-11, US-BASIS-04).
     from taxjson.lib.unbacked_close import OPENINGS_KEY
     for e in doc.get(OPENINGS_KEY) or []:
         if isinstance(e, dict) and e.get("account") == account \

@@ -18,6 +18,7 @@ import unittest
 from pathlib import Path
 
 from taxjson.lib.brokerages.ib_extractor import IbBrokerage
+from taxjson.parsers.settings import ParseSettings
 
 _ISIN = 'CA9990000001'
 _HEAD = ('Statement,Header,Field Name,Field Value\n'
@@ -78,10 +79,14 @@ def _run(files):
         with contextlib.redirect_stderr(err), contextlib.redirect_stdout(err):
             ctx = IbBrokerage.prepare_files(paths)
             txs = []
+            parsed = []
             for p in paths:
                 b = IbBrokerage()
-                b.account_context = ctx
-                txs.extend(b.parse_file(p))
+                b.configure(ParseSettings(), account_context=ctx)
+                rows = b.parse_file(p)
+                parsed.append((p, b, rows))
+                txs.extend(rows)
+            IbBrokerage.reconcile_files(parsed)
     return ([t['symbol'] for t in txs if t['action'] == 'ADJUST'],
             'more than one listing' in err.getvalue())
 

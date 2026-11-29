@@ -37,14 +37,19 @@ class TestEstimate(unittest.TestCase):
                               r.stdout)
                 self.assertIn("tjs sum", r.stdout)
                 # The summary's warnings are its `! ` lines, copied over.
-                # Canada, one line over the usual six: the sale the
-                # broker codes closing is reported by hand, a `! ` line of
-                # its own beside the sale with no purchase (TJ-5349).
+                # Both books distinguish the manual closing sale from
+                # the unmarked sale with no purchase. Their existing
+                # country-specific prose budgets still hold.
                 assert_concise(self, r.stdout, r.stderr,
                                budget=7 if c == "canada" else 6,
                                legend="ESTIMATE ONLY, not filing numbers")
-                self.assertIn("! 1 sale with no purchase" if c == "canada"
-                              else "! 2 sales with no purchase", r.stdout)
+                suffix = "TO" if c == "canada" else "US"
+                self.assertEqual(
+                    [ln for ln in r.stdout.splitlines() if ln.startswith("! 1 sale with")],
+                    ["! 1 sale with an unknown cost NOT in these totals: report them by hand "
+                     "— tjs form-export",
+                     "! 1 sale with no purchase NOT in these totals, or a short "
+                     f"(GHOSTQ.{suffix}) — tjs find-missing-history"])
                 self.assertNotIn("Assumes:", r.stdout)
 
     def test_details_keeps_the_summary_and_the_assumptions(self):

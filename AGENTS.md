@@ -90,7 +90,7 @@ IRS guidance and a tax professional.
   - Child Python: `lib/dispatch.py` `python_module_argv` (`-P`), never
     `[sys.executable, "-m", ...]` (imports a planted `json.py` from the
     cwd); in a project run `tjs`, never `python -m taxjson...`.
-  - Synthetic test data only (ids like `U1234567` or `99900001`, made-up tickers). A test's
+  - Synthetic test data only (ids like `U1234567` or `99900099`, made-up tickers). A test's
     temp file goes in a folder of its own (`tests/_tmpfiles.py` `private_tmpfile`), never the
     shared temp root: parsers read the broker CSVs beside a file. Folders: `tests/_paths.py`.
     Shared helpers: `tests/_support/` (a `SUPPORT_PREFIXES` prefix), never another test module (`CROSS_IMPORTS_MAX`).

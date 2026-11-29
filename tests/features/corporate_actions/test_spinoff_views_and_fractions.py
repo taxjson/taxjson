@@ -71,8 +71,9 @@ class TestSpinoffViews(unittest.TestCase):
         self.assertEqual((s["fmv_per_share"], s["fmv_currency"]),
                          (20.0, "USD"))
         text = "\n".join(CV.render_spinoffs(doc))
-        self.assertIn("20.00 USD/share (the broker's value)", text)
-        self.assertNotIn("CAD/share", text)
+        self.assertIn("20.00 USD*", text)
+        self.assertIn("* the broker's value.", text)
+        self.assertNotIn("CAD*", text)
 
     @rule(R.CA_CORP_05)
     def test_tj0166_ratio_and_cash_in_lieu_count_the_fraction(self):
@@ -105,7 +106,7 @@ class TestSpinoffViews(unittest.TestCase):
         self.assertEqual(s["cash_in_lieu"],
                          "0.5 of the 10.5 new shares, paid in cash: 12.00 "
                          "CAD on 2024-06-18 (booked as their sale)")
-        self.assertIn("cash in lieu:  0.5 of the 10.5 new shares",
+        self.assertIn("cash in lieu: 0.5 of the 10.5 new shares",
                       "\n".join(CV.render_spinoffs(doc)))
         # An export that pays cash without sizing the fraction (RBC).
         self.assertEqual(CV.cash_in_lieu_line(10, 0, 12, "CAD",

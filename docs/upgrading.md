@@ -60,6 +60,101 @@ In each project you keep working in (each year folder):
 Newest first. Each says what changed and what to do. Releases not listed
 needed nothing.
 
+### v3.1.0
+
+#### Transfer matching, untimed exports and broker CLOSE evidence
+
+Re-run affected projects with `tjs run`, then check `tjs sum`, `tjs list` and
+`tjs sanity`. For a filed year, `tjs check-filed` shows any changed figures.
+
+- Crypto exports with competing split or combined transfers can produce different
+  pairings and fewer inferred network fees (TJ-5484). If matching stops because
+  too many groups compete, `tjs crypto-sends --details` still lists send IDs and
+  decisions. Correct the evidence or classify a known non-transfer with `--set`
+  and `--unpair`; `--write` and the run stay blocked until matching succeeds.
+  The manifest cannot choose an arbitrary transfer pair by hand. The search is exact
+  and bounded (a few seconds at most per coin): it stops only on dozens of
+  interchangeable transfers within a few days.
+- RBC option days spread across exports receive one shared OPEN/CLOSE order
+  (TJ-5364). Copies retain identical IDs; repeated fills remain distinct.
+  Gains, open contracts and missing-history warnings can change.
+- A new same-day stock-order warning means the export has no trade times and
+  another reading changes figures, or the bounded check could not verify it
+  (TJ-5350). Verify the broker's order and supply timed transactions. The check
+  keeps the actual book's order; silence is not proof of the real order. Each day
+  has its own budget of orders, and a day replays only the rows tied to its
+  security when those rows alone give the book's figures for it. Days past the
+  check's work limit are named in one closing line and are not checked.
+- US CLOSE rows no longer create unintended positions when history is missing
+  (TJ-5369). Unbacked units are excluded from numeric totals and marked for manual
+  reporting. Add the missing history and re-run. Re-convert older `.tt` exports
+  from the original broker source to retain OPEN/CLOSE and no-clock evidence
+  (TJ-5476); old `.tt` files cannot recover evidence they omitted. Readiness
+  counts a manual cover once, while separate unknown-cost sales still need review.
+  Export-coverage warnings no longer treat an unbacked CLOSE as a new holding;
+  genuine open positions at an export's boundary still require complete exports.
+- A split recorded in a sheltered account follows the same scope in the US main
+  engine and stock-dividend/wash scans (TJ-5480). Taxable lot quantities, wash
+  adjustments and dividends on shorts can change.
+
+Canadian crypto gift calculations have not changed (TJ-5475). Output now states
+the existing limitation: fair-market-value gifts to a non-spouse recipient.
+The gift command cannot model spouse/common-law-partner rollover or elections.
+
+A US own-account transfer also contributes only the quantities the engine accepts
+to later CLOSE and stock-dividend checks. Requests larger than available lots cannot
+back a later CLOSE. An isolated incoming unknown-basis holding stays separate from
+an existing short, so a partial cover does not discard an entitled stock dividend.
+Recheck holdings and manual-reporting rows after rerunning these cases.
+
+#### US short-sale terms and later holding periods can change
+
+Re-run US projects with a short position alongside the same security in another
+own taxable account (TJ-3450). The engine now reads all supplied own taxable lots
+for the section 1233 term overrides and quantity limits, and restarts the affected
+young lots' holding periods. Form 8949's short-/long-term categories and later
+sales of those lots can change. Splits and own lot moves preserve the allocations;
+a wash holding-period carry cannot move the date before the statutory restart.
+Check `tjs form-export` and, for a filed year, `tjs check-filed`. The spouse and
+other special-case limits are listed in docs/limits.md.
+
+#### Canadian merger replacements and separately exported IB income
+
+Re-run Canadian books with an elected share exchange near a loss (TJ-4992).
+Received shares now enter the superficial-loss test using their actual quantities
+and holder. Gains, denied amounts and later ACB can change; pure renames and splits
+do not create acquisitions. Check `tjs wash-sales --explain`, `tjs audit` and
+`tjs check-filed`. Review any old manual sale/purchase workaround before restoring
+its elected event, so the same exchange is not booked twice.
+
+Re-run IB accounts whose income and trades were downloaded separately (TJ-5200).
+With agreeing bracketing snapshots and continuous activity, a return of capital
+can move to the proven held listing, reducing its cost instead of creating a gain
+on an empty listing. Incomplete or inconsistent history keeps the existing
+Undated listing attention (the remaining scope of TJ-5011).
+
+#### A US stock dividend after a split follows the actual short position
+
+Re-run `tjs run` for a US project with a split or ticker change between a short sale
+and a stock dividend (TJ-5477). The check for a short covered before the dividend now
+follows the split's changed quantities. It previously could treat a partial cover as
+a full cover and discard the dividend obligation; the later cover then left shares
+held that the account did not own. Gains, remaining holdings and the warning asking
+for `delivered_cost` can change. Check `tjs sum`, `tjs list` and `tjs form-export`
+against the broker's statement. For a filed year, use `tjs check-filed` to see any
+changed figures. This corrects the existing US-STKDIV-06 computation.
+
+#### A cash declaration keeps matching when a newer export adds broker IDs
+
+Re-run `tjs run`, then `tjs fx-cash --ledger v2` (TJ-5478). An existing
+`CASHMOVE ... row=FILE:LINE` may name the ID-less copy in an older export even when
+the newer export's identified copy is kept. Adding that identical export no longer
+makes the old source unknown or the ledger NOT COMPUTED. Keep the declaration if
+it still describes that row. An ID-less row alongside an identified row of the same
+content in one file remains a separate event; a formerly missing cash move can change the
+balance or require its own declaration. Check the ledger's reconciliation and any
+remaining undeclared moves.
+
 ### v3.0.0
 
 #### A written option's premium is gross on Schedule 3, the write's commission an outlay, under every premium timing (Canada)

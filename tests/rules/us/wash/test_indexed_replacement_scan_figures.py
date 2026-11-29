@@ -191,13 +191,18 @@ def _digest(fp):
 # symbol-wide 9 such rows (347.43; 297 wash records are 295); per account
 # the same 4 and the same totals, two rows' replacement lists in another
 # order.
+# TJ-3450: per-account shorts now reserve §1233 holding-period units in
+# the other taxable accounts. Those boundaries split lots and gain/wash
+# rows; per-source-row units, basis, gains and denials and total held
+# basis remain unchanged. The symbol-wide book has no concurrent long
+# and short holdings, so its pin is unchanged.
 _US_PINNED = {
     'plain': {'digest': '1f9657f0d8272fc101f0d88ea27a914c93'
                         '0c63b661255c604499ba6b924081ff',
               'washes': 295, 'disallowed': 47143.44169},
-    'blended': {'digest': 'a55245ecc3598331d765ffe5cfd60fff'
-                          '71f43c9417e080dc27254503ca870a97',
-                'washes': 254, 'disallowed': 34650.131409},
+    'blended': {'digest': '627144b870f89f88ab194b95c7962750f13'
+                          'e263e7ce85d497300ff9101563f92',
+                'washes': 344, 'disallowed': 34650.131414},
 }
 
 

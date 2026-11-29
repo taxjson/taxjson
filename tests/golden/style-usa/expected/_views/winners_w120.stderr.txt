@@ -1,2 +1,5 @@
 Warning: these books are not the clean result of the current inputs (1 problem; the filed year's inputs changed):
 `tjs checklist --run`
+
+Warning: skipped 1 disposition(s) with an unknown cost
+No purchase in your files; form-export, carryover and leaps leave them out too.

@@ -1,10 +1,13 @@
-SPIN-OFFS (1)
+SPIN-OFFS: 1 in the books
 
-2024-06-03  margin  PARNT.US -> SPNCO.US  0.25 new per share (1 for 4)
-  election:    taxable_deemed_dividend
-  value used:  20.00 USD/share (the broker's value)
-  booked:      income 675.00 CAD, 25 new shares costing 675.00 CAD
-  held now:    0
-  - default treatment: a dividend equal to the new shares' fair market value, which is also their cost
+INCOME and COST (of the NEW shares) in CAD; HELD: the new shares held now.
+* the broker's value.
+
+ACCOUNT margin (1)
+  DATE        PARENT → CHILD       RATIO    ELECTION                 VALUE/SHARE  INCOME  NEW    COST  HELD
+  ---------------------------------------------------------------------------------------------------------
+  2024-06-03  PARNT.US → SPNCO.US  1 for 4  taxable_deemed_dividend   20.00 USD*  675.00   25  675.00     0
+
+  - taxable_deemed_dividend: default treatment: a dividend equal to the new shares' fair market value, which is also their cost
 
 Every taxable spin-off is booked with a value.

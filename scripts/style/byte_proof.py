@@ -179,8 +179,9 @@ text on it shown in B's output (`text_requirements`) and a deletion's
 neighbour run; each statement the same tries, finallys and withs around
 it (`context_requirements`); a file not Python, opened (and in HEAD its
 changed lines shown). A line no command can reach may be listed in
-HEAD's UNREACHABLE file (`[BASE ]src/taxjson/PATH:LINE :: TEXT ::
-REASON`), which excuses that line while it holds TEXT. Exit 0 equal, 1
+HEAD's UNREACHABLE file (`[BASE ]src/taxjson/PATH:LINE :: KIND :: TEXT ::
+REASON`), which excuses only that requirement kind while the line holds TEXT.
+Other requirements on the same line still apply. Exit 0 equal, 1
 not (the unreached lines said too), 2 refused, 3 equal but both
 recordings of one tree (`checkout`: its commit and its files' digest, or
 with no git the digest of every file but the build and cache folders): a
@@ -203,8 +204,9 @@ the helper); a report held back and printed at its end, so a crash or a
 stderr line part-way shows other bytes; a changed binding read only on
 lines no command ran; a difference only some data shows (no row, one
 item, an empty last column, a longer line, a text under TEXT_MIN, an
-exception no input raises); and an UNREACHABLE entry, which waives every
-rule of its line. Its patching stopped there. The byte proof is a
+exception no input raises); and an UNREACHABLE entry, which originally
+waived every rule of its line. TJ-4824 now scopes entries to one named
+requirement kind; that hardening does not remove the other limits. The byte proof is a
 regression check (main against step 15's combined tip), not a proof; each
 step 15 commit is proved by structure, by AST checks kept with the
 step's records: a move by inlining each new function back at its call
@@ -342,6 +344,8 @@ SRC = "src/taxjson"
 REACH_TOOL = 3
 REACH_FILE = "reach.txt"
 UNREACHABLE = "scripts/style/byte_proof_unreachable.txt"
+UNREACHABLE_KINDS = frozenset(("line", "rows", "entered", "module", "branch", "loop",
+                             "default", "never", "text", "opened"))
 REACH_REFUSED = 4
 MAX_SHOWN = 20
 RUN = "_run"
@@ -3573,26 +3577,29 @@ def satisfied(need: Need, ran: _Ran, shown=frozenset()) -> bool:
 
 
 def read_unreachable(tree, files: dict) -> tuple:
-    """({(side, path below src/taxjson, row)}, [problem]) of `tree`'s
-    UNREACHABLE: `src/taxjson/PATH:LINE :: TEXT :: REASON` a line of HEAD,
+    """({(side, path below src/taxjson, row, kind)}, [problem]) of `tree`'s
+    UNREACHABLE: `src/taxjson/PATH:LINE :: KIND :: TEXT :: REASON` in HEAD,
     `BASE src/taxjson/PATH:LINE :: ...` a line of BASE the diff deletes or
     replaces, `#` a comment; `files` {side: src_files}. An entry excuses
-    the line it names, and only while TEXT is that line's (blanks at its
-    ends aside); one whose TEXT is not, or with no reason, is a problem."""
+    only KIND on that line, and only while TEXT is that line's (blanks at
+    its ends aside). Unknown kinds, old unscoped entries, stale text and
+    entries without a reason are refused."""
     data = _tree_file(tree, UNREACHABLE)
     entries, problems = set(), []
     for n, raw in enumerate((data or b"").decode("utf-8", "replace").splitlines(), 1):
         if not raw.strip() or raw.lstrip().startswith("#"):
             continue
         where, sep, rest = raw.partition(" :: ")
+        kind, sep_kind, rest = rest.partition(" :: ")
         text, sep2, reason = rest.rpartition(" :: ")
+        kind = kind.strip()
         prefix, _sp, where = where.strip().rpartition(" ")
         side = "BASE" if prefix == "BASE" else "HEAD"
         path, colon, row = where.rpartition(":")
         rel = path[len(SRC) + 1:] if path.startswith(SRC + "/") else None
-        if not (sep and sep2 and rel and colon and row.isdigit() and prefix in ("", "BASE") and text.strip()
-                and reason.strip()):
-            problems.append(f"{UNREACHABLE}:{n}: not `[BASE ]{SRC}/PATH:LINE :: TEXT :: REASON`")
+        if not (sep and sep_kind and sep2 and rel and colon and row.isdigit() and prefix in ("", "BASE")
+                and kind in UNREACHABLE_KINDS and text.strip() and reason.strip()):
+            problems.append(f"{UNREACHABLE}:{n}: not `[BASE ]{SRC}/PATH:LINE :: KIND :: TEXT :: REASON`")
             continue
         lines = _source_lines(_decoded(files.get(side, {}).get(rel)))
         at = int(row)
@@ -3600,7 +3607,7 @@ def read_unreachable(tree, files: dict) -> tuple:
             problems.append(f"{UNREACHABLE}:{n}: `{text.strip()[:80]}` is not line {at} of {SRC}/{rel}"
                             + (" in BASE" if side == "BASE" else ""))
             continue
-        entries.add((side, rel, at))
+        entries.add((side, rel, at, kind))
     return entries, problems
 
 
@@ -3698,15 +3705,17 @@ def reach_gate(pa: dict, pb: dict, trees, dirs=None) -> tuple:
     entries, problems = read_unreachable(trees[1], by_side)
     shown = _shown(Path(dirs[1]) if dirs else None, {f for n in needs if n.kind == "text" for f in n.keys})
     unreached = [n for n in needs if (n.side, n.path) not in off and not satisfied(n, traces[n.side], shown)
-                 and (n.side, n.path, n.row) not in entries]
-    excused = len({(n.side, n.path, n.row) for n in needs} & entries)
+                 and (n.side, n.path, n.row, n.kind) not in entries]
+    excused = len({(n.side, n.path, n.row) for n in needs
+                   if (n.side, n.path, n.row, n.kind) in entries})
     lines_needed = len({(n.side, n.path, n.row) for n in needs})
     if not (unreached or untraced or problems):
         return 0, [f"byte proof: reach: every changed line of {SRC} ran ({lines_needed} line(s) in "
                    f"{len({n.path for n in needs})} file(s); {excused} listed in {UNREACHABLE})"]
     said = [f"byte proof: refused by the reach gate: {len({(n.side, n.path, n.row) for n in unreached})} changed "
             f"line(s) of {SRC} the recordings did not run or show as the diff needs; give each a command line "
-            f"that does, or list it in {UNREACHABLE} (`[BASE ]{SRC}/PATH:LINE :: TEXT :: REASON`)"]
+            f"that does, or list its unmet kind in {UNREACHABLE} "
+            f"(`[BASE ]{SRC}/PATH:LINE :: KIND :: TEXT :: REASON`)"]
     said += [w for _s, _p, w in untraced]
     said += [f"{SRC}/{n.path}:{n.row}{' (BASE)' if n.side == 'BASE' else ''}: {n.why}"
              + (f" (`{sorted(n.keys - shown)[0][:60]}`)" if n.kind == "text" else "") + f": {n.text.strip()[:100]}"

@@ -226,7 +226,7 @@ TARGET_FUNCS = [
     ("src/taxjson/engine/us/lots.py", "_us_row_after"),
     ("src/taxjson/engine/us/wash.py", "_us_set_ref"),
     ("src/taxjson/engine/us/wash.py", "_us_sold_replacements_in_window"),
-    ("src/taxjson/engine/us/wash.py", "_us_split_covers"),
+    ("src/taxjson/engine/us/terms.py", "_us_split_covers"),
     ("src/taxjson/engine/us/wash.py", "_us_split_gain_entry"),
     ("src/taxjson/engine/us/wash.py", "_us_split_rep_refs"),
     ("src/taxjson/engine/us/lot_store.py", "_us_take_option_adj"),

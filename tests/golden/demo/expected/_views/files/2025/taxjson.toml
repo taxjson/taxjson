@@ -15,6 +15,9 @@ country                           = "canada"  # canada | ca | usa | us (required
 ## The zone crypto UTC times are dated in (an IANA name). No default: required with a crypto
 ## account.
 local_timezone                    = "America/Toronto"
+## How many logs of each command logs/ keeps (logs/<command>.log.<time>; logs/<command>.log is the
+## latest). 0: no log is written. Default 20.
+# log_keep                        = 20
 ## Last year's close-year record (`tjs handoff`). No default.
 prior_year_record                 = "../2024/filed/2024.json"
 ## The province `tjs estimate` taxes at. No default.

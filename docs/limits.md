@@ -390,20 +390,25 @@ The sale shows on the gains report with no gain, and the shares kept keep their 
 booked this way starts a new holding period: the old purchase dates are not carried over.
 **Code:** `src/taxjson/pipeline/inputs.py` — `_warn_partial_carryovers`; `src/taxjson/lib/corp_actions.py` — `_emit_basis_carryover_rename`
 
-#### A share exchange is not an acquisition for the superficial-loss rule
+#### Share exchanges and the superficial-loss rule
 
-A merger booked as a cost carry-over (Canada's s. 85.1 rollover, a registered account's merger) is a rename
-in the books: the cost and the dates carry over, and nothing is bought. The superficial-loss rule counts
-purchases only (`tjs tax-logic` CA-SL-07), so a loss on the acquirer's shares within 30 days of the exchange
-that brings you more of them stays allowed in full, though the exchange does acquire those shares. A pure
-ticker change is not affected (nothing is acquired). `tjs run` names each such exchange inside a loss's
-window (in any of your accounts, where the shares are still held 30 days after the loss), mid-run and again at its end ("Share exchange: … the loss is not tested against the … exchange"),
-and denies nothing for it.
-**Instead:** review the loss yourself. To have the exchange counted, elect the event `ignore` and book the
-exchange by hand in a `.tt` file, as a sale of the old shares at their cost and a purchase of the new
-shares at that cost (the lines under "A partial share-for-share exchange moves the whole position"): the
-purchase is then tested like any other.
-**Code:** `src/taxjson/lib/share_exchange_windows.py` — `share_exchanges_in_loss_windows`, `share_exchange_message`, `SHARE_EXCHANGE_ELECTIONS`; `src/taxjson/lib/pipeline.py` — `run_gains`
+A Canadian share exchange explicitly elected as a cost carry-over (`rollover_s_85_1_5`,
+or a registered account's `sheltered_default`) acquires the received shares on the exchange
+date for the superficial-loss test. The received units count within the loss's 30-day
+window only while the substituted property is held at day 30. A denied amount enters the
+taxable replacement pool's ACB immediately after the exchange, or after the loss sale if
+later; a registered account's replacement causes a permanent denial. A pure ticker
+change acquires nothing. The acquired company's old shares and the acquirer's shares are
+distinct property, even though their cost carries over. See
+[ITA s.85.1(5)](https://laws-lois.justice.gc.ca/eng/acts/I-3.3/section-85.1.html) and
+[the superficial-loss definition](https://laws-lois.justice.gc.ca/eng/acts/I-3.3/section-54.html).
+
+The partial-exchange and per-account-ratio limits above and below still apply. If the
+taxable books hold the old shares but only a registered or affiliated account supplies
+the exchange row, the calculation stops: supply the taxable account's corporate action
+so its cost can move too. A symbol change without an explicit exchange election remains
+a ticker change; taxjson does not infer an acquisition from the new ticker alone.
+**Code:** `src/taxjson/engine/ca/share_exchange.py` — `replacement_balances`, `place_acquisition_facts`; `src/taxjson/rules/corporate.py` — `is_share_exchange`, `SHARE_EXCHANGE_ELECTIONS`
 
 #### A merger's per-account ratios are blended
 
@@ -521,6 +526,29 @@ dividend slips (`tjs slip-audit` checks T5/T3).
 **Instead:** transcribe a per-security CSV from the slip.
 **Code:** `src/taxjson/bin/taxjson_reconcile_slips.py`
 
+#### Crypto transfer pairing: competing groups can require review
+
+The matcher considers individual pairs, one send arriving as two deposits,
+and two sends arriving as one deposit together. A complex overlapping set can
+exceed the bounded matching search. The run and `tjs crypto-sends --write` then
+stop rather than treating an unproved shortfall as a network-fee disposal.
+`tjs crypto-sends` still lists the sends and IDs for review, without inferred
+fees or stablecoin gains. Exclude a send known to be a gift or payment with
+`--set ID=gift|payment --unpair`. The current manifest has no manual pairing
+selection for ambiguous own moves; a history consisting entirely of competing
+own moves can remain unsupported.
+
+#### Canada: a crypto gift to a spouse or common-law partner is not modelled
+
+`tjs crypto-sends` records `gift` as a disposition at fair market value for a
+recipient who is not your spouse or common-law partner. It does not record the
+recipient or implement the spouse/common-law partner cost rollover and election
+out under ITA s.73(1). The listing warns when a gift is present, and the generated
+gift sale's header states this limitation. Recording `self` instead would keep
+the coins and their basis in your own books; it does not model the gift either.
+**Instead:** review the transfer and subsequent sales with a tax professional
+using [ITA s.73](https://laws-lois.justice.gc.ca/eng/acts/I-3.3/section-73.html).
+
 ### Engine scope: United States
 
 #### US: specific-lot identification is not supported (FIFO only)
@@ -532,15 +560,17 @@ match per lot; year totals agree only once every lot is sold.
 
 #### US: a short sale's term and constructive sales (§1233, §1259)
 
-A short closed by a purchase is short-term. One closed by shares moved in from another of your taxable
-accounts takes its term from the lot delivered alone: long-term only when that lot was held more than one
-year on the day of the short sale (tax-logic US-BASIS-05). §1233(b) and (d) also look at your other
-holdings of the security that day (substantially identical property held a year or less makes a gain
-short-term; held more than a year, a loss long-term), and §1233(b)(2) restarts the holding period of such
-property: neither is modelled. A constructive sale of an appreciated position held beside a short (§1259)
-is not modelled either.
-**Instead:** check the term of a short sale's row against your other lots by hand; the run's line names
-each cover made by a move.
+Stock short-sale terms now read the same-security taxable lots across all supplied own accounts
+(tax-logic US-HOLD-01 and US-BASIS-05): young holdings and later purchases can make gains short-term;
+older holdings at short-open can make losses long-term, within the statutory quantity limits.
+Affected young lots restart their holding period at the earlier short close or their own disposal.
+The engine uses only the security identities the books and ticker.map establish.
+
+Still unsupported: spouse ownership under §1233(e)(2)(C), puts treated as shorts, arbitrage
+exceptions, and constructive sales under §1259. An affiliated account can represent a controlled
+corporation as well as a spouse, so its ownership is not guessed for this rule. Ordinary written
+options keep their separate treatment.
+**Instead:** reconcile these unsupported cases with the applicable IRS guidance and a tax professional.
 
 #### US: a long and a short of one futures contract in one folder net together
 

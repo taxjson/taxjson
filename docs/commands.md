@@ -1266,6 +1266,21 @@ move. The decisions are `self` (your own wallet: no tax event), `gift`
 (Canada only: a disposition at fair market value, ITA s.69(1)(b)) or
 `payment` (a disposition at fair market value).
 
+In Canada, `gift` represents a recipient who is not your spouse or
+common-law partner. A gift to a spouse or common-law partner is not
+modelled: the decision does not apply the cost rollover or election out.
+The listing warns when a gift is present, and a generated gift sale carries
+the same limitation in its header. See [limits](limits.md).
+
+One-to-one, split-arrival and combined-send candidates are considered together.
+If too many competing groups prevent a reliable match, the run and `--write`
+stop. The listing still shows the sends and their IDs for review, with no
+inferred fee or stablecoin gain. A known gift or payment can be excluded with
+`--set ID=gift|payment --unpair`; that decision remains editable while matching
+is unresolved. If all competing sends are own moves, automatic pairing may
+remain unsupported for that history; the tool does not choose partial matches
+and infer fees from them.
+
 A stablecoin arriving after a `self` send of that coin is taken as those
 coins coming back, and the listing names each one with its `in-` id. If
 one is new money, `--set in-ID=new` (`return` says it is those coins;
@@ -2170,7 +2185,7 @@ The estimate flags (`--other-income`, `--other-losses` ...) add the tax
 estimate block of [`tjs estimate`](#tjs-estimate) under the
 tables; `--verbose` adds its calculation trace.
 
-`--json` carries a `readiness` record: `complete` (true only when nothing below is open) and `issues`, each with its `kind`, what it is and the command that resolves it — `run-state` (the books are not the clean result of the current inputs), `unknown-cost` (sales left out of the totals), `no-purchase` (sales in no total), `unbacked-cover` (a buy the broker codes as closing a short or a written contract your files do not hold: its gain or loss in no total; Canada reports it by hand, the US books carry it as a new long), `conservation` (a cost or quantity the engine's conservation check found the books lost track of) `in-kind-not-booked` (an in-kind move to or from a registered account the run could not value: its sale or purchase is not in the books) `unconsumed-premium` (an option assignment whose premium found no stock leg to fold into: it is in no gain) and `compensation-not-settled` (US: dividend compensation paid on a short still open at the last row and inside its 45 days, so this year's income moves if it is covered in time). The figures themselves are the same either way. A conservation problem and an in-kind move not booked are also `! ` lines under the
+`--json` carries a `readiness` record: `complete` (true only when nothing below is open) and `issues`, each with its `kind`, what it is and the command that resolves it — `run-state` (the books are not the clean result of the current inputs), `unknown-cost` (sales left out of the totals), `no-purchase` (sales in no total), `unbacked-cover` (a buy the broker codes as closing a short or a written contract your files do not hold: its gain or loss in no total; both countries report the unbacked part by hand and add no new long), `conservation` (a cost or quantity the engine's conservation check found the books lost track of) `in-kind-not-booked` (an in-kind move to or from a registered account the run could not value: its sale or purchase is not in the books) `unconsumed-premium` (an option assignment whose premium found no stock leg to fold into: it is in no gain) and `compensation-not-settled` (US: dividend compensation paid on a short still open at the last row and inside its 45 days, so this year's income moves if it is covered in time). The figures themselves are the same either way. A conservation problem and an in-kind move not booked are also `! ` lines under the
 tables (`--details`: the `INKIND` line that values the move).
 
 #### tjs win-rates
@@ -5637,9 +5652,14 @@ rename is booked: [Renames](#renames) below.
 
 `tjs spinoffs [ACCOUNT[,ACCOUNT...]] [--json] [--details]`
 
-Every spin-off in the books: parent and new security, ratio (counting a
+Every spin-off in the books, laid out as `tjs journals` lays out its
+journals: a table per account, a row per spin-off (DATE, PARENT → CHILD,
+RATIO, ELECTION, VALUE/SHARE, INCOME, NEW, COST, HELD; `!` after the
+election of a flagged one), then one `- ` line per thing to know about a
+spin-off (its flags and their reason, its cash in lieu) and, once per election, what the election means. The
+columns: parent and new security, ratio (counting a
 fraction paid in cash: `10.5 for 105`), the election, the value per
-share used (in its own currency: the broker's value in the broker's),
+share used (in its own currency; `*` marks the broker's value),
 what was booked (income and the new shares' cost), the cash in lieu of
 a fraction (`--json`: `cash_in_lieu`, one line of text with the first
 day it was paid, and `cash_in_lieu_parts`, `{date, amount, currency}`

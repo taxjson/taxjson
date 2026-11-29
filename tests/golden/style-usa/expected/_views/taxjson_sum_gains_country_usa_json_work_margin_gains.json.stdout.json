@@ -1,5 +1,17 @@
 {
-  "manual_rows": [],
+  "manual_rows": [
+    {
+      "account": "margin",
+      "currency": "USD",
+      "date": "2024-04-01",
+      "date_settle": "2024-04-03",
+      "direction": "LONG",
+      "own_move_from": null,
+      "proceeds": 999.0,
+      "qty": 50.0,
+      "symbol": "OLDCO.US"
+    }
+  ],
   "option_fees": {
     "USD": 6.0
   },
@@ -53,7 +65,7 @@
   },
   "schema_version": 1,
   "tainted_count": 0,
-  "tainted_routed": 0,
+  "tainted_routed": 1,
   "ticker_stats": {
     "MSFT.US": {
       "USD": {

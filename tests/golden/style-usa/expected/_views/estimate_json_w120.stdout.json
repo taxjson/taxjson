@@ -164,12 +164,6 @@
       "proceeds": 590.05,
       "sales": 1,
       "symbol": "GHOSTQ.US"
-    },
-    {
-      "account": "margin",
-      "proceeds": 999.0,
-      "sales": 1,
-      "symbol": "OLDCO.US"
     }
   ],
   "readiness": {
@@ -181,8 +175,14 @@
         "kind": "run-state"
       },
       {
-        "count": 2,
-        "detail": "2 sale(s) with no purchase in the files are in no total",
+        "count": 1,
+        "detail": "1 sale(s) with an unknown cost are not in the totals",
+        "fix": "tjs find-missing-history; report them by hand once their cost is known",
+        "kind": "unknown-cost"
+      },
+      {
+        "count": 1,
+        "detail": "1 sale(s) with no purchase in the files are in no total",
         "fix": "tjs find-missing-history",
         "kind": "no-purchase"
       }
@@ -216,7 +216,7 @@
     }
   },
   "tainted_included": 0,
-  "tainted_routed": 0,
+  "tainted_routed": 1,
   "totals": {
     "dividend": 452.29,
     "fees": 158.06,
@@ -227,6 +227,6 @@
     "total": 781.54
   },
   "unknown_cost_included": 0,
-  "unknown_cost_routed": 0,
+  "unknown_cost_routed": 1,
   "year": "2024"
 }

@@ -18,10 +18,9 @@ right, strike and listing; a root that names the same company,
 option_symbols.root_matches_stock), so the run can print ONE line with the exact
 ticker.map fix. What a CLOSING row closes is lib/unbacked_close's one
 rule (backlog TJ-5349); this module adds the related root and the words.
-In a Canadian book the row's unbacked units open nothing and are
-reported by hand (CA-OPT-12), so the walk leaves them out of the
-position and the line says so; the US engine books by position (US-OPT:
-its line keeps the old words until the US side follows).
+In Canadian and US books the row's unbacked units open nothing and are
+reported by hand (CA-OPT-12, US-BASIS-04), so the walk leaves them out
+of the position and the line says so.
 """
 
 from __future__ import annotations
@@ -52,11 +51,9 @@ def _same_company(a: str, b: str) -> bool:
 
 
 def _by_hand(country: Optional[str]) -> bool:
-    """Whether the books report a CLOSING row's unbacked units by hand and
-    open nothing for them (Canada, CA-OPT-12), or book the row by
-    position (the US engine)."""
-    from taxjson.lib.country import is_canada
-    return country is not None and is_canada(country)
+    """Whether the books report a CLOSING row's unbacked units by hand."""
+    from taxjson.lib.country import marked_close_decides
+    return marked_close_decides(country)
 
 
 def unbacked_option_closes(transactions: Iterable[Any],
@@ -71,17 +68,18 @@ def unbacked_option_closes(transactions: Iterable[Any],
     row's net amount, a magnitude) and `currency`, `trade` (a Buy / Sell
     row, not an assignment, exercise or expiry), and `partners`: the same
     contract held (opposite side) under a related root. `country`: a
-    Canadian book's unbacked units open no position (the walk leaves them
-    out); any other book's rows are booked whole."""
+    Canadian or US book's unbacked units open no position (the walk leaves
+    them out); without a country the rows are booked whole."""
     txs = [t for t in transactions
            if getattr(t, 'action', '') in _POSITION_ACTIONS + ('SPLIT',)
            and _contract(getattr(t, 'symbol', '') or '')]
     by_hand = _by_hand(country)
-    # A Canadian book in the order its engine books the rows (settlement
-    # first, tied trades as the export lists them), so this reading is
-    # the books' own; any other in the history walks' order.
+    from taxjson.lib.country import is_usa
+    profile = ('us_main' if by_hand and is_usa(country) else
+               'ca_main' if by_hand else 'missing_history_walk')
+    # Each known country uses its engine's event order.
     txs.sort(key=lambda t: event_sort_key(
-        t, profile='ca_main' if by_hand else 'missing_history_walk'))
+        t, profile=profile))
     # One split reported twice is ONE event per account (CA-CORP-12).
     txs = dedupe_split_events(txs, per_account=True)
     pos: Dict[Tuple[str, str], float] = {}
@@ -124,14 +122,14 @@ def unbacked_option_closes(transactions: Iterable[Any],
                         'expired': (abs(t.net_amount or 0.0) < 0.005
                                     and abs(t.price or 0.0) < 0.005),
                         'trade': trade, 'partners': partners})
-        # (a Canadian book: a Buy / Sell row's unbacked units open nothing)
+        # A marked Buy / Sell row's unbacked units open nothing.
         gone = b.unbacked if by_hand and trade else 0.0
         pos[key] = prev + q + (gone if q < 0 else -gone)
     return out
 
 
 def _by_hand_head(f: Dict[str, Any]) -> str:
-    """The Canadian line's first sentences. The headline (what the run's
+    """The manual-reporting line's first sentences. The headline (what the run's
     one-line console shows) names the series, the account, the day and
     the units reported by hand; then what the broker says, what the
     account holds, and what the books do with the units past it."""

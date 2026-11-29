@@ -27,4 +27,5 @@ ESTIMATE ONLY, not filing numbers; taxable accounts only.
   - §1256 contracts (futures, index options) split 60/40 long-/short-term (Form 6781), with no year-end marking or loss
     carryback
   - interest income and the §988 result on foreign currency (`tjs fx-cash`) not included
-! 2 sales with no purchase NOT in these totals, or a short — tjs find-missing-history
+! 1 sale with an unknown cost NOT in these totals: report them by hand — tjs form-export
+! 1 sale with no purchase NOT in these totals, or a short (GHOSTQ.US) — tjs find-missing-history

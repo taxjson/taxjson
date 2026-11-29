@@ -3,3 +3,5 @@ tjs gains: warning: these books are not the clean result of the current inputs
   The figures below may leave sales out or carry default FX; fix and re-run `tjs run` before using them. 2024 is filed (filed/2024.json) and its inputs changed since the last run: `tjs run` here recomputes the year and says whether the filed figures moved (DRIFTED).
 tjs gains: note: crypto account 'crypto' is not shown (crypto has no native-currency gains)
   Its gains are in `tjs sum` / `tjs winners`.
+tjs gains: note: 1 sale(s) with unknown cost are not shown
+  Shares bought before the data (.tt OPENING cost=unknown): their basis is unknown; `tjs form-export` lists them for manual reporting.

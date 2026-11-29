@@ -8,13 +8,11 @@ the file's order and states the neutral fact on each row of the day:
 `open_close_time`, the time the row takes in the broker's open/close
 order. This module applies the country's reading of it:
 
-- Canada [CA-OPT-12]: a row the broker
+- Canada [CA-OPT-12] and United States [US-BASIS-04]: a row the broker
   marks CLOSE never opens a position, so on such a day the day's own OPEN
   rows back a CLOSE first: the rows take `open_close_time`, and the day
   is said (an ATTENTION naming the export to add). What no OPEN backs is
   reported by hand (lib/unbacked_close; backlog TJ-5349, TJ-5363).
-- United States: the books go by position, not by the broker's mark
-  (backlog TJ-5369): the file's order stays and nothing is said.
 - No country: the file's order stays too (no country's reading is
   guessed); taxjson-brokerage says so in a note.
 

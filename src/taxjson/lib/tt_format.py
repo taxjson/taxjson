@@ -36,6 +36,7 @@ from taxjson.lib.row_types import (CASH_LEG_CASH, CASH_LEG_KINDS, CASH_LEG_NONE,
                                    TRANSFER_REWRITE_TYPE)
 from taxjson.model import money as M
 from taxjson.model.transaction import event_identity
+from taxjson.lib.tt_trade_evidence import TRADE_EVIDENCE_KEYS, read_trade_evidence, trade_evidence_tokens
 
 
 _VALID_ACTIONS = (
@@ -233,7 +234,7 @@ _CASH_LEG_NONE_ACTIONS = ('BUYSELL', 'ASSIGN', 'DIVIDEND', 'DIVIDEND_IN_LIEU',
 _CASH_LEG_REWARD_ACTIONS = ('BUYSELL', 'DIVIDEND')
 _REFUND_ACTIONS = ('BUYSELL', 'ASSIGN')
 # The tokens parse_tt_line takes off a line for _check_corp.
-_TAIL_KEYS = (*_CORP_KEYS, *_CASH_KEYS)
+_TAIL_KEYS = (*_CORP_KEYS, *_CASH_KEYS, *TRADE_EVIDENCE_KEYS)
 # Optional `settled=YYYY-MM-DD` at the end of any row line with a time
 # column: the row's settlement date, when it is not the line's date. A
 # line has one date, read as the trade (or pay) date and the settlement
@@ -1645,6 +1646,7 @@ def _check_corp(action: str, corp: dict, line: str, source: str,
     out = _check_cash_keys(action, cash_keys, 'corp' in corp,
                            str(tx.get('type') or ''), line, source,
                            'cash' in corp)
+    out.update(read_trade_evidence(action, corp, line, source))
     shown = line.strip()
     if settled is not None:
         _check_date(settled, f'{SETTLED_KEY}=', line, source)
@@ -1906,7 +1908,7 @@ def tt_tail(tx: dict, action: str) -> str:
     '' when there are none; else the tokens with a leading space."""
     if action in ('BUYSELL', 'ASSIGN'):
         return (_trade_tokens(tx, action) + _corp_tokens(tx, action)
-                + _cash_tokens(tx, action))
+                + _cash_tokens(tx, action) + trade_evidence_tokens(tx))
     if action == 'INTEREST':
         return _interest_tokens(tx)
     if action == 'SPLIT':

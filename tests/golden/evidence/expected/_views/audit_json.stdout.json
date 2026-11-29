@@ -451,6 +451,7 @@
             "gross_amount": 132.0,
             "id": "79b8675ee408fe67",
             "net_amount": 132.0,
+            "no_clock": "file",
             "price": 11.0,
             "proceeds": 0.0,
             "quantity": -12.0,

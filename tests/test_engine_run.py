@@ -22,7 +22,7 @@ PASS_FIELDS = sorted([
     "_rows_of_cls", "_short_routed", "_sl_idx", "_split_syms", "adjust_to_trigger",
     "affiliated_ids", "all_txs", "detect_wash_sales", "final_virtual_txs",
     "get_sort_date", "loss_to_trigger", "loss_to_triggers_multi",
-    "permanent_by_loss", "row_cls", "rules", "sheltered_ids",
+    "permanent_by_loss", "row_cls", "rules", "sheltered_ids", "taxable_ids",
     "split_timeline", "wash_place", "wash_windows"])
 WALK_FIELDS = sorted([
     "_assign_underlying", "_grant_mode", "_lot_seq", "_move_notes", "_short_routed", "affiliated_ids",
@@ -34,10 +34,13 @@ WALK_FIELDS = sorted([
 RUN_HELPERS = ("_ca_ev_key", "_ca_write_year", "_ca_grant_applies", "_ca_short_lot_open",
                "_ca_open_short_option", "_ca_opt_root", "_ca_row_pool_key",
                "_ca_walk_date", "_ca_stock_short_key", "_ca_tl_after",
-               "_walk_move_legs", "_walk_year_end_legs", "_conserved_rows")
+               "_walk_move_legs", "_walk_year_end_legs", "_conserved_rows",
+               "_acquisition", "replacement_balances", "place_acquisition_facts",
+               "acquisition_scope", "_replacement_trigger")
 # The iteration's helpers (step 4r, slice 2): `run` then `it` first.
 ITERATION_HELPERS = ("_ca_walk_date", "_ca_stock_short_key", "_ca_tl_after",
-                     "_walk_move_legs", "_walk_year_end_legs")
+                     "_walk_move_legs", "_walk_year_end_legs",
+                     "replacement_balances", "place_acquisition_facts")
 # The denial pass's helpers (step 4r, slice 3): over `pas` and `run`, or over a
 # fact handed to them (`_sl_pkey(run, pos, t)`, `_sl_call_und(cls_root, sym)`).
 PASS_HELPERS = ("_sl_holder", "_sl_holder_rank", "_sl_pkey", "_sl_call_und",
@@ -54,7 +57,7 @@ SOLVE_FIELDS = sorted([
     "trace", "wash_place", "wash_windows"])
 # The finish stage (step 4o, `CanadaTaxRules._finish`: the report) reads these.
 FINISH_FIELDS = sorted([
-    "_ev_memo", "_ov_plan", "affiliated_ids", "alias_of", "all_txs", "cost_timeline",
+    "_ev_memo", "_ov_plan", "_sl_idx", "affiliated_ids", "alias_of", "all_txs", "cost_timeline",
     "final_virtual_txs", "get_sort_date", "loss_to_trigger", "loss_to_triggers_multi",
     "permanent_by_loss", "rules", "sheltered_ids", "taxable_ids", "transactions",
     "wash_windows", "year_end_basis"])
@@ -140,7 +143,12 @@ US_RUN_HELPERS = ("_us_ikey_on", "_us_rkey_on", "_us_allot_sold_shares", "_us_ap
                   # its delivered cost on the cover, the result's key (TJ-5282)
                   "_us_stkdiv_no_shares", "_us_delivered_cost", "_us_with_delivery",
                   "_us_no_shares_key", "_us_conserved_rows",
+                  "_us_walk_opening",
                   )
+US_HOLDING_HELPERS = ("_head", "_longs", "_reserve", "open_short", "acquire",
+                      "cover_quantity", "_reset_held", "cover_terms", "dispose",
+                      "before_long_sale", "scale_lots")
+US_RUN_HELPERS += US_HOLDING_HELPERS
 # Three the pre-run scan and the timeline recorder share stay pure over one keyword
 # input, which the walk hands from the run.
 US_PURE_HELPERS = ("_us_ikey", "_us_rep_key", "_us_split_covers")
@@ -192,6 +200,10 @@ def _reads_via(func, obj, helpers):
         out = set(_reads(fn, name_of_obj))
         for n in ast.walk(fn):
             name = getattr(n.func, "id", None) if isinstance(n, ast.Call) else None
+            if (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                    and ast.unparse(n.func.value) == "short_holding"
+                    and n.func.attr in US_HOLDING_HELPERS):
+                name = n.func.attr
             if name not in helpers:
                 continue
             params = [a.arg for a in helpers[name].args.args]

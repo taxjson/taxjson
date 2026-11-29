@@ -961,8 +961,8 @@ class BaseBrokerage:
 
     # "file" when the export prints no time of day, so a day's rows are in
     # the file's order and not a clock's (the rows' `no_clock`, stamped by
-    # taxjson-brokerage on a trade row that carries the broker's open/close
-    # words; lib/unbacked_close, backlog TJ-5349); "" when its times are
+    # taxjson-brokerage on trade rows; lib/unbacked_close and
+    # lib/untimed_trade_order, TJ-5349/TJ-5350); "" when its times are
     # the broker's.
     NO_CLOCK: str = ""
 

@@ -288,6 +288,8 @@ def walk_sort_key(rows: Iterable[Any], settle_lag: str = 'first'
 
 
 def _us_priority(tx: Any) -> int:
+    if _at_its_close(tx):
+        return UsPriority.OTHER
     if tx.action == 'OPENING_BALANCE':
         return UsPriority.OPENING_BALANCE
     if tx.action == 'ASSIGN':

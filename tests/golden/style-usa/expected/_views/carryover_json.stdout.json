@@ -1,14 +1,28 @@
 {
   "country": "usa",
   "currency": "USD",
+  "excluded_unknown_cost": [
+    {
+      "account": "margin",
+      "date": "2024-04-01",
+      "proceeds": 999.0,
+      "qty": 50.0,
+      "symbol": "OLDCO.US",
+      "year": 2024
+    }
+  ],
   "final_carryforward": 0.0,
   "final_lt_carryover": 0.0,
   "final_st_carryover": 0.0,
   "first_transaction_year": 2024,
+  "incomplete_years": [
+    2024
+  ],
   "project_year": 2024,
   "rows": [
     {
       "dispositions": 17,
+      "incomplete": true,
       "lt_carryover": 0.0,
       "net_gain": 329.25,
       "net_lt": 0.0,

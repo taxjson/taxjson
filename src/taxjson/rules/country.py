@@ -110,13 +110,13 @@ def parse_basis(country: Optional[str]) -> Dict[str, Any]:
 
 
 def marked_close_decides(country: Optional[str]) -> bool:
-    """Whether the books read a row by the broker's CLOSE mark: Canada (a
-    row marked CLOSE never opens a position, CA-OPT-12, CA-ACB-11). The
-    US books go by position (backlog TJ-5369). With no country (None or
+    """Whether the books read a row by the broker's CLOSE mark (a row
+    marked CLOSE never opens a position, CA-OPT-12/CA-ACB-11, US-BASIS-04).
+    With no country (None or
     blank) the neutral answer, False: no country's reading is guessed."""
     if country is None or (isinstance(country, str) and not country.strip()):
         return False
-    return canonical_country(country) == CANADA
+    return canonical_country(country) in (CANADA, USA)
 
 
 def plans_taxed_as_ordinary(country: Optional[str]) -> FrozenSet[str]:

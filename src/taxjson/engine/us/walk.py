@@ -20,7 +20,7 @@ from taxjson.engine.assign import _day_gap
 from taxjson.rules import ids as R
 from taxjson.engine.consts import _ZERO, _HALF_CENT
 from taxjson.engine.journal import (
-    _MOVE_DESC_RE, _opening_source, _is_listing_journal, _journal_factor,
+    _opening_source, _is_listing_journal, _journal_factor,
 )
 from taxjson.engine.replacement import receives_on_buy
 from taxjson.engine.rows import after_cover_record
@@ -39,6 +39,8 @@ from taxjson.engine.us.lots import (
 )
 
 from taxjson.engine.us.trades import _us_walk_buy, _us_walk_sell, _us_deliver_to_short
+from taxjson.engine.us import short_holding
+from taxjson.engine.us.moves import accepted_units, external_peer
 
 if TYPE_CHECKING:
     from taxjson.model.transaction import TaxTransaction
@@ -77,10 +79,8 @@ def _us_walk_lot_move(*, _book_accounts: Set[str], _moves_done: Set[RowId], ikey
         return
     _other = run._move_pair.get(tx.id)
     if _other is None:
-        _mm = _MOVE_DESC_RE.match(tx.description or '')
-        _peer = (_mm.group(2) if _mm and tx.quantity < 0
-                 else _mm.group(1) if _mm else None)
-        if _peer is None or _peer in _book_accounts:
+        _peer = external_peer(tx, _book_accounts)
+        if _peer is None:
             _us_note(run, tx.date,
                   f"warning: ATTENTION: own-account move: "
                   f"{symbol} {tx.quantity:+g} in {tx.account} "
@@ -138,15 +138,16 @@ def _us_walk_lot_move(*, _book_accounts: Set[str], _moves_done: Set[RowId], ikey
     # a cover row in the tax books, said on every run. Only the
     # rest move as lots. §1259 is not modelled.
     _sh = sum(l_['qty'] for l_ in run.inventory_short.get(_kd, []))
+    _held = sum(l_['qty'] for l_ in run.inventory_long.get(_ks, []))
+    _units = accepted_units(_q, _held, _sh)
     _rows: List[_GainRow]
     _cov, _rows = 0.0, []
     if _sh > run.epsilon:
-        _held = sum(l_['qty'] for l_ in run.inventory_long.get(_ks, []))
         _cov, _rows = _us_deliver_to_short(
             run, _in, _kd, _us_draw_long_lots(
-                run, _ks, symbol, min(_q, _held, _sh), tx.date),
+                run, _ks, symbol, _units.cover, tx.date),
             Decimal(1), symbol_traces, tax_books=True)
-    _moved = _us_move_long_lots(run, _ks, _kd, symbol, _q - _cov, tx.date)
+    _moved = _us_move_long_lots(run, _ks, _kd, symbol, _units.moved, tx.date)
     _got = _cov + _moved
     _miss = _q - _got
     if _miss <= max(run.epsilon, run._dust_noise(_q)):
@@ -157,7 +158,7 @@ def _us_walk_lot_move(*, _book_accounts: Set[str], _moves_done: Set[RowId], ikey
         # short first, at an unknown cost, as a journal's do
         # (TJ-3439; backlog TJ-3456).
         _more, _r2 = _us_deliver_to_short(run, _in, _kd, [{
-            'qty': min(_miss, _sh - _cov), 'cost_basis': Decimal(0),
+            'qty': _units.unknown_cover, 'cost_basis': Decimal(0),
             'date': tx.date, 'tainted': True}], Decimal(1), symbol_traces,
             tax_books=True)
         _rows += _r2
@@ -229,8 +230,8 @@ def _us_move_cover_line(symbol: str, date: str, src: str, dst: str, q: float, sh
         f"as booked at the move, before any later wash-sale add), and "
         + (f"the other {moved:g} move as lots. " if moved > 1e-9
            else "none move as lots. ")
-        + "The term reads the lot delivered only (§1233): your other "
-        "holdings of the security were not read for it. A constructive "
+        + "The term includes your taxable holdings of the same security "
+        "and the quantity limits of §1233. A constructive "
         "sale while the account held both (§1259) is not modelled.")
 
 
@@ -259,10 +260,12 @@ def _us_walk_split(*, _main_split_groups: Set[_RenameKey], run: _USRun, symbol: 
         # cost-per-share by 1/ratio (so total cost stays put).
         # Blended mode: a split is a property of the
         # SECURITY — scale every account's key.
+        scaled: Set[int] = set()
         for inv in (run.inventory_long, run.inventory_short):
             for _k in _split_keys(inv):
                 for lot in inv[_k]:
                     lot['qty'] = lot['qty'] * ratio
+                short_holding.scale_lots(run, inv[_k], ratio, scaled)
                 # Cost basis is held in Decimal; multiplying
                 # qty by ratio implicitly scales cost-per-
                 # share by 1/ratio because the cost field
@@ -593,6 +596,7 @@ def _us_stock_dividend_owed(*, ikey: _IKey, run: _USRun, symbol: str, symbol_tra
                 else tx.quantity * _lot['qty'] / _owed)
         _lot['qty'] = _lot['qty'] + _add
         _left -= _add
+    short_holding.scale_lots(run, _owing, _ratio, set())
     _us_grow_rep_capacity(run, symbol, tx.date, _owing, _ratio, short=True)
     run.rules.setdefault(tx.id, {})[tx.id] = R.US_STKDIV_06    # its rule (RuleTable)
     _us_note(run, tx.date,
@@ -919,6 +923,7 @@ def _us_walk_stock_dividend(*, _boot_blocks: _BootBlocks, ikey: _IKey, run: _USR
         _recent_qty = sum(l['qty'] for l in _recent)
         for _lot in _ent:
             _lot['qty'] = _lot['qty'] * _ratio
+            short_holding.scale_lot(_lot, _ratio)
         _us_grow_rep_capacity(run, symbol, tx.date, _ent, _ratio)
         _later = [l for l in _lots if l not in _ent]
         _moved, _manual = _us_allot_sold_shares(run,
@@ -1201,6 +1206,8 @@ def _us_exchange_block(tx: TaxTransaction, symbol: str, drawn: _USLot, acq: str)
     its units and basis as booked (`plain`: the whole carried basis is on that lot)."""
     return {'account': tx.account, 'symbol': symbol, 'date': tx.date, 'qty': drawn['qty'],
             'acquired': drawn['date'], 'eff': acq, 'tainted': bool(drawn.get('tainted')),
+            'holding_marks': drawn.get('_1233_pending', ()),
+            'holding_reset': drawn.get('_1233_reset', ''),
             'to': '', 'lot': None, 'lot_qty': 0.0, 'basis': Decimal(0), 'plain': False}
 
 
@@ -1317,7 +1324,7 @@ def _us_walk_reorg(*, _boot_blocks: _BootBlocks, ikey: _IKey, run: _USRun, symbo
             # rate (and the whole-share fraction) between them.
             _r = (_val / _src_value
                   if _src_value > 0 and _val > 0 else Decimal(1))
-            _new = [{
+            _new: List[_USLot] = [{
                 'qty': tx.quantity * float(_f),
                 'cost_basis': _nb * _r,
                 'wash_deferred': _wd * _r if _wd else Decimal(0),
@@ -1334,6 +1341,11 @@ def _us_walk_reorg(*, _boot_blocks: _BootBlocks, ikey: _IKey, run: _USRun, symbo
                 if _b[7] is not None:
                     _b[7]['lots'].append(_l)
             for _x, _l in zip(_xs, _new):
+                if _l['qty'] > run.epsilon:
+                    _l['_1233_pending'] = tuple((key, factor * _x['qty'] / _l['qty'])
+                        for key, factor in _x['holding_marks'])
+                if _x['holding_reset']:
+                    _l['_1233_reset'] = _x['holding_reset']
                 _x.update(to=symbol, lot=_l, lot_qty=_l['qty'],
                           basis=_l['cost_basis'], plain=(_r == 1))
                 _l['_exchanged'] = _x       # (its parts keep naming the block)
@@ -1381,6 +1393,47 @@ def _us_assign_route(run: _USRun, tx: TaxTransaction, symbol: str
               f"realized directly. If a stock leg is missing "
               f"from your input, add it and re-run.")
     return False, None
+
+
+def _us_walk_opening(run: _USRun, tx: TaxTransaction, ikey: _IKey, symbol: str) -> None:
+    """An unknown lot; a synthesized close's own opening is consumed first."""
+    from taxjson.lib.unbacked_close import is_unbacked_opening
+
+    def _add(lots: List[_USLot], lot: _USLot) -> None:
+        if is_unbacked_opening(tx):
+            lots.insert(0, lot)
+        else:
+            lots.append(lot)
+    qty = tx.quantity
+    if abs(qty) < run.epsilon:
+        return
+    if qty > 0:
+        _add(run.inventory_long.setdefault(ikey, []), {
+            'qty': abs(qty),
+            'cost_basis': Decimal(0),
+            'date': tx.date,
+            'effective_acq_date': tx.date,
+            'id': tx.id,
+            'tainted': True,
+            # (the line's own fields, for the record: TJ-3209)
+            'unknown_from': _opening_source(tx, symbol),
+        })
+    else:
+        # Short-side lots use a different shape than long
+        # lots: the disposition path reads `proceeds`, not
+        # `cost_basis` (engine/us/trades.py). A naive long-lot
+        # shape here would KeyError on the first BUY-CLOSE.
+        # `effective_open_date` mirrors the live short-open
+        # path's field name.
+        _add(run.inventory_short.setdefault(ikey, []), {
+            'qty': abs(qty),
+            'proceeds': Decimal(0),
+            'date': tx.date,
+            'effective_open_date': tx.date,
+            'id': tx.id,
+            'tainted': True,
+            'unknown_from': _opening_source(tx, symbol),
+        })
 
 
 def _us_walk_rows(*, run: _USRun) -> Tuple[Optional[_USLotsNow], Optional[_USLotsNow]]:
@@ -1480,36 +1533,7 @@ def _us_walk_rows(*, run: _USRun) -> Tuple[Optional[_USLotsNow], Optional[_USLot
         # disposition path below propagates the flag to its gain
         # entry — same end-state as Canada's tainted-pool model.
         if tx.action == 'OPENING_BALANCE':
-            qty = tx.quantity
-            if abs(qty) < run.epsilon:
-                continue
-            if qty > 0:
-                run.inventory_long.setdefault(ikey, []).append({
-                    'qty': abs(qty),
-                    'cost_basis': Decimal(0),
-                    'date': tx.date,
-                    'effective_acq_date': tx.date,
-                    'id': tx.id,
-                    'tainted': True,
-                    # (the line's own fields, for the record: TJ-3209)
-                    'unknown_from': _opening_source(tx, symbol),
-                })
-            else:
-                # Short-side lots use a different shape than long
-                # lots: the disposition path reads `proceeds`, not
-                # `cost_basis` (engine/us/trades.py). A naive long-lot
-                # shape here would KeyError on the first BUY-CLOSE.
-                # `effective_open_date` mirrors the live short-open
-                # path's field name.
-                run.inventory_short.setdefault(ikey, []).append({
-                    'qty': abs(qty),
-                    'proceeds': Decimal(0),
-                    'date': tx.date,
-                    'effective_open_date': tx.date,
-                    'id': tx.id,
-                    'tainted': True,
-                    'unknown_from': _opening_source(tx, symbol),
-                })
+            _us_walk_opening(run, tx, ikey, symbol)
             continue
 
         # ----- ADJUST (return of capital / manual basis adjustment) ---

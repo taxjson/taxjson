@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from taxjson.engine.rows import RowId, RuleTable
     from taxjson.engine.us.lot_store import _USInventory, _USLot
     from taxjson.engine.us.terms import _AcctRatios
+    from taxjson.engine.us.short_holding import ShortHolding
     from taxjson.engine.us.trades import _GainRow
     from taxjson.engine.us.wash import _RepRecord
 
@@ -198,3 +199,5 @@ class _USRun:
     window_days: int
     year_end: Optional[str]
     year_end_basis: Optional[str]
+    short_holding: Dict[int, ShortHolding]
+    short_holding_active: Set[int]

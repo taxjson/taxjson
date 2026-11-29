@@ -36,5 +36,6 @@ Part I — short-term → Schedule D Part I     40,730.31  41,304.46          90
 ------------------------------------------------------------------------------------------
 RETURN                                      40,730.31  41,304.46          903.40    329.25
 
-! 2 sales with no purchase NOT in these totals, or a short — tjs find-missing-history
+! 1 sale with an unknown cost NOT in these totals: report them by hand — tjs form-export
+! 1 sale with no purchase NOT in these totals, or a short (GHOSTQ.US) — tjs find-missing-history
 More: tjs sum --details (notes); per sale: tjs form-export

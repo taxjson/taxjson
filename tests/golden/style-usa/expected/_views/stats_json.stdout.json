@@ -112,7 +112,7 @@
   "scope": "tax year 2024",
   "sheltered": false,
   "sheltered_accounts": [],
-  "tainted_skipped": 0,
+  "tainted_skipped": 1,
   "total": {
     "avg_loss": -224.26,
     "avg_win": 128.57,

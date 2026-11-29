@@ -1542,7 +1542,7 @@ def _export_report(args: argparse.Namespace, rep: Optional[Dict[str, Any]], tain
                 unknown_cost=max(tainted, len(manual)),
                 no_purchase=args.no_purchase,
                 unbacked_cover=args.unbacked_cover,
-                covers_by_hand=args.form == "schedule3",
+                covers_by_hand=True,
                 conservation=_RD.conservation_lines(
                     list(args.files) + list(args.crypto)),
                 in_kind_unbooked=args.in_kind_unbooked,

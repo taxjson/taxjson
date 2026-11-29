@@ -12,8 +12,9 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence,
 
 from taxjson.lib.option_symbols import is_option_symbol, parse_option_expiry
 from taxjson.lib.row_types import is_opening_row
-from taxjson.lib.unbacked_close import (OPENING_KIND, OPENINGS_KEY, Backing, OrderStarts,
-                                        close_backing, close_marks, is_unbacked_opening)
+from taxjson.lib.unbacked_close import (Backing, OrderStarts, close_backing, close_marks,
+                                        _unbacked_opening, _unbacked_openings as _unbacked_openings,
+                                        _row_part)
 from taxjson.lib.pool_eps import pool_qty_eps
 from taxjson.model.transaction import TaxTransaction
 from taxjson.engine.journal import _is_listing_journal
@@ -589,58 +590,6 @@ def _unbacked_parts(router: _MarkedShortRouter, t: TaxTransaction
     first = _row_part(t, b.backed, 'C', t.id)
     rest = _row_part(t, abs(float(t.quantity)) - b.backed, 'C', f"{t.id}#2", rest_of=first)
     return (first, _unbacked_opening(rest), rest)
-
-
-def _unbacked_opening(close: TaxTransaction) -> TaxTransaction:
-    """The opening of a CLOSE row's unbacked units: what `close` closed,
-    held (or written, or short) before the files at a cost the files do
-    not give. An OPENING_BALANCE row as a .tt `OPENING ... cost=unknown`
-    line's, dated and timed as its close (lib/unbacked_close OPENING_KIND:
-    it sorts at that row, just before it), so the close is reported by
-    hand and no position is left."""
-    q = -float(close.quantity)
-    return TaxTransaction(
-        action='OPENING_BALANCE', type=OPENING_KIND, date=close.date, time=close.time,
-        date_settle=close.date_settle, symbol=close.symbol, quantity=q, currency=close.currency,
-        price=0.0, net_amount=0.0, account=close.account, id=f"{close.id}#open",
-        description=('UNBACKED CLOSE: the broker marks this ' + ('sale' if q > 0 else 'purchase')
-                     + ' closing, the account holds nothing it closes: '
-                     + ('bought before the files, cost unknown' if q > 0
-                        else 'written or sold short before the files, proceeds unknown')
-                     + f' (qty={q:g})'))
-
-
-def _unbacked_openings(rows: Sequence[TaxTransaction]) -> Dict[str, Any]:
-    """The gains document's record of the openings the cut gave marked
-    CLOSE rows' unbacked units (lib/unbacked_close OPENINGS_KEY: the
-    account, symbol, the close row's date and id, the opening's signed
-    units), so every view of the books' positions counts the units the
-    books did; {} when there is none."""
-    found = [{'account': str(t.account or ''), 'symbol': t.symbol, 'date': t.date,
-              'quantity': float(t.quantity), 'close': str(t.id)[:-len('#open')]}
-             for t in rows if is_unbacked_opening(t)]
-    return {OPENINGS_KEY: found} if found else {}
-
-
-def _row_part(t: TaxTransaction, units: float, code: str, part_id: Optional[str], *,
-              rest_of: Optional[TaxTransaction] = None) -> 'TaxTransaction':
-    """`units` of trade `t`, its money pro rata (`rest_of`: the part
-    already cut, this one takes what it left, so the two add up to the
-    row exactly). `code`: what this part does, the broker's own letter."""
-    q = float(t.quantity)
-    sign = 1.0 if q > 0 else -1.0
-    frac = units / abs(q)
-
-    def share(field: str) -> float:
-        v = float(getattr(t, field) or 0.0)
-        if rest_of is not None:
-            return v - float(getattr(rest_of, field) or 0.0)
-        return v * frac
-    return replace(t, quantity=sign * units, proceeds=share('proceeds'),
-                   commission=share('commission'), fee=share('fee'),
-                   net_amount=share('net_amount'),
-                   gross_amount=share('gross_amount'),
-                   open_close=code, id=part_id)
 
 
 def _router_move_key(t: TaxTransaction, date_of: Callable[[TaxTransaction], str]) -> Tuple[str, int]:

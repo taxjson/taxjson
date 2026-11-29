@@ -7,6 +7,51 @@ import unittest
 from _support.release_pii_sandbox import REPO_ROOT, _ACCT, _NAME, _Sandbox
 
 
+class TestPublisherAccountNumbers(_Sandbox):
+    """TJ-4971: the dev gate applies the publisher's labelled-number rule."""
+
+    def test_labelled_numbers_of_six_or_more_digits_are_masked(self):
+        for label in ("Account Number: ", "ACCT no. ", "acct # ", '"account number": "'):
+            for digits in ("468" + "531", "9990" + "1234", "46853" + "102917"):
+                with self.subTest(label=label, length=len(digits)):
+                    result = self.scan("--text", stdin=f"{label}{digits}\n")
+                    self.assertEqual(result.returncode, 1, result.stdout)
+                    self.assertIn("labelled account number", result.stdout)
+                    self.assertNotIn(digits, result.stdout + result.stderr)
+
+    def test_publisher_placeholders_do_not_hide_a_second_number(self):
+        for digits in ("999000", "00000000", "123456", "987654", "00110011"):
+            with self.subTest(digits=digits):
+                self.assertEqual(self.scan("--text", stdin=f"acct no: {digits}\n").returncode, 0)
+        digits = "468" + "531"
+        result = self.scan("--text", stdin=f"acct no: 999000; acct no: {digits}\n")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertNotIn(digits, result.stdout)
+        for text in ("acct no: 12345", f"discount number: {digits}", f"account balance: {digits}"):
+            self.assertEqual(self.scan("--text", stdin=text + "\n").returncode, 0, text)
+
+    def test_tree_and_ad_hoc_scan_the_same_label(self):
+        digits = "468" + "531"
+        path = self.repo / "notes.txt"
+        path.write_text(f"acct number = {digits}\n")
+        for args in ((), (str(path),)):
+            result = self.scan(*args)
+            self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertIn("labelled account number", result.stdout)
+            self.assertNotIn(digits, result.stdout)
+
+    def test_diff_and_message_use_the_rule_and_honor_explicit_markers(self):
+        digits = "468" + "531"
+        line = f"acct number = {digits}"
+        diff = f"diff --git a/notes.txt b/notes.txt\n--- a/notes.txt\n+++ b/notes.txt\n@@ -0,0 +1 @@\n+{line}\n"
+        for mode, contents in (("--diff", diff), ("--message", line + "\n")):
+            result = self.scan(mode, stdin=contents)
+            self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertIn("labelled account number", result.stdout)
+            self.assertNotIn(digits, result.stdout)
+        self.assertEqual(self.scan("--text", stdin=line + " # pii-ok: synthetic\n").returncode, 0)
+
+
 class TestTreeScan(_Sandbox):
     def test_denylist_case_insensitive_and_separator_tolerant(self):
         spaced = _ACCT[:4] + " " + _ACCT[4:]
