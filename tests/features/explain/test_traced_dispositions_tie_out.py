@@ -424,7 +424,7 @@ class TestPendingElectionsEverywhere(unittest.TestCase):
 
 # margin's 2026-01-05 loss of 200 is a wash sale: other bought the
 # replacement on 2025-12-15 and sold it on 2025-12-17, in filed 2025.
-# The basis add is booked as its own row in 2026 (US-WASH-22).
+# The basis add remains on the December 2025 sale (US-WASH-22).
 _RETRO_BOOKS = {
     "margin": ("BUYSELL 2025-01-02 09:30:00 ZZQ.US 10 USD 50 500 0\n"
                "BUYSELL 2026-01-05 09:30:00 ZZQ.US -10 USD 30 300 0\n"),
@@ -442,9 +442,8 @@ class TestLockedYearRetroWash(unittest.TestCase):
                               currency="USD", account=acct)
 
     @rule(R.US_WASH_22)
-    def test_tj0313_standalone_books_the_add_in_the_loss_year(self):
-        """TJ-0313: saved 2026 gain -200 (the add row), audit gain 0 and
-        the add row called fabricated."""
+    def test_standalone_keeps_the_add_in_the_replacement_year(self):
+        """US-005: audit and computation agree; a lock creates no extra sale."""
         from taxjson.lib.pipeline import GainsRequest, run_gains
         rows = [self._tx("margin", "2025-01-02", 10, 500),
                 self._tx("other", "2025-12-15", 10, 300),
@@ -458,7 +457,7 @@ class TestLockedYearRetroWash(unittest.TestCase):
                 res = run_gains(rows, req=GainsRequest(
                     country="usa", taxable=True, year=2026,
                     locked_years=(2025,)))
-            self.assertAlmostEqual(res["summary"]["total_gain"], -200.0)
+            self.assertAlmostEqual(res["summary"]["total_gain"], 0.0)
             (p / "check.json").write_text(json.dumps(res, default=str))
             argv = ["--country", "usa", "--year", "2026",
                     "--base", str(p / "base.json"),
@@ -468,20 +467,15 @@ class TestLockedYearRetroWash(unittest.TestCase):
             rc, doc, err = _audit(argv + ["--locked-year", "2025"])
             self.assertEqual(rc, 0, (doc, err))
             self.assertFalse(doc["failed"])
-            self.assertAlmostEqual(doc["total_gain"], -200.0, places=2)
+            self.assertAlmostEqual(doc["total_gain"], 0.0, places=2)
             add = [e for e in doc["events"]
                    if e["id"].endswith("-wash-basis")]
-            self.assertEqual(len(add), 1)
-            self.assertTrue(add[0]["tie_out"]["ties"])
-            self.assertEqual(add[0]["warnings"], [])
-            self.assertTrue(add[0]["sources"])
+            self.assertEqual(add, [])
             self.assertNotIn("ATTENTION", err)
-            _rc, out, _e = _quiet(AUDIT.main,
-                                  argv + ["--locked-year", "2025"])
-            self.assertIn("WASH-SALE BASIS ADD", " ".join(out.split()))
-            # Without the lock the books differ: the audit says so.
+            # The lock only changes review information, never tax figures.
             rc, doc, _err = _audit(argv)
-            self.assertEqual(rc, 1)
+            self.assertEqual(rc, 0)
+            self.assertAlmostEqual(doc["total_gain"], 0.0)
 
     @rule(R.US_WASH_22)
     def test_tj0313_project_audit_passes_the_locks(self):
@@ -495,9 +489,9 @@ class TestLockedYearRetroWash(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr[-3000:])
             doc = json.loads(r.stdout)
             self.assertFalse(doc["failed"])
-            self.assertTrue(any(e["id"].endswith("-wash-basis")
+            self.assertFalse(any(e["id"].endswith("-wash-basis")
                                 for e in doc["events"]))
-            self.assertAlmostEqual(doc["total_gain"], -200.0, places=2)
+            self.assertAlmostEqual(doc["total_gain"], 0.0, places=2)
 
 
 class TestTraceOnDemand(unittest.TestCase):

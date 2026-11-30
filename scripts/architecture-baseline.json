@@ -705,7 +705,7 @@
    237
   ],
   "src/taxjson/bin/taxjson_split_gains.py::split_for_account": [
-   163
+   167
   ],
   "src/taxjson/bin/taxjson_t1135.py::build_report": [
    359
@@ -762,28 +762,28 @@
    279
   ],
   "src/taxjson/engine/us/taxrules.py::USATaxRules._finish": [
-   192
+   193
   ],
   "src/taxjson/engine/us/taxrules.py::USATaxRules._prepare": [
-   355
+   369
   ],
   "src/taxjson/engine/us/trades.py::_us_walk_buy": [
-   458
+   460
   ],
   "src/taxjson/engine/us/trades.py::_us_walk_sell": [
-   333
+   280
   ],
   "src/taxjson/engine/us/walk.py::_us_walk_adjust": [
    181
   ],
   "src/taxjson/engine/us/walk.py::_us_walk_rows": [
-   203
+   210
   ],
   "src/taxjson/engine/us/walk.py::_us_walk_spinoff": [
-   173
+   193
   ],
   "src/taxjson/lib/brokerages/coinbase.py::CoinbaseBrokerage._build_convert": [
-   198
+   190
   ],
   "src/taxjson/lib/brokerages/ib_extractor.py::IbBrokerage.prepare_files": [
    167
@@ -990,10 +990,10 @@
    393
   ],
   "src/taxjson/lib/tax_logic.py::_canada": [
-   2768
+   2773
   ],
   "src/taxjson/lib/tax_logic.py::_usa": [
-   2008
+   2045
   ],
   "src/taxjson/lib/ticker_map_rules.py::_parse_map_text": [
    255
@@ -1139,7 +1139,7 @@
    "src/taxjson/lib/opening.py": 4,
    "src/taxjson/lib/option_boundary.py": 4,
    "src/taxjson/lib/option_yield.py": 7,
-   "src/taxjson/lib/pipeline.py": 17,
+   "src/taxjson/lib/pipeline.py": 12,
    "src/taxjson/lib/positions_check.py": 5,
    "src/taxjson/lib/price_chain.py": 1,
    "src/taxjson/lib/purchase_drafts.py": 3,

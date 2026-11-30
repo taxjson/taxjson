@@ -11,9 +11,6 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tupl
 from datetime import datetime
 
 from taxjson.model import money as M
-from taxjson.lib.option_symbols import (
-    _FUTURES_PREFIX_RE, is_option_symbol, parse_option_underlying,
-)
 from taxjson.lib.row_types import SPINOFF_355_TYPE
 from taxjson.model.transaction import TaxTransaction
 from taxjson.engine.splits import _multi_ratio_rename_groups
@@ -73,14 +70,10 @@ def outside_1091(sym: str) -> bool:
     wash-sale rule: its loss is never disallowed (tax-logic US-WASH-18;
     TJ-0506: an index option's loss was washed, though Form 6781's list
     named it). US only: Canada's s.54 covers any property."""
-    s = str(sym or '')
-    if is_option_symbol(s):
-        if _FUTURES_PREFIX_RE.match(parse_option_underlying(s) or ''):
-            return True
-    # A plain future is one unless the ticker.map declares it a
-    # security future (SECFUT; section_1256_kind, TJ-0730).
+    # SECFUT excludes both a securities future and an option on it.
+    # Use the same classification as the filing outputs.
     from taxjson.lib.futures import section_1256_kind
-    return bool(section_1256_kind(s))
+    return bool(section_1256_kind(sym))
 
 
 # A share count at the share pools' precision (pool_eps._SHARE_QTY_EPS,

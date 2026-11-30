@@ -253,6 +253,7 @@
    "trace": [],
    "wash_basis_added": [
     {
+     "acquisition_id": "c95d0e0c59173712",
      "amount": 419.123,
      "loss_account": "A2",
      "loss_date": "2025-03-20",
@@ -316,6 +317,7 @@
    "trace": [],
    "wash_basis_added": [
     {
+     "acquisition_id": "c95d0e0c59173712",
      "amount": 772.5975,
      "loss_account": "A2",
      "loss_date": "2025-03-20",

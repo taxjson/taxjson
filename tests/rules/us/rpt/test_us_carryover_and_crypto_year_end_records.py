@@ -3,7 +3,7 @@ handoff, carryover and check-filed agree with the run.
 
 - TJ-0296 US `carryover` reads the filed locks before its gains run: a
   wash-sale basis add whose replacement was sold in a locked year is
-  booked in the loss's year, as the pipeline books it (US-WASH-22);
+  retained in the replacement year, separately from carryovers (US-WASH-22);
 - TJ-0323 US `carryover` names a crypto account's unknown-cost sales
   (warning, --json `excluded_unknown_cost` / `incomplete_years`) and
   counts its rows in `first_transaction_year`;
@@ -102,9 +102,7 @@ _CROSS_YEAR = [_tx("margin", "2025-01-02", 10, 500),
 
 @rule(R.US_RPT_08, R.US_WASH_22)
 class TestUsCarryoverLockedYearWash(unittest.TestCase):
-    """TJ-0296: the ledger ran its gains before reading the locks, so the
-    add went to the locked 2025 sale, whose filed figure then replaced
-    the year, and the 200.00 loss was in no year (2026 net 0.00).
+    """US-005: corrected prior-year results, with carryover in its own channel.
 
     Formerly: test_fix_1027_yearend.TestUsCarryoverLockedYearWash"""
 
@@ -114,7 +112,7 @@ class TestUsCarryoverLockedYearWash(unittest.TestCase):
         self.p = Path(td.name)
         self.base = _book(self.p / "margin_base.json", _CROSS_YEAR)
 
-    def test_locked_year_books_the_add_in_the_loss_year(self):
+    def test_locked_year_keeps_adjustment_and_carryover_separate(self):
         from taxjson.lib.filed_locks import aggregates_from_gains
         from taxjson.bin.taxjson_filed import write_snapshot
         filed = _quiet_gains(_CROSS_YEAR, year=2025, locked_years=(2025,))
@@ -125,14 +123,15 @@ class TestUsCarryoverLockedYearWash(unittest.TestCase):
                                   filed, year=2025)}, force=False)
         rc, out, err = _carryover([
             str(self.base), "--country", "usa", "--project-year", "2026",
-            "--filed-lock", f"2025={lock}", "--claimed-year", "2026=0",
+            "--filed-lock", f"2025={lock}", "--claimed-year", "2025=0",
+            "--claimed-year", "2026=0",
             "--json"])
         self.assertEqual(rc, 0, err)
         doc = json.loads(out)
         rows = {r["year"]: r for r in doc["rows"]}
-        self.assertEqual(run_2026["summary"]["total_gain"], -200.0)
-        self.assertAlmostEqual(rows[2026]["net_gain"], -200.0, places=2)
-        self.assertAlmostEqual(doc["final_carryforward"], 200.0, places=2)
+        self.assertEqual(run_2026["summary"]["total_gain"], 0.0)
+        self.assertAlmostEqual(rows[2026]["net_gain"], 0.0, places=2)
+        self.assertAlmostEqual(doc["final_carryforward"], 190.0, places=2)
         # The locked year: its filed figure, and the books agree with it.
         self.assertTrue(rows[2025]["from_lock"])
         self.assertAlmostEqual(rows[2025]["net_gain"],

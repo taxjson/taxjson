@@ -90,11 +90,11 @@ def _us_plan_paid_pil(ptx: TaxTransaction, paid: Decimal, *, _acct_of_row: Dict[
         if (e.get('account') != ptx.account
                 or _rep_key(e.get('symbol') or '', closed) != cls):
             continue
-        short_on_pay = short_on_pay or _on_pay(
-            e.get('acquired_date') or '', closed)
-        near = (near or near_lo <= (e.get('acquired_date') or '') <= pd_
+        opened = e['short_open_date']
+        short_on_pay = short_on_pay or _on_pay(opened, closed)
+        near = (near or near_lo <= opened <= pd_
                 or near_lo <= closed <= pd_)
-        if not _owes(e.get('acquired_date') or '', closed):
+        if not _owes(opened, closed):
             continue
         f = _rep_units_factor(e['symbol'], closed, pd_) or 1.0
         parts.append(((e, cover_id, lot_id, f),
@@ -140,7 +140,7 @@ def _us_plan_paid_pil(ptx: TaxTransaction, paid: Decimal, *, _acct_of_row: Dict[
             continue
         e, cover_id, lot_id, f = cover
         closed = e.get('trade_date') or e.get('date') or ''
-        gap = _day_gap(e.get('acquired_date') or '', closed)
+        gap = _day_gap(e['short_open_date'], closed)
         if gap is None or gap > 45:
             continue
         units[(cover_id, lot_id)] = paid * M.of(f) / M.of(total)

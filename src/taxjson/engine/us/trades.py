@@ -23,8 +23,9 @@ from taxjson.engine.us.lot_store import (
 )
 from taxjson.engine.us.terms import held_more_than_one_year, _US_MONEY_EPSILON
 from taxjson.engine.us.wash import (
-    _us_rkey_on, _us_rep_units_factor, _us_ix, _us_set_ref, _us_find_replacements_in_window,
-    _us_record_sold_replacement, _us_record_left_shares, _us_apply_held_long, _us_apply_held_short,
+    _us_rkey_on, _us_replacement_units, _us_ix, _us_set_ref, _us_find_replacements_in_window,
+    _us_record_sold_replacement, _us_record_left_shares, _us_apply_held_short,
+    _us_match_long_loss,
     _us_with_sold_replacements, _us_match_sold_replacement, _us_name_delivered_lots,
     _us_run_retests, _us_outside_1091, _us_flag_futures_loss, _us_note_rules,
 )
@@ -170,8 +171,7 @@ def _us_walk_buy(*, ikey: _IKey, is_option_assign: bool, run: _USRun, symbol: st
                 # capacity) — and since this decrement
                 # is the self-match guard, that skewed
                 # §1091 quantities directly.
-                _cuf = _us_rep_units_factor(run,
-                    symbol, r['date'], tx.date)
+                _cuf = _us_replacement_units(run, r, symbol, tx.date)
                 r['remaining_qty'] = max(
                     0.0, r['remaining_qty']
                     - chunk_qty / (_cuf or 1.0))
@@ -269,7 +269,7 @@ def _us_walk_buy(*, ikey: _IKey, is_option_assign: bool, run: _USRun, symbol: st
                 # rep['remaining_qty'] is in the rep's own trade-
                 # date units; convert to the loss-date's units
                 # for the comparison, and consume in rep units.
-                _uf = _us_rep_units_factor(run, symbol, rep['date'], tx.date)
+                _uf = _us_replacement_units(run, rep, symbol, tx.date)
                 match_qty = min(remaining_loss_qty,
                                 rep['remaining_qty'] * _uf)
                 match_disallowed_d = D(match_qty) * loss_per_share_d
@@ -378,6 +378,9 @@ def _us_walk_buy(*, ikey: _IKey, is_option_assign: bool, run: _USRun, symbol: st
         run.realized_gains.append(_us_with_delivery(run, tx, entry))
         _us_record_left_shares(run, short_lot, chunk_qty, tx, entry=entry, short=True)
         if run._comp_building:
+            # Delivery can replace acquired_date with the long property's
+            # date for Form 8949. The compensation clock is the short's own.
+            entry['short_open_date'] = short_lot['date']
             run._short_cover_chunks.append(
                 (entry, tx.id, short_lot.get('id')))
 
@@ -607,8 +610,7 @@ def _us_walk_sell(*, ikey: _IKey, is_option_assign: bool, run: _USRun, symbol: s
                 # Same unit conversion as the short side
                 # above: consume the rep's capacity in ITS
                 # trade-date units, not today's.
-                _cuf = _us_rep_units_factor(run,
-                    symbol, r['date'], tx.date)
+                _cuf = _us_replacement_units(run, r, symbol, tx.date)
                 r['remaining_qty'] = max(
                     0.0, r['remaining_qty']
                     - chunk_qty / (_cuf or 1.0))
@@ -655,67 +657,13 @@ def _us_walk_sell(*, ikey: _IKey, is_option_assign: bool, run: _USRun, symbol: s
         wash_reps: List[_RepEntry] = []
         ov_share = _us_ov_share(run, tx)
 
-        # Tainted long lots (basis 0) can't normally lose, but gate
-        # symmetrically with the short side / Canada engine.
-        if (raw_gain < -_US_MONEY_EPSILON and run.detect_wash_sales
-                and not lot.get('tainted')):
-            remaining_loss_qty = chunk_qty
-            chunk_loss = abs(raw_gain)
-            loss_per_share_d = D(chunk_loss) / D(chunk_qty)
-            _reps_here = run.long_replacements.get(
-                _us_rkey_on(run, symbol, tx.date), [])
-            _held = _us_find_replacements_in_window(run,
-                _reps_here, tx.date)
-            candidates: Sequence[_WashCand] = _held
-            if _us_outside_1091(run, symbol):
-                if _held:
-                    _us_flag_futures_loss(run, tx, raw_gain, _held)
-                candidates = []
-            else:
-                # Replacements another taxable account bought
-                # and sold before this loss (US-WASH-22), in the
-                # order acquired; a purchase's still-held shares
-                # match before its sold ones.
-                candidates = _us_with_sold_replacements(
-                    run, candidates, _reps_here, tx)
-            _ov_on = _us_ov_loss(run, tx, chunk_qty, chunk_loss, ov_share)
-            for rep in candidates:
-                if remaining_loss_qty <= run.epsilon:
-                    break
-                if isinstance(rep, tuple):
-                    match_qty, _wr = _us_match_sold_replacement(
-                        run, rep, remaining_loss_qty, loss_per_share_d, tx,
-                        lot, _ov_on, ov_share)
-                    remaining_loss_qty -= match_qty
-                    if _wr is not None:
-                        disallowed_amt += _wr['basis_bump']
-                        replacement_ids.append(_wr['tx_id'])
-                        wash_reps.append(_wr)
-                    continue
-                # Convert the rep's own-units quantity into loss-date
-                # units for matching; consume in rep units.
-                _uf = _us_rep_units_factor(run, symbol, rep['date'], tx.date)
-                match_qty = min(remaining_loss_qty,
-                                rep['remaining_qty'] * _uf)
-                match_disallowed_d = D(match_qty) * loss_per_share_d
-                match_disallowed = M.of(match_disallowed_d)
-                rep['remaining_qty'] -= match_qty / _uf
-                remaining_loss_qty -= match_qty
-                if _ov_on:
-                    assert ov_share is not None, "_us_ov_loss turns the overlap on only with a share"
-                    _us_ov_take(run, tx, rep['tx'], rep['is_sheltered'],
-                             rep.get('is_affiliated'), match_qty,
-                             match_disallowed, ov_share)
-                    continue
-
-                _wr = _us_apply_held_long(run, rep, match_qty, _uf,
-                                          match_disallowed_d, tx.date, lot)
-                if _wr['is_sheltered'] or _wr['is_affiliated']:
-                    permanently_disallowed_amt += match_disallowed
-                else:
-                    disallowed_amt += match_disallowed
-                replacement_ids.append(rep['tx'].id)
-                wash_reps.append(_wr)
+        batch_loss = (tx.date, _us_rkey_on(run, symbol, tx.date),
+                      '' if tx.time in ('', '00:00', '00:00:00') else tx.time
+                      ) in run._untimed_loss_groups
+        if not batch_loss:
+            (disallowed_amt, permanently_disallowed_amt,
+             replacement_ids, wash_reps) = _us_match_long_loss(
+                run, tx, lot, chunk_qty, raw_gain, ov_share)
 
         acq_for_holding = cast("str", lot.get('effective_acq_date', lot['date']))
         is_long_term = held_more_than_one_year(acq_for_holding, tx.date)
@@ -779,6 +727,8 @@ def _us_walk_sell(*, ikey: _IKey, is_option_assign: bool, run: _USRun, symbol: s
                 entry['premium_after_cut'] = M.of(-option_adj_sell)
                 _call_said = True
         run.realized_gains.append(entry)
+        if batch_loss:
+            run._untimed_losses.append((entry, tx, dict(lot)))
         _us_record_sold_replacement(run, lot, entry, chunk_qty, tx)
 
         total_disallowed = disallowed_amt + permanently_disallowed_amt

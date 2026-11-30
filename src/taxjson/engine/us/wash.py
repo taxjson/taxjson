@@ -19,11 +19,11 @@ from decimal import Decimal
 from taxjson.lib.numeric import D
 from taxjson.model import money as M
 from taxjson.rules import ids as R
-from taxjson.engine.consts import _ZERO, _CENT
+from taxjson.engine.consts import _ZERO
 from taxjson.engine.rows import (
     AmbiguousTransferDateError, _iso_ordinal, closed_record, retest_record)
 
-from taxjson.engine.us.lot_store import _us_ov_take, _us_insert_lots
+from taxjson.engine.us.lot_store import _us_ov_take, _us_ov_loss, _us_ov_share, _us_insert_lots
 from taxjson.engine.us.run import _RepIndex
 from taxjson.engine.us.terms import held_more_than_one_year, outside_1091, _US_MONEY_EPSILON
 from taxjson.engine.us.terms import _us_split_covers as _us_split_covers
@@ -144,6 +144,18 @@ def _us_rep_units_factor(run: _USRun, sym: str, from_date: str, to_date: str) ->
     conversion must be too."""
     return run.split_timeline.factor(
         run.split_timeline.canonical(sym), from_date, to_date)
+
+
+def _us_replacement_units(run: _USRun, rep: _RepRecord,
+                          symbol: str, date: str) -> float:
+    """One original replacement unit in the disposition's denomination.
+
+    A merger scales only its source shares. The replacement's actual
+    acquisition symbol therefore identifies its path; the class's merged
+    schedule would also scale native shares of the surviving company.
+    """
+    return run.split_timeline.lineage_factor(
+        rep['tx'].symbol, rep['date'], symbol, date)
 
 def _us_ix(run: _USRun, rep_list: List[_RepRecord]) -> _RepIndex:
     ix_ = run._rep_ix.get(id(rep_list))
@@ -272,17 +284,26 @@ def _us_split_rep_refs(run: _USRun, sym: str, on_date: str, lot: _USLot, part: _
         run._rep_home[id(child)] = ix_
         _us_set_ref(run, child, ref_key, part)
 
+def _us_order_key(tx: TaxTransaction) -> Optional[Tuple[str, str, str, str]]:
+    """The order a timed purchase row is a fill of: its account, security,
+    day and second. None for a row with no clock time (none printed, a
+    midnight placeholder, a file-order broker): it is its own purchase."""
+    time = str(tx.time or '').strip()
+    if time in ('', '00:00', '00:00:00') or tx.no_clock:
+        return None
+    return (str(tx.account or ''), str(tx.symbol or ''), str(tx.date), time)
+
 def _us_find_replacements_in_window(run: _USRun, rep_list: List[_RepRecord],
-                                    loss_date_str: str) -> List[_RepRecord]:
-    # No ID-based self-exclusion: the FIFO pop/partial branches
-    # zero or decrement the consumed shares' rep capacity BEFORE
-    # the wash match runs, so a loss can never match the very
-    # shares it just sold — but the RETAINED shares of a
-    # partially-sold purchase are genuine §1091 replacements
-    # (brokers report code W on them), and excluding the whole
-    # originating purchase by tx id made the disallowance depend
-    # on order granularity: one 200-share order → loss allowed,
-    # two 100-share orders same day → loss disallowed.
+                                    loss_date_str: str, *,
+                                    acquisition_id: Optional[RowId] = None
+                                    ) -> List[_RepRecord]:
+    # Rev. Rul. 56-602: the retained portion of the purchase whose
+    # shares are sold is not a new acquisition replacing that loss.
+    # Separate purchases remain candidates, even when part of a later
+    # purchase is sold by the same disposition. Shorts use their own
+    # existing rule and omit acquisition_id. The fills of one order
+    # (`_us_order_key`) are one purchase: how the broker filled the buy
+    # never decides the loss (TJ-5591).
     try:
         loss_ord = _iso_ordinal(loss_date_str)
     except ValueError:
@@ -290,8 +311,20 @@ def _us_find_replacements_in_window(run: _USRun, rep_list: List[_RepRecord],
     out = []
     # The records dated within the window, in list order (a
     # record whose date does not parse is never one).
-    for rep in _us_ix(run, rep_list).within(loss_ord, run.window_days,
-                                    run.window_days):
+    within = list(_us_ix(run, rep_list).within(loss_ord, run.window_days,
+                                               run.window_days))
+    own_order = None
+    if acquisition_id is not None:
+        for rep in within:
+            if rep['tx'].id == acquisition_id:
+                own_order = _us_order_key(rep['tx'])
+                break
+    for rep in within:
+        if acquisition_id is not None and (
+                rep['tx'].id == acquisition_id
+                or (own_order is not None
+                    and _us_order_key(rep['tx']) == own_order)):
+            continue
         if rep['remaining_qty'] <= run.epsilon:
             continue
         if getattr(rep['tx'], 'type', '') \
@@ -383,8 +416,7 @@ def _us_record_left_shares(run: _USRun, lot: _USLot, qty: float, tx: TaxTransact
             or lot.get('wash_basis_spent')
             or not run.detect_wash_sales):
         return None
-    _uf = _us_rep_units_factor(run, tx.symbol, rep['date'],
-                            tx.date) or 1.0
+    _uf = _us_replacement_units(run, rep, tx.symbol, tx.date) or 1.0
     ch: _LeftChunk = {'entry': entry, 'avail': qty / _uf, 'sale_tx': tx}
     if entry is None:
         ch['lots'] = []
@@ -457,6 +489,167 @@ def _us_sold_replacements_in_window(run: _USRun, rep_list: List[_RepRecord],
                              > _US_MONEY_EPSILON)
             out.append((rep, ch))
     return out
+
+def _us_match_long_loss(run: _USRun, tx: TaxTransaction, lot: _USLot,
+                        chunk_qty: float, raw_gain: Decimal,
+                        ov_share: Optional[List[Decimal]]
+                        ) -> Tuple[Decimal, Decimal, List[RowId], List[_RepEntry]]:
+    """Match one long-lot loss, immediately or in an untimed day's batch."""
+    symbol = tx.symbol
+    disallowed_amt = permanently_disallowed_amt = _ZERO
+    replacement_ids: List[RowId] = []
+    wash_reps: List[_RepEntry] = []
+    # Tainted long lots (basis 0) can't normally lose, but gate
+    # symmetrically with the short side / Canada engine.
+    if (raw_gain < -_US_MONEY_EPSILON and run.detect_wash_sales
+            and not lot.get('tainted')):
+        remaining_loss_qty = chunk_qty
+        chunk_loss = abs(raw_gain)
+        loss_per_share_d = D(chunk_loss) / D(chunk_qty)
+        _reps_here = run.long_replacements.get(
+            _us_rkey_on(run, symbol, tx.date), [])
+        _held = _us_find_replacements_in_window(run,
+            _reps_here, tx.date, acquisition_id=lot.get('id'))
+        candidates: Sequence[_WashCand] = _held
+        if _us_outside_1091(run, symbol):
+            if _held:
+                _us_flag_futures_loss(run, tx, raw_gain, _held)
+            candidates = []
+        else:
+            # Replacements another taxable account bought
+            # and sold before this loss (US-WASH-22), in the
+            # order acquired; a purchase's still-held shares
+            # match before its sold ones.
+            candidates = _us_with_sold_replacements(
+                run, candidates, _reps_here, tx)
+            candidates = [c for c in candidates
+                          if (c[0] if isinstance(c, tuple) else c)
+                          ['tx'].id != lot.get('id')]
+        _ov_on = _us_ov_loss(run, tx, chunk_qty, chunk_loss, ov_share)
+        for rep in candidates:
+            if remaining_loss_qty <= run.epsilon:
+                break
+            if isinstance(rep, tuple):
+                match_qty, _wr = _us_match_sold_replacement(
+                    run, rep, remaining_loss_qty, loss_per_share_d, tx,
+                    lot, _ov_on, ov_share)
+                remaining_loss_qty -= match_qty
+                if _wr is not None:
+                    disallowed_amt += _wr['basis_bump']
+                    replacement_ids.append(_wr['tx_id'])
+                    wash_reps.append(_wr)
+                continue
+            # Convert the rep's own-units quantity into loss-date
+            # units for matching; consume in rep units.
+            _uf = _us_replacement_units(run, rep, symbol, tx.date)
+            match_qty = min(remaining_loss_qty,
+                            rep['remaining_qty'] * _uf)
+            match_disallowed_d = D(match_qty) * loss_per_share_d
+            match_disallowed = M.of(match_disallowed_d)
+            rep['remaining_qty'] -= match_qty / _uf
+            remaining_loss_qty -= match_qty
+            if _ov_on:
+                assert ov_share is not None, "_us_ov_loss turns the overlap on only with a share"
+                _us_ov_take(run, tx, rep['tx'], rep['is_sheltered'],
+                         rep.get('is_affiliated'), match_qty,
+                         match_disallowed, ov_share)
+                continue
+
+            _wr = _us_apply_held_long(run, rep, match_qty, _uf,
+                                      match_disallowed_d, tx.date, lot)
+            if _wr['is_sheltered'] or _wr['is_affiliated']:
+                permanently_disallowed_amt += match_disallowed
+            else:
+                disallowed_amt += match_disallowed
+            replacement_ids.append(rep['tx'].id)
+            wash_reps.append(_wr)
+
+    return disallowed_amt, permanently_disallowed_amt, replacement_ids, wash_reps
+
+
+def _us_flush_untimed_losses(run: _USRun) -> None:
+    """Reg. 1.1091-1(b): tied sale times compete by original acquisition.
+
+    The row walk books quantities and fees in source order. Only matching
+    is delayed, so a sale spanning older and younger lots can interleave
+    with another account's loss without splitting the source transaction
+    or changing its option-premium allocation. Distinct known execution
+    times retain their priority. Matching completes before the next time
+    or date and therefore before a year-end lot snapshot is captured.
+    """
+    while run._untimed_losses:
+        run._untimed_losses.sort(key=lambda item: (
+            item[2]['date'], run._lot_time.get(item[2].get('id'), '')))
+        entry, tx, lot = run._untimed_losses.pop(0)
+        # An earlier loss can add basis and tack a holding period onto
+        # this already-booked sale before its first wash test. Its entry
+        # now owns that corrected period; the detached lot snapshot must
+        # pass it on too, while its actual acquisition still sets priority.
+        lot = dict(lot)
+        lot['effective_acq_date'] = (
+            datetime.strptime(tx.date, '%Y-%m-%d')
+            - timedelta(days=int(entry['days_held']))).strftime('%Y-%m-%d')
+        ov_share = _us_ov_share(run, tx)
+        denied, permanent, ids, reps = _us_match_long_loss(
+            run, tx, lot, entry['qty'], entry['raw_gain'], ov_share)
+        total = denied + permanent
+        entry['disallowed_amount'] = total
+        entry['permanently_disallowed'] = permanent
+        entry['gain'] = entry['raw_gain'] + total
+        entry['replacement_lot_ids'] = ids
+        entry['wash_replacements'] = reps or None
+        entry['is_wash_sale'] = total > _US_MONEY_EPSILON
+        if ov_share is not None:
+            entry[_LO.ROW_DISALLOWED], entry[_LO.ROW_PERMANENT] = ov_share
+        if run.trace:
+            entry['trace'].append(
+                f"# {tx.date} WASH acquisition order | "
+                f"Against Lot: {lot['date']} | "
+                f"Disallowed: {total:.4f} | AllowedGain: {entry['gain']:.4f}")
+        if total > _US_MONEY_EPSILON:
+            run.wash_sale_records.append({
+                'loss_tx_id': tx.id, 'symbol': tx.symbol, 'date': tx.date,
+                'date_settle': tx.date_settle or tx.date,
+                'disallowed_amount': total, 'permanently_disallowed': permanent,
+                'qty': entry['qty'], 'replacement_lot_ids': ids, 'direction': 'LONG'})
+            _us_note_rules(run, tx.id, reps, short=False)
+    _us_run_retests(run)
+
+
+def _us_check_mixed_loss_times(run: _USRun) -> None:
+    """Refuse unresolved mixed-time competition, after the actual losses exist.
+
+    Ordinary buys, profitable sales and losses without replacements do
+    not need execution-order evidence for this check. An unknown-time
+    loss and a timestamped loss across accounts cannot silently reserve
+    their common replacements in account order. The current batching
+    supports unknown-time cohorts and equal timestamps, not this partial
+    ordering of known and unknown executions.
+    """
+    if not (run.detect_wash_sales and run.per_account_basis):
+        return
+    by_id = {t.id: t for t in run.taxable_sorted}
+    groups: Dict[Tuple[str, str], List[Tuple[_GainRow, TaxTransaction]]] = {}
+    for entry in run.realized_gains:
+        tx = by_id.get(entry.get('id'))
+        if (tx is None or entry.get('direction') != 'LONG'
+                or entry.get('tainted')
+                or entry.get('raw_gain', _ZERO) >= -_US_MONEY_EPSILON):
+            continue
+        groups.setdefault((tx.date, _us_rkey_on(run, tx.symbol, tx.date)), []).append((entry, tx))
+    for (day, symbol), rows in groups.items():
+        clocks = {bool(t.time and t.time not in ('00:00', '00:00:00')) for _e, t in rows}
+        if (len(clocks) < 2 or len({t.account for _e, t in rows}) < 2
+                or not any(e['disallowed_amount'] > _US_MONEY_EPSILON for e, _t in rows)):
+            continue
+        raise ValueError(
+            f"{symbol}: competing same-day long losses across accounts on {day} "
+            "mix known and unknown execution times and share wash-sale replacements. "
+            "The current engine cannot resolve that partial execution order. "
+            "Supply actual execution times from broker records, or review these "
+            "wash sales manually. Do not invent timestamps; Reg. 1.1091-1(b) "
+            "uses original acquisition order where disposition order is unknown.")
+
 
 def _us_apply_held_long(run: _USRun, rep: _RepRecord, match_qty: float, uf: float,
                         amt_d: Decimal, loss_date: str, loss_lot: _USLot) -> _RepEntry:
@@ -655,15 +848,14 @@ def _us_match_sold_replacement(run: _USRun, cand: Tuple[_RepRecord, _LeftChunk],
     loss allowed, `ov_on`). The disallowed amount goes to the earlier
     row or the lots the shares became (`_us_apply_sold_replacement`)."""
     srep, sch = cand
-    uf = _us_rep_units_factor(run, loss_tx.symbol, srep['date'],
-                              loss_tx.date) or 1.0
+    uf = _us_replacement_units(run, srep, loss_tx.symbol, loss_tx.date) or 1.0
     match_qty = min(loss_qty, sch['avail'] * uf)
     if sch.get('entry') is not None:
         # A row two records share (a moved lot's cover: the short's
         # and the lot's) may have been split for the other since:
         # no more than its units are left (backlog TJ-3464).
-        _cap = float(sch['entry']['qty']) * uf / (_us_rep_units_factor(
-            run, sch['sale_tx'].symbol, srep['date'], sch['sale_tx'].date)
+        _cap = float(sch['entry']['qty']) * uf / (_us_replacement_units(
+            run, srep, sch['sale_tx'].symbol, sch['sale_tx'].date)
             or 1.0)
         if _cap < match_qty - 1e-9:
             match_qty = _cap
@@ -750,6 +942,12 @@ def _us_split_gain_entry(run: _USRun, entry: _GainRow, q: float) -> _GainRow:
         if e_ is entry:
             run._short_cover_chunks.append((head, cover_id, lot_id))
             break
+    # A not-yet-matched untimed loss can be split by another loss's
+    # basis add. Both resulting pieces retain their acquisition priority.
+    for e_, tx_, lot_ in list(run._untimed_losses):
+        if e_ is entry:
+            run._untimed_losses.append((head, tx_, lot_))
+            break
     # The rest keeps the record of unmatched shares; the head
     # takes their place there.
     return head
@@ -796,8 +994,7 @@ def _us_restate_boot(run: _USRun, rep: _RepRecord, ch: _LeftChunk, match_ru: flo
         return Decimal(0)
     entry, unit_gain, unit_boot = boot
     sale = ch['sale_tx']
-    q = match_ru * (_us_rep_units_factor(run, sale.symbol, rep['date'],
-                                         sale.date) or 1.0)
+    q = match_ru * (_us_replacement_units(run, rep, sale.symbol, sale.date) or 1.0)
     was = max(Decimal(0), min(unit_gain, unit_boot) * D(q))
     now = max(Decimal(0), min(unit_gain * D(q) - amt_d, unit_boot * D(q)))
     cut: Decimal = was - now
@@ -918,8 +1115,7 @@ def _us_apply_sold_replacement(run: _USRun, rep: _RepRecord, ch: _LeftChunk,
         return _us_apply_left_replacement(run, rep, ch, match_qty / uf,
                                           amt_d, loss_tx, loss_lot)
     sale = ch['sale_tx']
-    _ufs = _us_rep_units_factor(run, sale.symbol, rep['date'],
-                             sale.date) or 1.0
+    _ufs = _us_replacement_units(run, rep, sale.symbol, sale.date) or 1.0
     q_sale = match_qty / uf * _ufs
     entry = _us_split_gain_entry(run, ch['entry'], q_sale)
     _us_add_to_row(entry, M.of(amt_d), q_sale, rep, loss_tx, loss_lot,
@@ -976,55 +1172,11 @@ def _us_add_to_row(entry: _GainRow, amt: Decimal, q: float, rep: _RepRecord,
             entry['acquired_date'] = _tack
     entry.setdefault('wash_basis_added', []).append({
         'amount': amt, 'qty': q,
+        'acquisition_id': rep['tx'].id,
         'loss_id': loss_tx.id, 'loss_date': loss_tx.date,
         'loss_date_settle': loss_tx.date_settle or loss_tx.date,
         'loss_account': loss_tx.account,
         'term': tacked_term})
-
-def _us_lock_row(run: _USRun, entry: _GainRow, cost: Decimal) -> Optional[Dict[str, Any]]:
-    """The row a filed year's lock holds for the sale or cover
-    `entry` (`run.filed_rows`: the locks' dispositions; the account,
-    symbol, date and units) at `cost`, to the cent; None when the
-    lock has no such row at that cost."""
-    for d in run.filed_rows:
-        if (d.get('account') == entry.get('account')
-                and d.get('symbol') == entry.get('symbol')
-                and d.get('date') == entry.get('date')
-                # (a row whose units or cost are no number is no row
-                # of the lock: `engine_options` names it, TJ-3478)
-                and isinstance(d.get('qty'), (int, float))
-                and isinstance(d.get('cost'), (int, float))
-                and abs(d['qty'] - entry['qty']) <= 1e-6
-                and abs(M.of(d['cost']) - cost) <= _CENT):
-            return d
-    return None
-
-def _us_would_wash(run: _USRun, cands: Sequence[_WashCand], qty: float, per_share: Decimal,
-                   sym: str, loss_date: str) -> List[Dict[str, Any]]:
-    """What a row's own wash test would match of `cands`, in order,
-    and how much (nothing booked, no units taken): [{date, account,
-    match_qty, amount, row}], `row` the sale or cover a replacement
-    since sold became (None: one still held or open)."""
-    out, left = [], qty
-    for cand in cands:
-        if left <= run.epsilon:
-            break
-        rep_, ch = cand if isinstance(cand, tuple) else (cand, None)
-        if ch is not None and (ch.get('refused') or ch.get('gone')
-                               or ch.get('entry') is None):
-            continue
-        uf = _us_rep_units_factor(run, sym, rep_['date'], loss_date) or 1.0
-        mq = min(left, (ch['avail'] if ch is not None
-                        else rep_['remaining_qty']) * uf)
-        if mq <= run.epsilon:
-            continue
-        left -= mq
-        out.append({'date': rep_['date'], 'account': rep_['tx'].account,
-                    'match_qty': mq, 'amount': M.of(D(mq) * per_share),
-                    # (sold or covered on that day; None: still held)
-                    'sold': ch['entry'].get('date') if ch is not None else None,
-                    'row': ch['entry'] if ch is not None else None})
-    return out
 
 def _us_queue_retest(run: _USRun, entry: _GainRow, row_tx: TaxTransaction, amt: Decimal) -> None:
     """`entry`, the row of `row_tx`, took a wash add of `amt`
@@ -1034,6 +1186,8 @@ def _us_queue_retest(run: _USRun, entry: _GainRow, row_tx: TaxTransaction, amt: 
     cover: queued for its own §1091 test (`_us_run_retests`; backlog
     TJ-3428: it was never tested, so an add could turn a deferred
     loss into an allowed one)."""
+    if any(e is entry for e, _tx, _lot in run._untimed_losses):
+        return  # Its first wash test will use its complete corrected loss.
     grown = min(amt, -entry['gain'])
     if grown > _US_MONEY_EPSILON and run.detect_wash_sales:
         run._us_retests.append((entry, row_tx, grown,
@@ -1124,13 +1278,9 @@ def _us_retest_row(run: _USRun, entry: _GainRow, row_tx: TaxTransaction, grown: 
     read here. The disallowed part goes where any goes; the row
     shows it (`disallowed_amount`, its replacements marked
     `retest_of`), the add's record says how much (`retested`, 0 when
-    none: a filed year's route moves it with the add,
-    `place_retro_wash_adjustments`), and a wash record carries it.
-    A row a filed year's lock already holds with the add and its
-    loss allowed is not tested: left as filed (backlog TJ-3468).
+    none), and a wash record carries it.
     An add this test makes on another row names the loss that began
-    the chain (`root_loss_*`), so a filed year is left as filed all
-    the way down (backlog TJ-3461)."""
+    the chain (`root_loss_*`), for the pipeline's filed-year comparison."""
     short = entry.get('direction') == 'SHORT'
     root = {k: add.get(f'root_{k}') or add[k] for k in (
         'loss_date', 'loss_date_settle', 'loss_account')}
@@ -1143,26 +1293,11 @@ def _us_retest_row(run: _USRun, entry: _GainRow, row_tx: TaxTransaction, grown: 
     cands = _us_with_sold_replacements(
         run, _us_find_replacements_in_window(run, reps, row_tx.date), reps,
         row_tx, short, retest=add['loss_id'])
-    # A row filed with this add in its cost and its loss allowed (a
-    # year closed by a version that did not test such a loss): left
-    # exactly as filed, nothing booked anywhere; what the test would
-    # disallow is kept on the add's record for the run's line
-    # (`retest_as_filed`: `place_retro_wash_adjustments`; TJ-3468).
-    lock = _us_lock_row(run, entry, entry['cost'])
-    if lock is not None:
-        would = _us_would_wash(run, cands, qty, D(grown) / D(qty), sym,
-                               row_tx.date)
-        # (`denied` read when it is a number: a damaged row's is not,
-        # and the rows decide instead: TJ-3478)
-        _den = lock.get('denied')
-        if not (_den > 0.005 if isinstance(_den, (int, float)) else
-                bool(would) and all(
-                    w['row'] is not None and _us_lock_row(
-                        run, w['row'], w['row']['cost'] + w['amount'])
-                    for w in would)):
-            add['retest_as_filed'] = [
-                {k: v for k, v in w.items() if k != 'row'} for w in would]
-            return
+    if not short and add.get('acquisition_id') is not None:
+        cands = [c for c in cands if (c[0] if isinstance(c, tuple) else c)
+                 ['tx'].id != add['acquisition_id']]
+    # Filed snapshots cannot suppress this disposition's legal wash test.
+    # The pipeline compares corrected results with the immutable filed record.
     add['retested'] = _ZERO     # (tested: counted, TJ-3471)
     try:
         _eff = (datetime.strptime(row_tx.date, '%Y-%m-%d') - timedelta(
@@ -1187,7 +1322,7 @@ def _us_retest_row(run: _USRun, entry: _GainRow, row_tx: TaxTransaction, grown: 
                 deferred += wr['proceeds_reduction' if short else 'basis_bump']
                 wrs.append(wr)
             continue
-        uf = _us_rep_units_factor(run, sym, cand['date'], row_tx.date)
+        uf = _us_replacement_units(run, cand, sym, row_tx.date)
         mq = min(left, cand['remaining_qty'] * uf)
         if mq <= run.epsilon:
             continue

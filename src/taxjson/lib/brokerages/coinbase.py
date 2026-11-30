@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import List, Dict, Any, NamedTuple, Optional
 
 from taxjson.parsers.protocol import Outcome, Row, builds
-from taxjson.parsers.toolbox.assets import QTY_ZERO
+from taxjson.parsers.toolbox.assets import CONVERSION_FEE_KEY, QTY_ZERO
 from taxjson.parsers.toolbox.money import money_close
 # A reward's value from its cells and its legs (PLAN step 14 moved them to
 # the toolbox).
@@ -1013,22 +1013,11 @@ class CoinbaseBrokerage(BaseBrokerage):
         date_str = dt.strftime("%Y-%m-%d")
         time_str = dt.strftime("%H:%M:%S")
         currency = self._currency(row, header_map)
-        # Fee convention: Coinbase's Subtotal is the pre-fee FMV of the
-        # conversion; Total = Subtotal + Fees. Booking Subtotal as BOTH
-        # legs' net_amount excluded the fee entirely, overstating the
-        # round-trip gain by the fee on every Convert. The engine reads
-        # net_amount fee-inclusively (src/taxjson/engine/: fee-inclusive
-        # cost on buys, fee-net proceeds on sells), so the fee must land
-        # on exactly ONE leg. We capitalize it into the ACQUIRED leg's
-        # basis (buy net = Subtotal + fee) — the same convention as the
-        # Kraken fiat instant-trade path (kraken.py: net = quote_amt +
-        # fiat_fee on a buy): the fee is part of what it cost to acquire
-        # the new asset. The disposed leg keeps proceeds = Subtotal (the
-        # FMV Coinbase itself states for the swap). Putting it on one
-        # leg only avoids double-deduction; capitalizing (rather than
-        # netting the sell) defers the fee's tax benefit until the
-        # acquired asset is sold, which is the conservative reading of
-        # an acquisition-side charge.
+        # Coinbase states pre-fee FMV and Total = Subtotal + Fees.
+        # The neutral parse keeps its acquisition-side allocation and
+        # marks both property legs below. Characterisation applies the
+        # US allocation to the disposed leg for 2025 onward; Canada and
+        # earlier US dates keep the existing acquisition convention.
         sell = {
             'action': 'BUYSELL',
             'date': date_str, 'time': time_str, 'date_settle': date_str,
@@ -1094,6 +1083,9 @@ class CoinbaseBrokerage(BaseBrokerage):
                 sell['net_amount'] = subtotal - fee
                 sell['fee'] = fee
             return [sell]
+        if fee and subtotal and currency in FIAT_CURRENCIES:
+            sell[CONVERSION_FEE_KEY] = fee
+            buy[CONVERSION_FEE_KEY] = fee
         return [sell, buy]
 
     def _derive_blank_total(self, row, header_map, type_raw, is_sell, qty,

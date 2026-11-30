@@ -581,11 +581,20 @@ short the same contract, net in the books, so a gain can land in the wrong year.
 #### US: a crypto gift you gave cannot be booked
 
 A gift is not a sale for a US donor, but the coins and their basis do leave you. taxjson has no way to remove lots
-without a sale, so `tjs crypto-sends` refuses `gift` in a US project. Recording the send as `self` books nothing: the
-coins and their basis stay in your books, FIFO still takes that lot, and a later sale of the coin shows a basis that
-is not yours. `tjs checklist` asks about every send recorded as `self`.
+without a sale, so `tjs crypto-sends` refuses `gift` in a US project. Recording a gift as `self` is incorrect. In a US project for 2025 or later an unmatched
+external `self` send is refused until receiving custody is supplied; earlier projects retain the
+old inventory convention. `tjs checklist` reports the unsupported send.
 **Instead:** work out the later sales of that coin by hand, and check them with a tax professional. Do not record the
 gift as a `payment`: that puts a sale on Form 8949.
+
+#### US: external crypto custody must be represented explicitly from 2025
+
+An unmatched external `self` withdrawal cannot leave coins available for a later sale
+at the sending exchange. A US project for 2025 or later stops on that decision, including
+older withdrawals in its imported history. No taxable sale or disposal is invented.
+**Instead:** use a separate receiving crypto account with matching transfer-in evidence.
+Paired moves carry basis and acquisition dates. Automatic inventory for an unconfigured
+external wallet remains unsupported; use a separate account for each custody location.
 
 #### §1256: year-end marking to market and the loss carryback are not implemented
 
@@ -815,7 +824,7 @@ The figures go on real returns, so correctness is checked in layers, not by test
   ACB or FIFO and the superficial-loss / wash-sale decision, and ties each figure to the pipeline's
   saved gains; any disagreement exits 1. The other filing commands (`sum`, `carryover`, `form-export`,
   `t1135`) are checked against it.
-- **17,500+ tests** (`scripts/ci.sh` prints the exact count): every fix lands with a regression test that
+- **18,000+ tests** (`scripts/ci.sh` prints the exact count): every fix lands with a regression test that
   failed before it. This figure is the one the deck and the website quote (`tests/test_deck.py`).
 - **Property fuzzers.** Seeded generators build thousands of random books per run and check
   conservation, determinism and ordering laws (the engine, custody transfers, settlement-lag and split

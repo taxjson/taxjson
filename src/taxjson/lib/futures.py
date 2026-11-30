@@ -143,7 +143,9 @@ def section_1256_kind(symbol: str) -> str:
     if not is_option_symbol(s):
         return ""
     if s.startswith(FUTURES_PREFIXES):
-        return "futures option"
+        # The nondealer exception also covers options on a securities
+        # future (1256(b)(2)(A)); resolve its actual contract family.
+        return "" if is_security_future(parse_option_underlying(s) or "") else "futures option"
     root = (parse_option_underlying(s) or "").split(".", 1)[0]
     from taxjson.lib.markets import is_index_option_root
     return "index option" if is_index_option_root(root) else ""

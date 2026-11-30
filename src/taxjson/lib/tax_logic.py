@@ -2021,7 +2021,12 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
                  "NOTE, to be removed if the statement's cost does. An option exercised or "
                  "assigned on or before the snapshot day into a snapshot symbol, its share leg "
                  "left out, adds its premium to nothing: the snapshot's cost holds it "
-                 "(s.49(3)). One symbol has one snapshot date per account.", cont=True),
+                 "(s.49(3)). One symbol has one snapshot date per account."
+                 " When a replaced plain trade and a retained trade after the snapshot "
+                 "both match the delivery at the strike, the run stops as ambiguous. Write"
+                 " the actual share delivery as ASSIGN and include its premium in the "
+                 "snapshot's cost only if that delivery preceded the snapshot; a marked "
+                 "later delivery receives the premium itself.", cont=True),
         ]),
         ("Dispositions (Schedule 3)", [
             Rule(R.CA_DISP_01, "Gain = proceeds - ACB - outlays."),
@@ -4529,7 +4534,12 @@ def _usa(s: Dict[str, Any]) -> List[RuleSection]:
                  "removed if the statement's cost does. An option exercised or assigned on or "
                  "before the snapshot day into a snapshot symbol, its share leg left out, adds "
                  "its premium to nothing: the snapshot's cost holds it (Pub. 550). One symbol "
-                 "has one snapshot date per account.", cont=True),
+                 "has one snapshot date per account."
+                 " When a replaced plain trade and a retained trade after the snapshot "
+                 "both match the delivery at the strike, the run stops as ambiguous. Write"
+                 " the actual share delivery as ASSIGN and include its premium in the "
+                 "snapshot's cost only if that delivery preceded the snapshot; a marked "
+                 "later delivery receives the premium itself.", cont=True),
             Rule(R.US_STKDIV_01,
                  "A stock dividend is not income (§305(a)): the basis of "
                  "the shares entitled to it — the lots bought before the "
@@ -4594,12 +4604,13 @@ def _usa(s: Dict[str, Any]) -> List[RuleSection]:
                  cont=True),
             Rule(R.US_WASH_06, "There is no still-held test,", cont=True),
             Rule(R.US_WASH_17,
-                 "but shares (or shorts) closed by the same sale (or "
-                 "cover) — one row, or the same-second fills of one order "
-                 "— never replace each other's losses; shares kept after "
-                 "that sale still do,", cont=True),
+                 "but shares (or shorts) closed by the same sale (or cover) — one row, or "
+                 "the same-second fills of one order — never replace each other's losses. "
+                 "Retained shares of the same original long purchase (one row, or one "
+                 "order's same-second fills) do not replace its own partial sale (Rev. "
+                 "Rul. 56-602); a separate qualifying acquisition still can,", cont=True),
             Rule(R.US_WASH_21,
-                 "and a purchase in the account that sells at the loss "
+                 "and a separate purchase in the account that sells at the loss "
                  "replaces only with the shares of it still unsold at the "
                  "loss: shares sold (first in, first out) before the loss "
                  "no longer wash it — unlike an IRA purchase (US-WASH-11) "
@@ -4622,7 +4633,13 @@ def _usa(s: Dict[str, Any]) -> List[RuleSection]:
                  "accounts first, then IRAs, then affiliated accounts, "
                  "then by the accounts' names in alphabetical order (one "
                  "account's rows in the export's row order), never by the "
-                 "order of the accounts in taxjson.toml.",
+                 "order of the accounts in taxjson.toml. Competing long losses "
+                 "across accounts with mixed known and unknown execution "
+                 "times and an actual wash denial stop for actual timing "
+                 "evidence or manual review; no ordering is invented."
+                 " When same-day long-loss sales have no known execution order, their "
+                 "individual lots compete in original acquisition order (Reg. "
+                 "§1.1091-1(b)); actual known execution times retain priority.",
                  cont=True),
             Rule(R.US_WASH_09,
                  "The disallowed loss is added to the replacement lot's "
@@ -4661,16 +4678,14 @@ def _usa(s: Dict[str, Any]) -> List[RuleSection]:
                  "short sale's proceeds, so its cover's gain falls by "
                  "it, short-term as before) — unless that sale's own loss was "
                  "disallowed (then it is named for a manual check and not "
-                 "matched). When that sale is in an earlier, filed year "
-                 "(filed/<year>.json), the filed year is left as filed: "
-                 "the amount is booked as a loss of that term on the loss "
-                 "sale's date, and an ATTENTION line names the earlier "
-                 "sale, whose return may need an amendment (Form "
-                 "1040-X) — unless that year's lock already has the add "
-                 "in that sale's cost (a year closed with the loss's "
-                 "rows in its inputs): then the sale keeps it, as "
-                 "filed, and nothing is booked again; an earlier year "
-                 "not filed changes, with a note. Shares of such a "
+                 "matched). A replacement's adjusted gain remains in its "
+                 "own disposition year, including a filed year "
+                 "(filed/<year>.json). The filed snapshot is preserved "
+                 "separately from the corrected calculation, with a "
+                 "comparison and amendment-review warning (Form 1040-X). "
+                 "A lock never creates a loss in a later year "
+                 "(Reg. §1.461-1(a)(3)); an already correct filed record "
+                 "creates no additional adjustment. Shares of the "
                  "purchase that left that account before the loss with "
                  "no sale — given up in a §356 exchange, or warrants or "
                  "options given up in an exercise — replace it too: the "
@@ -4707,13 +4722,10 @@ def _usa(s: Dict[str, Any]) -> List[RuleSection]:
                  "that sale's other lots included (a lot of it sold at "
                  "a gain does not replace the new loss, though the "
                  "same lot sold a day later, or held, would). In a "
-                 "filed year the row is left as filed, down a chain of "
-                 "such rows too, and the loss booked on the later "
-                 "loss's date carries the disallowance; a year filed "
-                 "with the amount already in that row and its loss "
-                 "allowed stays exactly so, nothing is booked for it, "
-                 "and an ATTENTION line names the loss, the amount and "
-                 "the replacement (that return may need an amendment). "
+                 "filed year the current calculation still performs this "
+                 "test and preserves each row's legal year, including a "
+                 "chain of adjusted rows; filed figures are comparison "
+                 "evidence and do not suppress disallowance or move basis. "
                  "A filing position (ALLOWLOSS) is not read for it."),
             Rule(R.US_WASH_16,
                  "A purchase by your spouse or a corporation you control "
@@ -4759,7 +4771,9 @@ def _usa(s: Dict[str, Any]) -> List[RuleSection]:
                  "option on one, or a broad-based index option (the roots "
                  "of US-OPT-04) — is never disallowed: it is marked to "
                  "market (Form 6781), outside §1091. A re-purchase in the "
-                 "window is flagged for a manual check."),
+                 "window is flagged for a manual check."
+                 " A nondealer security future declared by SECFUT ROOT, and an option on "
+                 "it, are outside section 1256 and remain subject to the wash-sale rule."),
             Rule(R.US_WASH_13,
                  "Accounts marked crypto are not subject to the wash-sale "
                  "rule."),
@@ -4893,7 +4907,10 @@ def _usa(s: Dict[str, Any]) -> List[RuleSection]:
                  "applies each account's own ratio to that account's "
                  "lots (basis is per account): each lands on exactly "
                  "the shares its broker delivered, basis and purchase "
-                 "dates unchanged.", cont=True),
+                 "dates unchanged."
+                 " A replacement's quantity follows its own security lineage: a merger "
+                 "ratio changes shares of the merging company, not shares already held in "
+                 "the surviving company.", cont=True),
             Rule(R.US_CORP_03,
                  "Mergers: taxable_exchange (§1001: old shares sold at "
                  "FMV; new shares cost FMV),"),
@@ -4938,7 +4955,14 @@ def _usa(s: Dict[str, Any]) -> List[RuleSection]:
                  "or tax_free_355 (§355: the basis moved to the spin-off "
                  "is the US-dollar amount you give, per the company's "
                  "Form 8937, booked exactly even on a non-US listing; "
-                 "§358(b). Every parent lot gives up the same fraction of "
+                 "§358(b). Entitled parent lots already sold between an explicit "
+                 "ex-date and payment share the allocation: their sale basis "
+                 "falls and their child lots retain the original holding "
+                 "period. A record-date count identifying those sold and "
+                 "held shares has the same effect. A sold entitled lot with "
+                 "wash adjustments or unknown basis requires manual "
+                 "reconciliation; the automatic allocation stops. "
+                 "Every parent lot gives up the same fraction of "
                  "its own basis (Reg. §1.358-2) — when the broker states "
                  "a record date (Questrade's and RBC's REC) and the "
                  "shares it paid on (ON n SHS) agree with those held "
@@ -5013,7 +5037,11 @@ def _usa(s: Dict[str, Any]) -> List[RuleSection]:
                  "not subtract it, even netted against a payment "
                  "received on the same security, and says so. An "
                  "extraordinary dividend's one-year period (§263(h)(2)) "
-                 "is not modelled.", cont=True),
+                 "is not modelled."
+                 " A cover made by delivering previously held shares uses the short sale's"
+                 " opening date for this test and for determining which short owed the "
+                 "payment; the acquisition date of the delivered property remains separate"
+                 " for Form 8949.", cont=True),
             Rule(R.US_INC_02,
                  "For a cash-method taxpayer, staking rewards enter "
                  "gross ordinary income at US-dollar fair value when "
@@ -5064,7 +5092,12 @@ def _usa(s: Dict[str, Any]) -> List[RuleSection]:
                  "parsers apply before they read a row (a staked or "
                  "wrapped code such as ETH2 — taxjson ships no such fold; "
                  "a 1:1 swap between ETH and ETH2 without it is a sale, "
-                 "noted once with the line to add)."),
+                 "noted once with the line to add)."
+                 " For Coinbase coin-for-coin Convert rows from 2025-01-01, a stated cash "
+                 "fee reduces the disposed coin's proceeds; the acquired coin's basis is "
+                 "its pre-fee fair value (Treas. Reg. §1.1001-7(b)(2)(ii), §1.1012-1(h)). "
+                 "The fee is counted once. Before 2025 the existing import convention adds"
+                 " that cash fee to acquired basis."),
             Rule(R.US_CRYPTO_06,
                  "So is Coinbase's ETH2 (its staked ETH) under `GLOBAL "
                  "ETH2 ETH`: it is booked as ETH, and a \"Converted ETH "
@@ -5176,14 +5209,18 @@ def _usa(s: Dict[str, Any]) -> List[RuleSection]:
                  "crypto_sends.tt written from earlier decisions is not "
                  "booked: `tjs run` stops until it is fixed."),
             Rule(R.US_SEND_02,
-                 "A gift is not a sale for the donor, but taxjson cannot "
-                 "book a US gift yet, so `gift` is refused in a US project. "
-                 "`self` books nothing: it keeps the coins and their basis, "
-                 "and a later sale of that coin uses them "
-                 "(docs/limits.md). A gift already "
-                 "saved in sends.json (carried over, copied or edited) is "
-                 "never written as a sale: `crypto-sends --write` and "
-                 "`tjs run` stop until it is reclassified.",
+                 "A gift is not a sale for the donor, but taxjson cannot book a US gift "
+                 "yet, so gift is refused in a US project. self means continued ownership,"
+                 " not a gift. From 2025, an external self transfer must identify "
+                 "receiving custody through a matching transfer-in record in a separate "
+                 "crypto account; a saved unmatched self decision stops crypto-sends "
+                 "--write and tjs run because leaving those lots in the sending exchange "
+                 "could give a later sale the wrong basis. This also applies to older "
+                 "unmatched withdrawals included in a project for 2025 or later. Paired "
+                 "own-account transfers carry basis and acquisition dates (US-CRYPTO-05); "
+                 "same-custodian Kraken Hybrid Earn remains an internal move. Before 2025,"
+                 " an unmatched self retains the existing inventory convention. A saved US"
+                 " gift is never written as a sale.",
                  cont=True),
         ]),
         ("Options", [
@@ -5259,7 +5296,10 @@ def _usa(s: Dict[str, Any]) -> List[RuleSection]:
                  "§1256(b)(2)(A), held by anyone but a dealer): its P/L "
                  "is a capital gain or loss of its own holding period on "
                  "Form 8949 (a gain as proceeds, a loss as cost), and a "
-                 "loss on it can be a wash sale.",
+                 "loss on it can be a wash sale."
+                 " An option on that declared security future is also excluded from "
+                 "section 1256 for a nondealer: its actual option cost and sale proceeds "
+                 "go on Form 8949, and its loss is subject to the wash-sale rule.",
                  cont=True),
             Rule(R.US_FUT_03,
                  "The year's net gain or loss of §1256 contracts (Form "
@@ -5380,8 +5420,10 @@ def _usa(s: Dict[str, Any]) -> List[RuleSection]:
                  "Part I / Part II gains instead of the rebuilt ones; a "
                  "year after the project year is partial and the carryover "
                  "stops at the project year. Each year's net is the "
-                 "run's: a wash-sale basis add that reaches a sale in a "
-                 "locked year is booked in the loss's year (US-WASH-22), "
+                 "run's, unless supplied by a filed lock: a wash-sale "
+                 "basis add stays in the replacement sale's legal year "
+                 "and differences from filed figures require review "
+                 "(US-WASH-22). It creates no loss in a later year, "
                  "and a sale with an unknown cost (no purchase in the "
                  "books, in a crypto account too) is in no year's net: "
                  "it is named and its year marked incomplete."),

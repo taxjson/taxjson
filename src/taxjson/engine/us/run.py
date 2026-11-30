@@ -6,7 +6,7 @@ Moved from lib/core.py (PLAN step 10).
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple
 
 from taxjson.model.transaction import TaxTransaction
 from taxjson.engine.rows import _iso_ordinal
@@ -160,7 +160,8 @@ class _USRun:
     _us_dust: List[TaxTransaction]
     _us_dust_absorbed: List[Tuple[str, float]]
     _us_retests: List[Tuple[_GainRow, TaxTransaction, Decimal, Dict[str, Any]]]
-    filed_rows: Sequence[Dict[str, Any]]
+    _untimed_losses: List[Tuple[_GainRow, TaxTransaction, _USLot]]
+    _untimed_loss_groups: Set[Tuple[str, str, str]]
     _us_dust_dropped: List[Tuple[str, float]]
     _ye_next: Optional[TaxTransaction]
     all_events: List[TaxTransaction]

@@ -3313,11 +3313,10 @@ def _carryover_locks(args: argparse.Namespace, crypto_loaded: List[Any],
     # last year only as a start .tt), so the ledger takes what the lock
     # says was FILED — the return CRA's balance is built on (A2-0121,
     # A2-0338, A2-0666). The project year (and later) is compared.
-    # Read before the gains run: a US wash-sale basis add whose
-    # replacement was sold in a locked year is booked in the loss's
-    # year, as the pipeline books it (US-WASH-22) — run unlocked, the
-    # add went to the locked year, whose lock figure then replaced it,
-    # and the loss was in no year (backlog TJ-0296).
+    # Read before the gains run to compare filed figures with corrected
+    # US wash-sale amounts. The adjustment stays in the replacement's
+    # legal year; a filed difference needs review and cannot create a
+    # later-year loss (US-WASH-22).
     lock_info: Dict[int, Dict[str, Any]] = {}
     lock_years: List[int] = []
     for item in args.filed_lock:

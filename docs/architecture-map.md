@@ -804,3 +804,13 @@ Style tests build small synthetic projects and check every line printed.
 - `src/taxjson/parsers/toolbox/ib_holdings.py` — `StatementHoldings`, `holding_dates`: dated IB holdings bounded by agreeing snapshots and continuous account activity. Reuses `src/taxjson/lib/brokerages/ib_extractor.py` — `_listing_replay`, `_ib_finish_dated_income`, `_ib_place_income`, `_IbIncome` after cancellation and execution-identity reconciliation; neutral source facts survive country characterization.
 
 - `src/taxjson/engine/us/moves.py` — `move_pairs`, `external_peer`, `MoveUnits`, `accepted_units`, `balance_rows`: shared pairing and accepted transfer quantities for the main lot walk and quantity readers. Unknown incoming holdings stay separate from an existing short; `src/taxjson/lib/stock_dividend_positions.py` — `NetPositions` retains both sides, and raw readers use the same prepared effects without recursively preparing an already prepared prefix.
+
+### US priority corrections and filed comparisons
+
+- `src/taxjson/lib/pipeline.py` — `place_retro_wash_adjustments`, `_wash_filed_comparison`: immutable filed evidence compared with corrected disposition cohorts; no synthetic later-year loss. Checked and unchecked fields accompany the differences.
+- `src/taxjson/engine/us/walk.py` — `_us_spinoff_entitled`, `_us_walk_spinoff`: sold entitled parent blocks and their child basis/holding dates.
+- `src/taxjson/engine/us/prepare.py` — `_us_plan_paid_pil`; `src/taxjson/engine/us/trades.py` — `_us_walk_buy`: the short's opening date kept separate from delivered-property acquisition.
+- `src/taxjson/engine/premium_ledger.py` — `_delivery_cut`, `_delivered_after_snapshot`: explicit delivery evidence across opening snapshots.
+
+- `src/taxjson/engine/us/wash.py` — `_us_match_long_loss`, `_us_flush_untimed_losses`, `_us_replacement_units`: original-acquisition ordering for unknown-time long-loss lots and replacement quantities by security lineage; `src/taxjson/engine/us/run.py` — `_untimed_losses`, `_untimed_loss_groups`: pending losses flushed by the walk.
+- `src/taxjson/characterize/crypto_conversion.py` — `characterize_conversion_fees`; `src/taxjson/parsers/toolbox/assets.py` — `CONVERSION_FEE_KEY`: neutral import evidence consumed once by the country/date-specific fee allocation.

@@ -136,6 +136,7 @@
   "time": "11:00:00"
  },
  {
+  "_conversion_cash_fee": 2.0,
   "account": "Coinbase",
   "action": "BUYSELL",
   "currency": "USD",
@@ -152,6 +153,7 @@
   "time": "11:00:00"
  },
  {
+  "_conversion_cash_fee": 2.0,
   "account": "Coinbase",
   "action": "BUYSELL",
   "currency": "USD",

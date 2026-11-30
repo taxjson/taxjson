@@ -3,6 +3,31 @@
 ## Unreleased
 
 
+## v3.2.0 (2026-11-29)
+
+### Fixed
+
+- US partial-lot losses exclude the retained original purchase as their own replacement;
+  unknown-time loss lots compete by acquisition order, and merger replacement quantities
+  follow the acquisition's own security lineage. The same-second fills of one order are
+  one purchase, so how a buy was filled does not decide the loss.
+- US Coinbase crypto-conversion cash fees reduce disposal proceeds from 2025, leaving
+  acquired basis at pre-fee fair value. Unmatched external self-wallet sends now require
+  receiving custody in US projects for 2025 or later, preventing incorrect FIFO basis;
+  a `self` send whose coins a hand-written .tt line already sells is not refused.
+
+- US filed-year wash adjustments retain their legal disposition year. Filed snapshots
+  stay separate from corrected results and amendment differences; no synthetic
+  later-year loss is created.
+- Tax-free US spin-offs allocate basis from identified entitled parent lots already
+  sold before payment, preserving the child lots' holding periods and unrelated
+  later purchases' basis. Complex sold wash lots require manual reconciliation.
+- Declared nondealer security-futures options use Form 8949 and wash-sale matching.
+  Paid dividend compensation survives delivery of old shares to close a short.
+- Ambiguous option deliveries across opening snapshots stop until the actual share
+  leg is marked `ASSIGN`, preventing lost premium in either country's books.
+
+
 ## v3.1.0 (2026-11-29)
 
 ### Changed

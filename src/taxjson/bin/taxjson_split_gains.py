@@ -379,6 +379,10 @@ def split_for_account(combined: Dict[str, Any], account: str,
         "summary": summary,
         **_no_shares,
     }
+    review = [r for r in combined.get("prior_year_wash_review") or []
+              if r.get("account") == account]
+    if review:
+        out["prior_year_wash_review"] = review
     # The manual superficial-loss warnings (unknown-cost neighbours)
     # follow their loss's account (audit R1-325: the split dropped them).
     slw = [w for w in combined.get("superficial_loss_warnings") or []

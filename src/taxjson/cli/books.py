@@ -279,10 +279,10 @@ def _crypto_sends_set(args: argparse.Namespace, root: Path, cfg: Dict[str, Any],
         if _gift_no:
             # lib/country.COMMAND_COUNTRY["crypto-sends:gift"]
             _die(f"{_gift_no}",
-                 "taxjson cannot book a US gift yet. `self` keeps "
-                 "the coins and their basis in your books, so a "
-                 "later sale uses them (docs/limits.md); if you "
-                 "were paid, `payment`.")
+                 "taxjson cannot book a US gift yet. `self` means "
+                 "continued ownership, not a gift; from 2025 its receiving "
+                 "custody must be in the books (docs/limits.md). "
+                 "If you were paid, use `payment`.")
         summary = by_id[sid]["summary"] if sid in by_id else ""
         unpair = None
         if sid not in by_id:
@@ -335,12 +335,15 @@ def _crypto_sends_intro(doc: Any, report: Dict[str, Any], usa: bool,
     if usa:
         doc.para("A move to your own wallet is not a sale (self); a "
                  "payment is a sale at fair market value. A gift is not a "
-                 "sale for a US donor, and taxjson cannot book it yet: self "
-                 "keeps the coins and their basis (docs/limits.md)."
+                 "sale for a US donor, and taxjson cannot book it yet. "
+                 "From 2025, an external self move needs a separate receiving "
+                 "crypto account with a matching transfer-in record "
+                 "(docs/limits.md)."
                  if details else
                  "self: a move to your own wallet, no sale; payment: a sale "
-                 "at fair market value. A gift cannot be booked yet: self "
-                 "keeps the coins and their basis.")
+                 "at fair market value. A gift cannot be booked yet. "
+                 "From 2025, an external self move needs its receiving wallet "
+                 "in the books.")
     else:
         doc.para("A move to your own wallet is not a sale (self); a gift "
                  "or a payment is a disposition at fair market value."

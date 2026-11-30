@@ -1331,8 +1331,11 @@ never add it too.
 - `--set ID=self|gift|payment [--note TEXT] [--price P]` records a
   decision (repeatable; `--price` when the price lookup fails). A `-fee`
   id takes `ID-fee=fee --price P`. A US project refuses `gift`: taxjson
-  cannot book a US gift yet, and `self` keeps the coins and their basis
-  (`docs/limits.md`).
+  cannot book a US gift yet. `self` means continued ownership, not a gift.
+  For US books from 2025, an external self move needs a matching transfer-in
+  record in a separate receiving crypto account. Without that custody,
+  `--write` and `tjs run` stop instead of leaving those lots at the sending
+  exchange (`docs/limits.md`).
 - `--unset ID` removes one (the send is undecided again).
 - `--set ID=gift|payment --unpair` keeps a send the tool paired with an
   arrival unpaired (that arrival was unrelated). Without `--unpair` a
@@ -4607,8 +4610,9 @@ January trades in this year's inputs) are partial: they offer no T1A
 carry-back and the carryforward stops at the project year. Every year
 uses the project's settings, its income dating
 (`corporate_distributions`) included; in a US project a wash-sale basis
-add whose replacement was sold in a locked year is booked in the loss's
-year, as `tjs run` books it (US-WASH-22). A sale with an unknown
+add whose replacement was sold in a locked year stays in that sale's
+year, as in `tjs run`; a locked year's row is its lock's figure, so a
+difference from it needs review (US-WASH-22). A sale with an unknown
 cost (no purchase in the books; a crypto account's too) is in no year's
 net: a warning counts them with their years, and `--json` lists each
 (`excluded_unknown_cost`: year, date, symbol, account, qty, proceeds)
@@ -5106,7 +5110,7 @@ pass over the taxable equity accounts, one over the crypto accounts the
 run pools (a Canadian project's two or more; a US project's once coins
 moved between two of them, with no wash-sale rule), each other crypto
 account on its own, with the project's filed years (a US wash-sale basis
-add into a filed year is booked in the loss's year) — so the audited
+add into a filed year stays in that year) — so the audited
 numbers are the run's numbers (what the checks cover: below). Exit 1
 when any cross-check disagrees,
 and `--json`'s `failed` says the same. An account the last run deferred

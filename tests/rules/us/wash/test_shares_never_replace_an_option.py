@@ -40,13 +40,12 @@ class TestUsSharesNeverReplaceAnOption(unittest.TestCase):
 
     @rule(RID.US_WASH_02, RID.US_WASH_17)
     def test_share_buy_with_option_partly_held(self):
-        """The contract kept from the same purchase (bought 29 days
-        before the loss) replaces one of the two sold; the 100 shares
-        replace nothing."""
+        """The original purchase does not replace its own partial sale
+        (Rev. Rul. 56-602), and the shares are not identical options."""
         self.assertEqual(self._dis([
             tx("BUYSELL", "2025-03-03", self.OPT, 3, 1500),
             tx("BUYSELL", "2025-04-01", self.OPT, -2, 400),
-            tx("BUYSELL", "2025-04-10", "XYZ.US", 100, 5000)]), 300.0)
+            tx("BUYSELL", "2025-04-10", "XYZ.US", 100, 5000)]), 0.0)
 
     @rule(RID.US_WASH_03)
     def test_identical_option_rebought_is_a_replacement(self):

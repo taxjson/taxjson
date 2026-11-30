@@ -115,6 +115,8 @@ ALLOCATION_HELPERS = ("_sl_trigger_holder", "_sl_pool_rows", "_sl_sold_out",
 # The US engine's helpers since step 4r (TJ-1983): module functions taking `run` first.
 US_RUN_HELPERS = ("_us_ikey_on", "_us_rkey_on", "_us_allot_sold_shares", "_us_apply_other_stkdivs", "_us_apply_sold_replacement", "_us_book_journal",
                   "_us_carry_lots", "_us_draw_long_lots", "_us_find_replacements_in_window", "_us_flag_futures_loss",
+                  "_us_replacement_units", "_us_match_long_loss", "_us_flush_untimed_losses",
+                  "_us_check_mixed_loss_times",
                   "_us_grow_rep_capacity", "_us_insert_lots", "_us_inv_keys_for", "_us_ix",
                   "_us_lots_copy", "_us_move_long_lots", "_us_note", "_us_outside_1091",
                   "_us_ov_loss", "_us_ov_take", "_us_plan_disposition", "_us_plan_draw",
@@ -130,8 +132,6 @@ US_RUN_HELPERS = ("_us_ikey_on", "_us_rkey_on", "_us_allot_sold_shares", "_us_ap
                   "_us_apply_held_long", "_us_apply_held_short",
                   # each wash record's rules (PLAN step 11)
                   "_us_note_rules",
-                  # a filed year's row left as filed (TJ-3468)
-                  "_us_lock_row", "_us_would_wash",
                   # another account's closed replacements, both sides (TJ-2700, TJ-2708)
                   "_us_with_sold_replacements", "_us_match_sold_replacement",
                   "_us_split_matched_short",

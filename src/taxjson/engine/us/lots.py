@@ -17,7 +17,7 @@ from taxjson.lib.stage_msg import YEAR_END_INEXACT, emit_line
 from taxjson.engine.us.lot_store import _lot_wash_held, _us_insert_lots, _us_lots_copy
 from taxjson.engine.us.terms import held_more_than_one_year
 from taxjson.engine.us.wash import (
-    _us_rkey_on, _us_rep_units_factor, _us_ix, _us_set_ref, _us_split_rep_refs,
+    _us_rkey_on, _us_replacement_units, _us_ix, _us_set_ref, _us_split_rep_refs,
     _us_record_left_shares,
 )
 
@@ -59,7 +59,7 @@ def _us_plan_draw(run: _USRun, inv: _USInventory, ikey_: _IKey, sym: str, q: flo
         else:
             drawn = lot
         for r in reps.holding(ref_key, drawn):
-            _cuf = _us_rep_units_factor(run, sym, r['date'], on_date)
+            _cuf = _us_replacement_units(run, r, sym, on_date)
             r['remaining_qty'] = max(
                 0.0, r['remaining_qty'] - take / (_cuf or 1.0))
         left -= take
@@ -161,7 +161,7 @@ def _us_draw_long_lots(run: _USRun, ikey_: _IKey, sym: str, q: float, on_date: s
         lot['cost_basis'] -= part['cost_basis']
         lot['wash_deferred'] = _wd - part['wash_deferred']
         for r in reps.holding('lot_ref', lot):
-            _cuf = _us_rep_units_factor(run, sym, r['date'], on_date)
+            _cuf = _us_replacement_units(run, r, sym, on_date)
             r['remaining_qty'] = max(
                 0.0, r['remaining_qty'] - left / (_cuf or 1.0))
         if tx is not None:

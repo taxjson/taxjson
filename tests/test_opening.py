@@ -87,10 +87,7 @@ class TestTtLine(unittest.TestCase):
 
 
 class TestNotAPurchase(unittest.TestCase):
-    """The false superficial-loss / wash-sale denial the new-user study
-    reproduced: an opening balance written as a BUYSELL on the
-    statement day is a purchase inside the window of a loss sold days
-    later; the OPENING line is not."""
+    """An opening snapshot is not a new acquisition inside a loss window."""
 
     def _book(self, as_opening):
         first = (opening("2025-01-31", "SAMPX.US", 200, 2000,
@@ -104,10 +101,11 @@ class TestNotAPurchase(unittest.TestCase):
         bought = gains_both(self._book(False), year=2025)
         opened = gains_both(self._book(True), year=2025)
         for c in ("canada", "usa"):
-            # The control: a purchase on the snapshot day IS a
-            # replacement (100 still held at day 30).
+            # Canada includes the retained purchase in its pool; a US
+            # partial sale cannot wash against its own acquisition.
             self.assertAlmostEqual(
-                bought[c]["summary"]["total_disallowed"], 200.0, places=2)
+                bought[c]["summary"]["total_disallowed"],
+                200.0 if c == "canada" else 0.0, places=2)
             self.assertAlmostEqual(
                 opened[c]["summary"]["total_disallowed"], 0.0, places=2)
             g = _sale_gains(opened[c])[0]
@@ -117,6 +115,38 @@ class TestNotAPurchase(unittest.TestCase):
             inv = {i["symbol"]: i for i in opened[c]["inventory"]}
             self.assertNotEqual(inv["SAMPX.US"].get("last_acq_date"),
                                 "2025-01-31")
+
+    @rule(R.CA_OPEN_01)
+    @rule(R.US_OPEN_01)
+    def test_distinct_purchase_replaces_a_loss_but_opening_does_not(self):
+        results = {}
+        for as_opening in (False, True):
+            replacement = (
+                opening("2025-01-31", "SAMPX.US", 100, 1000,
+                        lot="2020-05-01", account="replacement")
+                if as_opening else
+                tx("BUYSELL", "2025-01-31", "SAMPX.US", 100, 1000,
+                   account="replacement"))
+            book = [
+                tx("BUYSELL", "2024-12-02", "SAMPX.US", 100, 1000,
+                   account="sale"),
+                replacement,
+                tx("BUYSELL", "2025-02-10", "SAMPX.US", -100, 800,
+                   account="sale"),
+            ]
+            results[as_opening] = gains_both(book, year=2025)
+        for c in ("canada", "usa"):
+            with self.subTest(country=c):
+                # Only a distinct recent acquisition replaces this loss.
+                self.assertAlmostEqual(
+                    results[False][c]["summary"]["total_disallowed"],
+                    200.0, places=2)
+                self.assertAlmostEqual(
+                    results[True][c]["summary"]["total_disallowed"],
+                    0.0, places=2)
+                self.assertAlmostEqual(
+                    _sale_gains(results[True][c])[0]["gain"],
+                    -200.0, places=2)
 
     @rule(R.CA_OPEN_01)
     @rule_absent(R.CA_OPEN_01, country="usa")

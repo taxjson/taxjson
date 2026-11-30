@@ -207,12 +207,33 @@ class TestUSDeferredAtYearEnd(unittest.TestCase):
 
 
 class TestUSRetroWash(unittest.TestCase):
+    """US-005: filed snapshots cannot change the legal year of wash basis."""
+
+    def run_book(self, books, year, dispositions=None):
+        rows = [t for book in books.values() for t in book]
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(err):
+            records = ()
+            if dispositions is not None:
+                path = Path(tmp) / "2024.json"
+                original = json.dumps({"year": 2024, "dispositions": dispositions})
+                path.write_text(original)
+                records = (str(path),)
+            doc = run_gains(copy.deepcopy(rows), [], req=GainsRequest(
+                country="usa", year=year, taxable=True, tax_date="trade",
+                locked_years=(2024,), locked_records=records))
+            if records:
+                self.assertEqual(path.read_text(), original)
+        self.assertFalse(any(str(g.get("id", "")).endswith("-wash-basis")
+                             for g in doc["transactions"]))
+        return doc, err.getvalue()
+
     @rule(R.US_RPT_13, R.US_WASH_22)
-    def test_basis_add_to_a_sold_replacement_is_in_no_lot(self):
-        # margin's 2025-01-10 loss is washed by margin2's purchase bought
-        # and sold in December 2024, a filed (locked) year: the basis add
-        # is booked as its own 2025 row (place_retro_wash_adjustments),
-        # never in a lot held on Dec 31 2025.
+    def test_basis_add_stays_in_the_sold_replacement_year_and_no_held_lot(self):
+        # December: 850 proceeds minus (800 + 500 wash basis) = -450.
+        # January's original loss is denied. No synthetic current-year loss.
         books = {
             "margin": [_t("margin", "2024-11-01", 10, -1000),
                        _t("margin", "2025-01-10", -10, 500),
@@ -220,47 +241,40 @@ class TestUSRetroWash(unittest.TestCase):
             "margin2": [_t("margin2", "2024-12-20", 10, -800),
                         _t("margin2", "2024-12-28", -10, 850)]}
         doc, edge, _ = _edge(books, locked_years=(2024,))
-        (add,) = [g for g in doc["transactions"]
-                  if str(g.get("id", "")).endswith("-wash-basis")]
-        self.assertAlmostEqual(add["gain"], -500.0)
-        self.assertEqual(_held(doc["inventory_year_end"]),
-                         [("margin", 3, 0.0)])
+        self.assertFalse(any(g.get("deemed") for g in doc["transactions"]))
+        self.assertEqual(doc["summary"]["total_gain"], 0.0)
+        prior, _ = self.run_book(books, 2024)
+        (sale,) = prior["transactions"]
+        self.assertEqual((sale["direction"], sale["cost"], sale["proceeds"], sale["gain"]),
+                         ("LONG", 1300.0, 850.0, -450.0))
+        self.assertEqual(_held(doc["inventory_year_end"]), [("margin", 3, 0.0)])
         self.assertEqual(_deferred(edge), [])
-        self.assertEqual((add["direction"], add["cost"], add["proceeds"]),
-                         ("LONG", 500.0, 0.0))
 
     @rule(R.US_WASH_22)
-    def test_a_cut_to_a_covered_shorts_proceeds_is_a_shorts_row(self):
-        # The short mirror (backlog TJ-2708, TJ-3441): margin's cover of
-        # 2025-01-10 loses 500, washed by margin2's short sold and
-        # covered in December 2024, a filed year. The cut is booked as
-        # its own 2025 row: a short's row (direction SHORT, the amount a
-        # cover's cost), worded for a short sale's proceeds.
+    def test_covered_short_proceeds_adjust_in_the_original_cover_year(self):
+        # December proceeds 850 - 500 adjustment = 350; cover cost 800,
+        # so the allowed loss is 450 in December 2024.
         books = {
             "margin": [_t("margin", "2024-11-01", -10, 1000),
                        _t("margin", "2025-01-10", 10, -1500)],
             "margin2": [_t("margin2", "2024-12-20", -10, 850),
                         _t("margin2", "2024-12-28", 10, -800)]}
-        doc, _edge_doc, _ = _edge(books, locked_years=(2024,))
-        (add,) = [g for g in doc["transactions"]
-                  if str(g.get("id", "")).endswith("-wash-basis")]
-        self.assertEqual((add["direction"], add["cost"], add["proceeds"],
-                          add["gain"], add["term"]),
-                         ("SHORT", 0.0, -500.0, -500.0, "SHORT_TERM"))
-        self.assertIn("cut to the proceeds of the short sale covered "
-                      "2024-12-28", add["deemed_desc"])
-        self.assertIn("CUT TO THE PROCEEDS of the replacement short covered",
-                      add["note"])
+        doc, _ = self.run_book(books, 2025)
+        self.assertEqual(doc["summary"]["total_gain"], 0.0)
+        prior, said = self.run_book(books, 2024)
+        (sale,) = prior["transactions"]
+        # Engine short storage is signed: cost = -opening proceeds,
+        # proceeds = -cover cost. The report reverses those labels.
+        self.assertEqual((sale["direction"], sale["cost"], sale["proceeds"],
+                          sale["gain"], sale["term"]),
+                         ("SHORT", -350.0, -800.0, -450.0, "SHORT_TERM"))
+        self.assertIn("2024-12-28", said)
+        self.assertIn("No loss is moved to a later year", said)
 
     @rule(R.US_WASH_22)
-    def test_a_filed_rows_new_loss_is_tested_in_the_row_booked_instead(self):
-        # margin2's December 2024 sale (a gain of 50, filed) takes
-        # margin's 500 and would be a loss of 450; margin2 bought 10 more
-        # on 2025-01-15, inside that sale's 61 days, so the 450 is a wash
-        # sale of its own (backlog TJ-3428). The filed row stays as
-        # filed; the row booked in 2025 carries the whole add as its loss
-        # and the 450 as its disallowance (an allowed loss of 50), and
-        # the 2025 purchase the deferral.
+    def test_a_filed_rows_new_loss_is_retested_on_its_original_date(self):
+        # December's adjusted loss 450 washes into the January 15 lot:
+        # its basis is 900 + 450; January 10's denied loss stays 500.
         books = {
             "margin": [_t("margin", "2024-11-01", 10, -1000),
                        _t("margin", "2025-01-10", -10, 500)],
@@ -268,41 +282,24 @@ class TestUSRetroWash(unittest.TestCase):
                         _t("margin2", "2024-12-28", -10, 850),
                         _t("margin2", "2025-01-15", 10, -900)]}
         doc, _edge_doc, _ = _edge(books, locked_years=(2024,))
-        (add,) = [g for g in doc["transactions"]
-                  if str(g.get("id", "")).endswith("-wash-basis")]
-        self.assertEqual((add["date"], add["raw_gain"],
-                          add["disallowed_amount"], add["gain"],
-                          add["is_wash_sale"]),
-                         ("2025-01-10", -500.0, 450.0, -50.0, True))
-        self.assertEqual(
-            sorted((w["date"], w["disallowed_amount"])
-                   for w in doc["wash_sales"]),
-            [("2025-01-10", 450.0), ("2025-01-10", 500.0)])
-        # The filed year's own view: the sale as filed, no wash sale.
-        with contextlib.redirect_stdout(io.StringIO()), \
-                contextlib.redirect_stderr(io.StringIO()):
-            y24 = run_gains(
-                copy.deepcopy([t for b in books.values() for t in b]), [],
-                req=GainsRequest(country="usa", year=2024, taxable=True,
-                                 tax_date="trade", locked_years=(2024,)))
-        (filed,) = [g for g in y24["transactions"]
-                    if g.get("date") == "2024-12-28"]
-        self.assertEqual((filed["gain"], filed["disallowed_amount"],
-                          filed["wash_replacements"], filed["is_wash_sale"]),
-                         (50.0, 0.0, None, False))
-        self.assertEqual(y24["wash_sales"], [])
-        self.assertEqual(_held(doc["inventory_year_end"]),
-                         [("margin2", 10, 450.0)])
+        self.assertEqual([(g["date"], g["raw_gain"], g["disallowed_amount"], g["gain"])
+                          for g in doc["transactions"]],
+                         [("2025-01-10", -500.0, 500.0, 0.0)])
+        self.assertEqual([(w["date"], w["disallowed_amount"]) for w in doc["wash_sales"]],
+                         [("2025-01-10", 500.0)])
+        prior, _ = self.run_book(books, 2024)
+        (sale,) = prior["transactions"]
+        self.assertEqual((sale["raw_gain"], sale["gain"], sale["disallowed_amount"],
+                          sale["is_wash_sale"]), (-450.0, 0.0, 450.0, True))
+        self.assertEqual(prior["wash_sales"][0]["date"], "2024-12-28")
+        self.assertEqual(_held(doc["inventory_year_end"]), [("margin2", 10, 450.0)])
+        self.assertEqual(doc["inventory_year_end"][0]["total_cost"], 1350.0)
 
     @rule(R.US_WASH_22)
-    def test_a_chains_second_add_does_not_land_on_a_filed_row(self):
-        # margin's 2025 loss of 500 goes to margin2's filed sale (a gain
-        # of 50), whose new loss of 450 is replaced by margin3's
-        # purchase, sold in the filed year too (a gain of 100): that add
-        # belongs to the 2025 loss's chain and is booked in 2025 like
-        # the first (backlog TJ-3461: it stayed on margin3's filed row,
-        # 2024's total 150 turned -300). 2024 as filed; 2025: the loss
-        # disallowed, 500 booked (450 of it disallowed) and 450 booked.
+    def test_chained_adjustments_keep_their_legal_year_for_every_lock_version(self):
+        # January's 500 raises margin2's December cost to 1300; its new
+        # loss 450 washes into margin3, raising that cost to 1250. Thus
+        # margin3's proceeds 900 leave a 350 loss in 2024, and 2025 gain 0.
         books = {
             "margin": [_t("margin", "2024-11-01", 10, -1000),
                        _t("margin", "2025-01-10", -10, 500)],
@@ -310,154 +307,73 @@ class TestUSRetroWash(unittest.TestCase):
                         _t("margin2", "2024-12-28", -10, 850)],
             "margin3": [_t("margin3", "2024-12-22", 10, -800),
                         _t("margin3", "2024-12-30", -10, 900)]}
-        rows = [t for b in books.values() for t in b]
-
-        def run(year, lock=None, said=None):
-            # `lock`: {account: the cost its 2024 sale was filed at}.
-            err = io.StringIO()
-            with tempfile.TemporaryDirectory() as tmp, \
-                    contextlib.redirect_stdout(io.StringIO()), \
-                    contextlib.redirect_stderr(err):
-                recs = ()
-                if lock:
-                    path = Path(tmp) / "2024.json"
-                    path.write_text(json.dumps({
-                        "year": 2024, "dispositions": [
-                            {"account": a, "symbol": STOCK, "qty": 10,
-                             "date": d, "date_settle": d, "cost": lock[a]}
-                            for a, d in (("margin2", "2024-12-28"),
-                                         ("margin3", "2024-12-30"))]}))
-                    recs = (str(path),)
-                doc = run_gains(copy.deepcopy(rows), [], req=GainsRequest(
-                    country="usa", year=year, taxable=True,
-                    tax_date="trade", locked_years=(2024,),
-                    locked_records=recs))
-            if said is not None:
-                said.append(err.getvalue())
-            return doc
-        self.assertEqual(
-            sorted((g["date"], g["gain"], g["disallowed_amount"])
-                   for g in run(2024)["transactions"]),
-            [("2024-12-28", 50.0, 0.0), ("2024-12-30", 100.0, 0.0)])
-        self.assertEqual(
-            sorted((g["account"], g["raw_gain"], g["disallowed_amount"],
-                    g["gain"], bool(g.get("deemed")))
-                   for g in run(2025)["transactions"]),
-            [("margin", -500.0, 500.0, 0.0, False),
-             ("margin2", -500.0, 450.0, -50.0, True),
-             ("margin3", -450.0, 0.0, -450.0, True)])
-        # The second line names the link (backlog TJ-3467).
-        said = []
-        run(2025, said=said)
-        self.assertIn("is a wash sale whose replacement, through the "
-                      "2024-12-28 sale in margin2 that it turned into a "
-                      "loss, was bought and sold 2024-12-30 in margin3",
-                      said[0])
-
-        def rows_of(doc):
-            return sorted((g["account"], g["cost"], g["disallowed_amount"],
-                           g["gain"], bool(g.get("deemed")))
-                          for g in doc["transactions"])
-        # A 2024 closed by a version before the re-test, with January's
-        # rows in its inputs: margin2 filed at 1300 (the 500 in it), its
-        # loss of 450 allowed; margin3 at 800. Both stay exactly so: no
-        # disallowance on margin2's row, no add on margin3's, nothing
-        # booked in 2025 for either, and the run names the loss the test
-        # would now disallow (backlog TJ-3468: margin2 read 0 with 450
-        # disallowed, and 2025 booked -450 for margin3, counted twice).
-        old = {"margin2": 1300.0, "margin3": 800.0}
-        said = []
-        self.assertEqual(rows_of(run(2024, old, said)),
-                         [("margin2", 1300.0, 0.0, -450.0, False),
-                          ("margin3", 800.0, 0.0, 100.0, False)])
-        self.assertEqual(rows_of(run(2025, old, said)),
-                         [("margin", 1000.0, 500.0, 0.0, False)])
-        for text in said:
-            self.assertEqual(text.count(
-                "the 2024-12-28 sale in margin2, in filed year 2024, was "
-                "filed with the 2025-01-10 loss (margin) in its basis and "
-                "its own loss allowed. 450.00 of that loss would now be "
-                "disallowed as a wash sale of that sale's own (replaced by "
-                "10 bought 2024-12-22 in margin3, sold 2024-12-30). The "
-                "filed year is left as filed and nothing is booked for it. "
-                "Your 2024 return may need an amendment (Form 1040-X) for "
-                "that sale; after amending, close 2024 again with this "
-                "version: in that year's project move filed/2024.json "
-                "out of the filed folder (keep it: the record of what you "
-                "first filed), then `tjs run` and `tjs close-year`"), 1)
-            self.assertNotIn("tested for a wash sale of their own", text)
-        # A 2024 closed by this version (margin2's loss disallowed,
-        # margin3 at 1250 with the chain's add): as filed too, the
-        # re-test and its add where the lock has them.
-        new = {"margin2": 1300.0, "margin3": 1250.0}
-        self.assertEqual(rows_of(run(2024, new)),
-                         [("margin2", 1300.0, 450.0, 0.0, False),
-                          ("margin3", 1250.0, 0.0, -350.0, False)])
-        self.assertEqual(rows_of(run(2025, new)),
-                         [("margin", 1000.0, 500.0, 0.0, False)])
+        expected_prior = [("margin2", 1300.0, 450.0, 0.0),
+                          ("margin3", 1250.0, 0.0, -350.0)]
+        expected_current = [("margin", 1000.0, 500.0, 0.0)]
+        # Missing, unadjusted, partly corrected, and already corrected
+        # locks all compute alike. Saved records stay byte-for-byte intact.
+        for costs in (None, (800.0, 800.0), (1300.0, 800.0), (1300.0, 1250.0)):
+            with self.subTest(costs=costs):
+                dispositions = None if costs is None else [
+                    {"account": account, "symbol": STOCK, "qty": 10,
+                     "date": day, "date_settle": day, "cost": cost}
+                    for account, day, cost in (
+                        ("margin2", "2024-12-28", costs[0]),
+                        ("margin3", "2024-12-30", costs[1]))]
+                for year, expected in ((2024, expected_prior), (2025, expected_current)):
+                    doc, said = self.run_book(books, year, dispositions)
+                    self.assertEqual(sorted((g["account"], g["cost"],
+                                             g["disallowed_amount"], g["gain"])
+                                            for g in doc["transactions"]), expected)
+                    self.assertIn("2024-12-28", said)
+                    self.assertIn("2024-12-30", said)
+                    comparisons = {c["account"]: c for c in doc["prior_year_wash_review"]}
+                    if costs is not None:
+                        self.assertEqual(comparisons["margin2"]["difference"]["cost"],
+                                         1300.0 - costs[0])
+                        self.assertEqual(comparisons["margin3"]["difference"]["cost"],
+                                         1250.0 - costs[1])
+                    # Cost-only locks cannot establish the prior denied loss.
+                    self.assertIsNone(comparisons["margin2"]["filed_totals"]["disallowed_amount"])
 
     @rule(R.US_WASH_22)
-    def test_a_filed_years_own_chain_is_named_and_a_damaged_row_is_not_read(
-            self):
-        # The chain wholly inside 2024, closed by a version before the
-        # re-test: qa's loss of 500 (12-20) is in qc's sale of 11-25
-        # (cost 1300, its loss of 400 allowed) and qb's sale of 12-10 is
-        # a gain of 50. Left as filed, and said on the 2024 run and on
-        # the 2025 run alike (backlog TJ-3475: it was left in silence),
-        # the replacement said as sold (TJ-3473).
-        rows = [_t("qa", "2024-10-01", 10, -1000),
-                _t("qa", "2024-12-20", -10, 500),
-                _t("qb", "2024-12-01", 10, -800),
-                _t("qb", "2024-12-10", -10, 850),
-                _t("qc", "2024-11-20", 10, -800),
-                _t("qc", "2024-11-25", -10, 900)]
-
-        def run(year, disp):
-            err = io.StringIO()
-            with tempfile.TemporaryDirectory() as tmp, \
-                    contextlib.redirect_stdout(io.StringIO()), \
-                    contextlib.redirect_stderr(err):
-                path = Path(tmp) / "2024.json"
-                path.write_text(json.dumps({"year": 2024,
-                                            "dispositions": disp}))
-                doc = run_gains(copy.deepcopy(rows), [], req=GainsRequest(
-                    country="usa", year=year, taxable=True,
-                    tax_date="trade", locked_years=(2024,),
-                    locked_records=(str(path),)))
-            return doc, err.getvalue()
-
-        def lock(**qc):
-            return [dict({"account": "qc", "symbol": STOCK, "qty": 10,
+    def test_same_year_chain_and_damaged_locks_do_not_change_recomputation(self):
+        books = {"all": [
+            _t("qa", "2024-10-01", 10, -1000),
+            _t("qa", "2024-12-20", -10, 500),
+            _t("qb", "2024-12-01", 10, -800),
+            _t("qb", "2024-12-10", -10, 850),
+            _t("qc", "2024-11-20", 10, -800),
+            _t("qc", "2024-11-25", -10, 900)]}
+        # qa's 500 shifts to qc; qc's new 400 loss shifts to qb.
+        # qb's 850 proceeds - (800 + 400) basis leaves -350 in 2024.
+        expected = [("qa", 0.0, 500.0), ("qb", -350.0, 0.0), ("qc", 0.0, 400.0)]
+        for changes in ({}, {"denied": None}, {"qty": "ten"}):
+            with self.subTest(changes=changes):
+                dispositions = [
+                    dict({"account": "qc", "symbol": STOCK, "qty": 10,
                           "date": "2024-11-25", "date_settle": "2024-11-25",
-                          "cost": 1300.0, "gain": -400.0, "denied": 0.0},
-                         **qc),
+                          "cost": 1300.0, "gain": -400.0, "denied": 0.0}, **changes),
                     {"account": "qb", "symbol": STOCK, "qty": 10,
                      "date": "2024-12-10", "date_settle": "2024-12-10",
                      "cost": 800.0, "gain": 50.0, "denied": 0.0}]
-        line = ("the 2024-11-25 sale in qc, in filed year 2024, was filed "
-                "with the 2024-12-20 loss (qa) in its basis and its own "
-                "loss allowed. 400.00 of that loss would now be disallowed "
-                "as a wash sale of that sale's own (replaced by 10 bought "
-                "2024-12-01 in qb, sold 2024-12-10).")
-        doc, said = run(2024, lock())
-        self.assertEqual(
-            sorted((g["account"], g["gain"], g["disallowed_amount"])
-                   for g in doc["transactions"]),
-            [("qa", 0.0, 500.0), ("qb", 50.0, 0.0), ("qc", -400.0, 0.0)])
-        self.assertEqual(said.count(line), 1)
-        self.assertEqual(run(2025, lock())[1].count(line), 1)
-        # A hand-edited lock (backlog TJ-3478): `denied` null is read as
-        # not stated (the other rows decide: left as filed here); a row
-        # whose units are no number is named and not read (the row is
-        # then tested as in a year not closed with the add). Never a
-        # TypeError.
-        doc, said = run(2024, lock(denied=None))
-        self.assertEqual(said.count(line), 1)
-        doc, said = run(2024, lock(qty="ten"))
-        self.assertEqual(said.count(
-            "filed 2024: the lock's row for ZZQ.US in qc on 2024-11-25 has "
-            "units or a cost that is not a number: not read"), 1)
-        self.assertNotIn(line, said)
+                prior, said = self.run_book(books, 2024, dispositions)
+                self.assertEqual(sorted((g["account"], g["gain"], g["disallowed_amount"])
+                                        for g in prior["transactions"]), expected)
+                current, current_said = self.run_book(books, 2025, dispositions)
+                self.assertEqual(current["transactions"], [])
+                for text in (said, current_said):
+                    self.assertIn("Form 1040-X", text)
+                    if changes.get("qty") == "ten":
+                        self.assertEqual(text.count(
+                            "units or a cost that is not a number: not read"), 1)
+                comparison = next(c for c in prior["prior_year_wash_review"]
+                                  if c["account"] == "qc")
+                self.assertEqual(comparison["corrected_totals"]["disallowed_amount"], 400.0)
+                if changes:
+                    self.assertIsNone(comparison["filed_totals"]["disallowed_amount"])
+                else:
+                    self.assertEqual(comparison["difference"]["disallowed_amount"], 400.0)
 
 
 def _cli(root: Path, *args: str) -> subprocess.CompletedProcess:

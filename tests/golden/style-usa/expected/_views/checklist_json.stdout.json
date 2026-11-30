@@ -460,12 +460,12 @@
         },
         {
           "command": "tjs crypto-sends ACCOUNT --set ID=self",
-          "note": "or payment; self keeps the coins and their basis (a US gift cannot be booked yet)",
+          "note": "or payment; from 2025 an external self move needs receiving custody (a US gift cannot be booked yet)",
           "country": "usa"
         }
       ],
       "how": "",
-      "why": "Paying with crypto is a sale at fair value. taxjson cannot book a US gift yet: `self` keeps the coins and their basis (docs/limits.md).",
+      "why": "Paying with crypto is a sale at fair value. taxjson cannot book a US gift yet. From 2025, an external self move needs its receiving wallet in the books (docs/limits.md).",
       "status": "todo",
       "effective": "todo",
       "detail": "not checked yet: `tjs checklist --run`",

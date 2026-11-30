@@ -57,3 +57,8 @@ FIAT_CURRENCIES = _fiat()
 # ten-billionths of a coin) leave the row out against this same value
 # (tax-logic CA-CRYPTO-11 / US-CRYPTO-07).
 QTY_ZERO = 1e-9
+
+# A Convert row states a cash charge for exchanging two crypto assets.
+# Both legs carry the evidence until the country's characterisation
+# allocates it. This is consumed before normalized transactions are built.
+CONVERSION_FEE_KEY = "_conversion_cash_fee"

@@ -370,8 +370,8 @@ class TestFiledYearWithTheBasisAdd(unittest.TestCase):
     2,200). Once the lock exists, a run kept the add out of that sale
     and booked it again as a 2025 loss: deducted twice, the 2024 return
     called DRIFTED from its own lock, and an amendment advised. A lock
-    without the add (a year filed before the loss was known) still
-    gets the 2025 row and the ATTENTION line."""
+    without the add now retains the corrected 2024 sale too, with a
+    separate comparison and amendment notice, never a 2025 recovery."""
 
     def _lock(self, td, cost):
         import json
@@ -386,9 +386,14 @@ class TestFiledYearWithTheBasisAdd(unittest.TestCase):
 
     def _run(self, cost, year=None):
         import tempfile
+        from pathlib import Path
         with tempfile.TemporaryDirectory() as td:
-            return _gains(_filed_book(), year=year, locked_years=(2024,),
-                          locked_records=(self._lock(td, cost),))
+            path = Path(self._lock(td, cost))
+            original = path.read_bytes()
+            result = _gains(_filed_book(), year=year, locked_years=(2024,),
+                            locked_records=(str(path),))
+            self.assertEqual(path.read_bytes(), original)
+            return result
 
     @rule(R.US_WASH_22)
     def test_a_lock_with_the_add_keeps_it_in_the_filed_sale(self):
@@ -407,18 +412,21 @@ class TestFiledYearWithTheBasisAdd(unittest.TestCase):
                                places=2)
 
     @rule(R.US_WASH_22)
-    def test_a_lock_without_the_add_books_it_in_the_loss_year(self):
+    def test_a_lock_without_the_add_reports_the_prior_year_difference(self):
         res = self._run(1800.0)
         sale = _sales(res, account="qb")[0]
-        self.assertAlmostEqual(sale["cost"], 1800.0, places=2)
+        self.assertAlmostEqual(sale["cost"], 2200.0, places=2)
         moved = [t for t in res["transactions"] if t.get("deemed")]
-        self.assertEqual([(t["date"], round(t["gain"], 2)) for t in moved],
-                         [("2025-01-10", -400.0)])
+        self.assertEqual(moved, [])
+        comparison = res["prior_year_wash_review"][0]
+        self.assertEqual(comparison["filed_totals"]["cost"], 1800.0)
+        self.assertEqual(comparison["corrected_totals"]["cost"], 2200.0)
+        self.assertEqual(comparison["difference"]["gain"], -400.0)
         self.assertIn("ATTENTION: wash sale reaches a filed year",
                       res["_stderr"])
 
     @rule(R.US_WASH_22)
-    def test_a_lock_with_no_rows_moves_it_as_before(self):
+    def test_a_lock_with_no_rows_requires_comparison_without_moving_tax(self):
         import json
         import tempfile
         from pathlib import Path
@@ -427,8 +435,12 @@ class TestFiledYearWithTheBasisAdd(unittest.TestCase):
             p.write_text(json.dumps({"year": 2024}))
             res = _gains(_filed_book(), locked_years=(2024,),
                          locked_records=(str(p),))
-        self.assertEqual(len([t for t in res["transactions"]
-                              if t.get("deemed")]), 1)
+        self.assertEqual([t for t in res["transactions"] if t.get("deemed")], [])
+        self.assertAlmostEqual(res["summary"]["total_gain"], -600.0)
+        comparison = res["prior_year_wash_review"][0]
+        self.assertEqual(comparison["filed_rows"], [])
+        self.assertIsNone(comparison["difference"]["gain"])
+        self.assertTrue(comparison["needs_review"])
 
 
 # ---------------------------------------------------------------- TJ-0465

@@ -45,7 +45,7 @@ from taxjson.engine.us.terms import _per_account_rename_ratios, _US_EPSILON, _us
 from taxjson.engine.us.option_scan import detect_option_replacement_matches
 from taxjson.engine.us.wash import (
     _us_split_covers, _us_get_sort_date, _us_non_capital, _us_dust_noise, _us_rep_key, _us_nkey,
-    _us_taxable_rep_of, _us_say_retests,
+    _us_taxable_rep_of, _us_say_retests, _us_check_mixed_loss_times,
 )
 from taxjson.engine.us.lots import _us_row_after, _us_tl_state
 
@@ -63,7 +63,7 @@ if TYPE_CHECKING:
     from decimal import Decimal
 
     from taxjson.engine.rows import RowId, RuleTable
-    from taxjson.engine.us.lot_store import _USInventory, _USLotsNow
+    from taxjson.engine.us.lot_store import _USInventory, _USLotsNow, _USLot
     from taxjson.engine.us.short_holding import ShortHolding
     from taxjson.engine.us.trades import _GainRow
 
@@ -468,6 +468,19 @@ class USATaxRules(TaxRules):
             taxable_sorted, lambda _t: True, _assign_underlying)
         taxable_sorted = _place_assign_options(taxable_sorted,
                                                _assign_pairs)
+        # Unknown or equal-time loss dispositions of one security in
+        # different accounts compete by original acquisition. Match each
+        # lot chunk after its time cohort is booked, before the next one.
+        _untimed_accounts: Dict[Tuple[str, str, str], set[str]] = {}
+        for _t in taxable_sorted:
+            if _t.action == 'BUYSELL' and _t.quantity < 0:
+                _clock = '' if _t.time in ('', '00:00', '00:00:00') else _t.time
+                _group = (_t.date, _rep_key(_t.symbol, _t.date))
+                _untimed_accounts.setdefault(
+                    (*_group, _clock), set()).add(_t.account)
+        _untimed_loss_groups = {k for k, accts in _untimed_accounts.items()
+                                if len(accts) > 1 and per_account_basis}
+        _untimed_losses: List[Tuple[_GainRow, TaxTransaction, _USLot]] = []
         # The user's filing positions against §1091 (.tt ALLOWLOSS,
         # lib/loss_overrides; US-WASH-25): the named sale's loss is
         # matched as usual — so the replacement shares it would take are
@@ -567,7 +580,8 @@ class USATaxRules(TaxRules):
             _us_dust=_us_dust, stkdiv_after_cover=stkdiv_after_cover,
             _us_dust_absorbed=_us_dust_absorbed,
             _us_retests=_us_retests,
-            filed_rows=filed_rows,
+            _untimed_losses=_untimed_losses,
+            _untimed_loss_groups=_untimed_loss_groups,
             _us_dust_dropped=_us_dust_dropped,
             _ye_next=_ye_next,
             all_events=all_events,
@@ -606,6 +620,7 @@ class USATaxRules(TaxRules):
         warnings, the lot and inventory rows, the cost timeline; returns `compute_gains`'s
         dict; `lots` is the walk's pair (the lots at `lots_at`, at the year end)."""
         _la_lots, _ye_lots = lots
+        _us_check_mixed_loss_times(run)
         _us_dividend_entries(run=run)
 
         # Invariant: across all close events (long and short), the

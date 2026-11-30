@@ -1408,10 +1408,9 @@ def build_event(g: Dict[str, Any], base_index: Dict[str, Dict[str, Any]],
         if g.get(_k):
             ev[_k] = g[_k]
 
-    # The book row the record stands on: its own id, but for a wash-sale
-    # basis add booked in the loss's year (US-WASH-22: a deemed row
-    # `<loss id>-wash-basis`, pipeline.place_retro_wash_adjustments),
-    # the loss sale's row (backlog TJ-0313).
+    # The book row the record stands on: its own id, or the loss sale's
+    # row for legacy synthetic `<loss id>-wash-basis` output. Current
+    # US-WASH-22 calculations never create those historical deemed rows.
     from taxjson.lib.pipeline import RETRO_WASH_ID_SUFFIX
     retro_add = bool(g.get("deemed")) and gid.endswith(RETRO_WASH_ID_SUFFIX)
     rid = gid[:-len(RETRO_WASH_ID_SUFFIX)] if retro_add else gid
@@ -1612,8 +1611,8 @@ def render_event(ev: Dict[str, Any], n: int, total: int,
             else "FIFO lots — IRC, wash sale \u00a71091")
     _sec(out, paint, "DISPOSITION", paint(rule, "dim"))
     if ev.get("deemed") and ev.get("note"):
-        # What a deemed row is (a wash-sale basis add booked in the
-        # loss's year, US-WASH-22): its source row is the loss sale.
+        # What a deemed row is (a legacy wash-sale basis add booked in
+        # the loss's year, US-WASH-22): its source row is the loss sale.
         _cont(out, paint(str(ev["note"]), "warn"))
 
     def money(label, v, mark=""):
@@ -2180,15 +2179,15 @@ def parse_args(argv=None):
     p.add_argument("--locked-record", action="append", default=None,
                    metavar="PATH",
                    help="USA: a filed year's lock file, repeatable, as in "
-                        "taxjson-gains: a basis add its own row for that "
-                        "sale already has stays in that sale (US-WASH-22).")
+                        "taxjson-gains: compare saved figures with corrected "
+                        "dispositions without changing the lock (US-WASH-22).")
     p.add_argument("--locked-year", action="append", type=int,
                    default=None, metavar="YEAR",
                    help="USA: a filed (locked) tax year, repeatable, as "
                         "in taxjson-gains (`tjs audit` passes every "
-                        "filed/<year>.json): a wash-sale basis add to a "
-                        "replacement sold in such a year is booked in the "
-                        "loss's year (US-WASH-22).")
+                        "filed/<year>.json): wash-sale corrections stay in "
+                        "the replacement sale's legal year; differences "
+                        "from filed figures need review (US-WASH-22).")
     p.add_argument("--no-wash", action="store_true",
                    help="Disable wash detection (US crypto: digital "
                         "assets are property, not securities — §1091 "
@@ -2534,11 +2533,10 @@ def _audit_engine(transactions: List[Any], sheltered: List[Any], affiliated: Lis
     results = rules.compute_gains(transactions, **kwargs)
     if country == "usa":
         # run_gains' post-engine pass (US-WASH-22): a wash-sale basis add
-        # to a replacement sold in a filed (locked) year is booked as its
-        # own row in the loss's year. Without it the audit re-ran the
-        # engine's raw rows, called the saved add row fabricated and
-        # missed its loss (backlog TJ-0313). The run has said its notes
-        # and ATTENTION lines already: not repeated here.
+        # to a replacement sold in a filed (locked) year stays in that
+        # year and is compared with the lock, as the run does it, so the
+        # audit's rows are the saved ones (backlog TJ-0313). The run has
+        # said its notes and ATTENTION lines already: not repeated here.
         from taxjson.lib.pipeline import place_retro_wash_adjustments
         import contextlib
         import io

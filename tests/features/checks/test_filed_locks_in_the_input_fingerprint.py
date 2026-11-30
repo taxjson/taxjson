@@ -99,7 +99,7 @@ class TestLocksInTheFingerprint(unittest.TestCase):
     def test_us_lock_makes_the_books_stale(self):
         # margin's 2026-01-05 loss is washed by b's 2025-12-15 buy, whose
         # sale on 12-17 is in 2025: with 2025 locked, the basis add is
-        # booked in the loss's year instead (b's 2025 gain moves).
+        # booked in the comparison snapshot; the legal gain stays in its original year.
         with tempfile.TemporaryDirectory() as td:
             root = _project(Path(td) / "p", 2026, ["margin", "b"], {
                 "margin": ("BUYSELL 2025-01-02 09:30:00 QZZQ.US 10 USD 50 "
@@ -117,7 +117,7 @@ class TestLocksInTheFingerprint(unittest.TestCase):
             self.assertIn(CL.LOCKED_YEARS_KEY, why or "")
             r = _cli(root, "run", "--no-input")
             self.assertEqual(r.returncode, 0, r.stderr[-2000:])
-            self.assertNotAlmostEqual(_gain(root, "b"), before, places=2)
+            self.assertAlmostEqual(_gain(root, "b"), before, places=2)
             self.assertEqual(
                 CL.inputs_changed(root, PL.read_config(root)), "")
             (root / "filed" / "2025.json").unlink()

@@ -196,13 +196,17 @@ def _digest(fp):
 # rows; per-source-row units, basis, gains and denials and total held
 # basis remain unchanged. The symbol-wide book has no concurrent long
 # and short holdings, so its pin is unchanged.
+# US-001 / TJ-5495: Rev. Rul. 56-602 excludes retained shares of a
+# purchase from replacing its own partial sale. Removing only that
+# exclusion from this implementation restores both preceding fingerprints
+# exactly; account-order and lineage corrections do not change this book.
 _US_PINNED = {
-    'plain': {'digest': '1f9657f0d8272fc101f0d88ea27a914c93'
-                        '0c63b661255c604499ba6b924081ff',
-              'washes': 295, 'disallowed': 47143.44169},
-    'blended': {'digest': '627144b870f89f88ab194b95c7962750f13'
-                          'e263e7ce85d497300ff9101563f92',
-                'washes': 344, 'disallowed': 34650.131414},
+    'plain': {'digest': 'bda84872d341e0bc9fbcc0b1afebea26a'
+                        '563e59a3d1bc966c2fd5ca8933cb57d',
+              'washes': 294, 'disallowed': 46166.981717},
+    'blended': {'digest': '68e5a7e479926941201bdbfe88afe1b248'
+                          'b73ce68e1f9277892e49e79a02ff61',
+                'washes': 334, 'disallowed': 33671.902114},
 }
 
 

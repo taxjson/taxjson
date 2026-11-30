@@ -112,7 +112,9 @@ class TestCryptoSendsWordingByCountry(unittest.TestCase):
         # the sentence (docs/output-style.md, Essentials first).
         self.assertIn("gift or payment: a disposition at fair market "
                       "value", out["canada"].stdout)
-        self.assertIn("A gift cannot be booked yet: self keeps the coins",
+        self.assertIn("A gift cannot be booked yet.",
+                      " ".join(out["usa"].stdout.split()))
+        self.assertIn("receiving wallet in the books",
                       " ".join(out["usa"].stdout.split()))
         self.assertNotIn("gift or payment", out["usa"].stdout)
         ca, us = out["canada_d"].stdout, out["usa_d"].stdout

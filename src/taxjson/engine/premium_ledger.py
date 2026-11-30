@@ -474,6 +474,7 @@ class _AssignPremiumLedger:
         size = _assign_delivery_shares(opt_tx)
         strike = (None if exercise_target(opt_tx) or size is None
                   else parse_option_strike(opt_tx.symbol))
+        cut = self._delivery_cut(opt_tx, key, strike)
         plain = []
         for l in self._pairs.get(opt_tx.id, ()):
             leg = self._leg_row.get(l)
@@ -485,7 +486,32 @@ class _AssignPremiumLedger:
                     and abs(M.of(leg.price or 0.0) - M.of(strike))
                     <= M.of(max(0.005, 1e-6 * strike))):
                 plain.append(leg)
-        if not plain or self._delivery_cut(opt_tx, key, strike):
+        if not plain and cut == 'plain' and strike and strike > 0:
+            # The OPENING itself can win the normal pairing. That is not
+            # evidence that the premium belongs in it: look for the other
+            # plain candidate even when the pairing named the snapshot.
+            direction = self._direction(opt_tx)
+            for idx, when, qty in self._legs.get(key, ()):
+                gap = _day_gap(when[:10], (opt_tx.date or '')[:10])
+                leg = self._leg_row.get(self._leg_id.get(idx))
+                if (leg is None or leg.action != 'BUYSELL' or when[:10] <= snap
+                        or gap is None or gap > _MARKED_LEG_MAX_LAG_DAYS
+                        or abs(qty) < 1e-12
+                        or (direction is not None and (1 if qty > 0 else -1) != direction)):
+                    continue
+                if abs(self._leg_px[idx] - M.of(strike)) <= M.of(max(0.005, 1e-6 * strike)):
+                    plain.append(leg)
+        if not plain:
+            return False
+        if cut == 'plain':
+            raise ValueError(
+                f"{opt_tx.symbol}: ambiguous delivery around the opening snapshot "
+                f"of {key[1]} ({snap}): a replaced trade and the retained trade "
+                f"of {(plain[0].date or '')[:10]} both match the exercise or "
+                f"assignment. Identify the actual share delivery and write it "
+                f"as ASSIGN; check that the snapshot's cost includes its premium "
+                f"only if that delivery preceded the snapshot.")
+        if cut == 'marked':
             return False
         if (self._direction(opt_tx) == 1
                 and size is not None
@@ -501,13 +527,15 @@ class _AssignPremiumLedger:
         return False
 
     def _delivery_cut(self, opt_tx: TaxTransaction, key: _LegKey,
-                      strike: Optional[float]) -> bool:
+                      strike: Optional[float]) -> str:
         """Did the snapshot of `key` replace a share row of this
         assignment: in its direction and pairing window, marked or at its
-        strike (lib/opening `_note_cut_legs`)?"""
+        strike (lib/opening `_note_cut_legs`)? 'marked' establishes identity;
+        'plain' is only a candidate; '' means no matching cut row."""
         day = (opt_tx.date or '')[:10]
         d = self._direction(opt_tx)
         size = _assign_delivery_shares(opt_tx)
+        found = ''
         for raw in self._snap_cut.get(key, ()):
             leg = parse_cut_leg(raw)
             cday, action = leg.date, leg.action
@@ -520,11 +548,12 @@ class _AssignPremiumLedger:
                 continue
             if d is not None and (1 if qty > 0 else -1) != d:
                 continue
-            if action == 'ASSIGN' or (
-                    strike and abs(px - M.of(strike))
+            if action == 'ASSIGN':
+                return 'marked'
+            if (strike and abs(px - M.of(strike))
                     <= M.of(max(0.005, 1e-6 * strike))):
-                return True
-        return False
+                found = 'plain'
+        return found
 
     @staticmethod
     def _in_window(e: _PremiumEntry, date: str) -> bool:

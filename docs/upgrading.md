@@ -60,6 +60,45 @@ In each project you keep working in (each year folder):
 Newest first. Each says what changed and what to do. Releases not listed
 needed nothing.
 
+### v3.2.0
+
+#### US tax corrections and ambiguous option deliveries
+
+US partial-lot losses no longer wash against retained shares of the same original
+purchase. Unknown-time or equal-time losses across accounts compete by original acquisition order;
+merger replacement quantities follow each acquisition's own security history. Review
+allowed losses, replacement basis and holding periods, including subsequent years.
+Competing losses with mixed known and unknown times and an actual wash denial now
+stop until actual execution evidence or manual review resolves their order.
+
+US Coinbase coin-for-coin conversions from 2025 deduct stated cash fees from disposed
+proceeds, leaving acquired basis at pre-fee fair value. Rerun affected years from the
+original export and review current gains and future basis.
+
+US projects for 2025 or later stop on unmatched external `self` crypto sends, including
+older withdrawals in imported history. Add the receiving crypto account and its matching
+transfer-in record. Unconfigured external-wallet inventory is not supported automatically.
+
+Rerun affected years after upgrading and compare filed figures with `tjs check-filed`.
+A US wash adjustment to a replacement disposed of in an earlier year now stays in that
+year even when it is locked. The filed snapshot remains untouched and the gains JSON
+shows a comparison under `prior_year_wash_review`; the run no longer creates a later-year
+`-wash-basis` loss. Review both years and any carryover affected by the previous treatment.
+
+A tax-free spin-off includes entitled parent lots already sold before payment when the
+ex-date or an unambiguous count identifies them. Their sale basis and the child lots'
+basis and holding periods can change. Sold lots with wash adjustments or unknown basis
+require manual reconciliation; due-bill ambiguity remains explicit.
+
+Options on a declared nondealer security future now respect `SECFUT` in filing and wash
+matching. Paid dividend compensation remains capitalized when previously held shares
+close a short within the supported capitalization period. Review gains, replacement
+basis and the division between Form 8949 and Form 6781.
+
+In both countries, competing plain option-delivery candidates across an opening snapshot
+now stop the run. Mark the actual share delivery `ASSIGN`; its premium belongs in the
+snapshot's stated basis only when that delivery preceded the snapshot.
+
 ### v3.1.0
 
 #### Transfer matching, untimed exports and broker CLOSE evidence

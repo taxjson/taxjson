@@ -78,7 +78,8 @@ class TestChecklistCryptoSends(unittest.TestCase):
 
     @rule(R.US_SEND_02)
     def test_refused_us_gift_is_attention(self):
-        rep = _report(sends=[self._send(decision="gift", refused=True)])
+        rep = _report(sends=[self._send(
+            decision="gift", refused="saved as gift, which a US project refuses")])
         st, det = self._status("usa", rep)
         self.assertEqual(st, "attention", det)
         self.assertIn("which a US project refuses", det)

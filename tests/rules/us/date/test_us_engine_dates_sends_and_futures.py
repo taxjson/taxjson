@@ -284,9 +284,11 @@ class TestUsGiftAdvice(unittest.TestCase):
                   "fair_value": None}], man,
                 ask=lambda q: next(answers), say=said.append,
                 allow_gift=False)
+            self.assertEqual(cs.load_decisions(man)["sends"]["k1"]["decision"], "self")
         text = " ".join(" ".join(said).split())
         self.assertIn("cannot book it yet", text)
-        self.assertIn("self keeps the coins and their basis", text)
+        self.assertIn("self means continued ownership, not a gift", text)
+        self.assertIn("from 2025 a self move needs its receiving custody in the books", text)
         self.assertNotIn("answer self", text)
 
     @rule(R.US_SEND_02)
@@ -341,10 +343,27 @@ class TestUsGiftInAProject(unittest.TestCase):
             s = _cli(root, home, "crypto-sends", "crypto", "--set",
                      f"{PAY_ID}=self", "--set", f"{KR_USDC_ID}=self")
             self.assertEqual(s.returncode, 0, s.stderr[-2000:])
-            r = _cli(root, home, "checklist", "--run")
+            r = _cli(root, home, "checklist", "--run", "--only", "crypto-sends")
             out = " ".join((r.stdout + r.stderr).split())
-            self.assertIn("recorded as self", out)
+            self.assertIn("destination wallet is missing from the books", out)
+            self.assertIn(PAY_ID, out)
+            self.assertIn(KR_USDC_ID, out)
+            self.assertNotIn("recorded as self", out)
+            d = _cli(root, home, "checklist", "--done", "crypto-sends")
+            self.assertNotEqual(d.returncode, 0, d.stdout + d.stderr)
+            # Missing custody is a finding, not a question --done can answer.
+            # Classify these synthetic external sends as payments; the genuine
+            # same-custodian Hybrid Earn self move remains for confirmation.
+            paid = _cli(root, home, "crypto-sends", "crypto", "--set",
+                        f"{PAY_ID}=payment", "--set", f"{KR_USDC_ID}=payment")
+            self.assertEqual(paid.returncode, 0, paid.stderr[-2000:])
+            written = _cli(root, home, "crypto-sends", "crypto", "--write")
+            self.assertEqual(written.returncode, 0, written.stderr[-2000:])
+            r = _cli(root, home, "checklist", "--run", "--only", "crypto-sends")
+            out = " ".join((r.stdout + r.stderr).split())
+            self.assertIn("1 send(s) recorded as self", out)
             self.assertIn("cannot book a US gift yet", out)
+            self.assertNotIn("destination wallet is missing from the books", out)
             d = _cli(root, home, "checklist", "--done", "crypto-sends")
             self.assertEqual(d.returncode, 0, d.stderr[-2000:])
             r = _cli(root, home, "checklist")

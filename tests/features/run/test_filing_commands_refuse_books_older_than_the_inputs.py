@@ -151,18 +151,11 @@ def _margin2_2024(root):
 
 
 class TestALockSinceTheRunIsNoChangeOnlyFromTheseBooks(unittest.TestCase):
-    """TJ-4308 (US-WASH-22, TJ-0463): a US gains run reads the filed-year
-    locks, their rows too, so a lock that changed since the last full run
-    moves figures a run would change. One closed from these books since (its
-    frozen record holds the inputs that run read and the hashes of the books
-    now: TJ-4311), of the year a filing command reads or a later one, is no
-    change: check-filed after close-year, a re-close. A lock removed,
-    replaced, put back after a run without it, or closed from other books
-    is. Before, any lock of that year or later added or removed passed:
-    with 2024's lock deleted, form-export printed margin2's 100 where a run
-    gives -900 (margin's 2025-01-06 loss is washed by margin2's 12-16 buy,
-    its add booked in 2025 while 2024 was locked), and close-year --force
-    locked the 100."""
+    """Locks affect comparison evidence and freshness, never legal tax figures.
+
+    A changed/removed lock needs another run. A lock freshly closed from
+    the same inputs and corrected books is accepted without changing tax.
+    """
 
     @classmethod
     def setUpClass(cls):
@@ -205,7 +198,7 @@ class TestALockSinceTheRunIsNoChangeOnlyFromTheseBooks(unittest.TestCase):
 
     @rule(R.US_WASH_22)
     def test_a_lock_removed(self):
-        self.assertEqual(_margin2_2024(self.root), 100.0)
+        self.assertEqual(_margin2_2024(self.root), -900.0)
         self._remove_lock()
         self._refused("removed")
         self.assertEqual(_cli(self.root, "run", "--no-input").returncode, 0)
@@ -222,9 +215,12 @@ class TestALockSinceTheRunIsNoChangeOnlyFromTheseBooks(unittest.TestCase):
         # Put back with no run between: the books were built with it.
         self._remove_lock()
         self.filed.write_bytes(self.lock)
-        for argv in (("form-export",), ("check-filed",)):
-            r = _cli(self.root, *argv)
-            self.assertEqual(r.returncode, 0, (argv, r.stderr[-500:]))
+        r = _cli(self.root, "form-export")
+        self.assertEqual(r.returncode, 0, r.stderr[-500:])
+        r = _cli(self.root, "check-filed")
+        self.assertEqual(r.returncode, 1, r.stderr[-500:])
+        self.assertIn("drift", r.stderr.lower())
+        self.assertEqual(self.filed.read_bytes(), self.lock)
         # Put back after a run without it: closed from other inputs (before
         # the 2025 sale), so a run with it moves the books.
         self._remove_lock()
@@ -233,8 +229,7 @@ class TestALockSinceTheRunIsNoChangeOnlyFromTheseBooks(unittest.TestCase):
         self._refused("added")
 
     def _re_closed(self):
-        """The lock re-closed from the books built with it: the inputs of
-        now, 2024's rows at 100 (2025's add booked in 2025)."""
+        """Re-close the corrected 2024 books, with the loss in that year."""
         r = _cli(self.root, "close-year", "--yes", "--force")
         self.assertEqual(r.returncode, 0, r.stderr[-800:])
         self.assertEqual(_cli(self.root, "check-filed").returncode, 0)
@@ -246,17 +241,16 @@ class TestALockSinceTheRunIsNoChangeOnlyFromTheseBooks(unittest.TestCase):
         self.assertEqual(_margin2_2024(self.root), -900.0)
 
     @rule(R.US_WASH_22)
-    def test_a_lock_closed_from_other_books_put_back(self):
-        # TJ-4311: its frozen inputs are the last run's, its books are not
-        # (closed while the lock it replaced was in place). Before, both
-        # commands passed and read -900 where a run gives 100.
+    def test_a_corrected_lock_matches_books_with_or_without_the_lock(self):
+        # Removing a comparison snapshot cannot change the corrected books.
         lock = self._re_closed()
         self._run_without_the_lock()
         self.filed.write_bytes(lock)
-        self._refused("added", argvs=(("form-export",), ("check-filed",),
-                                      ("close-year", "--yes", "--force")))
+        # The comparison metadata differs even though the tax figures do not.
+        self._refused("added", argvs=(("form-export",), ("check-filed",)))
+        self.assertEqual(self.filed.read_bytes(), lock)
         self.assertEqual(_cli(self.root, "run", "--no-input").returncode, 0)
-        self.assertEqual(_margin2_2024(self.root), 100.0)        # what the refusal kept out
+        self.assertEqual(_margin2_2024(self.root), -900.0)        # what the refusal kept out
 
     def test_it_replacing_a_lock_closed_with_none_present(self):
         lock = self._re_closed()

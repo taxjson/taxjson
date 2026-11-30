@@ -241,8 +241,8 @@ US_STEPS: Dict[str, Any] = {
                     "Return of capital reduces basis; funds often reclassify after year end."),
     "crypto-sends": ("Crypto sends classified (own wallet or payment)",
                      "tjs crypto-sends",
-                     "Paying with crypto is a sale at fair value. taxjson cannot book a US gift yet: "
-                     "`self` keeps the coins and their basis (docs/limits.md)."),
+                     "Paying with crypto is a sale at fair value. taxjson cannot book a US gift yet. "
+                     "From 2025, an external self move needs its receiving wallet in the books (docs/limits.md)."),
     "wash-reviewed": ("Every wash-sale disallowance reviewed", "tjs wash-sales",
                       "A wash sale triggered by an IRA purchase is permanently disallowed."),
     "filing-positions": ("Every filing position against the wash-sale rule confirmed",
@@ -2418,7 +2418,7 @@ def d_crypto_sends(ctx: Ctx) -> Result:
         overridden += [o["id"] for o in a.get("overridden") or []]
         if a["undecided"]:
             undecided.append(f"{n}: {a['undecided']}")
-        refused += [e["id"] for e in cs.refused_entries(a)]
+        refused += [e["refused"] for e in cs.refused_entries(a)]
         if cs.tt_stale_ids(a, Path(a["tt_file"])):
             stale.append(n)
         # A hand-written .tt line selling what crypto_sends.tt sells:
@@ -2436,11 +2436,8 @@ def d_crypto_sends(ctx: Ctx) -> Result:
                         "send as `self`")
     if refused:
         return Result("crypto-sends", "attention",
-                      f"saved as `gift`, which a US project refuses (not "
-                      f"booked): {', '.join(refused)} — taxjson cannot book "
-                      f"a US gift yet: `self` keeps the coins and their "
-                      f"basis, `payment` if you were paid (`tjs "
-                      f"crypto-sends ACCOUNT --set ID=self`)")
+                      "Saved crypto send decisions cannot be booked: "
+                      + "; ".join(refused))
     if overridden:
         # A saved gift/payment the pairing overrode is not booked
         # (re-audit A2-0004): never "every send arrived".
@@ -4373,8 +4370,8 @@ def _spec(year: int, country: Optional[str]) -> List[Item]:
                      Cmd("tjs crypto-sends ACCOUNT --set ID=self",
                          "or payment, or gift", "canada"),
                      Cmd("tjs crypto-sends ACCOUNT --set ID=self",
-                         "or payment; self keeps the coins and their "
-                         "basis (a US gift cannot be booked yet)", "usa"))),
+                         "or payment; from 2025 an external self move needs "
+                         "receiving custody (a US gift cannot be booked yet)", "usa"))),
         Item("tt-lines", "Fill the gaps",
              "Anything no export holds: .tt lines",
              "The run reads a .tt file like a broker file; `tjs run "

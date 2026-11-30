@@ -1079,10 +1079,9 @@ def _audit_flags(settings: Settings, year: Any, root: Path, tax_date: str, count
         fl += income_dating_flags(settings)
         # ...and its filing positions against the loss rule (ALLOWLOSS).
         fl += _loss_override_flags(root / "work")
-        # ...and its filed years: a US wash-sale basis add to a
-        # replacement sold in one is booked in the loss's year
-        # (US-WASH-22), as every gains pass of the run books it
-        # (backlog TJ-0313). Canada: none.
+        # ...and its filed years for the same saved-versus-corrected
+        # comparisons as the run (US-WASH-22). The adjustment stays
+        # in the replacement sale's legal year. Canada: none.
         fl += _locked_year_flags(root, settings)
         for sym in getattr(args, "symbol", None) or []:
             fl += ["--symbol", sym]

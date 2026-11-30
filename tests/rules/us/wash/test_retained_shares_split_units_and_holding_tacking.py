@@ -78,13 +78,14 @@ class TestWashUnitFactorSurvivesLaterRename(unittest.TestCase):
 
 
 class TestRetainedSharesAreReplacements(unittest.TestCase):
-    """Audit 2026-08 #10: `find_replacements_in_window` excluded the
-    sold lot's entire originating purchase by tx id, so the RETAINED
-    shares of a partially-sold order never matched as §1091
-    replacements — the disallowance depended purely on order
-    granularity (one 200-share order vs two 100-share orders).
+    """Rev. Rul. 56-602 excludes a purchase from replacing its own
+    partial sale. Separate acquisitions remain eligible replacements.
 
-    Formerly: test_audit_2026_08_fixes.TestRetainedSharesAreReplacements"""
+    The earlier audit expected self-washing here; the original ruling's
+    one-purchase example establishes the corrected expectation.
+
+    Formerly: test_audit_2026_08_fixes.TestRetainedSharesAreReplacements
+    """
 
     def _disallowed(self, txs):
         result = USATaxRules().compute_gains(txs)
@@ -92,7 +93,8 @@ class TestRetainedSharesAreReplacements(unittest.TestCase):
                    for g in result['transactions']
                    if g.get('raw_gain', 0.0) < 0)
 
-    def test_partial_sale_matches_retained_shares(self):
+    @rule(R.US_WASH_17)
+    def test_partial_sale_excludes_its_own_purchase(self):
         one_order = [
             TaxTransaction(action='BUYSELL', date='2025-01-15',
                            symbol='AAPL', quantity=200.0, price=100.0,
@@ -116,13 +118,12 @@ class TestRetainedSharesAreReplacements(unittest.TestCase):
         ]
         d1 = self._disallowed(one_order)
         d2 = self._disallowed(two_orders)
-        # 100 shares retained, acquired 17 days before the loss sale —
-        # a $500 wash disallowance either way.
+        # Rev. Rul. 56-602: retaining part of the original purchase is
+        # not another acquisition. A separate purchase can replace it.
         self.assertAlmostEqual(d2, 500.0, places=2)
         self.assertAlmostEqual(
-            d1, 500.0, places=2,
-            msg="identical economics must not diverge on order "
-                "granularity: the buggy one-order result was $0")
+            d1, 0.0, places=2,
+            msg="the original purchase cannot replace its own partial sale")
 
     def test_stale_purchase_outside_window_still_allowed(self):
         txs = [
@@ -246,7 +247,8 @@ class TestRepCapacityUnitsAcrossSplits(unittest.TestCase):
                    for g in result['transactions']
                    if g.get('raw_gain', 0.0) < 0)
 
-    def test_forward_split_keeps_retained_share_disallowance(self):
+    @rule(R.US_WASH_17)
+    def test_forward_split_preserves_own_purchase_exclusion(self):
         txs = [
             TaxTransaction(action='BUYSELL', date='2025-01-02',
                            symbol='AAPL', quantity=100.0, price=10.0,
@@ -254,8 +256,8 @@ class TestRepCapacityUnitsAcrossSplits(unittest.TestCase):
             TaxTransaction(action='SPLIT', date='2025-01-10',
                            symbol='AAPL', quantity=2.0, currency='USD',
                            account='M'),
-            # Sell HALF the post-split position at a loss; the retained
-            # 100 shares (50 rep-units × factor 2) are replacements.
+            # Sell half the post-split position: retained shares of
+            # this same purchase remain excluded by Rev. Rul. 56-602.
             TaxTransaction(action='BUYSELL', date='2025-01-15',
                            symbol='AAPL', quantity=-100.0, price=4.0,
                            net_amount=400.0, currency='USD', account='M'),
@@ -270,11 +272,10 @@ class TestRepCapacityUnitsAcrossSplits(unittest.TestCase):
         ]
         d_split = self._disallowed(txs)
         d_control = self._disallowed(control)
-        self.assertAlmostEqual(d_control, 100.0, places=2)
+        self.assertAlmostEqual(d_control, 0.0, places=2)
         self.assertAlmostEqual(
-            d_split, 100.0, places=2,
-            msg="raw-unit decrement zeroed the rep across a 2:1 split "
-                "and the retained-share disallowance vanished")
+            d_split, 0.0, places=2,
+            msg="a split cannot turn retained shares into a new acquisition")
 
     def test_reverse_split_does_not_overdisallow(self):
         txs = [
@@ -293,17 +294,17 @@ class TestRepCapacityUnitsAcrossSplits(unittest.TestCase):
                            symbol='ZZZ', quantity=0.1, currency='USD',
                            account='M'),
             # Sell 9 of lot A's 10 post-split shares at a $45 loss;
-            # retained replacements = 1 sh (lot A) + 1 sh (lot B).
+            # Lot B supplies one replacement; lot A cannot replace itself.
             TaxTransaction(action='BUYSELL', date='2025-01-15',
                            symbol='ZZZ', quantity=-9.0, price=5.0,
                            net_amount=45.0, currency='USD', account='M'),
         ]
         d = self._disallowed(txs)
-        # Loss $45 over 9 shares = $5/sh; 2 replacement shares → $10.
+        # Loss $45 over 9 shares = $5/sh; the separate purchase replaces
+        # one share. Rev. Rul. 56-602 excludes lot A's retained share.
         self.assertAlmostEqual(
-            d, 10.0, places=2,
-            msg="raw-unit decrement left phantom 9.1-share capacity on "
-                "lot A and disallowed the full $45")
+            d, 5.0, places=2,
+            msg="only the other acquisition supplies replacement capacity")
 
 
 @rule(R.US_WASH_10)

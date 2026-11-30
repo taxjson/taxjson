@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from taxjson.lib.stage_msg import emit_line
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple, TypeAlias, cast
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from decimal import Decimal
 
@@ -33,6 +33,7 @@ from taxjson.engine.us.terms import (
 from taxjson.engine.us.wash import (
     _us_split_covers, _us_note, _us_rep_units_factor, _us_grow_rep_capacity, _us_allot_sold_shares,
     _us_apply_other_stkdivs, _us_split_rep_refs, _US_LOT_USED,
+    _us_flush_untimed_losses,
 )
 from taxjson.engine.us.lots import (
     _us_move_long_lots, _us_draw_long_lots, _us_tl_label, _us_tl_held, _USDayLots,
@@ -1024,6 +1025,50 @@ def _us_walk_stock_dividend(*, _boot_blocks: _BootBlocks, ikey: _IKey, run: _USR
     return False
 
 
+def _us_spinoff_entitled(run: _USRun, tx: TaxTransaction, parent: str,
+                         plots: List[_USLot], parent_qty: float
+                         ) -> Tuple[List[_USLot], Dict[int, _GainRow], bool]:
+    """Include sold entitled lots when explicit dates/counts identify them.
+
+    Proxy lots carry each sale's own basis and holding period; the caller
+    transfers that basis from the sale to its child shares. Record-date-only
+    due bills retain their existing interpretation when the count is ambiguous.
+    """
+    ent = (tx.ex_date or tx.record_date or '').strip()
+    if not ent:
+        return plots, {}, False
+    key = _us_ikey_on(run, tx.account, parent)
+    sold, units = _us_stkdiv_sold(run, key, parent, tx, ent)
+    held = [lot for lot in plots if (lot.get('date') or '') < ent]
+    before = sum(lot['qty'] for lot in held) + sum(units.values())
+    now = sum(lot['qty'] for lot in plots)
+    # No entitled share sold: nothing to restate, the held lots decide as
+    # before (their notes, and the warning when every lot is a late one).
+    if not sold or (not tx.ex_date and abs(before - now) <= run.epsilon):
+        return plots, {}, False
+    if spin_entitlement(tx.ex_date, parent_qty, before, now) != 'dated':
+        return plots, {}, False
+    proxies: Dict[int, _GainRow] = {}
+    for row in sold:
+        if (row.get('disallowed_amount') or row.get('wash_basis_added')
+                or row.get('tainted')):
+            raise ValueError(
+                f"{parent}: the §355 spin-off on {tx.date} includes entitled "
+                f"shares sold on {row['date']} with a wash adjustment or unknown "
+                "basis. Automatic allocation cannot restate that sale safely; "
+                "reconcile its basis and wash adjustments with the issuer's "
+                "Form 8937 and enter the allocation by hand.")
+        eff = (datetime.strptime(row['date'], '%Y-%m-%d') - timedelta(
+            days=int(row.get('days_held') or 0))).strftime('%Y-%m-%d')
+        lot: _USLot = {'qty': units[id(row)], 'cost_basis': D(row['cost']),
+                       'date': row['acquired_date'], 'effective_acq_date': eff,
+                       'id': row['id'], 'wash_deferred': D(
+                           row.get('deferred_loss_recovered') or 0)}
+        held.append(lot)
+        proxies[id(lot)] = row
+    return held, proxies, True
+
+
 def _us_walk_spinoff(*, _spin_done: Set[RowId], ikey: _IKey, run: _USRun, symbol: str, symbol_traces: Dict[str, List[str]], tx: TaxTransaction) -> bool:
     """An s.355 spin-off's shares: the parent's entitled lots (the late buys apart) allocate a
     share of their basis to the new shares' lot by the fraction the event's ADJUST row
@@ -1033,13 +1078,15 @@ def _us_walk_spinoff(*, _spin_done: Set[RowId], ikey: _IKey, run: _USRun, symbol
     _pkey = _us_ikey_on(run, tx.account, _par)
     _plots = [l for l in run.inventory_long.get(_pkey, [])
               if l['qty'] > run.epsilon]
+    _plots, _sold_lots, _dated = _us_spinoff_entitled(
+        run, tx, _par, _plots, float(_adj.corp_parent_qty or 0) if _adj else 0)
     # Only the lots bought before the entitlement date
     # (ex-date, else the record date) are entitled: a later
     # purchase keeps its own basis and date (TJ-0951).
     _ent_d = (tx.ex_date or tx.record_date or '').strip()
     _late = ([l for l in _plots
               if (l.get('date') or '') >= _ent_d]
-             if _ent_d else [])
+             if _ent_d and not _dated else [])
     if _late and len(_late) < len(_plots) and _adj is not None:
         _lq = sum(l['qty'] for l in _late)
         _hq = sum(l['qty'] for l in _plots)
@@ -1115,7 +1162,7 @@ def _us_walk_spinoff(*, _spin_done: Set[RowId], ikey: _IKey, run: _USRun, symbol
     _alloc = (-D(_adj.net_amount) if _adj is not None
               else Decimal(0))
     if (_adj is not None and _plots
-            and not run.inventory_short.get(_pkey)):
+            and (not run.inventory_short.get(_pkey) or (_dated and _sold_lots))):
         # Reg. §1.358-2: every parent share gives up the same
         # fraction of its OWN basis; each parent block gets a
         # block of spun-off shares with its basis share and
@@ -1158,6 +1205,13 @@ def _us_walk_spinoff(*, _spin_done: Set[RowId], ikey: _IKey, run: _USRun, symbol
             _take = _l['cost_basis'] * _frac
             _wd = _l.get('wash_deferred', Decimal(0))
             _l['cost_basis'] -= _take
+            if id(_l) in _sold_lots:
+                _sale = _sold_lots[id(_l)]
+                _sale['cost'] -= _take
+                _sale['raw_gain'] += _take
+                _sale['gain'] += _take
+                if _wd:
+                    _sale['deferred_loss_recovered'] = _wd * (1 - _frac)
             if _wd:     # (`_US_LOT_USED`: its shares stay used, whatever of the add goes, TJ-4986)
                 _l.update({'wash_deferred': _wd * (1 - _frac), _US_LOT_USED: True})
             _taken += _take
@@ -1182,6 +1236,17 @@ def _us_walk_spinoff(*, _spin_done: Set[RowId], ikey: _IKey, run: _USRun, symbol
             })
         _us_insert_lots(run, ikey, _new)
         _spin_done.add(_adj.id)
+        if _sold_lots:
+            _us_note(run, tx.date,
+                  f"note: {_par}: the §355 spin-off on {tx.date} allocates "
+                  f"basis from {len(_sold_lots)} earlier sale lot(s) entitled "
+                  f"on {_ent_d}; those sales and the child lots carry the "
+                  f"corrected basis. Purchases after entitlement keep their basis.")
+            if any(e['date'][:4] != tx.date[:4] for e in _sold_lots.values()):
+                _us_note(run, tx.date,
+                      f"warning: ATTENTION: {_par}: the §355 allocation changes "
+                      "a prior year's disposition. Preserve any filed record "
+                      "and review that return for an amendment (Form 1040-X).")
         if run.trace:
             symbol_traces[symbol].append(
                 f"# {tx.date} SPIN-OFF  {tx.quantity:10.4f} "
@@ -1469,6 +1534,12 @@ def _us_walk_rows(*, run: _USRun) -> Tuple[Optional[_USLotsNow], Optional[_USLot
     _tl_prev: List[TaxTransaction] = []
     _main_split_groups: Set[_RenameKey] = set()     # _split_covers, the main pass
     for tx in run.taxable_sorted:
+        if run._untimed_losses and (
+                tx.date != run._untimed_losses[0][1].date
+                or ('' if tx.time in ('', '00:00', '00:00:00') else tx.time)
+                != ('' if run._untimed_losses[0][1].time in ('', '00:00', '00:00:00')
+                    else run._untimed_losses[0][1].time)):
+            _us_flush_untimed_losses(run)
         if run._tl is not None:
             _tl_d = str(run.get_sort_date(tx) or '')[:10]
             if _tl_prev:
@@ -1633,6 +1704,7 @@ def _us_walk_rows(*, run: _USRun) -> Tuple[Optional[_USLotsNow], Optional[_USLot
         _us_walk_sell(ikey=ikey, is_option_assign=is_option_assign, run=run, symbol=symbol,
                       symbol_traces=symbol_traces, tx=tx, tx_net=tx_net, tx_qty_abs=tx_qty_abs,
                       underlying_for_assign=underlying_for_assign)
+    _us_flush_untimed_losses(run)
     # The last timeline step, once the rows are walked.
     if run._tl is not None and _tl_prev:
         run._tl.touch(len(run._tl_dates) - 1,

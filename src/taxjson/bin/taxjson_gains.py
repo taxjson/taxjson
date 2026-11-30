@@ -175,16 +175,16 @@ def _parse_args():
         "--locked-year", action="append", type=int, default=None,
         metavar="YEAR",
         help="USA: a filed (locked) tax year, repeatable (`tjs run` "
-             "passes every filed/<year>.json). A wash-sale loss whose "
-             "replacement was sold in such an earlier year is not added "
-             "to that sale's basis: the adjustment is booked in the "
-             "loss's year with an ATTENTION line (US-WASH-22).")
+             "passes every filed/<year>.json). Wash-sale corrections "
+             "stay in the replacement sale's legal year; differences "
+             "from filed figures are flagged for review (US-WASH-22).")
     parser.add_argument(
         "--locked-record", action="append", default=None, metavar="PATH",
         help="USA: a filed year's lock file (filed/<year>.json), "
              "repeatable (`tjs run` passes each one with its "
-             "--locked-year): a basis add its own row for that sale "
-             "already has stays in that sale, as filed (US-WASH-22).")
+             "--locked-year). Saved figures are compared with corrected "
+             "dispositions without changing the lock or moving a loss "
+             "to another year (US-WASH-22).")
     parser.add_argument(
         "--no-wash",
         action="store_true",

@@ -830,7 +830,7 @@ class TestMoveFuzz(unittest.TestCase):
     SEEDS = range(1, 1001)
     # The US engine's figures on the generator's books (seeds 1-60), the
     # same digest on the tree before TJ-2735's fifth round (cb3165b8).
-    US_DIGEST = 'd8df1f38586cf06f8a4a77b1be6060a7f3104a0600592673c3a8ac3e91a90487'
+    US_DIGEST = 'a414903b0c750ee222fe322c8abc13af4860409666a33cb6047462d3803aef32'
 
     def test_invariants_in_every_convention(self):
         cls, orig = _move_fuzz.patch_keep()

@@ -1879,6 +1879,38 @@ def _report_pairing(rows, unpaired, review_unresolved):
                 {"matching_problem": str(error)})
 
 
+def _missing_wallet_problem(send: Dict[str, Any], country: str,
+                            decision: Optional[str], year: Optional[int]) -> Optional[str]:
+    """Unmatched external self sends cannot leave US lots at the exchange.
+
+    From 2025 Reg. 1.1012-1(j) identifies units within their custody.
+    Same-custodian Hybrid Earn is not an external wallet transfer.
+    Paired sends are handled separately and never reach this check.
+    `_refuse_unless_sold_by_hand` exempts a send a hand line already sells.
+    """
+    if country != "usa" or decision != "self" or is_hybrid_earn(send) \
+            or (send["date"] < "2025-01-01" and (year or 0) < 2025):
+        return None
+    return (
+        f"{send['sid']} is saved as `self`, but its destination wallet "
+        f"is missing from the books. From 2025, US crypto basis follows "
+        f"the account or wallet holding the coins; leaving them in "
+        f"{send['account']} could give a later sale the wrong basis. "
+        f"Import the receiving wallet as a separate crypto account with "
+        f"a matching transfer-in record, then run `tjs run` again. "
+        f"An unmatched external-wallet move is not supported; the run "
+        f"stops without treating it as a sale or discarding its basis.")
+
+
+def _refuse_unless_sold_by_hand(root: Path, acct: str, entry: Dict[str, Any],
+                                problem: str) -> None:
+    """A hand-written .tt line that already sells the send's coins takes
+    them out of the account: `self` is then the advised way to keep that
+    line, and no lot is left behind for a later sale (TJ-5592)."""
+    if not duplicate_lines(_PL.inputs_dir(root) / acct, [entry]):
+        entry["refused"] = problem
+
+
 def build_report(root: Path, cfg: Dict[str, Any],
                  broker_files: Optional[Dict[str, List[Tuple[str, Path]]]]
                  = None,
@@ -1967,11 +1999,13 @@ def build_report(root: Path, cfg: Dict[str, Any],
                     f"{sid} is saved as `{rec['decision']}`, which a US "
                     f"project refuses: a gift is not a sale for a US donor "
                     f"(the recipient takes over your basis), and taxjson "
-                    f"cannot book it yet. It is NOT booked. To go on: "
-                    f"`self` keeps the coins and their basis in your "
-                    f"books, so a later sale uses them (docs/limits.md); "
-                    f"if you were paid, `payment`: `tjs crypto-sends "
-                    f"{acct} --set {sid}=self`")
+                    f"cannot book it yet. It is NOT booked. `self` means "
+                    f"continued ownership, not a gift; from 2025 its "
+                    f"receiving custody must be in the books. If you were "
+                    f"paid, use `tjs crypto-sends {acct} --set {sid}=payment` "
+                    f"(docs/limits.md).")
+            if wallet_problem := _missing_wallet_problem(s, country, rec.get("decision"), settings.year):
+                _refuse_unless_sold_by_hand(root, acct, entry, wallet_problem)
             if not stable and fv is not None:
                 entry["tt"] = tt_line(s, fv, base)
             if stable and pool is not None:
@@ -2227,7 +2261,7 @@ def tt_want_ids(acct_doc: Dict[str, Any]) -> set:
 
 
 def refused_entries(acct_doc: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Saved decisions the project's country refuses (a US gift)."""
+    """Saved decisions the country cannot book, including missing US custody."""
     return [e for e in acct_doc["sends"] if e.get("refused")]
 
 
@@ -2500,8 +2534,8 @@ def prompt_undecided(sends: List[Dict[str, Any]], manifest: Path,
         f"tax event); "
         + ("gift / payment = a disposition at fair value; " if allow_gift
            else "payment = a sale at fair value (a gift is not a sale "
-                "for a US donor, and taxjson cannot book it yet: self "
-                "keeps the coins and their basis); ")
+                "for a US donor, and taxjson cannot book it yet; from "
+                "2025 a self move needs its receiving custody in the books); ")
         + "skip = decide later (`tjs crypto-sends`).")
     done = 0
     for s in todo:
@@ -2533,8 +2567,8 @@ def prompt_undecided(sends: List[Dict[str, Any]], manifest: Path,
             dec = _ANSWERS[ans]
             if dec == "gift" and not allow_gift:
                 say("      US: a gift is not a sale for the donor, and "
-                    "taxjson cannot book it yet. self keeps the coins and "
-                    "their basis; payment if you were paid")
+                    "taxjson cannot book it yet. self means continued "
+                    "ownership, not a gift; payment if you were paid")
                 continue
             break
         if dec:

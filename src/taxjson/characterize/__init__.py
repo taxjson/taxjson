@@ -21,9 +21,10 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 from taxjson.characterize.foreign_roc import (NoteRule, characterize_foreign_roc,
                                               foreign_roc_treatment)
 from taxjson.characterize.no_clock_order import characterize_no_clock_order
+from taxjson.characterize.crypto_conversion import characterize_conversion_fees
 
 __all__ = ["characterize_rows", "characterize_foreign_roc", "foreign_roc_treatment",
-           "characterize_no_clock_order"]
+           "characterize_no_clock_order", "characterize_conversion_fees"]
 
 
 def characterize_rows(rows: List[Dict[str, Any]], *, country: Optional[str],
@@ -39,6 +40,7 @@ def characterize_rows(rows: List[Dict[str, Any]], *, country: Optional[str],
     it (`no_clock_order`)."""
     characterize_no_clock_order(rows, country=country, days=open_close_days,
                                 attention=attention)
+    characterize_conversion_fees(rows, country=country, note_rule=note_rule)
     characterize_foreign_roc(
         rows, treatment=foreign_roc_treatment(country, foreign_return_of_capital),
         country=country, note_rule=note_rule)

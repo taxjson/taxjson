@@ -123,31 +123,31 @@ class TestReplacementSoldBeforeTheLoss(unittest.TestCase):
         self.assertFalse(b_sale.get("wash_basis_added"))
 
     @rule(R.US_WASH_22)
-    def test_filed_year_is_left_as_filed(self):
+    def test_filed_lock_preserves_the_replacement_disposition_year(self):
         book = _sold_replacement_book(rep_buy="2025-12-15",
                                       rep_sell="2025-12-17",
                                       loss="2026-01-05")
         unlocked = _gains("usa", book)
         rep = _sales(unlocked, account="b")[0]
         self.assertAlmostEqual(rep["gain"], -1900.0, places=2)
-        self.assertIn("amend that return", unlocked["_stderr"])
+        self.assertIn("amendment (Form 1040-X)", unlocked["_stderr"])
         locked = _gains("usa", book, locked_years=(2025,))
         rep = _sales(locked, account="b")[0]
-        self.assertAlmostEqual(rep["gain"], 100.0, places=2)
-        self.assertFalse(rep.get("wash_basis_added"))
+        self.assertAlmostEqual(rep["gain"], -1900.0, places=2)
+        self.assertTrue(rep.get("wash_basis_added"))
+        self.assertEqual(locked["transactions"], unlocked["transactions"])
         moved = [t for t in locked["transactions"] if t.get("deemed")]
-        self.assertEqual(len(moved), 1)
-        self.assertEqual(moved[0]["date"], "2026-01-05")
-        self.assertAlmostEqual(moved[0]["gain"], -2000.0, places=2)
+        self.assertEqual(moved, [])
         self.assertIn("ATTENTION: wash sale reaches a filed year",
                       locked["_stderr"])
         self.assertIn("1040-X", locked["_stderr"])
-        # Year totals: 2025 as filed, 2026 nets the loss out.
+        # Corrected 2025: 3100 proceeds less 3000 + 2000 wash basis.
+        # 2026: its 2000 loss is disallowed, with no synthetic recovery.
         y25 = _gains("usa", book, locked_years=(2025,), year=2025)
         y26 = _gains("usa", book, locked_years=(2025,), year=2026)
-        self.assertAlmostEqual(y25["summary"]["total_gain"], 100.0,
+        self.assertAlmostEqual(y25["summary"]["total_gain"], -1900.0,
                                places=2)
-        self.assertAlmostEqual(y26["summary"]["total_gain"], -2000.0,
+        self.assertAlmostEqual(y26["summary"]["total_gain"], 0.0,
                                places=2)
 
     @rule(R.US_WASH_22)
@@ -160,8 +160,8 @@ class TestReplacementSoldBeforeTheLoss(unittest.TestCase):
             root = Path(td)
             (root / "filed").mkdir()
             (root / "filed" / "2025.json").write_text('{"year": 2025}')
-            # Each lock's file too: its own row of a sale says whether
-            # the filed return had a basis add (backlog TJ-0463).
+            # Each lock's file too: retain the filed figures for comparison
+            # with corrected calculations (backlog TJ-0463).
             self.assertEqual(locked_year_flags(root, {"country": "usa"}),
                              ["--locked-year", "2025", "--locked-record",
                               str(root / "filed" / "2025.json")])

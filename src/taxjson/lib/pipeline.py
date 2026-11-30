@@ -22,6 +22,7 @@ taxjson_gains.py main() is now argparse + load + run_gains + json.dump;
 explain and audit call the same functions, so they cannot drift.
 """
 
+import math
 import json
 import re
 from dataclasses import dataclass
@@ -1434,14 +1435,13 @@ class GainsRequest:
     # country (characterize/income_dating.IncomeRules).
     corporate_distributions: Tuple[str, ...] = ()
     ric_january_dividends: Tuple[str, ...] = ()
-    # USA: filed (locked) tax years. A wash-sale loss whose replacement
-    # was sold in one of them, before the loss's year, does not change
-    # that sale: the basis add is booked in the loss's year instead,
-    # said as ATTENTION (tax-logic US-WASH-22).
+    # USA: filed (locked) tax years. A wash-sale basis adjustment to an
+    # earlier sale stays in that sale's legal year. Locks identify
+    # comparisons needing review, never change the calculation
+    # (tax-logic US-WASH-22).
     locked_years: Tuple[int, ...] = ()
-    # Their lock files (filed/<year>.json): a lock's own row for that
-    # sale says whether the filed return already took the add (backlog
-    # TJ-0463: a year closed with the next January's rows had it).
+    # Their lock files (filed/<year>.json): immutable saved figures for
+    # comparison with the corrected dispositions.
     locked_records: Tuple[str, ...] = ()
     # A sheltered account's unmatched TRANSFER row: a custody move by
     # default (held, never an acquisition for the loss rule — CA-SL-16 /
@@ -1629,21 +1629,23 @@ def _warn_roc_moved_into_prior_year(results, moved, tax_date, year):
 ATTENTION_WASH_LOCKED = "ATTENTION: wash sale reaches a filed year: "
 
 
-# The id of the row place_retro_wash_adjustments books in the loss's
-# year: the loss sale's id with this suffix (taxjson-audit joins the
-# row back to the loss sale by it).
+# Legacy synthetic-row suffix: retained so taxjson-audit can identify
+# historical output. New calculations never create these rows.
 RETRO_WASH_ID_SUFFIX = "-wash-basis"
 
 
 def _locked_dispositions(locked_records) -> Dict[int, List[Dict[str, Any]]]:
     """year -> the disposition rows its lock recorded (handoff.
     dispositions: account, symbol, dates, qty, cost as filed). A lock
-    that does not read, or has no such rows, gives none: its adds are
-    then moved as before (check-filed reports a damaged lock)."""
+    that does not read, or has no such rows, gives none: comparison needs
+    review (check-filed reports a damaged lock)."""
     out: Dict[int, List[Dict[str, Any]]] = {}
     for p in locked_records or ():
         try:
             doc = json.loads(Path(p).read_text(encoding='utf-8-sig'))
+            # Reject non-finite values anywhere in the saved evidence, including
+            # exponent literals that overflow while JSON is being decoded.
+            json.dumps(doc, allow_nan=False)
             y = int(doc.get('year'))
         except (OSError, ValueError, TypeError, AttributeError):
             continue
@@ -1654,276 +1656,123 @@ def _locked_dispositions(locked_records) -> Dict[int, List[Dict[str, Any]]]:
     return out
 
 
-def _filed_with(e: Dict[str, Any], cands: list, key: str,
-                filed: List[Dict[str, Any]]) -> int:
-    """How many of `cands` (a sale row's basis adds from losses of later
-    years, in order) the filed return already had: the lock's row for
-    that sale (account, symbol, date, units) at the cost with the first
-    k of them. 0 when no row of the lock is that sale at such a cost."""
-    rows = [d for d in filed
-            if d.get('account') == e.get('account')
-            and d.get('symbol') == e.get('symbol')
-            and str(d.get(key) or d.get('date') or '')
-            == str(e.get(key) or e.get('date') or '')
-            and abs(float(d.get('qty') or 0.0)
-                    - float(e.get('qty') or 0.0)) <= 1e-6]
-    if not rows:
-        return 0
-    amts = [float(a.get('amount') or 0.0) for a in cands]
-    base = float(e.get('cost') or 0.0) - sum(amts)
-    for k in range(len(amts), 0, -1):
-        want = base + sum(amts[:k])
-        if any(abs(float(d.get('cost') or 0.0) - want) <= 0.011
-               for d in rows):
-            return k
-    return 0
-
-
-def _bump(w) -> Any:
-    return w.get('basis_bump', w.get('proceeds_reduction')) or 0.0
-
-
 def _root(a, key) -> Any:
-    """Of a wash add's record: the loss that began its chain (a
-    re-test's add names it, `root_*`: the engine's `_us_retest_row`),
-    else the add's own loss. A chain's adds are placed by it, so one
-    that reaches a filed year is booked in the later year all the way
-    down (backlog TJ-3461)."""
+    """The source loss of a retroactive wash adjustment, including a retest chain."""
     return a.get(f'root_{key}') or a.get(key)
 
 
-def _say_retest_as_filed(e, a, e_year, short, year) -> None:
-    """A filed row that holds the add `a` in its cost, its loss
-    allowed as filed, where the row's own wash test would now
-    disallow part of it (the engine's `retest_as_filed`: it tested
-    nothing and booked nothing): the filed year is left as filed, and
-    the run names the loss, the amount and the replacement (backlog
-    TJ-3468)."""
-    would = a.get('retest_as_filed')
-    if not would or not (year is None or str(year) in (
-            e_year, str(_root(a, 'loss_date'))[:4],
-            str(_root(a, 'loss_date_settle'))[:4])):
-        return
-    amt = sum(w['amount'] for w in would)
-    reps = "; ".join(
-        f"{w['match_qty']:g} {'sold short' if short else 'bought'} "
-        f"{w['date']} in {w['account']}, "
-        + (f"{'covered' if short else 'sold'} {w['sold']}" if w.get('sold')
-           else f"still {'open' if short else 'held'}") for w in would)
-    emit_line(f"warning: {ATTENTION_WASH_LOCKED}{e.get('symbol')}: the "
-              f"{e.get('date')} {'cover' if short else 'sale'} in "
-              f"{e.get('account')}, in filed year {e_year}, was filed with "
-              f"the {a['loss_date']} loss ({a['loss_account']}) in its "
-              f"{'proceeds' if short else 'basis'} and its own loss "
-              f"allowed. {M.shown(amt, 2):,.2f} of that loss would now be "
-              f"disallowed as a wash sale of that "
-              f"{'cover' if short else 'sale'}'s own (replaced by {reps}). "
-              f"The filed year is left as filed and nothing is booked for "
-              f"it. Your {e_year} return may need an amendment (Form "
-              f"1040-X) for that {'cover' if short else 'sale'}; after "
-              f"amending, close {e_year} again with this version: in that "
-              f"year's project move filed/{e_year}.json out of the filed "
-              f"folder (keep it: the record of what you first filed), then `tjs "
-              f"run` and `tjs close-year` (with the old lock in place the "
-              f"run keeps the row as first filed, `close-year --force` "
-              f"too), so the lock holds the disallowance and the "
-              f"replacement takes it.")
+def _wash_filed_comparison(rows, filed, key) -> Dict[str, Any]:
+    """Compare one account/security/date cohort, including split gain rows.
 
+    Locks have no lot identifiers. Comparing the whole cohort avoids pairing
+    two equal-sized lots arbitrarily. Missing figures remain unknown; they
+    are never inferred from the recomputed return.
+    """
+    head = rows[0]
+    saved = [dict(d) for d in filed
+             if d.get('account') == head.get('account')
+             and d.get('symbol') == head.get('symbol')
+             and (d.get(key) or d.get('date')) ==
+             (head.get(key) or head.get('date'))]
+    fields = {'qty': 'qty', 'cost': 'cost', 'proceeds': 'proceeds',
+              'gain': 'gain', 'disallowed_amount': 'denied'}
+    corrected = {k: sum(float(r.get(k) or 0) for r in rows) for k in fields}
 
-def _retests_off_the_filed_row(e, moved) -> list:
-    """What a filed row's own wash test disallowed of the losses the
-    `moved` adds made on it (the engine's `retested`, TJ-3428) moves
-    with them: the row gives up that disallowance and its
-    replacement entries (returned), which the rows booked in the
-    losses' years carry (`_retest_of_add`)."""
-    ids = {a['loss_id'] for a in moved if a.get('retested')}
-    reps = [w for w in e.get('wash_replacements') or []
-            if w.get('retest_of') in ids]
-    ret = sum((a.get('retested') or 0.0) for a in moved)
-    if not ret:
-        return []
-    e['gain'] -= ret
-    e['disallowed_amount'] = max(0.0, (e.get('disallowed_amount') or 0.0) - ret)
-    e['permanently_disallowed'] = max(
-        0.0, (e.get('permanently_disallowed') or 0.0) - sum(
-            _bump(w) for w in reps
-            if w.get('is_sheltered') or w.get('is_affiliated')))
-    e['wash_replacements'] = [w for w in e['wash_replacements']
-                              if w not in reps] or None
-    lot_ids = list(e.get('replacement_lot_ids') or [])
-    for w in reps:
-        if w['tx_id'] in lot_ids:
-            lot_ids.remove(w['tx_id'])
-    e['replacement_lot_ids'] = lot_ids
-    e['is_wash_sale'] = e['disallowed_amount'] > 0.005
-    return reps
+    def filed_total(field):
+        if not saved or not all(isinstance(d.get(field), (int, float))
+                                and not isinstance(d[field], bool) for d in saved):
+            return None
+        try:
+            total = sum(float(d[field]) for d in saved)
+        except OverflowError:
+            return None
+        return total if math.isfinite(total) else None
 
-
-def _retest_of_add(results, e, a, retest_reps) -> tuple:
-    """(disallowed, its permanent part, the replacement entries) of the
-    loss the moved add `a` made on filed row `e`, for the row booked
-    in the loss's year; the run's wash record of it moves to that
-    row too."""
-    ret = a.get('retested') or 0.0
-    if not ret:
-        return 0.0, 0.0, []
-    reps = [w for w in retest_reps if w.get('retest_of') == a['loss_id']]
-    for w in results.get('wash_sales') or []:
-        if (w.get('retest_of') == a['loss_id']
-                and w.get('loss_tx_id') == e.get('id')):
-            w['loss_tx_id'] = f"{a['loss_id']}{RETRO_WASH_ID_SUFFIX}"
-            w['date'] = _root(a, 'loss_date')
-            w['date_settle'] = _root(a, 'loss_date_settle')
-    return ret, sum(_bump(w) for w in reps
-                    if w.get('is_sheltered') or w.get('is_affiliated')), reps
+    previous = {k: filed_total(v) for k, v in fields.items()}
+    delta = {k: corrected[k] - v if v is not None else None
+             for k, v in previous.items()}
+    delta = {k: v if v is None or math.isfinite(v) else None
+             for k, v in delta.items()}
+    # A lock keeps each row's money to the cent (handoff.dispositions) and
+    # the corrected rows are not rounded: n saved rows can sit n half
+    # cents from an unchanged cohort's sum.
+    slack = 0.005 * max(1, len(saved)) + 1e-9
+    needs_review = any(v is None or abs(v) > (1e-6 if k == 'qty' else slack)
+                       for k, v in delta.items())
+    return {'account': head.get('account'), 'symbol': head.get('symbol'),
+            'date': head.get(key) or head.get('date'),
+            'filed_rows': saved, 'filed_totals': previous,
+            'corrected_totals': corrected, 'difference': delta,
+            'needs_review': needs_review,
+            'checked_fields': list(fields),
+            'unchecked_fields': ['term', 'acquired_date', 'broker_reported_basis']}
 
 
 def place_retro_wash_adjustments(results, tax_date: str,
                                  locked_years=(), year=None,
                                  locked_records=()) -> None:
-    """USA (tax-logic US-WASH-22): the US engine adds a disallowed loss
-    to the basis of a replacement another taxable account bought AND
-    sold before the loss (`wash_basis_added` on that sale's gain row).
-    When that sale is in an earlier year that is filed (locked), its row
-    is NOT changed: the add is booked as its own row on the loss's date
-    (a loss of the same amount and term), and an ATTENTION line names
-    the earlier sale — that return may need an amendment. When the
-    earlier year is not locked, the sale's row carries the add and a
-    note says the earlier year changed. An add the filed return already
-    had (the lock's own row for that sale has it in its cost: a year
-    closed with the next January's rows, as the docs ask) stays in the
-    sale's row, as filed (backlog TJ-0463: it was booked again in the
-    loss's year and the filed year drifted from its own lock). In
-    place."""
+    """Keep US-WASH-22 adjustments in the replacement's legal disposition year.
+
+    A filed lock is evidence for comparison, never an instruction to move a
+    deduction. The lock files remain untouched. Structured comparisons retain
+    their figures beside the recomputed amounts and explicit differences;
+    absent/damaged records require review, without inventing filed amounts.
+    """
     locked = {int(y) for y in (locked_years or ())}
     filed = _locked_dispositions(locked_records)
+    for y, records in filed.items():
+        filed[y] = [r for r in records if _filed_row_reads(y, r)]
     key = 'date_settle' if tax_date == 'settle' else 'date'
     rows = results.get('transactions') or []
-    added: list = []
+    cohorts = {}
     for e in rows:
-        adds = e.get('wash_basis_added')
+        if e.get('gain') is None or e.get('action'):
+            continue
+        cohort = (e.get('account'), e.get('symbol'), e.get(key) or e.get('date'))
+        cohorts.setdefault(cohort, []).append(e)
+    reviewed = set()
+    comparisons = []
+    for e in rows:
+        adds = e.get('wash_basis_added') or []
         if not adds:
             continue
-        # Another account's short sale covered before the loss
-        # (§1091(e), TJ-2708): the add comes off its proceeds.
-        _sh = e.get('direction') == 'SHORT'
         e_year = str(e.get(key) or e.get('date') or '')[:4]
-        moved = []
+        if e_year.isdigit() and int(e_year) in locked:
+            cohort = (e.get('account'), e.get('symbol'), e.get(key) or e.get('date'))
+            if cohort in reviewed:
+                continue
+            reviewed.add(cohort)
+            comparison = _wash_filed_comparison(
+                cohorts[cohort], filed.get(int(e_year), []), key)
+            comparison['year'] = int(e_year)
+            comparisons.append(comparison)
+            if comparison['needs_review']:
+                emit_line(f"warning: {ATTENTION_WASH_LOCKED}{e.get('symbol')}: "
+                          f"the {e.get('date')} disposition in {e.get('account')} "
+                          f"has recomputed wash-sale figures in {e_year}. "
+                          f"The filed record is preserved separately; review that "
+                          f"return for an amendment (Form 1040-X) and compare "
+                          f"it with `tjs check-filed`. No loss is moved to a "
+                          f"later year (US-WASH-22).")
+            continue
         for a in adds:
             l_year = str(_root(a, 'loss_date_settle' if key == 'date_settle'
                                else 'loss_date') or '')[:4]
             if not (e_year and l_year and e_year < l_year):
-                # A chain wholly inside a filed year, left as filed:
-                # said on every run (backlog TJ-3475).
-                if e_year.isdigit() and int(e_year) in locked:
-                    _say_retest_as_filed(e, a, e_year, _sh, None)
-                continue
-            if e_year.isdigit() and int(e_year) in locked:
-                moved.append(a)
                 continue
             if year is None or str(year) in (e_year, l_year):
+                action = ('reduces the short-sale proceeds' if
+                          e.get('direction') == 'SHORT' else 'increases the basis')
                 emit_line(f"note: {e.get('symbol')}: the {_root(a, 'loss_date')} "
                           f"wash-sale loss ({_root(a, 'loss_account')}) "
-                          + (f"takes {M.shown(a['amount'], 2):,.2f} off the "
-                             f"proceeds of the replacement short covered "
-                             if _sh else
-                             f"adds {M.shown(a['amount'], 2):,.2f} to the "
-                             f"basis of the replacement sold ")
-                          + f"{e.get('date')} in "
-                          f"{e.get('account')} — that {e_year} "
-                          f"{'cover' if _sh else 'sale'}'s gain "
-                          f"changes (US-WASH-22). If {e_year} was filed "
-                          f"without it, amend that return, or lock the year "
-                          f"(`tjs close-year`) to book the add in "
-                          f"{l_year} instead.")
-        if moved and filed.get(int(e_year)):
-            _k = _filed_with(e, moved, key, filed[int(e_year)])
-            for a in moved[:_k]:
-                _say_retest_as_filed(e, a, e_year, _sh, year)
-            moved = moved[_k:]
-        if not moved:
-            continue
-        amt = sum(float(a['amount']) for a in moved)
-        e['cost'] -= amt
-        e['raw_gain'] += amt
-        e['gain'] += amt
-        _retest_reps = _retests_off_the_filed_row(e, moved)
-        if len(moved) == len(adds) and e.get('pre_retro'):
-            for k, v in e['pre_retro'].items():
-                e[k] = v
-        e['wash_basis_added'] = [a for a in adds if a not in moved]
-        for a in moved:
-            amt_a = float(a['amount'])
-            ret_a, perm_a, reps_a = _retest_of_add(results, e, a, _retest_reps)
-            if year is None or str(year) in (e_year,
-                                             str(_root(a, 'loss_date'))[:4],
-                                             str(_root(a, 'loss_date_settle'))[:4]):
-                emit_line(f"warning: {ATTENTION_WASH_LOCKED}{e.get('symbol')}: "
-                      f"the {_root(a, 'loss_date')} loss ({_root(a, 'loss_account')}) "
-                      f"is a wash sale whose replacement"
-                      + (f", through the {a['loss_date']} "
-                         f"{'cover' if _sh else 'sale'} in "
-                         f"{a['loss_account']} that it turned into a loss,"
-                         if a.get('root_loss_date') else "")
-                      + f" was "
-                      f"{'sold short and covered' if _sh else 'bought and sold'} "
-                      f"{e.get('date')} in {e.get('account')}, in "
-                      f"filed year {e_year}. That "
-                      + ("short sale's proceeds fall" if _sh
-                         else "sale's basis grows")
-                      + f" by "
-                      f"{M.shown(amt_a, 2):,.2f} (§1091(d)); the filed year is left "
-                      f"as filed and the {M.shown(amt_a, 2):,.2f} is booked as a "
-                      f"{str(a.get('term') or '').replace('_', '-').lower()}"
-                      f" loss on {_root(a, 'loss_date')} instead"
-                      + (f", {M.shown(ret_a, 2):,.2f} of it disallowed as a "
-                         f"wash sale of that "
-                         f"{'cover' if _sh else 'sale'}'s own (a "
-                         f"replacement in its 61 days)" if ret_a else "")
-                      + f". Your {e_year} "
-                      f"return may need an amendment (Form 1040-X) for "
-                      f"that sale.")
-            added.append({
-                'date': _root(a, 'loss_date'),
-                'date_settle': _root(a, 'loss_date_settle'),
-                'symbol': e.get('symbol'), 'qty': 0.0,
-                # (a short's row: cost is minus the short sale's
-                # proceeds, proceeds minus the cover's cost; the cut
-                # reads as a cover's cost of that amount, TJ-3441)
-                'cost': 0.0 if _sh else amt_a,
-                'proceeds': -amt_a if _sh else 0.0,
-                'gain': -(amt_a - ret_a), 'raw_gain': -amt_a,
-                'disallowed_amount': ret_a, 'permanently_disallowed': perm_a,
-                'replacement_lot_ids': [w['tx_id'] for w in reps_a],
-                'days_held': e.get('days_held', 0),
-                'acquired_date': e.get('acquired_date', ''),
-                'account': e.get('account'),
-                'currency': e.get('currency'),
-                'commission': 0.0, 'fee': 0.0,
-                'is_wash_sale': ret_a > 0.005,
-                'is_option': e.get('is_option', False),
-                'id': f"{a['loss_id']}{RETRO_WASH_ID_SUFFIX}", 'trace': [],
-                'direction': 'SHORT' if _sh else 'LONG',
-                'term': a.get('term') or e.get('term'),
-                'wash_trigger': None, 'wash_window': None,
-                'wash_replacements': reps_a or None, 'tainted': False,
-                'deemed': True,
-                'deemed_desc': (
-                    (f"{e.get('symbol')} wash-sale cut to the proceeds "
-                     f"of the short sale covered {e.get('date')} "
-                     if _sh else
-                     f"{e.get('symbol')} wash-sale basis add "
-                     f"to the {e.get('date')} sale ")
-                    + f"(filed {e_year}; §1091(d))"),
-                'note': (
-                    ("WASH-SALE CUT TO THE PROCEEDS of the replacement "
-                     "short covered " if _sh else
-                     "WASH-SALE BASIS ADD to the replacement sold ")
-                    + f"{e.get('date')} in filed year {e_year} "
-                    f"(§1091(d)); booked here, not in the filed "
-                    f"year — that return may need an amendment"),
-            })
-    rows.extend(added)
+                          f"{action} by {M.shown(a['amount'], 2):,.2f} on the "
+                          f"{e.get('date')} disposition in {e.get('account')}. "
+                          f"The recomputed gain belongs to {e_year} (US-WASH-22). "
+                          f"If filed without this adjustment, review that return "
+                          f"for an amendment (Form 1040-X); locking a year does "
+                          f"not move the adjustment to {l_year}.")
+    if comparisons:
+        results['prior_year_wash_review'] = comparisons
 
 
 def apply_roc_record_dates(transactions, req: GainsRequest) -> list:
@@ -1952,8 +1801,8 @@ def _filed_row_reads(year, row) -> bool:
     emit_line(f"warning: filed {year}: the lock's row for "
               f"{row.get('symbol')} in {row.get('account')} on "
               f"{row.get('date')} has units or a cost that is not a number: "
-              f"not read (a wash-sale add on that sale is treated as if the "
-              f"year were not closed with it; `tjs check-filed` checks the "
+              f"not read for comparison; recomputed wash-sale figures keep their "
+              f"legal year (`tjs check-filed` checks the "
               f"lock).")
     return False
 
@@ -1992,13 +1841,6 @@ def engine_options(req: GainsRequest) -> Dict[str, Any]:
             extra['year_end_basis'] = 'settle'
         elif req.country == 'canada' and req.effective_tax_date() == 'trade':
             extra['year_end_basis'] = 'trade'
-    if req.country == 'usa' and req.locked_records:
-        # The filed years' rows as filed: a row filed with a wash add
-        # and its loss allowed is not tested again (TJ-3468).
-        _locked = {int(y) for y in (req.locked_years or ())}
-        extra['filed_rows'] = tuple(
-            r for y, rows in _locked_dispositions(req.locked_records).items()
-            if y in _locked for r in rows if _filed_row_reads(y, r))
     if req.cost_timeline:
         # Its rows dated on the project's date basis.
         extra['cost_timeline'] = req.effective_tax_date()
