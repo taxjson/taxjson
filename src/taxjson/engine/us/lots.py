@@ -27,7 +27,8 @@ if TYPE_CHECKING:
 
 
 def _us_plan_draw(run: _USRun, inv: _USInventory, ikey_: _IKey, sym: str, q: float, on_date: str,
-                  ref_key: str, amt_key: str) -> None:
+                  ref_key: str, amt_key: str, *,
+                  at: Optional[TaxTransaction] = None) -> None:
     """Reserve the lots this disposition draws (FIFO, `q` units):
     the boundary lot is split so the KEPT units are their own lot
     (and the replacement record's ref follows them), and every
@@ -59,7 +60,7 @@ def _us_plan_draw(run: _USRun, inv: _USInventory, ikey_: _IKey, sym: str, q: flo
         else:
             drawn = lot
         for r in reps.holding(ref_key, drawn):
-            _cuf = _us_replacement_units(run, r, sym, on_date)
+            _cuf = _us_replacement_units(run, r, sym, on_date, at=at, book_order=True)
             r['remaining_qty'] = max(
                 0.0, r['remaining_qty'] - take / (_cuf or 1.0))
         left -= take
@@ -71,7 +72,7 @@ def _us_plan_disposition(run: _USRun, inv: _USInventory, ikey_: _IKey, tx_: TaxT
         return
     _us_plan_draw(run, inv, ikey_, tx_.symbol,
                run._disp_total.get(tx_.id, abs(tx_.quantity)),
-               tx_.date, ref_key, amt_key)
+               tx_.date, ref_key, amt_key, at=tx_)
 
 def _us_delivered_long(delivered: Optional[Dict[str, Any]], short_lot: _USLot) -> bool:
     """The term of a short sale closed by delivering a lot held
@@ -124,7 +125,8 @@ def _us_move_long_lots(run: _USRun, src: _IKey, dst: Optional[_IKey], sym: str, 
     return cast("float", sum(l['qty'] for l in moved))
 
 def _us_draw_long_lots(run: _USRun, ikey_: _IKey, sym: str, q: float, on_date: str,
-                       tx: Optional[TaxTransaction] = None) -> List[_USLot]:
+                       tx: Optional[TaxTransaction] = None, *,
+                       at: Optional[TaxTransaction] = None) -> List[_USLot]:
     """Take `q` units off the front of a long pool (FIFO) with no
     disposition row: [(units, lot fields)] — the boundary lot is
     split. Replacement records lose the drawn shares' capacity,
@@ -161,7 +163,7 @@ def _us_draw_long_lots(run: _USRun, ikey_: _IKey, sym: str, q: float, on_date: s
         lot['cost_basis'] -= part['cost_basis']
         lot['wash_deferred'] = _wd - part['wash_deferred']
         for r in reps.holding('lot_ref', lot):
-            _cuf = _us_replacement_units(run, r, sym, on_date)
+            _cuf = _us_replacement_units(run, r, sym, on_date, at=at or tx, book_order=True)
             r['remaining_qty'] = max(
                 0.0, r['remaining_qty'] - left / (_cuf or 1.0))
         if tx is not None:

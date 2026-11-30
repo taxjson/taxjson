@@ -146,7 +146,7 @@ def _us_walk_lot_move(*, _book_accounts: Set[str], _moves_done: Set[RowId], ikey
     if _sh > run.epsilon:
         _cov, _rows = _us_deliver_to_short(
             run, _in, _kd, _us_draw_long_lots(
-                run, _ks, symbol, _units.cover, tx.date),
+                run, _ks, symbol, _units.cover, tx.date, at=_out),
             Decimal(1), symbol_traces, tax_books=True)
     _moved = _us_move_long_lots(run, _ks, _kd, symbol, _units.moved, tx.date)
     _got = _cov + _moved
@@ -1552,8 +1552,15 @@ def _us_walk_rows(*, run: _USRun) -> Tuple[Optional[_USLotsNow], Optional[_USLot
                 (_tl_d, _tl_d if run.cost_timeline != 'settle'
                  else str(tx.date_settle or _tl_d)[:10]))
             _tl_prev[:] = [tx]
-        _ye.at(tx)
-        _la.at(tx)
+        # A January delivery must not restart a lot in December's snapshot.
+        # Capture each requested day before advancing to this row's day.
+        for day, reader, nxt in sorted(
+                ((run.year_end or '', _ye, run._ye_next),
+                 (run.lots_at or '', _la, run._la_next)), key=lambda item: item[0]):
+            if day and tx is nxt:
+                short_holding.advance(run, day)
+            reader.at(tx)
+        short_holding.advance(run, tx.date)
         if run._other_stkdivs:
             _us_apply_other_stkdivs(run, tx)
         symbol = tx.symbol
@@ -1710,7 +1717,13 @@ def _us_walk_rows(*, run: _USRun) -> Tuple[Optional[_USLotsNow], Optional[_USLot
         run._tl.touch(len(run._tl_dates) - 1,
                   [_us_tl_label(run, _tl_prev[0].account, _tl_prev[0].symbol)])
         run._tl.sweep(len(run._tl_dates) - 1, _us_tl_held(run))
-    return (_la.end(), _ye.end())
+    for day, reader in sorted(((run.year_end or '', _ye), (run.lots_at or '', _la)),
+                              key=lambda item: item[0]):
+        if day and reader.lots is None:
+            short_holding.advance(run, day)
+        reader.end()
+    short_holding.finish(run)
+    return (_la.lots, _ye.lots)
 
 
 def _us_carry_lots(run: _USRun, inv: _USInventory, src: _IKey, dst: _IKey, q: float,
@@ -1792,7 +1805,7 @@ def _us_book_journal(run: _USRun, out_leg: TaxTransaction, in_leg: TaxTransactio
         covered = _us_deliver_to_short(
             run, in_leg, kb, _us_draw_long_lots(
                 run, ka, out_leg.symbol, min(q, a_long, b_short),
-                out_leg.date), f, symbol_traces)[0]
+                out_leg.date, at=out_leg), f, symbol_traces)[0]
     got = covered + _us_carry_lots(run, inv, src, dst, q - covered, f,
                       'proceeds' if short else 'cost_basis',
                       src_leg.symbol, out_leg.date)

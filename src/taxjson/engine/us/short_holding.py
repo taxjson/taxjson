@@ -6,8 +6,8 @@ each reserved long keeps its conversion into those units.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Dict, List, Set, Tuple
+from dataclasses import dataclass, field as dc_field
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
 
 from taxjson.engine.us.terms import held_more_than_one_year
 from taxjson.lib.numeric import D
@@ -32,6 +32,8 @@ class ShortHolding:
     closed: float = 0.0
     reset: float = 0.0
     scale: float = 1.0
+    deliveries: List[Tuple[str, float]] = dc_field(default_factory=list)
+    cover_lots: List[Dict[str, Any]] = dc_field(default_factory=list)
 
 
 def _head(run: _USRun, pool: List[Dict[str, Any]], lot: Dict[str, Any],
@@ -129,9 +131,14 @@ def cover_quantity(run: _USRun, lot: Dict[str, Any], quantity: float) -> float:
 def _reset_held(run: _USRun, key: int, day: str) -> None:
     record = run.short_holding[key]
     left = max(0.0, min(record.closed, record.allocated) - record.reset)
-    candidates = sorted(((lot, pool, sym) for k, pool in run.inventory_long.items()
+    held = [(lot, pool, sym) for k, pool in run.inventory_long.items()
         for sym in (k[1] if isinstance(k, tuple) else k,)
-        for lot in pool if key in dict(lot.get('_1233_pending', ()))),
+        for lot in pool if key in dict(lot.get('_1233_pending', ()))]
+    # Consumed cover purchases are earlier acquisitions too. They occupy
+    # quantity slots but are never inventory or extra wash replacements.
+    held += [(lot, record.cover_lots, record.symbol) for lot in record.cover_lots
+             if key in dict(lot.get('_1233_pending', ()))]
+    candidates = sorted(held,
         key=lambda item: (item[0]['date'], run._lot_time.get(item[0].get('id'), '')))
     for lot, pool, symbol in candidates:
         if left <= run.epsilon:
@@ -148,21 +155,55 @@ def _reset_held(run: _USRun, key: int, day: str) -> None:
         left -= take * factor
 
 
+def advance(run: _USRun, day: str) -> None:
+    """Discharge covered quantities on delivery, keeping earlier restrictions live."""
+    for key in sorted(run.short_holding_pending):
+        record = run.short_holding[key]
+        pending = []
+        for closed, units in sorted(record.deliveries):
+            if closed > day:
+                pending.append((closed, units))
+                continue
+            record.remaining = max(0.0, record.remaining - units)
+            record.closed += units
+            _reset_held(run, key, closed)
+        record.deliveries = pending
+        if not pending:
+            run.short_holding_pending.discard(key)
+        if record.remaining <= run.epsilon:
+            run.short_holding_active.discard(key)
+
+
+def finish(run: _USRun) -> None:
+    """After the last row and the dated snapshots: a cover whose recorded
+    delivery is later than every row is still a closed short, so the lots the
+    run ends with show its restart (the inventory's holding_start_date)."""
+    advance(run, '9999-12-31')
+
+
 def cover_terms(run: _USRun, lot: Dict[str, Any], quantity: float,
-                day: str, default_long: bool) -> Tuple[bool, bool]:
+                day: str, default_long: bool, *, delivery_day: str = '',
+                purchase: Optional[TaxTransaction] = None) -> Tuple[bool, bool]:
     key = lot.get('_1233_short')
     if key is None:
         return default_long, default_long
     record = run.short_holding[key]
     units = quantity / record.scale
+    if purchase is not None:
+        # The cover purchase is itself an earlier acquisition. Its consumed
+        # shares occupy any unreserved §1233(b)(2) quantity before later buys
+        # or this purchase's excess long shares (Reg. 1.1233-1(c)(6), Ex. 4).
+        take = min(record.total - record.allocated, units)
+        if take > run.epsilon:
+            record.cover_lots.append({'qty': take, 'date': day, 'id': purchase.id,
+                                     '_1233_pending': ((key, 1.0),)})
+            record.allocated += take
     old, young = record.old > run.epsilon, record.young > run.epsilon
     record.old = max(0.0, record.old - units)
     record.young = max(0.0, record.young - units)
-    record.remaining = max(0.0, record.remaining - units)
-    if record.remaining <= run.epsilon:
-        run.short_holding_active.discard(key)
-    record.closed += units
-    _reset_held(run, key, day)
+    record.deliveries.append((delivery_day or day, units))
+    run.short_holding_pending.add(key)
+    advance(run, day)
     return False if young else default_long, True if old else default_long
 
 

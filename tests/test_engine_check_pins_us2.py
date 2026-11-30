@@ -323,10 +323,10 @@ class TestJournalBesideAShortMovesTheLong(unittest.TestCase):
     Before the ruling the books held the long 10 beside the short 5."""
 
     @staticmethod
-    def _book(qty=10, short=(5, 60.0)):
+    def _book(qty=10, short=(5, 60.0), opened='2025-01-03'):
         return ([tx('BUYSELL', '2025-01-02', 'ZZQ.TO', 10, 100.0,
                     account='b'),
-                 tx('BUYSELL', '2025-01-03', 'ZZQ.US', -short[0], short[1],
+                 tx('BUYSELL', opened, 'ZZQ.US', -short[0], short[1],
                     account='b')]
                 + _journal('2025-03-03', 'ZZQ.TO', 'ZZQ.US', qty, 'b'))
 
@@ -390,8 +390,9 @@ class TestJournalBesideAShortMovesTheLong(unittest.TestCase):
     def test_a_cover_at_a_loss_is_a_cover_for_the_wash_rule(self):
         # The short of 5 was sold for 30: the 5 delivered (basis 50)
         # close it at a loss of 20, and b shorts 5 more on 2025-03-10,
-        # inside the window: the 20 is disallowed onto the new short.
-        res = _engine(self._book(short=(5, 30.0)) + [
+        # inside the Feb 15 entry's Jan 16–Mar 17 window: the 20 is
+        # disallowed onto the new short (preowned delivery, §1.1091-1(g)).
+        res = _engine(self._book(short=(5, 30.0), opened='2025-02-15') + [
             tx('BUYSELL', '2025-03-04', 'ZZQ.US', -5, 55.0, account='b'),
             tx('BUYSELL', '2025-03-10', 'ZZQ.US', -5, 45.0, account='b')])
         [cover] = [t for t in res['transactions']
@@ -418,9 +419,10 @@ class TestMoveIntoAShortAccountClosesTheShort(unittest.TestCase):
     `_us_deliver_to_short`, `_us_delivered_long`)."""
 
     @staticmethod
-    def _book(moved=10, short=5, bought='2025-01-02', sold_for=60.0):
+    def _book(moved=10, short=5, bought='2025-01-02', sold_for=60.0,
+              opened='2025-01-03'):
         return ([tx('BUYSELL', bought, 'ZZQ', 10, 100.0, account='b'),
-                 tx('BUYSELL', '2025-01-03', 'ZZQ', -short, sold_for,
+                 tx('BUYSELL', opened, 'ZZQ', -short, sold_for,
                     account='c')]
                 + _move('2025-03-03', 'ZZQ', moved, 'b', 'c'))
 
@@ -518,10 +520,11 @@ class TestMoveIntoAShortAccountClosesTheShort(unittest.TestCase):
     def test_a_cover_at_a_loss_is_tested_for_a_wash_sale(self):
         # The short of 5 was sold for 30: the 5 delivered (basis 50)
         # close it at a loss of 20. c sells the 5 that arrived (flat) and
-        # shorts 5 more on 2025-03-10, inside the window: the 20 is
+        # shorts 5 more on 2025-03-10, inside the Feb 15 entry's
+        # Jan 16–Mar 17 window for preowned delivery (§1.1091-1(g)): the 20 is
         # disallowed onto the new short, and the Warning says a gain or
         # loss of 0.
-        res = _engine(self._book(sold_for=30.0) + [
+        res = _engine(self._book(sold_for=30.0, opened='2025-02-15') + [
             tx('BUYSELL', '2025-03-04', 'ZZQ', -5, 55.0, account='c'),
             tx('BUYSELL', '2025-03-10', 'ZZQ', -5, 45.0, account='c')])
         [cover] = [t for t in res['transactions']
@@ -569,12 +572,13 @@ class TestMoveIntoAShortAccountClosesTheShort(unittest.TestCase):
     def test_the_line_says_a_gain_row_and_a_loss_row_each(self):
         # Lots of 5 at 10 and 5 at 14 delivered into a short of 10 at 11:
         # a gain of 5 and a loss of 15, the loss disallowed against f's
-        # short of 02-20: each said, not "a loss of 10.00, 15.00 of it
+        # short of 01-20, inside the Jan 3 entry's Dec 4–Feb 2 window:
+        # each said, not "a loss of 10.00, 15.00 of it
         # disallowed" (backlog TJ-3469).
         book = [tx('BUYSELL', '2024-12-20', 'ZZQ', 5, 50.0, account='a'),
                 tx('BUYSELL', '2025-01-02', 'ZZQ', 5, 70.0, account='a'),
                 tx('BUYSELL', '2025-01-03', 'ZZQ', -10, 110.0, account='d'),
-                tx('BUYSELL', '2025-02-20', 'ZZQ', -5, 50.0, account='f')
+                tx('BUYSELL', '2025-01-20', 'ZZQ', -5, 50.0, account='f')
                 ] + _move('2025-03-03', 'ZZQ', 10, 'a', 'd')
         res = _engine(book)
         self.assertIn('a gain of 5.00 and a loss of 15.00, 15.00 of it '

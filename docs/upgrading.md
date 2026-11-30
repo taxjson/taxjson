@@ -60,6 +60,33 @@ In each project you keep working in (each year folder):
 Newest first. Each says what changed and what to do. Releases not listed
 needed nothing.
 
+### v3.3.0
+
+US projects for 2025 onward stop when Coinbase and Kraken exports share one configured
+taxable crypto account, even when their transfers pair. Put each custodian's exports
+in its own account and keep both transfer legs. Earlier results could have used a lot
+held at the other custodian. Rerun and review basis, gains and retained acquisition dates.
+
+US wash calculations now use known intraday split and merger order when converting
+replacement quantities. A missing or equal time that changes those quantities stops
+for actual timing evidence or manual review; do not invent times. Review loss denials
+and replacement basis in affected and subsequent years. Interleaved or future custody
+moves with unresolved account-specific conversion quantities also require review.
+
+US stock-short wash windows use recorded closing delivery, except when the delivered
+shares were already owned at short entry: that exception uses the entry date and can
+match intervening stock purchases. Section 1233 holding-period restarts also wait for
+closing delivery, subject to acquisition-order quantity limits and earlier disposal.
+A cash cover's settlement date stands for delivery; a direct stock move uses its move
+date. Where those dates differ from actual delivery, reconcile the evidence manually.
+Rerun affected years and check Form 8949 adjustments, holding-period character and
+year-end lots; use `tjs check-filed` to compare already-filed figures.
+
+The ordinary dividend-compensation 45-day test still stops counting at the covering
+purchase: its contractual obligation suspends the count under section 263(h)(4).
+Later settlement alone does not remove capitalization. Broader suspension cases and
+extraordinary dividends remain unsupported as described in the tax rules.
+
 ### v3.2.0
 
 #### US tax corrections and ambiguous option deliveries

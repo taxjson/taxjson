@@ -107,6 +107,19 @@ def cmd_crypto_sends(args: argparse.Namespace) -> None:
         _die("--json applies to the listing only.")
     if sets and unsets:
         _die("--set and --unset go in separate commands.")
+    files = {} if unsets else _crypto_broker_files(root, cfg)
+    if not unsets:
+        try:
+            CS.require_separate_custody(cfg, files, names)
+        except CS.MixedCustody as error:
+            if args.json:
+                settings = settings_of(cfg)
+                _json_out({"country": _country(settings),
+                           "base_currency": settings.base_currency,
+                           "accounts": {}, "custody_problem": str(error)},
+                          schema="crypto-sends")
+                raise SystemExit(1)
+            _die(str(error))
     cache = root / "work"
     if not any((cache / f"{a}_{b}_transfers.json").exists()
                for a in accts for b in ("kraken", "coinbase")):
@@ -142,7 +155,6 @@ def cmd_crypto_sends(args: argparse.Namespace) -> None:
         _out.put(f"Regenerate the .tt lines: `tjs crypto-sends {acct} "
                  f"--write` (or just `tjs run`).")
         return
-    files = _crypto_broker_files(root, cfg)
     # Evidence parsed before an export changed: a send that has since
     # arrived would still be listed as unmatched, and a decision saved
     # for it is then dropped by the next run (re-audit A2-1010).

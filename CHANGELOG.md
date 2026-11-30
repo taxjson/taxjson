@@ -3,6 +3,21 @@
 ## Unreleased
 
 
+## v3.3.0 (2026-11-30)
+
+### Fixed
+
+- US crypto projects from 2025 refuse Coinbase and Kraken exports pooled in one
+  configured taxable account. Separate custody accounts preserve each broker's FIFO basis.
+- US wash replacement quantities respect timed intraday splits and mergers. Missing
+  or equal times that change the quantity conversion require actual evidence or review.
+- US short-cover wash windows use recorded delivery, or the short-entry exception
+  when previously owned shares are delivered. Window dates remain separate from
+  realization and acquisition dates.
+- US section 1233 holding-period restarts wait for recorded closing delivery, retain
+  acquisition-order quantity limits, and preserve the correct year-end snapshot.
+
+
 ## v3.2.0 (2026-11-29)
 
 ### Fixed

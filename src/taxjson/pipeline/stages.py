@@ -884,7 +884,7 @@ def _stage_crypto_sends(root: Path, name: str, interactive: bool,
             _step(f"Removing crypto sends {_tt_shown}")
         # Booked twice (A2-0127): --strict stops, the .sum says so.
         _dups = _dup_warning(name, dups, root)
-    except CS.RefusedDecision as e:
+    except (CS.RefusedDecision, CS.MixedCustody) as e:
         # A saved decision the country refuses (a US gift): not booked,
         # and the run stops until sends.json says what it was.
         _diag.unlink(missing_ok=True)
@@ -1112,6 +1112,10 @@ def stage_account(name: str, acfg: Mapping[str, Any], settings: Settings,
 
     _grouped_raw, _detected = group_inputs_detailed(acct_dir)
     grouped = _split_generic_groups(_grouped_raw)
+    if is_crypto and is_taxable:
+        from taxjson.lib.crypto_sends import mixed_custody_problem
+        if problem := mixed_custody_problem(country, year, name, grouped):
+            _die(problem)
     if not grouped and not _account_tt_files(acct_dir, cache, name):
         # Say why a folder holding only a positions report has no books.
         _pos_only = [d for d in _detected if d.positions]

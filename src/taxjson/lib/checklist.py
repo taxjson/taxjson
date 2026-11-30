@@ -2376,6 +2376,18 @@ def d_crypto_sends(ctx: Ctx) -> Result:
     names = _accounts_of(ctx, "crypto")
     if not names:
         return Result("crypto-sends", "n/a", "no crypto account configured")
+    files = None
+    unreadable = False
+    if is_us(ctx.settings.country) and ctx.year >= 2025:
+        try:
+            files = _run_helpers(ctx).crypto_broker_files(ctx.root, ctx.cfg)
+            cs.require_separate_custody(ctx.cfg, files)
+        except cs.MixedCustody as error:
+            return Result("crypto-sends", "attention", str(error))
+        except SystemExit:
+            # An export it cannot read stops the reader: the step goes on
+            # without the files, as it does below.
+            unreadable = True
     if not any((ctx.cache / f"{n}_{b}_transfers.json").is_file()
                for n in names for b in ("kraken", "coinbase")):
         # Every crypto folder empty: the run skips the account, so
@@ -2397,9 +2409,11 @@ def d_crypto_sends(ctx: Ctx) -> Result:
     # (The command's own guard, crypto_sends.stale_evidence.)
     run = _run_helpers(ctx)
     try:
-        unparsed = cs.stale_evidence(
-            ctx.cache, run.crypto_broker_files(ctx.root, ctx.cfg),
-            skip=_transfers_accounts(ctx.cfg))
+        if files is None and not unreadable:
+            files = run.crypto_broker_files(ctx.root, ctx.cfg)
+        unparsed = ([] if files is None else cs.stale_evidence(
+            ctx.cache, files,
+            skip=_transfers_accounts(ctx.cfg)))
     except SystemExit:
         unparsed = []
     if unparsed:
@@ -2408,7 +2422,7 @@ def d_crypto_sends(ctx: Ctx) -> Result:
                       f"{'; '.join(unparsed)} — a send may look unmatched; "
                       f"run `tjs run`")
     try:
-        rep = cs.build_report(ctx.root, ctx.cfg, None, None, with_pool=False)
+        rep = cs.build_report(ctx.root, ctx.cfg, files, None, with_pool=False)
     except ValueError as e:
         return Result("crypto-sends", "attention", str(e))
     undecided, stale, total, refused, dups = [], [], 0, [], []

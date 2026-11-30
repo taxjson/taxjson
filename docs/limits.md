@@ -596,6 +596,12 @@ older withdrawals in its imported history. No taxable sale or disposal is invent
 Paired moves carry basis and acquisition dates. Automatic inventory for an unconfigured
 external wallet remains unsupported; use a separate account for each custody location.
 
+For projects from 2025, known Coinbase and Kraken exports in one configured taxable
+crypto account are refused even when their transfers pair. Separate accounts are the
+supported setup; automatic separation and wallet identities absent from the exports
+are not provided. Multiple exports of one custodian, including Kraken Hybrid Earn,
+remain supported.
+
 #### §1256: year-end marking to market and the loss carryback are not implemented
 
 Futures and broad-based index options run through the ordinary FIFO engine: a contract still open on
@@ -637,15 +643,31 @@ warned about, but the loss stays allowed (the Canada engine enforces its call ru
 
 #### US: §1091(e)(1) — a long sale after a short-cover loss is not a wash trigger
 
-Only another short sale (§1091(e)(2)) registers as a replacement for a loss on closing a short. A cover
+For an ordinary cover, only another short sale (§1091(e)(2)) registers as a replacement for its loss. A cover
 that flips the position long, followed by a sale inside the window, leaves the cover loss allowed (tax-logic
 US-WASH-19). Same-year totals match; the year and the 8949 code W can differ.
+The preowned-property short-entry exception in US-WASH-05 separately matches qualifying
+stock purchases as well as re-shorts; it does not implement the ordinary-cover long-sale trigger.
+
+Cash covers use the recorded settlement date as closing delivery for wash windows and
+section 1233 holding-period restarts; direct stock deliveries use the move date. No
+separate actual-delivery field is provided. If those differ, reconcile actual delivery
+evidence manually. Written-option closures retain their trade-date treatment.
 
 #### US: a replacement bought and sold in the loss's own account before the loss does not wash it
 
 An IRA purchase (US-WASH-11) or a purchase in another taxable account (US-WASH-22) washes a loss even when
 sold before it. Within the loss's own account, a replacement bought and sold before the loss shares were
 bought is not matched (US-WASH-21): applying the rule there would chain through every buy/sell cycle.
+
+#### US: account-specific mergers interleaved with custody moves
+
+Wash replacement units preserve account-specific merger ratios when custody at the
+event can be established, including full, partial and multihop moves before an event
+and moves after it. Interleaved or future moves that leave the event account unresolved
+stop when the account choice changes the quantity factor. Uniform ratios remain
+supported. Reconcile such losses with the transfer and merger records; the engine does
+not reconstruct a general per-lot custody history.
 
 #### Sub-micro quantity tolerance in the Canadian engine
 

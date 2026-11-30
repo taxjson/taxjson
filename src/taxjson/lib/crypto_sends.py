@@ -1879,6 +1879,54 @@ def _report_pairing(rows, unpaired, review_unresolved):
                 {"matching_problem": str(error)})
 
 
+class MixedCustody(ValueError):
+    """A configured US crypto account would pool distinct broker custody."""
+
+
+def mixed_custody_problem(country: str, year: Optional[int], account: str,
+                          brokers: Iterable[str]) -> Optional[str]:
+    """Known exchange exports establish distinct custody, not wallet ids.
+
+    Reg. 1.1012-1(j)(3)(i), (6): from 2025 FIFO selects units held with
+    the disposing broker. A configured account cannot pool two brokers.
+    Multiple exports of one broker, including Hybrid Earn, remain valid.
+    The caller limits this check to taxable crypto accounts.
+    """
+    from taxjson.lib.country import is_usa
+    if not is_usa(country) or (year or 0) < 2025:
+        return None
+    custody = sorted(set(brokers) & set(_CRYPTO_BROKERS))
+    if len(custody) < 2:
+        return None
+    names = " and ".join(_EXCH_NAME[b] for b in custody)
+    return (
+        f"Crypto account '{account}' combines {names} exports in one FIFO "
+        f"book. From 2025, US crypto basis must follow the broker holding "
+        f"the coins; this setup could use another custodian's lot for a sale. "
+        f"Move each custodian's exports into its own input folder and "
+        f"configure a separate taxable crypto account in taxjson.toml. "
+        f"Keep both sides of transfers between them, then run `tjs run`. "
+        f"No custody or transfer basis is inferred from a shared account name.")
+
+
+def require_separate_custody(cfg: Dict[str, Any],
+                            broker_files: Dict[str, List[Tuple[str, Path]]],
+                            want: Any = None) -> None:
+    """Refuse known mixed custody before computing or confirming US books."""
+    from taxjson.lib.country import settings_country
+    settings = settings_of(cfg)
+    country = settings_country(settings)
+    wanted = wanted_accounts(want)
+    for name, account in accounts_of(cfg).items():
+        if not account.crypto or not account.taxable \
+                or (wanted is not None and name not in wanted):
+            continue
+        if problem := mixed_custody_problem(
+                country, settings.year, name,
+                (broker for broker, _p in broker_files.get(name, []))):
+            raise MixedCustody(problem)
+
+
 def _missing_wallet_problem(send: Dict[str, Any], country: str,
                             decision: Optional[str], year: Optional[int]) -> Optional[str]:
     """Unmatched external self sends cannot leave US lots at the exchange.
@@ -1930,6 +1978,8 @@ def build_report(root: Path, cfg: Dict[str, Any],
                or home_currency(country)).upper()
     cache = root / "work"
     accts = crypto_accounts(cfg)
+    wanted = wanted_accounts(want)
+    require_separate_custody(cfg, broker_files or {}, want)
     present = None
     if exports_only and broker_files is not None:
         present = {(a, b) for a, fs in broker_files.items() for b, _p in fs}
@@ -1964,7 +2014,6 @@ def build_report(root: Path, cfg: Dict[str, Any],
     out: Dict[str, Any] = {**problem, "base_currency": base, "country": country,
                            "accounts": {}}
     paired_in = {id(r) for _o, i in pairs for r in arrival_rows(i)}
-    wanted = wanted_accounts(want)
     for acct in accts:
         if wanted is not None and acct not in wanted:
             continue

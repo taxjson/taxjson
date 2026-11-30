@@ -592,3 +592,44 @@ wallet is not reconstructed automatically.
 - **Source:** [IRC §1091](https://uscode.house.gov/us/usc/t26/s1091/), [Reg. §1.1091-1](https://www.govinfo.gov/content/pkg/CFR-2025-title26-vol13/pdf/CFR-2025-title26-vol13-sec1-1091-1.pdf), [Reg. §1.461-1](https://www.govinfo.gov/content/pkg/CFR-2025-title26-vol8/xhtml/CFR-2025-title26-vol8-sec1-461-1.html), [Reg. §1.358-2](https://www.govinfo.gov/content/pkg/CFR-2025-title26-vol5/xhtml/CFR-2025-title26-vol5-sec1-358-2.html), [IRC §1256](https://uscode.house.gov/us/usc/t26/s1256/), [IRC §263(h)](https://uscode.house.gov/us/usc/t26/s263/), [Reg. §1.1001-7](https://www.govinfo.gov/content/pkg/CFR-2025-title26-vol13/xhtml/CFR-2025-title26-vol13-sec1-1001-7.html), and [Reg. §1.1012-1](https://www.govinfo.gov/content/pkg/CFR-2025-title26-vol13/xhtml/CFR-2025-title26-vol13-sec1-1012-1.html).
 - **Rule ids:** `US-WASH-17`, `US-WASH-18`, `US-WASH-20`, `US-WASH-22`, `US-CORP-07`, `US-CORP-14`, `US-FUT-02`, `US-INC-04`, `US-OPEN-03`, `US-CRYPTO-01`, `US-SEND-02`.
 - **Code:** `src/taxjson/lib/pipeline.py` — `place_retro_wash_adjustments`; `src/taxjson/engine/us/wash.py` — `_us_match_long_loss`; `src/taxjson/engine/us/walk.py` — `_us_spinoff_entitled`; `src/taxjson/characterize/crypto_conversion.py` — `characterize_conversion_fees`.
+
+## US custody and short-sale date boundaries
+
+- **Rule:** US-CRYPTO-05 requires distinct custodians to have separate configured taxable
+crypto accounts from 2025. Known Coinbase and Kraken exports in one account are refused
+before calculation, even when transfers pair. A supported separate-account move carries
+FIFO basis and original acquisition dates; multiple files from one custodian are allowed.
+Wallet identities absent from the exports are not inferred.
+
+US-CORP-14 converts wash replacement quantities through each acquisition's own security
+history, including known intraday event order and account-specific ratios. Missing or
+equal times that permit different quantity factors require actual timing evidence or
+manual review. Surviving-company shares do not inherit the merging company's ratio.
+Interleaved or future custody moves require manual review when the event account
+cannot be established and choosing a different account changes the quantity factor.
+Inventory consumption keeps US-DATE-13's existing clock and event-priority order,
+including a split before a trade at the same stamp. That bookkeeping order is not
+execution evidence for an actual wash-loss match, which retains the ambiguity check.
+
+US-WASH-01 and US-WASH-05 distinguish the wash window from realization. An ordinary
+stock short uses closing delivery; property already owned at short entry and later
+delivered uses the entry date under Reg. §1.1091-1(g). The latter considers qualifying
+stock purchases and re-shorts in acquisition order, excluding the delivered acquisition
+and original short as self replacements. Written-option closures keep their trade date.
+US-HOLD-01 and US-BASIS-05 keep section 1233 reservations until closing delivery or the
+property's earlier disposal, limited to the short quantity in acquisition order. A
+covering purchase consumes its place in that order before unrelated later purchases.
+Snapshots precede later deliveries. A cash cover's recorded settlement date stands for
+delivery; a direct share move uses its move date. Different actual-delivery evidence
+requires manual reconciliation; it is not a separately modelled date.
+
+US-INC-04's ordinary 45-day dividend-compensation count does not run through the days
+following the covering purchase: its contractual purchase obligation suspends counting
+under section 263(h)(4). A January 2 short, February 14 covering purchase and February 18
+delivery therefore still capitalize ordinary compensation in the supported case. The
+later delivery alone does not remove capitalization. Other suspension facts, such as
+earlier identical holdings or options, and extraordinary dividends remain incomplete.
+
+- **Source:** [Reg. §1.1012-1(j)](https://www.govinfo.gov/content/pkg/CFR-2025-title26-vol13/xhtml/CFR-2025-title26-vol13-sec1-1012-1.html), [Reg. §1.1091-1](https://www.govinfo.gov/content/pkg/CFR-2025-title26-vol13/pdf/CFR-2025-title26-vol13-sec1-1091-1.pdf), [IRC §1233](https://uscode.house.gov/us/usc/t26/s1233/), [Reg. §1.1233-1(c)(5) and example 4](https://www.govinfo.gov/content/pkg/CFR-2025-title26-vol13/xhtml/CFR-2025-title26-vol13-sec1-1233-1.html), [IRC §263(h)(4)](https://uscode.house.gov/us/usc/t26/s263/), and [Publication 550](https://www.irs.gov/publications/p550).
+- **Rule ids:** `US-CRYPTO-05`, `US-SEND-02`, `US-CORP-14`, `US-WASH-01`, `US-WASH-05`, `US-HOLD-01`, `US-BASIS-05`, `US-INC-04`.
+- **Code:** `src/taxjson/lib/crypto_sends.py` — `mixed_custody_problem`, `require_separate_custody`; `src/taxjson/lib/corporate_timeline.py` — `lineage_factor_at`; `src/taxjson/engine/us/wash.py` — `_us_preowned_short_candidates`, `_us_retest_row`; `src/taxjson/engine/us/short_holding.py` — `ShortHolding`, `cover_terms`; `src/taxjson/engine/us/prepare.py` — `_us_plan_paid_pil`.

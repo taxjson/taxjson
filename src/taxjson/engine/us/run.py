@@ -202,3 +202,4 @@ class _USRun:
     year_end_basis: Optional[str]
     short_holding: Dict[int, ShortHolding]
     short_holding_active: Set[int]
+    short_holding_pending: Set[int]

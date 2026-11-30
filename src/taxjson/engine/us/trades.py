@@ -25,6 +25,7 @@ from taxjson.engine.us.terms import held_more_than_one_year, _US_MONEY_EPSILON
 from taxjson.engine.us.wash import (
     _us_rkey_on, _us_replacement_units, _us_ix, _us_set_ref, _us_find_replacements_in_window,
     _us_record_sold_replacement, _us_record_left_shares, _us_apply_held_short,
+    _us_apply_held_long, _us_preowned_short_candidates,
     _us_match_long_loss,
     _us_with_sold_replacements, _us_match_sold_replacement, _us_name_delivered_lots,
     _us_run_retests, _us_outside_1091, _us_flag_futures_loss, _us_note_rules,
@@ -77,6 +78,21 @@ def _us_with_delivery(run: _USRun, tx: TaxTransaction, entry: _GainRow) -> _Gain
             entry['stock_dividend_delivery'] = M.present(
                 M.of(entry.get('stock_dividend_delivery') or 0.0) + f.pop('chunk'), 4)
     return entry
+
+
+def _us_preowned_delivery(run: _USRun, lot: _USLot, short_lot: _USLot) -> Optional[bool]:
+    """Whether the delivered acquisition existed when the short was entered."""
+    if lot['date'] != short_lot['date']:
+        return str(lot['date']) < str(short_lot['date'])
+    clocks = []
+    for item in (lot, short_lot):
+        source = next((t for t in run.all_events if t.id == item.get('id')), None)
+        clock = (source.time if source is not None and not source.no_clock
+                 and source.date == item['date'] else '')
+        clocks.append(clock if clock not in ('', '00:00', '00:00:00') else '')
+    if not all(clocks) or clocks[0] == clocks[1]:
+        return None
+    return clocks[0] < clocks[1]
 
 
 def _us_walk_buy(*, ikey: _IKey, is_option_assign: bool, run: _USRun, symbol: str, symbol_traces: Dict[str, List[str]], tx: TaxTransaction, tx_net: Decimal, tx_qty_abs: float,
@@ -171,7 +187,7 @@ def _us_walk_buy(*, ikey: _IKey, is_option_assign: bool, run: _USRun, symbol: st
                 # capacity) — and since this decrement
                 # is the self-match guard, that skewed
                 # §1091 quantities directly.
-                _cuf = _us_replacement_units(run, r, symbol, tx.date)
+                _cuf = _us_replacement_units(run, r, symbol, tx.date, at=tx, book_order=True)
                 r['remaining_qty'] = max(
                     0.0, r['remaining_qty']
                     - chunk_qty / (_cuf or 1.0))
@@ -224,6 +240,19 @@ def _us_walk_buy(*, ikey: _IKey, is_option_assign: bool, run: _USRun, symbol: st
         replacement_ids: List[RowId] = []
         wash_reps: List[_RepEntry] = []
         ov_share = _us_ov_share(run, tx)
+        delivery_lot = delivered['lot'] if delivered else short_lot
+        preowned = (_us_preowned_delivery(run, delivery_lot, short_lot)
+                    if delivered and not delivered['tainted'] else False)
+        if (preowned is None and raw_gain < -_US_MONEY_EPSILON and run.detect_wash_sales
+                and not _us_outside_1091(run, symbol)):
+            raise ValueError(f"{symbol}: the delivered shares and short sale began on "
+                f"{short_lot['date']}, but their original execution order is unknown. "
+                "Supply the broker's actual acquisition and short-sale times or reconcile "
+                "this short sale manually; do not invent times (US-WASH-05).")
+        delivery_day = tx.date if delivered else tx.date_settle or tx.date
+        wash_date = (short_lot['date'] if preowned else
+                     tx.date if is_option_symbol(symbol) else delivery_day)
+        wash_tx = replace(tx, date=wash_date)
 
         # Tainted (missing-history OPENING_BALANCE) short lots have
         # proceeds=0, so covering them ALWAYS books a bogus loss
@@ -240,8 +269,8 @@ def _us_walk_buy(*, ikey: _IKey, is_option_assign: bool, run: _USRun, symbol: st
             chunk_loss = abs(raw_gain)
             loss_per_share_d = D(chunk_loss) / D(chunk_qty)
             _held = _us_find_replacements_in_window(run,
-                run.short_replacements.get(_us_rkey_on(run, symbol, tx.date), []),
-                tx.date,
+                run.short_replacements.get(_us_rkey_on(run, symbol, wash_date), []),
+                wash_date,
             )
             candidates: Sequence[_WashCand] = _held
             if _us_outside_1091(run, symbol):
@@ -251,25 +280,30 @@ def _us_walk_buy(*, ikey: _IKey, is_option_assign: bool, run: _USRun, symbol: st
             else:       # (§1091(e); US-WASH-22, TJ-2708)
                 candidates = _us_with_sold_replacements(
                     run, candidates, run.short_replacements.get(
-                        _us_rkey_on(run, symbol, tx.date), []), tx, short=True)
+                        _us_rkey_on(run, symbol, wash_date), []), wash_tx, short=True)
+            sided = ([(rep, True) for rep in candidates]
+                     if not preowned or _us_outside_1091(run, symbol) else
+                     _us_preowned_short_candidates(run, tx, wash_date,
+                         delivery_lot.get('id'), short_lot.get('id')))
             _ov_on = _us_ov_loss(run, tx, chunk_qty, chunk_loss, ov_share)
-            for rep in candidates:
+            for rep, replacement_short in sided:
                 if remaining_loss_qty <= run.epsilon:
                     break
                 if isinstance(rep, tuple):
                     match_qty, _wr = _us_match_sold_replacement(
                         run, rep, remaining_loss_qty, loss_per_share_d, tx,
-                        short_lot, _ov_on, ov_share, short=True)
+                        short_lot if replacement_short else delivery_lot,
+                        _ov_on, ov_share, short=replacement_short)
                     remaining_loss_qty -= match_qty
                     if _wr is not None:
-                        disallowed_amt += _wr['proceeds_reduction']
+                        disallowed_amt += _wr['proceeds_reduction' if replacement_short else 'basis_bump']
                         replacement_ids.append(_wr['tx_id'])
                         wash_reps.append(_wr)
                     continue
                 # rep['remaining_qty'] is in the rep's own trade-
                 # date units; convert to the loss-date's units
                 # for the comparison, and consume in rep units.
-                _uf = _us_replacement_units(run, rep, symbol, tx.date)
+                _uf = _us_replacement_units(run, rep, symbol, tx.date, at=tx)
                 match_qty = min(remaining_loss_qty,
                                 rep['remaining_qty'] * _uf)
                 match_disallowed_d = D(match_qty) * loss_per_share_d
@@ -283,8 +317,10 @@ def _us_walk_buy(*, ikey: _IKey, is_option_assign: bool, run: _USRun, symbol: st
                              match_qty, match_disallowed, ov_share)
                     continue
 
-                _wr = _us_apply_held_short(run, rep, match_qty,
-                                           match_disallowed_d)
+                _wr = (_us_apply_held_short(run, rep, match_qty, match_disallowed_d)
+                       if replacement_short else
+                       _us_apply_held_long(run, rep, match_qty, _uf,
+                           match_disallowed_d, tx.date, delivery_lot))
                 if _wr['is_sheltered'] or _wr['is_affiliated']:
                     permanently_disallowed_amt += match_disallowed
                 else:
@@ -293,7 +329,8 @@ def _us_walk_buy(*, ikey: _IKey, is_option_assign: bool, run: _USRun, symbol: st
                 wash_reps.append(_wr)
 
         short_terms = short_holding.cover_terms(run, short_lot, chunk_qty,
-            tx.date, _us_delivered_long(delivered, short_lot))
+            tx.date, _us_delivered_long(delivered, short_lot),
+            delivery_day=delivery_day, purchase=None if delivered else tx)
         is_long_term = short_terms[1 if raw_gain < 0 else 0]
         acq_for_holding = cast("str", short_lot.get('effective_open_date', short_lot['date']))
         try:
@@ -356,6 +393,13 @@ def _us_walk_buy(*, ikey: _IKey, is_option_assign: bool, run: _USRun, symbol: st
             is_option_sym=is_option_symbol(symbol), symbol=symbol, tx=tx,
             tx_qty_abs=tx_qty_abs, ov_share=ov_share)
         short_holding.note_row(entry, short_lot, short_terms)
+        if not is_option_symbol(symbol):
+            entry['wash_effective_date'] = wash_date
+        if preowned:
+            entry['delivered_acquisition_id'] = delivery_lot.get('id')
+            entry['short_open_id'] = short_lot.get('id')
+        elif preowned is None:
+            entry['wash_delivery_order_unknown'] = True
         # A short sale closed at a LOSS is realized when the
         # shares are delivered to close it (Reg. §1.1233-1
         # (a)(1); Rev. Rul. 2002-44, Situation 1): a cover
@@ -610,7 +654,7 @@ def _us_walk_sell(*, ikey: _IKey, is_option_assign: bool, run: _USRun, symbol: s
                 # Same unit conversion as the short side
                 # above: consume the rep's capacity in ITS
                 # trade-date units, not today's.
-                _cuf = _us_replacement_units(run, r, symbol, tx.date)
+                _cuf = _us_replacement_units(run, r, symbol, tx.date, at=tx, book_order=True)
                 r['remaining_qty'] = max(
                     0.0, r['remaining_qty']
                     - chunk_qty / (_cuf or 1.0))
@@ -930,6 +974,7 @@ def _us_deliver_to_short(run: _USRun, row: TaxTransaction, kb: _IKey, drawn: Lis
                      tx_net=_ZERO if tainted else M.of(c['cost_basis'] * k),
                      underlying_for_assign=None,
                      delivered={
+                         'lot': c,
                          'deferred': _ZERO if tainted else M.of(
                              c.get('wash_deferred', Decimal(0)) * k),
                          'tainted': tainted,

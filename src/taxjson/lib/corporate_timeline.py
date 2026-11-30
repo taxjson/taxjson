@@ -33,6 +33,7 @@ from __future__ import annotations
 from taxjson.lib.once import said_set
 from taxjson.lib.stage_msg import emit_line
 from enum import IntEnum
+from math import isclose
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 from taxjson.model import money as M
 
@@ -692,6 +693,10 @@ class SplitTimeline:
         self._events: List[Tuple[str, str, float, str]] = []
         self._events_sorted: Optional[
             List[Tuple[str, str, float, str]]] = None
+        # The US wash walk also needs the actual event coordinate and
+        # account coverage. Date-only consumers retain _events above.
+        self._timed_events: List[
+            Tuple[str, str, str, float, str, Optional[Callable[[str], bool]], str]] = []
         # Rename events on TRADE dates — (date, old, new) — for the
         # dated identity classes (class_at). Built lazily.
         self._renames: List[Tuple[str, str, str]] = []
@@ -706,7 +711,9 @@ class SplitTimeline:
 
     @classmethod
     def from_transactions(cls, txs: Iterable[Any], *,
-                          date_of: Optional[Callable[[Any], str]] = None
+                          date_of: Optional[Callable[[Any], str]] = None,
+                          event_covers: Optional[Callable[
+                              [Any], Optional[Callable[[str], bool]]]] = None
                           ) -> "SplitTimeline":
         """Build from transactions IN THE GIVEN ORDER (migration semantics
         are positional). `date_of` selects the date basis per row — the US
@@ -724,6 +731,13 @@ class SplitTimeline:
                 date_of(t), sym, float(ratio or 0.0),
                 normalize_symbol_new(sym,
                                      getattr(t, 'symbol_new', ''))))
+            tl._timed_events.append((
+                date_of(t), ('' if getattr(t, 'no_clock', '') else
+                             str(getattr(t, 'time', '') or '')), sym,
+                float(ratio or 0.0),
+                normalize_symbol_new(sym, getattr(t, 'symbol_new', '')),
+                event_covers(t) if event_covers else None,
+                str(getattr(t, 'time', '') or '')))
             if ratio:
                 tl._schedule.setdefault(sym, []).append(
                     (date_of(t), float(ratio)))
@@ -1072,6 +1086,138 @@ class SplitTimeline:
         if s_a != s_r or not f_a or not f_r:
             return self.alias_factor(symbol, from_date, ref_date)
         return f_a / f_r
+
+    def lineage_factor_at(self, symbol: str, from_date: str,
+                          ref_symbol: str, ref_date: str, *,
+                          from_time: str, ref_time: str,
+                          from_account: str = '', ref_account: str = '',
+                          book_order: bool = False,
+                          from_priority: Optional[int] = None,
+                          ref_priority: Optional[int] = None) -> float:
+        """Lineage conversion at known execution/event coordinates.
+
+        This opt-in US view preserves the date/phase behavior of existing
+        consumers. Each side uses the corporate rows covering its own
+        account; native surviving-company shares never follow a source
+        company's conversion. Missing/equal clocks are not invented:
+        every possible boundary must give the same quantity ratio.
+        ``book_order`` reproduces already-booked FIFO units using the US
+        walk's stamps and fixed priorities. It is only for capacity and
+        recorded-chunk bookkeeping, never evidence for loss matching.
+        """
+        if not self._timed_events:
+            return 1.0
+        if self.canonical(symbol) != self.canonical(ref_symbol):
+            # No SPLIT row links the two tickers (a listing journal's lots,
+            # US-XLIST-01): no event order to read, so the date-only
+            # conversion stands, as before this view existed.
+            return self.lineage_factor(symbol, from_date, ref_symbol, ref_date)
+        def clock(value: str) -> str:
+            if book_order:
+                return '@' + value  # keep even a placeholder's exact sort position
+            if value in ('', '00:00', '00:00:00'):
+                return ''
+            return value + ':00' if len(value) == 5 else value
+
+        # Node: clock, source, ratio, target, account coverage, endpoint, priority
+        # (0: corporate event, 1: replacement, 2: reference disposition).
+        node_type = Tuple[str, str, float, str, Optional[Callable[[str], bool]], int, Optional[int]]
+        days: Dict[str, List[node_type]] = {}
+        roots = {self.canonical(symbol), self.canonical(ref_symbol)}
+        for day, tm, sym, ratio, target, covers, book_time in self._timed_events:
+            if day < min(from_date, ref_date) or self.canonical(sym) not in roots:
+                continue
+            if covers is not None and not (covers(from_account) or covers(ref_account)):
+                continue
+            days.setdefault(day, []).append((clock(book_time if book_order else tm),
+                sym, ratio, target, covers, 0, int(UsPriority.SPLIT) if book_order else None))
+        days.setdefault(from_date, []).append((clock(from_time), symbol, 1, '', None, 1,
+                                              from_priority if book_order else None))
+        days.setdefault(ref_date, []).append((clock(ref_time), ref_symbol, 1, '', None, 2,
+                                             ref_priority if book_order else None))
+        state_type = Tuple[float, str, bool, float, str, bool]
+        states: Set[state_type] = {(1.0, symbol, False, 1.0, ref_symbol, False)}
+        for day in sorted(days):
+            if states and all(aa and ar and sa == sr
+                              for _qa, sa, aa, _qr, sr, ar in states):
+                break
+            nodes = days[day]
+            before = [0] * len(nodes)
+            for i, a in enumerate(nodes):
+                for j, b in enumerate(nodes):
+                    if i == j:
+                        continue
+                    if a[0] and b[0] and (a[0] < b[0] or
+                            (a[0] == b[0] and a[6] is not None and b[6] is not None
+                             and a[6] < b[6])):
+                        before[j] |= 1 << i
+                    elif (not a[5] and not b[5] and a[3] == b[1]
+                          and (not a[0] or not b[0] or a[0] == b[0])):
+                        # A->B->C is a directed conversion chain even
+                        # when its rows share a stamp. Never reverse a
+                        # distinct known clock to impose that chain.
+                        before[j] |= 1 << i
+            full = (1 << len(nodes)) - 1
+            pending: Dict[int, Set[state_type]] = {0: states}
+            states = set()
+            work = 0
+            while pending:
+                work += 1
+                if work > 4096 or sum(map(len, pending.values())) > 4096:
+                    raise ValueError(
+                        "US wash-sale unit conversion has too many unresolved "
+                        f"corporate-event orders on {day}. Supply actual trade "
+                        "and SPLIT execution times, or review the affected "
+                        "loss manually; the engine will not choose an order.")
+                used = min(pending)
+                current = pending.pop(used)
+                if used == full:
+                    states.update(current)
+                    continue
+                for i, node in enumerate(nodes):
+                    bit = 1 << i
+                    if used & bit or before[i] & used != before[i]:
+                        continue
+                    dest = pending.setdefault(used | bit, set())
+                    _tm, source, ratio, target, covers, endpoint, _priority = node
+                    for qa, sa, active_a, qr, sr, active_r in current:
+                        if active_a and active_r and sa == sr:
+                            # They already share a denomination. A later
+                            # account-specific empirical delivery must not
+                            # change their earlier conversion ratio.
+                            dest.add((qa, sa, active_a, qr, sr, active_r))
+                        elif endpoint == 1:
+                            dest.add((qa, sa, True, qr, sr, active_r))
+                        elif endpoint == 2:
+                            dest.add((qa, sa, active_a, qr, sr, True))
+                        else:
+                            a_hit = active_a and sa == source and (
+                                covers is None or covers(from_account))
+                            r_hit = active_r and sr == source and (
+                                covers is None or covers(ref_account))
+                            dest.add((qa * (ratio or 1.0) if a_hit else qa,
+                                      target or sa if a_hit else sa, active_a,
+                                      qr * (ratio or 1.0) if r_hit else qr,
+                                      target or sr if r_hit else sr, active_r))
+        factors = [qa / qr for qa, _sa, _aa, qr, _sr, _ar in states if qa and qr]
+        if factors and not all(isclose(factors[0], f, rel_tol=1e-12,
+                                       abs_tol=1e-12) for f in factors):
+            raise ValueError(
+                f"US wash-sale unit conversion for {symbol} on {from_date} "
+                f"and {ref_symbol} on {ref_date} needs the actual trade and "
+                "SPLIT execution order. Missing or equal times can change "
+                "the replacement quantity. Supply the actual times in "
+                "the .tt rows; if unavailable, review this loss manually "
+                "rather than inventing times.")
+        # Unlike the date-only fallback, do not silently apply another
+        # source's ratio to two paths that never meet at a known order.
+        if not any(sa == sr for _qa, sa, _aa, _qr, sr, _ar in states):
+            raise ValueError(
+                f"US wash-sale unit conversion cannot connect {symbol} on "
+                f"{from_date} to {ref_symbol} on {ref_date} at the supplied "
+                "SPLIT times. Check the corporate-event order and tickers "
+                "in the .tt rows.")
+        return factors[0] if factors else 1.0
 
     # ------------------------------------------------------------ dedup
 

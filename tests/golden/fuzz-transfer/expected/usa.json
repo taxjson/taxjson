@@ -563,6 +563,7 @@
    "tainted": false,
    "term": "SHORT_TERM",
    "trace": [],
+   "wash_effective_date": "2025-04-02",
    "wash_replacements": null,
    "wash_trigger": null,
    "wash_window": null

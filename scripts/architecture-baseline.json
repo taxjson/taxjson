@@ -765,10 +765,10 @@
    193
   ],
   "src/taxjson/engine/us/taxrules.py::USATaxRules._prepare": [
-   369
+   372
   ],
   "src/taxjson/engine/us/trades.py::_us_walk_buy": [
-   460
+   488
   ],
   "src/taxjson/engine/us/trades.py::_us_walk_sell": [
    280
@@ -777,7 +777,7 @@
    181
   ],
   "src/taxjson/engine/us/walk.py::_us_walk_rows": [
-   210
+   223
   ],
   "src/taxjson/engine/us/walk.py::_us_walk_spinoff": [
    193
@@ -844,6 +844,9 @@
   ],
   "src/taxjson/lib/cross_listings.py::analyze": [
    403
+  ],
+  "src/taxjson/lib/crypto_sends.py::build_report": [
+   151
   ],
   "src/taxjson/lib/crypto_sends.py::coinbase_pool_flows": [
    158
@@ -993,7 +996,7 @@
    2773
   ],
   "src/taxjson/lib/tax_logic.py::_usa": [
-   2045
+   2078
   ],
   "src/taxjson/lib/ticker_map_rules.py::_parse_map_text": [
    255
@@ -1038,7 +1041,7 @@
    151
   ],
   "src/taxjson/pipeline/stages.py::stage_account": [
-   473
+   477
   ],
   "src/taxjson/pipeline/stages.py::stage_cross_listings": [
    166

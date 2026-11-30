@@ -200,13 +200,21 @@ def _digest(fp):
 # purchase from replacing its own partial sale. Removing only that
 # exclusion from this implementation restores both preceding fingerprints
 # exactly; account-order and lineage corrections do not change this book.
+# TJ-5517: consumed cover purchases occupy the §1233 quantity slots before
+# later acquisitions (Reg. 1.1233-1(c)(6), Example 4). The blended book has
+# 549 gain rows and 331 wash rows instead of 554 and 334. Source/term and
+# source/term/acquisition totals, replacement-edge quantities/amounts, and
+# closing inventory are unchanged; holding-day boundaries change without
+# changing any short-/long-term character. Restoring only the old cover
+# capacity behavior restores the preceding fingerprint exactly. The
+# independently reviewed totals retain their existing numerical tolerance.
 _US_PINNED = {
     'plain': {'digest': 'bda84872d341e0bc9fbcc0b1afebea26a'
                         '563e59a3d1bc966c2fd5ca8933cb57d',
               'washes': 294, 'disallowed': 46166.981717},
-    'blended': {'digest': '68e5a7e479926941201bdbfe88afe1b248'
-                          'b73ce68e1f9277892e49e79a02ff61',
-                'washes': 334, 'disallowed': 33671.902114},
+    'blended': {'digest': '967cd75a267cca766728ef17f37e35a028'
+                          '140ea4a857ead3804064a701465952',
+                'washes': 331, 'disallowed': 33671.902114},
 }
 
 

@@ -102,8 +102,11 @@ _US_SHORT_HOLDING = (
     "to the young holdings at short-open plus acquisitions before close; a "
     "loss is long-term up to holdings older than one year at short-open. "
     "Affected young lots restart their holding period at the earlier short "
-    "close or their own disposal, in acquisition order up to the short's "
-    "quantity. Splits, renames and own lot moves preserve these allocations; "
+    "closing delivery or their own disposal, in acquisition order up to the short's "
+    "quantity. A covering purchase consumes its place in that acquisition order; "
+    "it does not restart unrelated later purchases. The recorded settlement date "
+    "stands for delivery on a cash cover; a direct delivery uses its move date. "
+    "Splits, renames and own lot moves preserve these allocations; "
     "a wash holding-period carry cannot predate the restart. Spouse/affiliated "
     "ownership, puts treated as shorts and arbitrage exceptions are not "
     "modelled; ordinary written options retain their section 1234 treatment. "
@@ -3568,7 +3571,9 @@ def _usa(s: Dict[str, Any]) -> List[RuleSection]:
                   "of the next year, dated its settle date (one closed "
                   "at a gain keeps its trade date, §1259; a written "
                   "option delivers nothing, so its loss stays on the "
-                  "closing trade, §1234(b)(1)).",
+                  "closing trade, §1234(b)(1)). Recorded settlement stands "
+                  "for cash-cover delivery; a direct share move uses its move "
+                  "date. Different actual delivery requires manual reconciliation.",
                   keys=("tax_date",))
              if basis == "trade" else
              Rule(R.US_DATE_02,
@@ -4593,14 +4598,26 @@ def _usa(s: Dict[str, Any]) -> List[RuleSection]:
             Rule(R.US_WASH_01,
                  "A loss is disallowed when the same security is bought "
                  "within 30 days before or after the sale (counted on "
-                 "trade dates, whatever tax_date says),"),
+                 "trade dates, whatever tax_date says, except the stock-short "
+                 "closing dates described in US-WASH-05),"),
             Rule(R.US_WASH_04,
                  "in any of your accounts, IRAs included;", cont=True),
             Rule(R.US_WASH_02, "share for share;", cont=True),
             Rule(R.US_WASH_03,
                  "the identical option is a replacement too.", cont=True),
             Rule(R.US_WASH_05,
-                 "Re-shorting after a short-cover loss also counts.",
+                 "Re-shorting after a short-cover loss also counts. For an ordinary "
+                 "stock cover, the 61-day window centers on recorded delivery "
+                 "(the settlement date for a cash cover). When shares held at the "
+                 "short's opening are later delivered to close it, the window "
+                 "instead centers on that opening under Reg. §1.1091-1(g); "
+                 "qualifying purchases and re-shorts compete in acquisition order. "
+                 "The delivered acquisition and the original short do not replace "
+                 "their own loss. The window date does not change realization or "
+                 "the delivered property's acquisition date. Written-option "
+                 "closures keep their trade-date window. A loss whose original "
+                 "same-day purchase and short entry have unknown or equal times "
+                 "requires actual execution evidence or manual reconciliation.",
                  cont=True),
             Rule(R.US_WASH_06, "There is no still-held test,", cont=True),
             Rule(R.US_WASH_17,
@@ -4910,7 +4927,13 @@ def _usa(s: Dict[str, Any]) -> List[RuleSection]:
                  "dates unchanged."
                  " A replacement's quantity follows its own security lineage: a merger "
                  "ratio changes shares of the merging company, not shares already held in "
-                 "the surviving company.", cont=True),
+                 "the surviving company. Known intraday event times place purchases "
+                 "and losses on the appropriate side of a conversion. Missing or equal "
+                 "times that change wash-matching quantities stop for actual timing "
+                 "evidence or manual review; another account's ratio does not leak "
+                 "into this account's lots. Interleaved or future custody moves "
+                 "that leave the applicable account-specific conversion unresolved "
+                 "require manual review when that choice changes quantities.", cont=True),
             Rule(R.US_CORP_03,
                  "Mergers: taxable_exchange (§1001: old shares sold at "
                  "FMV; new shares cost FMV),"),
@@ -5038,6 +5061,11 @@ def _usa(s: Dict[str, Any]) -> List[RuleSection]:
                  "received on the same security, and says so. An "
                  "extraordinary dividend's one-year period (§263(h)(2)) "
                  "is not modelled."
+                 " For an ordinary buy-to-cover, days after the covering purchase "
+                 "do not extend the 45-day count: its contractual obligation to buy "
+                 "suspends counting (§263(h)(4)). Earlier identical holdings or "
+                 "options can also suspend counting; those broader cases are not "
+                 "fully modelled."
                  " A cover made by delivering previously held shares uses the short sale's"
                  " opening date for this test and for determining which short owed the "
                  "payment; the acquisition date of the delivered property remains separate"
@@ -5199,7 +5227,14 @@ def _usa(s: Dict[str, Any]) -> List[RuleSection]:
                  "arrive paid the network fee: a sale of them at fair "
                  "value (a stablecoin's at its 1.00 USD par), written to "
                  "crypto_sends.tt, as a Kraken withdrawal fee is "
-                 "(US-CRYPTO-03)."),
+                 "(US-CRYPTO-03). From 2025, distinct custodians need separate "
+                 "configured taxable crypto accounts. Coinbase and Kraken exports "
+                 "in one account stop calculation even when a transfer pairs, "
+                 "because pooling could use another custodian's lot. Keep each "
+                 "custodian's exports in its own account and include both transfer "
+                 "legs. Multiple files from one custodian, including Kraken Hybrid "
+                 "Earn, remain supported. This check does not infer wallet identity "
+                 "when the exports do not establish it."),
         ]),
         ("Crypto sends", [
             Rule(R.US_SEND_01,
@@ -5218,7 +5253,8 @@ def _usa(s: Dict[str, Any]) -> List[RuleSection]:
                  "could give a later sale the wrong basis. This also applies to older "
                  "unmatched withdrawals included in a project for 2025 or later. Paired "
                  "own-account transfers carry basis and acquisition dates (US-CRYPTO-05); "
-                 "same-custodian Kraken Hybrid Earn remains an internal move. Before 2025,"
+                 "a matched send does not make distinct custodians one account. "
+                 "Same-custodian Kraken Hybrid Earn remains an internal move. Before 2025,"
                  " an unmatched self retains the existing inventory convention. A saved US"
                  " gift is never written as a sale.",
                  cont=True),

@@ -384,7 +384,8 @@ class USATaxRules(TaxRules):
         # migration is positional); the non_capital filter mirrors this
         # pre-pass loop's own skip.
         split_timeline = SplitTimeline.from_transactions(
-            ev for ev in all_events if not non_capital(ev.action, ev.type))
+            (ev for ev in all_events if not non_capital(ev.action, ev.type)),
+            event_covers=functools.partial(_split_covers, seen_groups=set()))
         _rep_key = functools.partial(_us_rep_key, split_timeline=split_timeline)
         _warn_ticker_reused_after_rename(
             all_events, lambda ev: ev.date,
@@ -400,6 +401,7 @@ class USATaxRules(TaxRules):
         inventory_long: _USInventory = {}
         short_holding: Dict[int, ShortHolding] = {}
         short_holding_active: set[int] = set()
+        short_holding_pending: set[int] = set()
         inventory_short: _USInventory = {}
         realized_gains: List[Dict[str, Any]] = []
         wash_sale_records: List[Dict[str, Any]] = []
@@ -602,6 +604,7 @@ class USATaxRules(TaxRules):
             rules=rules,
             short_replacements=short_replacements,
             short_holding=short_holding, short_holding_active=short_holding_active,
+            short_holding_pending=short_holding_pending,
             split_timeline=split_timeline,
             symbol_currency=symbol_currency,
             taxable_sorted=taxable_sorted,

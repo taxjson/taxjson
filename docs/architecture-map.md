@@ -814,3 +814,10 @@ Style tests build small synthetic projects and check every line printed.
 
 - `src/taxjson/engine/us/wash.py` — `_us_match_long_loss`, `_us_flush_untimed_losses`, `_us_replacement_units`: original-acquisition ordering for unknown-time long-loss lots and replacement quantities by security lineage; `src/taxjson/engine/us/run.py` — `_untimed_losses`, `_untimed_loss_groups`: pending losses flushed by the walk.
 - `src/taxjson/characterize/crypto_conversion.py` — `characterize_conversion_fees`; `src/taxjson/parsers/toolbox/assets.py` — `CONVERSION_FEE_KEY`: neutral import evidence consumed once by the country/date-specific fee allocation.
+
+### US custody and date boundaries
+
+- `src/taxjson/lib/crypto_sends.py` — `mixed_custody_problem`, `require_separate_custody`, `MixedCustody`: one guard for known distinct custodians pooled into a US taxable crypto account from 2025; used by parsing, send decisions and checklist readiness.
+- `src/taxjson/lib/corporate_timeline.py` — `lineage_factor_at`: opt-in event-aware quantity projection, retaining source security and account scope; the date-only API remains available to existing consumers. `src/taxjson/engine/us/wash.py` — `_us_replacement_units`; `src/taxjson/engine/us/lots.py` — `_us_plan_draw`: matching uses evidence-sensitive unit coordinates; `book_order` preserves US event priority for already-booked FIFO consumption and sold-chunk quantities, without treating file-order stamps as execution evidence.
+- `src/taxjson/engine/us/trades.py` — `_us_deliver_to_short`, `_us_walk_buy`; `src/taxjson/engine/us/wash.py` — `_us_preowned_short_candidates`, `_us_retest_row`: wash-effective dates separated from original acquisition, delivered units and realization. Preowned delivery can match both stock purchases and re-shorts.
+- `src/taxjson/engine/us/short_holding.py` — `ShortHolding`, `advance`, `cover_terms`; `src/taxjson/engine/us/walk.py` — `_us_walk_rows`: scheduled delivery releases section 1233 reservations after earlier snapshots; covering acquisitions consume their acquisition-order allowance.

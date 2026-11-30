@@ -20,6 +20,41 @@ the rest. taxjson computes and shows its work; it gives no tax advice. The rules
 
 ## US calculation corrections and opening-snapshot evidence
 
+### A US crypto account "combines Coinbase and Kraken exports in one FIFO book"
+- **Check:** inspect the configured account's export sources and run `tjs checklist --run --only crypto-sends`; `tjs crypto-sends ACCOUNT --json` reports `custody_problem`.
+- **Cause:** one configured account pools distinct custodians' lots, which can give a later sale the basis of coins held elsewhere. A matched transfer does not make them one custodian.
+- **Fix:** upgrade, put each custodian's exports in its own input folder, configure separate taxable crypto accounts and retain both transfer legs. Rerun affected years and review gains and remaining basis. From 2025 this known mixed-custodian setup stops before calculation. Multiple exports from one custodian, including Kraken Hybrid Earn, remain supported; wallet identity absent from the exports is not inferred.
+- **Fixed in:** `v3.3.0`
+- **Code:** `src/taxjson/lib/crypto_sends.py` — `mixed_custody_problem`, `require_separate_custody`; `src/taxjson/pipeline/stages.py` — `stage_account`
+
+### A US loss beside an intraday merger has the wrong replacement quantity
+- **Check:** compare the sale, replacement and split or merger timestamps, the conversion ratio and each acquisition's original security. Ten successor shares after a 2-for-1 conversion replace five predecessor shares sold before it.
+- **Cause:** the old quantity conversion omitted an event on the loss's own date, even when the execution times established its order.
+- **Fix:** upgrade and rerun affected and subsequent years. Conversion follows each acquisition's security history and known event order. Missing or equal times that permit different quantity factors require actual timing evidence or manual review. Do not invent times. Interleaved or future custody moves that leave an account-specific conversion unresolved also require review when the account choice changes quantities. Review allowed loss, replacement basis and quantities already consumed by earlier dispositions.
+- **Fixed in:** `v3.3.0`
+- **Code:** `src/taxjson/lib/corporate_timeline.py` — `lineage_factor_at`; `src/taxjson/engine/us/wash.py` — `_us_replacement_units`
+
+### A US short-cover loss misses a replacement near delivery or short entry
+- **Check:** compare the short opening, covering purchase, recorded delivery and delivered lot's original acquisition. Check purchases and re-shorts within 30 days on either side of the applicable date.
+- **Cause:** the old wash scan always used the cover row's date; a stock short generally uses closing delivery, while property already owned at entry and later delivered has the short-entry exception.
+- **Fix:** upgrade and rerun. A cash cover uses its settlement date as recorded delivery. Qualifying preowned delivery uses short entry for the wash window and considers intervening stock purchases as well as re-shorts. The original short and delivered acquisition cannot replace their own loss. Review Form 8949 W adjustments and replacement basis; acquisition and realization dates remain separate. If actual delivery differs from the recorded date, reconcile that evidence manually.
+- **Fixed in:** `v3.3.0`
+- **Code:** `src/taxjson/engine/us/trades.py` — `_us_walk_buy`, `_us_deliver_to_short`; `src/taxjson/engine/us/wash.py` — `_us_preowned_short_candidates`, `_us_retest_row`
+
+### A US holding period restarts before the short's closing delivery
+- **Check:** a covering purchase settles later, especially across year end; compare the affected long lot's holding-period restart, later gain character and year-end lot snapshot.
+- **Cause:** the old section 1233 reset ran at the covering trade instead of closing delivery.
+- **Fix:** upgrade and rerun. Restrictions remain until recorded delivery or the affected property's earlier disposal, within the short's quantity and in acquisition order. Covering purchases consume that allowance before unrelated later acquisitions; excess purchases keep their own period. Review affected later sales and year-end holdings. The cash cover's settlement date stands for delivery; a direct stock delivery uses its move date.
+- **Fixed in:** `v3.3.0`
+- **Code:** `src/taxjson/engine/us/short_holding.py` — `ShortHolding`, `cover_quantity`; `src/taxjson/engine/us/walk.py` — `_us_walk_rows`
+
+### Delivered shares and a short sale have "original execution order is unknown"
+- **Check:** the delivered property was acquired on the short's opening date and their original execution times are absent, placeholders or equal. A later wash adjustment can also make such a delivery lose money.
+- **Cause:** ownership at short entry determines whether the short-entry wash exception applies; a date alone does not establish the order.
+- **Fix:** supply the broker's actual purchase and short-sale execution times, or reconcile the short manually. Do not invent times. The engine refuses the loss calculation rather than choosing an unsupported wash window.
+- **Fixed in:** `v3.3.0`
+- **Code:** `src/taxjson/engine/us/trades.py` — `_us_preowned_delivery`; `src/taxjson/engine/us/wash.py` — `_us_retest_row`
+
 ### A partial US sale washes against itself, account names change denial, or a merger multiplies replacement shares
 - **Check:** compare acquisition identities, sale timestamps and the merger source/target using the lot trace and `tjs form-export`.
 - **Cause:** retained shares of the same original purchase were treated as another acquisition; unknown-time loss matching followed account names; quantity conversion used the merged class instead of the replacement's own security history.
