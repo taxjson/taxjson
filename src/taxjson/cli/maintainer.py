@@ -6,24 +6,39 @@ import sys
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from taxjson.pipeline.messages import _die, _die_input, _PROG
+from taxjson.pipeline.messages import _die_input, _PROG
 from taxjson.lib import out as _out
 
 
 def cmd_channels(args: argparse.Namespace) -> None:
     """`tjs channels [all] [--json] [--offline]`: where the release
     channels point (stable / beta in channels.json on main, latest = the
-    newest release tag), what this machine's production copy runs, and
-    the newest releases (lib/channels). Reads the development checkout
-    when there is one, else the production copy's clone; one `git fetch`
-    of that clone's own remote, skipped offline."""
+    newest release tag), what this machine runs (the default copy, the
+    channel remembered), and the newest releases (lib/channels). Reads
+    the development checkout when there is one (one `git fetch` of its
+    remote), else the versions folder's mirror of the repository (read
+    again by this taxjson's installer, as an install reads it); offline
+    it shows the last reading, said."""
     import json
     from taxjson.lib import channels as ch
     try:
-        repo, kind = ch.source_checkout()
+        try:
+            repo, kind = ch.source_checkout()
+        except ch.ChannelsError as e:
+            # No mirror yet (or the cache was removed): made now, as an
+            # install makes it, when the repository can be read.
+            _ok, why = _read_mirror()
+            if ch.mirror() is None:
+                why = why.partition(": ")[2] or why
+                _die_input(f"{e}; they could not be read now ({why})",
+                           f"`{_PROG} upgrade` reads them (and upgrades); "
+                           f"online, `{_PROG} channels` reads them by "
+                           f"itself.")
+            repo, kind = ch.source_checkout()
         st = ch.status(repo, fetch_remote=not args.offline,
                        limit=None if args.scope == "all"
-                       else ch.DEFAULT_LIMIT, source_kind=kind)
+                       else ch.DEFAULT_LIMIT, source_kind=kind,
+                       read_mirror=_read_mirror)
     except ch.ChannelsError as e:
         _die_input(str(e))
     # A live exact Doc prints the line as the raw print() did.
@@ -33,6 +48,13 @@ def cmd_channels(args: argparse.Namespace) -> None:
         d.line(json.dumps(versioned(st, "channels"), indent=2))
     else:
         d.line(ch.render(st, _PROG))
+
+
+def _read_mirror():
+    """The remote read into the versions folder's mirror, as an install
+    reads it (lib/versions read_mirror)."""
+    from taxjson.lib import versions as vs
+    return vs.read_mirror()
 
 
 def _dev_checkout(probe: str, absent: str) -> Path:
@@ -51,17 +73,16 @@ def _dev_checkout(probe: str, absent: str) -> Path:
 
 
 def _release_dev_checkout(verb: str) -> Path:
-    """The development checkout `promote` / `deploy` act from, or a clear
-    refusal: they publish or install releases, which is the maintainer's
-    machine's job (anywhere else, re-run the installer)."""
+    """The development checkout `promote` acts from, or a clear
+    refusal: it publishes releases, which is the maintainer's machine's
+    job (anywhere else: `tjs upgrade`)."""
     return _dev_checkout(
         "scripts/promote.sh",
         f"`{verb}` is for the machine taxjson is developed on, and no "
         f"development checkout was found (set TAXJSON_DEV_DIR to it, or "
         f"run that checkout's own editable install). To update this "
-        f"machine, re-run the installer: bash -c \"$(curl -fsSL "
-        f"https://taxjson.com/install.sh)\"; `{_PROG} channels` shows "
-        f"where the channels point.")
+        f"machine: {_PROG} upgrade; `{_PROG} channels` shows where the "
+        f"channels point.")
 
 
 def _run_script(argv: List[str], env: Optional[Dict[str, str]] = None
@@ -80,7 +101,7 @@ def cmd_promote(args: argparse.Namespace) -> None:
     fast-lane tag `channels-<UTC time>` on that commit, which asks the
     publisher to copy channels.json to the public repo. No new release
     tag, no rebuild (backlog TJ-0337). Without TAG: the release this
-    machine's production copy runs."""
+    machine's default copy runs."""
     from taxjson.lib import channels as ch
     dev = _release_dev_checkout("promote")
     tag, channel = args.tag, args.channel
@@ -90,49 +111,29 @@ def cmd_promote(args: argparse.Namespace) -> None:
     if not tag:
         tag = ch.this_box().get("release")
         if not tag:
-            _die_input(f"this machine's production copy "
-                       f"({ch.prod_dir()}) is not on a release — say which: "
+            _die_input(f"this machine has no default release to promote "
+                       f"(`{_PROG} versions`) — say which: "
                        f"{_PROG} promote vX.Y.Z [stable|beta]")
         _out.put(f"promoting what this machine runs: {tag}")
     _run_script(["bash", str(dev / "scripts" / "promote.sh"), tag, channel])
 
 
 def cmd_deploy(args: argparse.Namespace) -> None:
-    """`tjs deploy [TAG]`: put a release on this machine's production
-    copy now — the newest tag, or TAG — through the installer's upgrade
-    path (the development checkout's install.sh run against the
-    production copy), then checks that the copy is at that tag and its
-    `tjs --version` agrees (exit 1 when not). The remembered channel is left as it is; the
-    installer never moves a channel backwards, so the copy stays on TAG
-    until its channel passes it. No fetch flag is passed: the installer
-    installs taxjson-fetch unless this machine opted out (remembered in
-    ~/.config/taxjson/fetch) or TAXJSON_WITH_FETCH says otherwise."""
-    import os
+    """`tjs deploy [TAG]`: retired, refused (exit 2) with what replaces
+    it. It put a release on the one checkout an older installer kept;
+    every installed release is a copy now, and `tjs upgrade` moves the
+    default."""
     from taxjson.lib import channels as ch
-    dev = _release_dev_checkout("deploy")
-    prod = ch.prod_dir()
-    if not ch.is_checkout(prod):
-        _die_input(f"no production copy at {prod} — install it first with "
-                   f"the installer (bash -c \"$(curl -fsSL "
-                   f"https://taxjson.com/install.sh)\"), or set "
-                   f"TAXJSON_PROD_DIR")
-    target = "latest"
-    if args.tag:
-        target = args.tag if args.tag.startswith("v") else f"v{args.tag}"
-        if not ch.TAG_RE.match(target):
-            _die_input(f"{args.tag!r} is not a release — give vX.Y.Z "
-                       f"(or nothing, for the newest)")
-    env = dict(os.environ, TAXJSON_DIR=str(prod),
-               TAXJSON_REMEMBER_CHANNEL="0")
-    _run_script(["bash", str(dev / "install.sh"), "--channel", target], env)
-    # The installer said it worked; check what now runs is the release
-    # (a pip install that silently kept an older build, a copy left on
-    # another commit) — loudly, exit 1, never a quiet mismatch.
-    want, got, problems = ch.check_deployed(prod, target)
-    if problems:
-        _die(f"deploy: the production copy does not run "
-             f"{want or 'a release'}", *problems)
-    _out.put(f"deployed {want}: {prod} runs {got}")
+    tag = (args.tag or "").strip()
+    tag = tag if tag.startswith("v") else f"v{tag}"
+    # (only a line that is accepted is named)
+    tag = tag if ch.TAG_RE.match(tag) else "vX.Y.Z"
+    _die_input(
+        f"{_PROG} deploy is retired: every installed release is a copy "
+        f"now, and the default names one",
+        f"That release, now, the channel kept: {_PROG} upgrade {tag}",
+        f"The newest release each time: {_PROG} upgrade latest (once; "
+        f"then {_PROG} upgrade)")
 
 
 def _register_channels(sub: argparse._SubParsersAction) -> None:
@@ -145,14 +146,15 @@ def _register_channels(sub: argparse._SubParsersAction) -> None:
         help="Where stable, beta and latest point; releases",
         description="Where each release channel points — stable and beta "
              "as channels.json on main names them, latest the newest "
-             "release tag — what this machine's production copy runs "
-             "(~/.local/share/taxjson, or TAXJSON_PROD_DIR) and on which "
-             "channel, and the newest 20 releases with their date and "
-             "first CHANGELOG entry. Reads the development checkout "
-             "(TAXJSON_DEV_DIR, or this package's own git checkout), "
-             "else the production copy's clone, after one `git fetch` of "
-             "its remote; offline (or TAXJSON_OFFLINE=1) it says so and "
-             "shows what the clone knows.")
+             "release tag — what this machine runs (the default copy "
+             "and the channel remembered) and the newest 20 releases "
+             "with their date and first CHANGELOG entry. Reads the "
+             "development checkout (TAXJSON_DEV_DIR, or this package's "
+             "own git checkout) after one `git fetch` of its remote; "
+             "with none, the versions folder's mirror of the "
+             "repository, read again as an install reads it. Offline "
+             "(or TAXJSON_OFFLINE=1) it says so and shows the last "
+             "reading, with its day.")
     p_chan.add_argument("scope", nargs="?", choices=["all"],
                         help="List every release, not just the newest 20")
     p_chan.add_argument("--offline", action="store_true",
@@ -188,16 +190,14 @@ def _register_promote(sub: argparse._SubParsersAction) -> None:
 def _register_deploy(sub: argparse._SubParsersAction) -> None:
     p_dep = sub.add_parser(
         "deploy",
-        help="Update this machine to a release (dev machine)",
-        description="Update this machine's production copy "
-             "(~/.local/share/taxjson, or TAXJSON_PROD_DIR) to the newest "
-             "release tag, or to TAG, through the installer's upgrade "
-             "path (the development checkout's install.sh). The channel "
-             "the installer remembered is kept; a channel never moves the "
-             "copy backwards, so it stays on TAG until its channel passes "
-             "it. Refused where no development checkout is found.")
+        help="Retired: tjs upgrade vX.Y.Z",
+        description="Retired, and refused (exit 2). It updated the one "
+             "checkout an older installer kept. Every installed release "
+             "is a copy now: `tjs upgrade vX.Y.Z` goes to that release "
+             "(the remembered channel is kept), and `tjs upgrade latest` "
+             "follows the newest release tag from then on.")
     p_dep.add_argument("tag", nargs="?", metavar="TAG",
-                       help="The release, vX.Y.Z (default: the newest)")
+                       help="Not read: the command is retired")
     p_dep.set_defaults(func=cmd_deploy)
 
 

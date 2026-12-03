@@ -1112,6 +1112,9 @@ events sum` and `tjs fetch run` chain as written.
 
 Compare `reports/` with a snapshot of an earlier run: did a batch of
 corrected exports, a new `.tt` line or an upgrade change the result?
+(Two installed versions of the program on this project: `tjs
+compare-versions A B`; `tjs compare vA vB` answers with that line, exit
+2.)
 `NAME` is `prev` (the default: the run before — every full `tjs
 run` keeps the reports it is about to replace in `work/compare/prev/`;
 after a `tjs run --account`, which rebuilds one account's reports,
@@ -5714,25 +5717,41 @@ checkout of taxjson, never a tax project: `-C` does not apply to them.
 
 Where each release channel points (`stable` and `beta` as
 `channels.json` on `main` names them, `latest` the newest release tag),
-what this machine's production copy (`~/.local/share/taxjson`, or
-`TAXJSON_PROD_DIR`) runs and on which channel, and the newest 20
-releases (`all`: every one) with date, first CHANGELOG entry and
-←stable / beta / latest / this-box marks. It reads the development
-checkout (`TAXJSON_DEV_DIR`, or the git checkout this package is an
-editable install of), else the production copy's clone, after one `git
-fetch` of that clone's own remote; offline (or `TAXJSON_OFFLINE=1`, or
-`--offline`) it says so and shows what the clone knows. The same page:
-`scripts/channels.sh`.
+what this machine runs (the default copy) and the channel it
+remembered, and the newest 20 releases (`all`: every one) with date,
+first CHANGELOG entry and ←stable / beta / latest / this-box marks.
+
+It reads the development checkout when there is one (`TAXJSON_DEV_DIR`,
+or the git checkout this package is an editable install of), after one
+`git fetch` of its remote. On any other machine it reads the versions
+folder's mirror of the repository (`<versions folder>/.repo`, what `tjs
+upgrade` and `tjs install` read the releases through), read again from
+the remote by the running taxjson's installer, as an install reads it
+(a release tag that moved stops the reading). Offline (`--offline`,
+`TAXJSON_OFFLINE=1`, or a remote that cannot be reached) it says so and
+shows the last reading, with its day; a release the remote withdrew
+since is not listed. A reading that is refused is said as what it is,
+never as "offline": "(the releases were NOT read now — showing the last
+reading: a release tag of the repository moved ...)". With no mirror
+(the cache was removed, or nothing was read yet) it makes it, as an
+install does; when the repository cannot be reached then: exit 2,
+naming `tjs upgrade`, which reads them. A damaged mirror: exit 2, with
+the folder to remove. `--json` keys are the same on every machine: `source_kind` is
+`"development checkout"`, `"releases mirror"` or, on a machine that
+still has only an install of the old layout, `"production copy"`;
+`this_box` is the default copy (`dir`, `installed`, `release`,
+`commit`, `channel`; `branch` is always `null` for a copy). The same
+page: `scripts/channels.sh`.
 
 #### tjs deploy
 
 `tjs deploy [vX.Y.Z]`
 
-Development machine only: put the newest release (or the one named) on
-this machine's production copy now, through the installer's upgrade
-path. The remembered channel is kept; a channel never moves an install
-backwards, so the copy stays there until its channel passes it. Refused
-(exit 2) where no development checkout is found.
+Retired: refused, exit 2, with what replaces it. It put a release on
+the one checkout an older installer kept. Every installed release is a
+copy now: [`tjs upgrade vX.Y.Z`](#tjs-upgrade) goes to that release
+(the remembered channel is kept), and `tjs upgrade latest` follows the
+newest release tag from then on.
 
 #### tjs parser-check
 
@@ -5794,10 +5813,926 @@ backwards asks first. It commits "Promote vX.Y.Z to stable", lands it on
 `channels-YYYYMMDDTHHMMSSZ` (UTC) and pushes the tag: the fast-lane tag
 that asks the publisher to copy `channels.json` to the public repo on its
 next run. No new release tag, no rebuild. Without a version: the release
-this machine's production copy runs. Refused (exit 2) where no development checkout is
+this machine's default copy runs. Refused (exit 2) where no development checkout is
 found. The release process: [releasing.md](releasing.md).
 
 ### Tools
+
+The version commands (`install`, `versions`, `use`, `default`,
+`uninstall`) read the taxjson installs on this machine, never a tax
+project: `-C` does not apply to them, they write no log, and they do
+not read `TAXJSON_VERSION`. They are for Linux and macOS (and WSL): on
+Windows itself they stop with exit 2. The walk-through:
+[upgrading.md](upgrading.md#switching-versions).
+
+**Type a version command alone on its line.** Typed through the
+launcher in `~/.local/bin` or in a shell switched with `tjs use`, a line
+whose first command is a version command is handed to the manager, the
+one taxjson that runs these commands for every copy (see `tjs
+versions`). A version command anywhere else on a line (after another
+command, in a chain) is refused, exit 2, nothing run: a copy never runs
+`uninstall`, `default` or `install` for itself.
+
+#### tjs install
+
+`tjs install vX.Y.Z` · `tjs install stable|beta|latest` · `tjs install vX.Y.Z --rebuild`
+
+Installs exactly that release as a copy: a complete install in its own
+folder, `~/.local/share/taxjson-versions/vX.Y.Z` (the versions folder;
+`TAXJSON_VERSIONS_DIR` names another, an absolute path; the remembered
+channel and fetch choice, `~/.config/taxjson/channel` and `fetch`, are
+one for every versions folder), with its own
+clone at that tag and its own virtualenv from that release's own
+dependency locks. `stable`, `beta` and `latest` name the release that
+channel points at now: the repository is read first, the installer says
+`stable → release vX.Y.Z`, and the copy is that release (it does not
+follow the channel afterwards).
+
+The installer that builds it is the running taxjson's own `install.sh`
+(`--add`). It reads the releases through a mirror of the repository
+kept in the versions folder, `.repo`: made by the first install, from
+the repository the running install came from (the `origin` of its
+checkout; `TAXJSON_REPO=URL` names another), and read again by every
+later one. A `TAXJSON_REPO` that names another repository than the
+mirror's is refused. The mirror is a cache: removing it loses nothing
+but what it remembered (below). It needs git 2.20 or newer.
+
+- **A release is never moved.** The mirror keeps every release tag it
+  has seen. When the repository's tag of a name is another commit than
+  the one read before (moved, or withdrawn and made again elsewhere),
+  nothing is installed from the repository, exit 1, until its tag is
+  the old commit again; nothing in the mirror is changed by such a
+  reading. Without the mirror, an installed copy's own tag is what a
+  repository tag of that name is checked against.
+- **Only a release.** An annotated tag on the main branch's history
+  that the repository has now. A release it has withdrawn is not
+  installed again: `There is no release vX.Y.Z`, exit 1 or 2.
+
+Nothing else changes: no link in `~/.local/bin` is made or moved, the
+default is not changed, the remembered channel
+(`~/.config/taxjson/channel`) and fetch choice are read but not written,
+an install in the old layout (`~/.local/share/taxjson`) is not touched
+(`tjs upgrade` converts one), and `TAXJSON_DIR`, `TAXJSON_BIN` and `TAXJSON_CHANNEL` are not read. The
+copy is pinned: its folder holds the marker file `.taxjson-pinned`
+naming the version, written last, after its `tjs --version` was checked
+against the tag. No upgrade changes
+or move a folder that holds the marker; a copy is only ever that
+version.
+
+**The shims.** A copy is run through its `bin/` folder, which the
+installer writes: small POSIX scripts named `tjs`, `taxjson` and one for
+each `taxjson-*` tool of the release. `tjs use` and `TAXJSON_VERSION`
+put that folder on PATH, never the copy's `venv/bin`, so `python3` and
+`pip` in a switched shell stay yours; the launcher (`tjs default`) runs
+the default copy through them too. A shim needs nothing inside the
+release, so an old release is held to the same rules:
+
+- A line whose first command is `install`, `versions`, `use`,
+  `default`, `uninstall`, `channels` or `promote` (after `-C DIR` /
+  `--dir DIR` in any spelling) is handed to the manager, whatever
+  `TAXJSON_VERSION` says; exit 2 when no manager works, with the line
+  to type instead. The manager runs it on the versions folder the shim
+  is in: a `TAXJSON_VERSIONS_DIR` in the shell that names another
+  folder is refused there.
+- `TAXJSON_VERSION` naming another version (`3.1.0` is `v3.1.0`; blank
+  is unset): the shim runs that version's own shim when that copy is
+  installed beside it, the variable kept so its children stay on it;
+  otherwise exit 2, nothing run, naming `tjs install`. `dev` is refused
+  there (`tjs use dev`).
+- Anything else runs the copy's own program with the same arguments.
+  The shim sets `TAXJSON_DEV_DIR` to the copy's marker file, which is
+  no git checkout, so a release's own `deploy` refuses by itself (exit
+  2, "is not a git checkout of taxjson"), as do `promote` and
+  `channels` of a release from before these commands when they stand
+  later in a line, `parser-check` needs `--fixtures`, and its help page
+  hides the Maintainer commands. Every release since v0.30.1 reads the
+  variable that way and nothing else reads it.
+- A copy whose program is gone says so (`this copy of vX.Y.Z is broken`),
+  exit 2.
+
+The shims are the installer's, not the release's: each carries the
+installer's number (`# shim-api`), and a later installer writes the
+shims of every installed copy again when its number is higher (a
+higher number than its own is left, said).
+
+- Already installed: `vX.Y.Z is already installed side by side:
+  <folder>`, exit 0. Nothing is fetched or built; the manager and the
+  shims are looked at and mended (said when something was).
+- A copy that is installed but broken is built again in place: its
+  program gone (`venv/` removed), the folder is moved aside, the same
+  release is built, and the folder aside is removed; when the build
+  cannot go on or fails (no network, the release withdrawn, a failed
+  build), the broken folder is put back exactly as it was, exit 1. A
+  broken folder that holds files that are not the release's (a note of
+  yours, a tracked file you changed) is not removed: it is kept in the
+  versions folder as `.kept-vX.Y.Z.N` (the next free number), named in
+  the output, and never moved or reused afterwards; it is yours to look
+  at and remove. `tjs versions` lists such folders (a `! ` line each;
+  `aside` in `--json`), every install says they are there, and `tjs
+  uninstall` leaves them. A rebuild that was killed leaves the old
+  folder as `.rebuild-vX.Y.Z`; the next `tjs install vX.Y.Z` puts the
+  copy back, or, when the new copy was already built, deals with the old
+  folder as above. Only its `bin/` folder gone: the shims are written
+  again, nothing is built, no network is needed. This works when the
+  copy is the default or the manager too.
+- No version: an `Error:` naming `tjs channels all` (the releases), exit 2.
+  `dev` or a path is not a release, exit 2.
+- An unknown release: exit 2. A repository that cannot be read: exit 1.
+- A build that fails: the installer's messages, then an `Error:`, exit
+  1; the folder that build made is removed, so nothing half-made is left
+  for `tjs versions` to list. A build that was killed (no clean-up ran)
+  leaves its lock folder and what it had made: a folder holding
+  `.taxjson-building`, or, killed during the clone, an unmarked folder
+  the lock's `building` file names. Either is listed as `incomplete`,
+  built again by the next `tjs install` and removed, lock included, by
+  `tjs uninstall`.
+- Two installs of one version at once: the second stops, exit 2, while
+  the first runs. The lock folder `.vX.Y.Z.lock` in the versions folder
+  names the builder by process id and start time (from `ps -o lstart=`,
+  read in UTC: a build needs a `ps` that has it, procps on Linux or the
+  BSD `ps` of macOS, not busybox's, and stops saying so otherwise; a
+  release that is already installed is still said to be, with a note
+  that the manager was not looked at), so a reused id is not taken for
+  it; the message names the folder to remove if no install is running.
+  The lock of a build that died is taken over (one run only wins it),
+  said, and what it left is built again. Meanwhile `tjs versions` lists
+  the copy as `being installed`.
+- The versions folder's own lock, `.state.lock` (the same kind), is
+  held for the moments the mirror is read and the default or the
+  manager is written. A run that finds it held waits (a minute; `TAXJSON_STATE_WAIT`
+  tries, 0.2 s apart, 300 unless set), then stops, exit 2, nothing done,
+  naming the folder to remove if nothing is running. A lock folder that
+  cannot be made (a read-only versions folder) is its own message, exit 1.
+- A release whose lock was made for another Python: the message names
+  the lock's Python (its `# python:` line) and the way to name an
+  interpreter, `TAXJSON_PYTHON=/path/to/python3.NN tjs install vX.Y.Z`.
+  The extras (`[fx]`) are part of the copy: with no wheel for them the
+  build stops, for a first install too ("No wheel of ... of the extras
+  [fx] ..."), and names the way to leave them out, said:
+  `TAXJSON_EXTRAS=` before the command (or before the installer line).
+- **How a copy was built is the copy's own.** The extras
+  (`TAXJSON_EXTRAS`), the fetch plugin (`--without-fetch`,
+  `TAXJSON_WITH_FETCH`) and the Python (`TAXJSON_PYTHON`) are fixed when
+  a copy is built and recorded in it (`.taxjson-built`; `tjs versions
+  --json` `versions[].built`). Given for a release that is installed
+  and built otherwise, they are not applied: one line says the copy
+  keeps what it was built with. **`tjs install vX.Y.Z --rebuild`**
+  builds an installed release again in place with the options given
+  now, else as it was built: everything that can refuse is asked first,
+  the folder is moved aside, built, and moved back when the build
+  fails. It works on the default and on the manager too (the installer
+  takes the command's place). While it builds, that release does not
+  run: its launcher says it is being built again and to wait; a command
+  of it that is running loses its files. A rebuild that is stopped
+  leaves the copy aside (`.rebuild-vX.Y.Z`); when that copy is the
+  default, `tjs` says the rebuild was stopped (it looks whether the
+  builder still lives) and names the line that puts the copy back: the
+  manager's tjs by its path (`<versions>/vM/venv/bin/tjs install
+  vX.Y.Z`), or the installer line. `--rebuild` always builds: also when only the copy's `bin/`
+  is gone, and it refuses (with the reason) where no `ps` can name a
+  lock's holder. A copy built beside (`tjs install vNEW`) is built as
+  the default was built, said in one line; `tjs default vX` says, in a
+  `! ` line, when the copy it moves to was built otherwise than the
+  one it leaves.
+- `TAXJSON_OFFLINE=1`: refused, exit 2 (an install downloads; the
+  repair of a copy whose `bin/` is gone does not, and runs).
+- A folder in the way that `tjs install` did not make: refused, left alone.
+
+#### tjs versions
+
+`tjs versions [--json]`
+
+One page of what is installed and what runs. It never uses the network.
+
+```
+TAXJSON VERSIONS — in ~/.local/share/taxjson-versions
+
+  default:  v3.4.0
+  channel:  stable  (stable v3.4.0, beta v3.5.0, latest v3.5.1; as read 2026-12-01, tjs channels reads now)
+  dev:      main @ 461369a  (/path/to/checkout)
+
+INSTALLED
+  v3.5.1   ←latest
+  v3.5.0   ←beta
+  v3.4.0   default  ←in use  ←stable
+  v3.3.0   withdrawn
+```
+
+- **`default`**: the release every shell runs, the one the file
+  `default` in the versions folder names (`tjs default`): `none set`,
+  the version, `vX.Y.Z, not installed`, or `vX.Y.Z, broken`.
+- **`channel`**: the channel the installer remembered, and where
+  `stable`, `beta` and `latest` pointed when the repository was last
+  read into the mirror (an install), with that day. `tjs channels`
+  reads the repository now.
+- **`dev`**: the development checkout, when there is one.
+- **`this shell`**: shown when the `tjs` on PATH is neither the
+  launcher, a copy's nor the development checkout's (an install in the
+  old layout, another program).
+- **The copies**, newest first, each with what applies:
+  `default`; `manager` (the copy that runs the version commands for
+  every copy, shown when it is not the default); `←in use` on the one
+  `tjs` runs in this shell: the first on PATH, or, when
+  `TAXJSON_VERSION` is set in the shell, the version it names (a `!
+  TAXJSON_VERSION=... is set` line says so); `←stable`, `←beta`,
+  `←latest` as last read; `modified` (a tracked file differs), `moved`
+  (not at the tag) or `not checked` (git could not read it); `being
+  installed`, `incomplete`, `broken`, `foreign`; and what the
+  repository says of that release now, when it is no longer the
+  release as installed: `withdrawn` (the repository has no such tag any
+  more), `tagged again elsewhere` (its tag of that name is another
+  commit: nothing is installed from the repository while it differs),
+  `not a release now` (the tag is no annotated tag on main's history
+  any more). Such a copy stays installed and usable, carries no
+  channel's mark, and has one `! ` line.
+- **`! ` lines** name what is wrong and the command that mends it: a
+  copy that is not usable, a default that is not installed or broken, a
+  damaged `default` or `manager` file, a launcher that is missing or
+  belongs to another versions folder, a `tjs` on PATH that does not
+  run the default, a manager that is gone, a `TAXJSON_USE` that PATH
+  does not agree with.
+
+**The manager** is who runs the version commands for every copy: the
+newest installed copy whose release has them or, while there is none,
+the taxjson outside the versions folder that ran the last install (a
+development checkout, an install in the old layout), recorded in the
+file `manager` of the versions folder. Every install and every `tjs
+default` looks at it and mends it.
+
+`--json` (`schema_version` 2):
+
+- `versions_dir`.
+- `in_use`: a version, `"dev"`, or `null` (no `tjs` on PATH, or one
+  that is none of them). `use`: what `TAXJSON_USE` says, or `null`.
+  `override`: what `TAXJSON_VERSION` says in the shell, or `null`; when
+  set, `in_use` and the `in_use` marks follow it.
+- `default`: `state` (`"ok"`; `"unset"`: no default, or its file is
+  damaged; `"missing"`: the copy is not installed; `"broken"`: its
+  program or its shims are gone), `version`, `release`, `dir`, `path`
+  (the copy's `bin/tjs`), `kind` (`"copy"`), `modified`, `in_use`;
+  `commit` and `branch` are `null`. Everything but `state` and `in_use`
+  is `null` when none is set.
+- `shell`: the `tjs` on PATH: `path`, `name` (as `in_use`, without the
+  override), `kind` (`"copy"`, `"launcher"`: the launcher with no
+  usable default or of another versions folder, `"production copy"`:
+  an install in the old layout, `"development checkout"`, `"other"`),
+  `dir`, `launcher` (true for the launcher), `launcher_versions_dir`
+  (the versions folder the launcher belongs to, or `null`).
+- `manager`: `state` (`"ok"`, `"unset"`, `"missing"`: gone, or one that
+  cannot be handed a command), `version` (a copy's, or `null`), `path`
+  (the program), `dir`, `problem` (why it is `missing`, or `null`).
+- `channel` (the remembered channel, or `null`); `channels`: `stable`,
+  `beta`, `latest`, `read_at` (the day of the last reading that was
+  taken, `YYYY-MM-DD`), `source` (the repository), each `null` until
+  the mirror was read.
+- `dev`: `dir`, `usable`, `release`, `commit`, `branch`, `modified`,
+  `in_use`, `is_default` (always false: the default is a release), or
+  `null`. `running`: the taxjson that printed it: `dir`, `version`.
+  `old_install`: the folder of an install in the old layout, or `null`.
+- `versions`: each `version`, `dir`, `state` (`"installed"`,
+  `"incomplete"`, `"installing"`, `"broken"`, `"foreign"`), `problem`,
+  `checkout` (`"at-tag"`, `"modified"`, `"moved"`, `"unknown"`, or
+  `null` for a copy that is not installed), `built` (how the copy was
+  built: `extras`, a list; `fetch`, `true` / `false` / `null` for a
+  release with no separate plugin; `python`, `python_version`; `null`
+  for a copy built before this was recorded; the text page names it
+  only where a copy differs from the default), `in_use`, `is_default`,
+  `is_manager`, `channels` (the channels that named it when last read:
+  a list), `remote` (what the repository says of the release now:
+  `"ok"`, `"withdrawn"`, `"reissued"`, `"unreleased"`, or `null` with
+  nothing read), `withdrawn` and `reissued` (that answer as two yes /
+  no, or `null`).
+- `aside`: the folders a rebuild of a broken copy left in the versions
+  folder: each `dir`, `version`, `kind` (`"kept"`: kept because it held
+  files that are not the release's, yours to remove; `"rebuild"`: what
+  a rebuild that was stopped moved aside, dealt with by the next `tjs
+  install` of that release).
+- `problems`: the `! ` lines.
+
+#### tjs use
+
+`tjs use [vX.Y.Z|dev]` · `tjs use --init [bash|zsh]` · `tjs use --emit [vX.Y.Z|dev]`
+
+Switches this shell to an installed version: a copy (`vX.Y.Z`), the
+development checkout (`dev`: `TAXJSON_DEV_DIR`, or the checkout the
+`tjs` on PATH runs from), or, with no version, back to what `tjs` on
+PATH runs outside any `use`: the default (`tjs default`), or the
+install in the old layout.
+
+A program cannot change the shell that started it, so the switch is a
+shell function. Add one line to your profile (`~/.bashrc`, `~/.zshrc`):
+
+```bash
+eval "$(tjs use --init bash)"     # or zsh
+```
+
+`--init` prints the function (for `tjs` and `taxjson`); nothing writes
+your profile for you. With it, `tjs use vX.Y.Z` puts that copy's `bin/`
+(its shims) first on PATH, sets `TAXJSON_USE` to the version and
+`TAXJSON_USE_PATH` to that entry, and says so in one line on stderr
+(`Info: this shell now runs taxjson vX.Y.Z; ...`; captured, `tjs use:
+note: ...`). The next `use` removes that one entry and nothing else, so
+`tjs use vX.Y.Z` then `tjs use` leaves PATH exactly as it was, your own
+entries and their order included. `tjs use dev` puts the development
+checkout's `venv/bin` first; when that checkout is the default already,
+it changes and records nothing.
+
+The function runs `tjs use ...` in the `tjs` that printed it (printed
+through the launcher or a copy's shim: in the `tjs` on PATH, which hands
+it to the manager, so no path of a copy that can be uninstalled is
+written into a profile) and evals what comes back only when its first
+line is the switch code's marker: a help page, an error or an older
+release's output is shown as text, never run. Every other command goes
+to the `tjs` on PATH, where a copy's shim does the rest, so the profile
+line also works in a shell started while a copy is in use. The version
+commands take no abbreviated option (`--hel` is an error).
+
+A copy that is no longer its release is not switched to: `modified` or
+`moved` (as `tjs versions` shows it) is refused, exit 2, naming `tjs
+uninstall vX.Y.Z` then `tjs install vX.Y.Z`; the override refuses it the
+same way. A `broken` copy is refused naming `tjs install vX.Y.Z`, which
+builds it again in place. One git could not read (`not checked`) is switched to with a
+`! ` line saying so; under the override it runs with no note (the
+command's own output is the contract; `tjs versions` and `tjs use` say
+it). The check is made at `use` and at each override, by the taxjson
+that runs the command and by a copy's shim when it runs the copy named. It is not made
+at every command of a shell already switched: a copy edited after `tjs
+use` runs until the next `use`, and `tjs versions` shows it. The git
+calls leave out a `GIT_DIR` and the like of the caller (a git hook).
+
+With `TAXJSON_VERSION` set in the shell a switch changes nothing: `tjs
+use` says so in a `! ` line beside its own.
+
+Without the function `tjs use vX.Y.Z` switches nothing and says so,
+exit 2, with both ways: `eval "$(tjs use --emit vX.Y.Z)"` for this shell
+now, the profile line for good. A version that is not installed is
+refused (exit 2) naming `tjs install vX.Y.Z`; it is never installed for
+you. bash and zsh are supported (one POSIX function; fish and other
+shells: `--init` is refused, exit 2; name the version for one command
+with `TAXJSON_VERSION`).
+
+**Two versions must not share one project folder**: each rewrites
+`work/` and `reports/`. Compare on one copy of the project per version.
+
+**One command: `TAXJSON_VERSION=vX.Y.Z tjs <anything>`.** The launcher
+re-executes that installed copy's `tjs` with the same arguments, before
+it reads anything of a project, with the copy's `bin/` first on PATH
+and `TAXJSON_USE` set, as under `use`, and `TAXJSON_VERSION` removed (so
+it cannot loop). `dev` names the development checkout. A version that
+is not installed stops it: an `Error:` naming `tjs install vX.Y.Z`, exit
+2; it never runs the taxjson that was started in its place. The
+variable naming the copy that is already running (or, with no copy
+installed, the exact release the running taxjson is, its checkout at
+that tag with no file modified) runs in place. Empty is unset.
+
+- The `taxjson-*` tools read it the same way (`TAXJSON_VERSION=vX.Y.Z
+  taxjson-explain ...` runs that copy's tool; a release without the
+  tool, or not installed: exit 2).
+- The version commands ignore it (the manager runs them; `channels`
+  and `promote` too), alone: a command line that starts with one and
+  chains another command (`TAXJSON_VERSION=vX.Y.Z tjs versions run`) is
+  refused, exit 2, nothing run. Every other line goes to the copy
+  whole; a copy that has the version commands refuses one that stands
+  later in such a line (exit 2, nothing run).
+- With a copy in use, its shims read the variable (above): another
+  version named is run by its own shim or refused, in a script and a
+  nested shell too, whatever the release in the copy knows.
+- The default (`tjs default`) is run through its copy's shim, so the
+  variable is read whatever release the default is. The one case
+  nothing outside can mend: an install in the old layout that is a
+  release from before these commands, or a development checkout on such
+  a commit, as the `tjs` on PATH with no copy in use. It does not read
+  `TAXJSON_VERSION` and runs itself, silently. `tjs versions` answering
+  "invalid choice" is the sign: use a copy's own `bin/tjs` by its path.
+
+#### tjs default
+
+`tjs default [vX.Y.Z] [--json]`
+
+Makes the installed copy of that release the default: what `tjs` and
+`taxjson` in `~/.local/bin` run in every shell, from the next command
+on. Alone it shows the default (`default: vX.Y.Z  (<folder>)`; exit 1
+when none is set, or the one set is not installed or is broken).
+
+The release must be installed (`tjs install`) and still be its release,
+as `tjs use` checks it: a copy that is not installed, is being
+installed, is broken, or whose checkout is `modified` or `moved`, is
+refused, exit 2, nothing changed. So are `dev` (the development
+checkout is never the default: `tjs use dev`), a channel's name (`tjs
+install stable` first) and a path. It needs no network.
+
+The move is made by the running taxjson's own `install.sh`
+(`--default vX.Y.Z`), under the versions folder's lock, the copy checked
+again once the lock is had. The launchers are two small scripts, `tjs`
+and `taxjson`, in `~/.local/bin`, that run `<versions
+folder>/<default>/bin/<name>`, the default copy's own shim. Their texts
+are written beside their places first, so a launcher that cannot be
+written leaves the default where it was (exit 1). Then the one-line
+file `default` in the versions folder, written beside and renamed over
+(a command sees the old default or the new one), then the launchers,
+renamed into place.
+
+A launcher is written only over nothing or a launcher of this versions
+folder. Refused, exit 2, the default not changed:
+
+- another program, or another install's link, at `~/.local/bin/tjs` or
+  `taxjson`. **On a machine with an install in the old layout** (one
+  checkout in `~/.local/share/taxjson`, linked into `~/.local/bin`)
+  this is the case: `tjs default` does not replace those links, and
+  says so. [`tjs upgrade`](#tjs-upgrade) converts that install; after
+  it `tjs default` moves the default.
+- a launcher that belongs to another versions folder
+  (`TAXJSON_VERSIONS_DIR`): both folders are named; remove the two
+  launchers by hand to give them to this folder.
+
+A launcher a newer installer wrote (its `# launcher-api` number) is
+left as it is, said. A default whose copy is gone or broken runs
+nothing: the launcher says so, exit 2, and names the program that can
+make another release the default or build this one again.
+
+It prints `default: vX.Y.Z  (was vA.B.C)` and the way back (`tjs
+default vA.B.C`); the old default stays installed. A shell switched with
+`tjs use`, or one with `TAXJSON_VERSION` set, keeps its version: a `! `
+line says so. Already the default: said, exit 0.
+
+`--json` (`schema_version` 1): `default` (the version, or `null`),
+`dir`, `state` (`"ok"`; `"unset"`: no default, or its file is damaged;
+`"missing"`: the copy is not installed; `"broken"`: the copy is there
+and its program or its launcher scripts are gone, `tjs install vX.Y.Z`
+builds it again in place) and `previous` (the default before the move;
+`null` when only shown).
+
+#### tjs upgrade
+
+`tjs upgrade [vX.Y.Z | stable | beta | latest] [--dry-run]`
+
+Moves this machine to a newer release: it reads the releases of the
+repository, builds the newer one as a copy beside the one in use (as
+`tjs install` builds a copy), and makes it the default. The copy that
+was the default stays installed and is never changed.
+
+- alone: the remembered channel (`~/.config/taxjson/channel`; `stable`
+  when none is remembered);
+- `stable`, `beta` or `latest`: that channel, remembered from now on;
+- `vX.Y.Z`: exactly that release, now, forwards or backwards. The
+  remembered channel stays: only a channel is ever remembered, so the
+  next `tjs upgrade` follows it again.
+
+A channel never moves the default backwards: when the default is newer
+than the channel's release it stays, said, with the `tjs upgrade
+vX.Y.Z` that goes back. `dev` is refused: there is no such channel (an
+install is a release; the main branch is a git clone and
+`scripts/dev-setup.sh`).
+
+The last lines say what the default was and is, that the old copy
+stays, how to go back and remove it, and how to compare the two:
+
+```
+default: v3.5.0  (was v3.4.0; channel stable)
+v3.4.0 stays installed.  Back: tjs default v3.4.0   Remove: tjs uninstall v3.4.0
+What the release asks of you: docs/upgrading.md.  Compare in a project: tjs compare-versions v3.4.0 v3.5.0
+```
+
+Nothing newer: `default v3.5.0 is the stable release: nothing to
+upgrade`, exit 0; the launchers, the copies' shims, the manager and the
+layout's file are still looked at and mended. A run that is going on in
+another shell finishes on the copy it started from; remove the old copy
+(`tjs uninstall`) only when nothing runs it.
+
+The work is done by the running taxjson's own `install.sh`, the
+installer with no mode option, from a private temporary copy that takes
+the command's place (the installer's own steps and messages follow; it
+removes the temporary copy). It is a version command: typed to the
+launcher or to any copy's `tjs`, it runs in the manager, alone on its
+line. A release from before the version commands can be the default:
+the newest release that has them is then built beside it to run them,
+said. When that copy cannot be built, the release asked for is
+installed all the same, a `! ` line says the version commands are not
+available yet, and the next run tries again.
+
+**An install of the layout before the copies** (one checkout with its
+venv in `~/.local/share/taxjson`, links to it in `~/.local/bin`) is
+converted by the same run, whether `tjs upgrade` is typed there or the
+install line is run again: its release (or the channel's newer one;
+for a checkout at no release, the newest release under its HEAD, said
+as `v3.3.0+2 commits`) is built as a copy and made the default, and
+the launchers take the place of the links, each said. What the
+installer remembered there becomes a channel, said before anything is
+built: `dev` becomes `latest`, a pinned version becomes `stable`.
+The release it is on is read from both sides, and the newer wins: the
+versions folder's repository (its releases in HEAD's history) and the
+older checkout's own annotated `vX.Y.Z` tags, at HEAD or in its
+history. Where its own tags decided, the run says so ("the older
+install is v3.3.0 by its own repository's tags (URL)"), and where it
+is another repository's checkout (another origin, and its HEAD is no
+commit of the versions folder's repository), a note says that the
+copies are built from the folder's; an origin only spelled otherwise
+gets no note. No channel takes it below that release; when the folder's
+repository has no such release and the channel's is older, the run
+stops (exit 2) and asks for the release by name (`tjs upgrade vX.Y.Z`).
+After that, the closing lines offer no `tjs install` of the release it
+was on: no copy of it can be built from the folder's repository, and
+the older folder, still there and untouched, is the way back. Own tags
+git cannot list (one tag whose object is gone is enough) are not "no
+tags": the run stops as for a repository that cannot be read.
+Git is asked about that folder's own `.git` only, never a repository
+the folder is inside of. Where it cannot be read (no `.git` there, a
+damaged one, one git refuses, a tag or commit git fails on), the release the install is on is not
+known, and no channel is followed on a guess: the run stops (exit 2,
+"The older install's repository could not be read ..."), nothing built
+or switched; `tjs upgrade vX.Y.Z` names the release to go to.
+
+**The old folder is never removed by an upgrade.** It is left where it
+is, untouched, whatever it holds. The closing lines say where it is and
+about how big, and either that `tjs` no longer runs it and the line
+that removes it ([`tjs uninstall --older-install`](#tjs-uninstall)), or
+"It STILL runs when this is typed:" with the path of a `tjs` that still
+leads into it (a link the run was not allowed to replace, a wrapper
+script that names it) and how to end that. An install the command refuses (its checkout is on a branch, as the older
+`dev` channel left it; git cannot read it; it is another repository's
+checkout) is said to be removed by hand. `TAXJSON_BIN` inside the older
+folder (also through a link, `..` or folders that are not there yet:
+the deepest folder that exists is resolved) is refused: nothing is
+written there. Where `TAXJSON_DIR` names no install and the links in
+the launchers' folder lead into one at the default place, that one is
+the older install converted. `tjs versions` keeps showing
+the folder (`old_install`, a `! ` line with the same removal line)
+until it is gone. A link in `~/.local/bin` that leads into a `venv/bin`
+elsewhere is named whole, as what looks like an older install the run
+was not told about, with the `TAXJSON_DIR=` that tells it. Another
+program's `tjs` or `taxjson` is left, with a note and the default's own
+path.
+
+`--dry-run` checks the prerequisites, reads the releases into a
+temporary folder and says the release and what would be done, every
+copy that would be built named: nothing is fetched into the versions
+folder, built, moved or remembered. It judges the releases as the real
+run does (a release tag that moved stops it too).
+
+It needs the network: under `TAXJSON_OFFLINE` it is refused (exit 2);
+it never picks a release from an earlier reading. When the repository
+cannot be read, a build fails or a file cannot be written, nothing of
+the default is changed and the exit code is the installer's (1); a run
+that was stopped half way leaves a `tjs` that runs one whole install,
+and the next `tjs upgrade` finishes. Another upgrade or install running
+at the same time: exit 2, or it waits its turn for the short lock.
+`TAXJSON_BIN` (where the launchers go) and `TAXJSON_DIR` (where an
+older install is looked for; an absolute path) are read.
+
+**The copy an upgrade builds is built as the default was**: its extras,
+its fetch plugin (or none) and, when one was named, its Python (as it
+was typed: a path, or a name looked for on PATH at each build; one that
+is gone is said, and the wish kept)
+(`.taxjson-built` in the copy; `tjs versions --json`), unless
+`TAXJSON_EXTRAS`, `TAXJSON_WITH_FETCH` or `TAXJSON_PYTHON` are given
+now; the remembered fetch choice (`~/.config/taxjson/fetch`, written by
+`--with(out)-fetch` on the installer line) wins over the default's. One
+line says which options the new copy got when they are not the plain
+ones. Given for a release that is already installed and built
+otherwise, they change nothing, said: `tjs install vX.Y.Z --rebuild`
+builds it again with them.
+
+Typed to a development checkout's `tjs` it says so first (the checkout,
+its commit, the repository the releases come from): that checkout's
+unreleased installer does the work. A versions folder belongs to one
+repository: with `TAXJSON_REPO` naming another, the run is refused, and
+the text names the two ways on (another `TAXJSON_VERSIONS_DIR` beside
+it, or removing the versions folder and installing again). A release that is not in the repository (`tjs upgrade
+v9.9.9`): exit 2, as `tjs install` of it.
+
+A shell switched with `tjs use`, or with `TAXJSON_VERSION` set, keeps
+its version: a `! ` line says so, as after `tjs default`.
+
+#### tjs uninstall
+
+`tjs uninstall vX.Y.Z [--yes]` · `tjs uninstall --older-install [--yes]`
+
+Deletes that copy's folder. On a terminal it asks first (`Delete vX.Y.Z
+(<folder>)? [y/N]`); on a pipe it is refused (exit 2) without `--yes`.
+Only `<versions folder>/vX.Y.Z` itself is ever removed, and only when it
+is a real folder holding the marker `tjs install` wrote. Refused, exit
+2, nothing removed:
+
+- the default (`tjs default vX.Y.Z` names another first), and any copy
+  while the `default` file is damaged or cannot be read (whether it is
+  the default is not known);
+- a path, a name with `..`, a symbolic link, an unmarked folder, an
+  install in the old layout;
+- the one this shell uses (`tjs use` first) and one an install is
+  building right now;
+- the manager, the copy that runs the version commands for every copy,
+  while no other installed release has them (`tjs install latest`
+  first). When another has them, the role moves to the newest such copy
+  first, said (`vA.B.C now runs the version commands ...`), and the
+  copy is removed.
+
+It holds the versions folder's lock while it checks and removes, so a
+`tjs default` typed at the same moment cannot come to name the copy
+(exit 2 when the lock is held: `TAXJSON_STATE_WAIT`). A broken copy that
+is not the default can be uninstalled. The lock folder a dead build
+left goes with the copy; a folder a rebuild kept (`.kept-vX.Y.Z.N`) is
+not the copy: it stays, said.
+
+**`tjs uninstall --older-install`** removes the folder of an install
+made before the copies (`~/.local/share/taxjson`; `TAXJSON_DIR`, an
+absolute path, names another place; a relative one is refused), which
+[`tjs upgrade`](#tjs-upgrade) converted and left untouched. It is the
+only thing that removes that folder, and it is yours to type:
+
+- **Only a folder that is positively an older install of taxjson.**
+  Refused, exit 2, nothing touched, with the reason, unless all of this
+  holds: it is a git checkout with a `.git` folder of its own; its
+  origin is this versions folder's repository, or its commit is one of
+  that repository's; its checkout is on no branch (an install the older
+  installer's `dev` channel left on `main`, like a development clone,
+  is not removed by this command: remove it by hand); its `venv` has a
+  `tjs` and is an install of this very folder (pip's record of the
+  editable install, `direct_url.json`, naming it; a path with a space
+  or an accent is read as pip wrote it); and it neither is nor holds
+  your home folder, the versions folder, the launchers' folder, the
+  development checkout (`TAXJSON_DEV_DIR`), or the taxjson that runs
+  the command. Git is asked about the folder's own `.git` only. `tjs
+  versions` says the same of such a folder. `TAXJSON_DIR` is taken as
+  typed.
+- Refused likewise: while the machine is not converted (no default:
+  `tjs upgrade` first); while a `tjs` or `taxjson` typed still runs the
+  folder (a link into it, its own `venv/bin` on PATH, a script that
+  names it, by its real path or by the place as it is spelled, also
+  through `$HOME` or `~`; a script longer than 64 KB that does not
+  name it in that much, a program that is no script, and a file that
+  cannot be read "could not be told", and refuse too, with the next
+  step); while its `tjs` is the manager; while a program started from
+  its venv runs or a shell stands in it (`cd` out of it). Each is named
+  with what ends it. `tjs versions` uses this very look; the
+  installer's closing lines follow the same rules in the shell.
+- Then it shows a page: the folder, its size, the tag its checkout is
+  at; what was compared, in numbers ("Compared: N files of the release
+  against git (M changed), K other files outside venv/; V files of
+  venv/ against P package list(s)"); what was found beside the
+  release's own files and what the installer and Python make, up to a
+  dozen lines and a count of the rest (or that, among what was
+  compared, nothing was): first what an installer's checkout never
+  holds (commits of the folder's own, a stash, a git operation under
+  way, a linked work tree), then files, a cache's files last; what could not be looked
+  at, counted; and what this look cannot see: a commit that no branch,
+  tag, stash or reflog names any more, a file under a name git itself
+  made inside `.git`, a package's file changed by hand, a wrapper, an
+  alias or a cron line elsewhere that starts the install by its path
+  (it stops working), a repository that borrows its objects. The page
+  is information for your decision, never a verdict. File names are
+  printed with control characters escaped. It never opens a special
+  file (a record is read only when it is a regular file), never follows
+  a link, and gives each git call 20 seconds.
+- It asks (`Delete the older install (...)? [y/N]`); only `y` or `yes`
+  deletes (as for `tjs uninstall vX.Y.Z`); on a pipe it needs `--yes`.
+  Not confirmed: exit 2, nothing deleted. `--yes` skips the question
+  and nothing else: the checks and the page are always made. And where
+  the page names what an installer's checkout never holds (those first
+  lines), or anything under "Not looked at" (a folder that cannot be
+  read, files git could not list or compare: the page then says that
+  the files could NOT be compared, never that nothing was found),
+  `--yes` does not answer for it: on a pipe the command stops
+  (exit 2, "Answer the question on a terminal, or remove the folder by
+  hand"); on a terminal the question is asked, `--yes` or not.
+- The removal: the folder (its real path, when the place is a link) is
+  marked (`.taxjson-removing`, naming the folder and saying that
+  nothing is deleted yet), renamed to a free name beside it
+  (`.taxjson-older-install.removing`), and listed again: a file that
+  appeared since the page was shown puts the folder back, exit 2,
+  naming it; a run stopped before the listing agreed is put back by the
+  next one, said, never finished. Then the mark says so and the folder
+  is emptied through directory handles: no link is followed, no file's
+  mode is changed (only directories are given their owner's read,
+  write and search bits, so one of mode 000 is removed too), a mount
+  point inside is not entered. What cannot be removed is named (exit
+  1), the rest is gone, `tjs versions` shows the folder that is left,
+  and the next `tjs uninstall --older-install` finishes a folder at
+  one of its own names that carries its mark for that very folder,
+  said. Anything
+  else at such a name (a mark for another folder, a copy named
+  `...removing.bak`) is left, said. A place that was a link is left
+  dangling, said.
+
+#### tjs compare-versions
+
+`tjs compare-versions A B [--json] [--details] [--keep]`
+
+Runs two installed versions on a copy of this project and shows which
+files of their runs differ: the run's reports, books and exports, as one
+release writes them and as another does. (`tjs compare` is another
+command: this project's reports against an earlier run's.)
+
+```
+tjs compare-versions v3.1.0 v3.3.0
+tjs compare-versions v3.1.0 default --details
+```
+
+**Only what `tjs run` writes is compared.** A figure a command computes
+when it runs (`tjs sum`, `tjs gains-cra`, `tjs t1135`, `tjs estimate`,
+`tjs form-export`) is not: a release that changes one of those
+calculations over unchanged books shows no difference here. Every
+result says so in one line (`Not compared: ...`).
+
+**A and B** are an installed copy (`vX.Y.Z` or `X.Y.Z`: `tjs
+install`), `dev` (the development checkout) or `default`: the copy `tjs
+default` names; while no default is set (an install in the old layout),
+the `tjs` on PATH outside any `tjs use`. A `default` file that is
+damaged is refused, not replaced by the `tjs` on PATH. Refused, exit 2,
+before anything is
+copied: a version that is not installed (the `tjs install` line is
+named; it is never installed for you), a copy whose checkout is no
+longer its tag (`modified`, `moved`: `tjs versions`), a copy whose `tjs
+--version` is not the version it is marked as, an install in the old
+layout with modified tracked files named as `default`, and the same install twice
+(by name, or `dev` and `default` that are one checkout). A copy git
+cannot read is run, with a `! ` line saying it was not checked against
+its tag; two installs that are one version (`default` and a copy of the
+release it is) are run, with a `! ` line saying so.
+
+**What it does.**
+
+1. Copies the project to a private temporary folder (mode 0700, under
+   `TMPDIR`), laid out as `tjs snapshot` lays it out (a year folder
+   beside the shared `inputs/`, `holdings/` and `tobase.map` it reads,
+   and the other years' `filed/`). Not copied: `reports/`, the folder
+   `exports_dir` names, `logs/`, the snapshots, and `work/` but for what
+   no run can make again (what `tjs clean` keeps: the fetched prices,
+   the generated `crypto_sends.tt`, an older layout's elections). **Your
+   project folder is never written**: no `work/`, report, log, lock or
+   record. Everything else in the project folder is copied, a file of
+   yours that is no input too. The file `[settings] prior_year_record`
+   names, and for a filed, frozen year the shared folder and map its
+   lock's frozen record names (the run reads them to say what changed
+   there since the year was filed), are copied to the place their path
+   names when they are in the project or in the folder holding it. The
+   path is read as the project reads it (a link on the way is
+   followed) and the content found is copied, as a file. An absolute
+   path, a file that is in truth above that folder, and a path that
+   goes back up (`..`) after a link are refused before any run, exit
+   2, naming the key and the path. `[accounts.NAME] holdings` files are
+   not copied: a run reads whether the key is set, never the files.
+   A link that resolves in your project and not in the copy (its
+   target is in no folder that is copied) is refused before any run,
+   by your own path.
+2. Runs a full `tjs run` with A, then with B, each in the copy at the
+   same path (a path is never a difference), through that version's own
+   launcher by its path, with `TAXJSON_OFFLINE=1`, `TAXJSON_WIDTH=0` and
+   a private HOME that holds a copy of your two rate caches
+   (`~/.currency_price_cache.json`, `~/.crypto_price_cache.json`) and
+   of `~/.config/taxjson/layouts`. An old release therefore cannot
+   rewrite your caches, and both runs read the same rates. Between the
+   two runs the copy is made again from the pristine one (a run may
+   write an input: an election, `requires_taxjson`). Of your
+   environment a run gets `PATH`, the language and time zone
+   (`LANG`, `LC_ALL`, `LC_CTYPE`, `TZ`), `TMPDIR`, `TAXJSON_LOCAL_TZ` and
+   `TAXJSON_LAYOUTS`; nothing else.
+3. Compares everything the two runs wrote: every file under `reports/`
+   and in the exports folder (hidden files aside), and every file under
+   `work/` that is not one of the named non-results: the run's
+   dependency records (`.deps/`), the fingerprints of what it read, the
+   stamps a stage keeps of what it read to know when to rebuild
+   (`*.list`, `.to_base.start` and, by name, `radar_today.state`,
+   `*_ib_project.state`, `*_ib_tt.state`, `*_crypto_ticker_map.state`,
+   `missing_history.state`), the stages' messages (`*.diag`), the
+   fetched-price caches, the locks and the snapshots `tjs compare`
+   keeps. So the books, the parses, the cash events (`*.cash`), the
+   traces and cost timelines, the rates file, the findings later
+   commands read (`cross_listings.state`, `similar.state`,
+   `xlist_loss_radar.state`, `dated_events.state`,
+   `<account>_symbol_codes.state`, `*_listing_suffix.state`), and any
+   file a later release starts to write are compared.
+   Files with the same bytes are identical. Otherwise a JSON document
+   (whatever its suffix) is compared value by value, a number exactly as
+   written (no tolerance: one cent is a difference; `1` and `1.0` are
+   one number), without the top-level keys `generated_at` and `taxjson`
+   (the build record); any other text line by line, without the lines
+   that only date it (`Generated: ...`, `generated_at = ...`), the old
+   command name `taxjson` read as `tjs`, as `tjs compare` reads reports;
+   a binary file, and a JSON file that cannot be compared by value (a
+   key written twice, a number out of range) and is no text, by its
+   bytes.
+4. Compares what else the two runs did. The warnings and errors each
+   run printed (`Warning:`, `Error:`, a stage's indented `warning:`),
+   each whole: its first line and the lines under it, up to a blank
+   line or the next step or message. Nothing in them is masked (a date,
+   a time or a count of seconds in a message is data), only the old
+   command name is read as `tjs`: a message only one run printed, or
+   printed otherwise, is a difference. And the rest of the copy against
+   the pristine one: a file or folder a run changed, added or removed,
+   or whose mode it changed, outside `work/`, `reports/`, the exports
+   and its log (`ticker.map`, a `.tt`, an elections file, `holdings/`)
+   is listed under `INPUT FILES A RUN WROTE` and is a difference when
+   the two runs did not do the same (`the two differ`: both did the
+   same thing to it, with another result, such as both adding it with
+   other content); when both did the same, a `! ` line says so. A run that wrote its
+   private HOME (the rate cache) gets a `! ` line: no difference by
+   itself. Yours are untouched in every case.
+5. Removes the temporary folder, however the command ends (an error,
+   Ctrl-C, a SIGTERM or SIGHUP; the run's whole process group is
+   stopped first). `--keep` leaves it once a run began (a refusal
+   before any run leaves nothing) and prints its path on stderr:
+   `a/` and `b/` hold each run's `work/`, `reports/`, `exports/` and
+   output (`run.out`), `run/` the copy as B's run left it. It is a copy
+   of your data: remove it when done.
+
+**If the command is killed** (SIGKILL, a power cut) nothing can remove
+the folder then. The run is stopped all the same: a small `sh` process
+that holds a pipe to the command kills the run's process group when the
+pipe closes, and on Linux the kernel also signals the run itself. The
+next `tjs compare-versions` (with the same `TMPDIR`) names each folder
+left behind in a `! ` line and removes it: only a folder of yours that
+carries this command's marker and whose command is known to be gone.
+One whose command cannot be told (no working `ps`) is named and left,
+with the `rm -r` line; a command that cannot read its own identity
+says so at the start and names its folder. Folders kept with `--keep`
+are named in one line (`rm -r ...`; more than three: their count) and
+left.
+
+**Output.** The first line is the verdict: `No differences: A and B
+wrote the same N files.`, or `VERSIONS COMPARED — A and B: N of M files
+differ`. Under it, always: `Compared:` (how many files in `reports/`,
+`work/` and `exports/`) and `Not compared:` (the commands above), and,
+when a run wrote any, `Left out:` (the non-results of `work/` and the
+hidden files of the other two, counted by kind). When
+something differs: under `REPORTS`, `WORK` and `EXPORTS` the files that
+differ (a JSON file: how many values; a text file: lines out and in; a
+binary file: `differs (binary ...)`), under `VALUES` the values that
+moved (`FILE`, `VALUE`: the path, as `summary.realized` or
+`transactions[12].gain`; each version's value; `CHANGE` for a number),
+under `MESSAGES ONLY ONE RUN PRINTED` the warnings and errors of one
+run alone, under `INPUT FILES A RUN WROTE` the files the runs did not
+write alike, then the files only one version wrote (they count as
+differing) and the count of identical ones.
+The default view lists the first 5 values of a file and says how many
+more; a value longer than 40 characters is cut to the part around the
+first difference (`...` marks the cut), so two different values never
+show as the same text. `--details` lists every value, the long ones
+whole under the table, and prints each text file's unified diff, cut at
+200 lines per file (the cut is said; `--json` has all of it). A run that
+ended with exit 0 after printing `Error:` lines is compared; the verdict
+line says the run reported errors, a `! ` line gives the count, and an
+`Errors (VERSION):` line the first, whole (`--details`: every one). The
+steps (`==> `) and the lines about folders are on stderr.
+
+**A run that fails** (a rate the caches do not hold offline, an input
+the old release cannot read), or that ends with exit 0 and no report:
+exit 2, with that version's `Error:` lines; the second version is not
+run after the first failed, and one version's result is never shown as
+a comparison. `--keep` keeps the run's whole output.
+
+**Exit codes.** 0: both ran and nothing differs. 1: both ran and
+something differs (a file, a warning only one run printed, an input
+file the runs did not write alike). 2: refused, or a run failed, or
+no file was left to compare (nothing compared); a
+folder that is no project is exit 2 here too (other commands answer it
+with 1). 130: interrupted.
+
+**`--json`** (`schema_version` 1): `a` and `b` (`name`, `version`:
+what its `tjs --version` said, `kind`: `copy` / `development
+checkout` / `production copy` / `other`, `path`: the launcher run,
+`commit`, `modified`, `checked`: false when a copy could not be checked
+against its tag, `errors`: the `Error:` lines of a run that ended with
+exit 0, `home_written`: the files of its private HOME its run wrote),
+`same_version` (both say one version), `messages` (`only_a`, `only_b`:
+the `Warning:` / `Error:` lines only that run printed; `same`: how many
+both printed), `inputs` (`differ`: each `file`, a folder's ending in `/`, with `a`
+and `b`, each `changed`, `mode changed`, `added`, `removed` or null,
+and `contents_differ`: both did the same thing to it with another
+result; `same`: each `file` with the `change` both runs made), `compared` (false when
+a run failed), `different` (null when not compared), `failed` (null, or
+`side`: `a` / `b`, `name`, `exit`, `why`, `errors`), `not_run` (the
+version not run after a failure, or null), `counts` (`identical`,
+`differ`, `only-a`, `only-b`), `areas` (the files compared in
+`reports`, `work`, `exports`), `left_out` (the files left out, by kind:
+`records`, `fingerprints`, `stamps`, `messages`, `caches`, `locks`,
+`snapshots`, `temps`, `hidden`), `kept` (the kept folder, or null) and
+`files`: each `file` (`reports/...`, `work/...`, `exports/...`) with
+its `status` (`identical`, `differ`, `only-a`, `only-b`) and, when it
+differs, `kind`: `json` with `values`, a list of `path` (keys and list
+indexes), `a`, `b` and for two numbers `delta`; `text` with `lines`
+(`a`: lines out, `b`: lines in) and `diff`, the whole unified diff;
+`binary` with `bytes` (`a`, `b`: the sizes). A value only one side has
+carries only that side's key, and a list index is that side's own. `a`
+and `b` are the values exactly as written: a number is a JSON number
+when a float holds exactly that value, else a string of its digits; a
+NaN or infinity is `{"constant": "NaN"}`; `delta` is always a string of
+exact decimal digits (`"0.01"`).
+
+**Cost.** Disk: two copies of the project (the pristine one and the
+one a run works in), each run's `work/`, `reports/` and exports, and
+the rate caches three times, all in `TMPDIR` until the command ends.
+Time: two full runs.
+
+**Limits.** Linux and macOS. The comparison is offline: what a run
+would download is not in it. `TMPDIR` must be outside the project and
+the folders it reads (refused otherwise, exit 2). A project with a link
+that leads out of it, or one written as an absolute path, or a
+`[settings]` folder outside the project and the folder holding it, is
+refused (a run in the copy would read, and could write, the real
+place). An old release reads only what it knows in HOME: a file of
+yours there that is neither a rate cache nor a layout is not in the
+private HOME. Run it with the default `tjs` and `TAXJSON_VERSION`
+unset: a release from before this command answers "invalid choice".
 
 #### tjs redact
 

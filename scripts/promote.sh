@@ -65,10 +65,10 @@ REMOTE_TAG="$(git ls-remote origin "refs/tags/$TAG" | cut -f1)" || die "Could no
 [ "$REMOTE_TAG" = "$(git rev-parse "refs/tags/$TAG")" ] || die "This clone's $TAG is not origin's — fetch the tags again (git fetch --tags --force origin)."
 # What GitHub's main holds, and nothing else: the promote commit is
 # pushed as main, so a local commit not yet pushed would ride along.
-AHEAD="$(git rev-list --count origin/main..HEAD)"; BEHIND="$(git rev-list --count HEAD..origin/main)"
+AHEAD="$(git rev-list --count refs/remotes/origin/main..HEAD)"; BEHIND="$(git rev-list --count HEAD..refs/remotes/origin/main)"
 [ "$AHEAD" = 0 ] && [ "$BEHIND" = 0 ] \
   || die "Local main is not origin/main ($AHEAD commit(s) ahead, $BEHIND behind) — push or pull first, so a promote publishes nothing but itself."
-git merge-base --is-ancestor "$TAG^{commit}" origin/main || die "$TAG is not on origin/main — promote only releases tagged on main."
+git merge-base --is-ancestor "$TAG^{commit}" refs/remotes/origin/main || die "$TAG is not on origin/main — promote only releases tagged on main."
 # Published: the public repo has the tag (the publisher pushed it after
 # its wait). The fast lane refuses a channels.json naming any other.
 PUBLIC_REMOTE="${TAXJSON_PUBLIC_REMOTE:-public}"
@@ -78,7 +78,7 @@ PUBLIC_TAG="$(git ls-remote "$PUBLIC_REMOTE" "refs/tags/$TAG")" || die "Could no
 [ -n "$PUBLIC_TAG" ] || die "$TAG is not published yet — the publisher publishes it after its wait; promote it then."
 
 # The channel's current release as installers see it: origin/main's file.
-ORIGIN_CHANNELS="$(git show origin/main:channels.json 2>/dev/null)" || die "origin/main has no channels.json."
+ORIGIN_CHANNELS="$(git show refs/remotes/origin/main:channels.json 2>/dev/null)" || die "origin/main has no channels.json."
 CURRENT="$(printf '%s\n' "$ORIGIN_CHANNELS" | sed -nE "s/.*\"$CH\"[[:space:]]*:[[:space:]]*\"(v[^\"]+)\".*/\\1/p" | sed -n 1p)"
 [ -n "$CURRENT" ] || die "channels.json has no \"$CH\" entry — add one by hand (\"$CH\": \"vX.Y.Z\")."
 
@@ -87,12 +87,12 @@ CURRENT="$(printf '%s\n' "$ORIGIN_CHANNELS" | sed -nE "s/.*\"$CH\"[[:space:]]*:[
 # the public repo. Nothing to do when the public main already has that
 # file, or a fast-lane tag already names that commit.
 fast_lane() {
-  git fetch -q origin main || die "Could not fetch main from origin."
+  git fetch -q origin refs/heads/main || die "Could not fetch main from origin."
   local c pub name
-  c="$(git rev-parse origin/main)"
+  c="$(git rev-parse refs/remotes/origin/main)"
   git show "$c:channels.json" | grep -q "\"$CH\": \"$TAG\"" \
     || die "origin/main's channels.json does not say $CH → $TAG."
-  git fetch -q --no-tags "$PUBLIC_REMOTE" main || die "Could not fetch main from the public repo."
+  git fetch -q --no-tags "$PUBLIC_REMOTE" refs/heads/main || die "Could not fetch main from the public repo."
   pub="$(git show FETCH_HEAD:channels.json 2>/dev/null || true)"
   if [ "$pub" = "$(git show "$c:channels.json")" ]; then
     echo "✓ $CH points at $TAG on the public repo."; return 0

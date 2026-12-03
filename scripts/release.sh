@@ -160,9 +160,9 @@ publish_main() {
 
 if [ -n "$PREPARE" ]; then
   # ==== --prepare: the version commit, landed on main, not tagged ==========
-  git merge-base --is-ancestor origin/main HEAD || { echo "local main is behind origin/main — pull first"; exit 1; }
+  git merge-base --is-ancestor refs/remotes/origin/main HEAD || { echo "local main is behind origin/main — pull first"; exit 1; }
   if grep -q "^## $TAG " CHANGELOG.md && grep -qx "version = \"$V\"" pyproject.toml \
-     && [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ]; then
+     && [ "$(git rev-parse HEAD)" = "$(git rev-parse refs/remotes/origin/main)" ]; then
     echo "$TAG is already prepared: its version commit is on main. Once GitHub CI has passed on it: scripts/release.sh $TAG"
     drop_notes; exit 0
   fi
@@ -172,7 +172,7 @@ if [ -n "$PREPARE" ]; then
   # commit on top of it now (a fix for the check that failed), would land
   # in the middle of its push and never get a run of its own.
   VC=""
-  for c in $(git log --format=%H -G"^version = \"$VRE\"\$" origin/main..HEAD -- pyproject.toml); do
+  for c in $(git log --format=%H -G"^version = \"$VRE\"\$" refs/remotes/origin/main..HEAD -- pyproject.toml); do
     if git show "$c:pyproject.toml" | grep -qx "version = \"$V\""; then VC="$c"; break; fi
   done
   if [ -n "$VC" ] && [ "$VC" != "$(git rev-parse HEAD)" ]; then
@@ -313,7 +313,7 @@ if ! command -v gh >/dev/null 2>&1 || ! gh auth status >/dev/null 2>&1; then
   echo "gh is $(command -v gh >/dev/null 2>&1 && echo 'not logged in (gh auth login)' || echo 'not installed') — the cut needs it to check GitHub CI; nothing tagged."
   drop_notes; exit 1
 fi
-AHEAD="$(git rev-list --count origin/main..HEAD)"; BEHIND="$(git rev-list --count HEAD..origin/main)"
+AHEAD="$(git rev-list --count refs/remotes/origin/main..HEAD)"; BEHIND="$(git rev-list --count HEAD..refs/remotes/origin/main)"
 if [ "$AHEAD" != 0 ] || [ "$BEHIND" != 0 ]; then
   echo "local main is not origin/main ($AHEAD commit(s) ahead, $BEHIND behind) — the release is cut from what GitHub's main holds: land or pull first (the version commit is made by scripts/release.sh $TAG --prepare)"
   drop_notes; exit 1
@@ -322,7 +322,7 @@ fi
 # change made pyproject.toml say this version (found by content: a rebase
 # merge gives the landed commit a new id).
 C=""
-for c in $(git log --first-parent --diff-merges=first-parent --format=%H -G"^version = \"$VRE\"\$" origin/main -- pyproject.toml); do
+for c in $(git log --first-parent --diff-merges=first-parent --format=%H -G"^version = \"$VRE\"\$" refs/remotes/origin/main -- pyproject.toml); do
   if git show "$c:pyproject.toml" | grep -qx "version = \"$V\""; then C="$c"; break; fi
 done
 if [ -z "$C" ]; then
@@ -340,7 +340,7 @@ if [ -n "$problem" ]; then
   echo "the version commit ${C:0:9} of $TAG is not a release commit: $problem — prepare it with scripts/release.sh $TAG --prepare"
   rm -rf "$AT"; exit 1
 fi
-LATER="$(git rev-list --count "$C..origin/main")"
+LATER="$(git rev-list --count "$C..refs/remotes/origin/main")"
 echo "== $TAG: the version commit is ${C:0:9} \"$(git log -1 --format=%s "$C")\"$([ "$LATER" = 0 ] || echo " — main has $LATER later commit(s); they are not in $TAG") =="
 make_notes "$AT/CHANGELOG.md"
 rm -rf "$AT"
@@ -371,7 +371,7 @@ if ! git push --quiet origin "refs/tags/$TAG"; then
   drop_notes; exit 1
 fi
 rm -f "$NOTES"
-STABLE="$(git show origin/main:channels.json 2>/dev/null | sed -nE 's/.*"stable"[[:space:]]*:[[:space:]]*"(v[^"]+)".*/\1/p' | sed -n 1p || true)"
+STABLE="$(git show refs/remotes/origin/main:channels.json 2>/dev/null | sed -nE 's/.*"stable"[[:space:]]*:[[:space:]]*"(v[^"]+)".*/\1/p' | sed -n 1p || true)"
 echo "tagged $TAG on the dev repo. The publisher gates it, waits, gates it again and publishes it to the public repo, where release.yml creates the GitHub release; then it is 'latest'."
 echo "stable is still ${STABLE:-unset}; once $TAG is published and has held up: scripts/promote.sh $TAG beta / scripts/promote.sh $TAG"
 # The tag covers both distributions (the installer installs the plugin

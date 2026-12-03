@@ -1329,7 +1329,8 @@ _EQUITY_EXPORTS = (
     ("Questrade", "Transaction history: every year available. It "
                   "downloads as Excel: convert it with taxjson-xlsx-to-csv "
                   "FILE.xlsx -o FILE.csv, which needs the optional xlsx "
-                  "extra: re-run the installer with TAXJSON_EXTRAS=fx,xlsx "
+                  "extra: TAXJSON_EXTRAS=fx,xlsx tjs install vX.Y.Z "
+                  "--rebuild builds the release in use again with it "
                   "(docs/getting-started.md, step 1)."),
     ("RBC Direct Investing", "Transaction history, CSV: every year "
                              "available."),

@@ -3,6 +3,117 @@
 ## Unreleased
 
 
+## v4.0.0 (2026-12-02)
+
+### Added
+
+- **Several releases installed at once** (`tjs install`, `tjs versions`, `tjs use`,
+  `tjs default`, `tjs uninstall`). `tjs install vX.Y.Z` (or `stable`, `beta`, `latest`:
+  the release that channel names now) builds a complete copy of exactly that release in
+  `~/.local/share/taxjson-versions/vX.Y.Z` (`TAXJSON_VERSIONS_DIR`) with its own
+  virtualenv from that release's own locks, through the installer (`install.sh --add`)
+  and a mirror of the repository kept beside the copies; it moves no `~/.local/bin`
+  link and changes neither the remembered channel nor an install in the old layout. The
+  copy is pinned to its version: the installer never upgrades it. It is run through the
+  shims the installer writes in its `bin/` folder (`tjs`, `taxjson`, the `taxjson-*`
+  tools), never its `venv/bin`. `tjs default vX.Y.Z` makes an installed copy what `tjs`
+  in `~/.local/bin` runs in every shell (a launcher script and a one-line file, moved by
+  one rename); `tjs default` alone shows it. `tjs versions [--json]` is one list: the
+  copies, the default, the one this shell runs, the channels as last read, and what the
+  repository says of each release now. `tjs use vX.Y.Z` switches one shell through a
+  function (`eval "$(tjs use --init bash)"` in the profile; bash and zsh) and `tjs use`
+  goes back; `tjs uninstall vX.Y.Z` removes a copy, never the default. The version
+  commands are run by one taxjson for every copy and are typed alone on a line: a copy,
+  which may be an old release, refuses one that stands later in a line. A version that
+  is not installed is refused with the `tjs install` line, never installed or replaced
+  silently; a release tag that moved in the repository stops every install; a broken
+  copy is built again in place by `tjs install`. Compare two versions on two copies
+  of a project, never on one folder. docs/upgrading.md, Switching versions.
+- **`TAXJSON_VERSION=vX.Y.Z tjs <anything>`** runs that one command in the installed
+  copy: the launcher re-executes its `tjs` with the same arguments before it reads
+  anything of a project, and the `taxjson-*` tools do the same. Not installed: an
+  error naming `tjs install`, exit 2; the taxjson that was started never runs in its
+  place.
+- `install.sh`: `TAXJSON_PYTHON` names the interpreter the virtualenv is built with
+  (used, or the install stops).
+- **`tjs upgrade [vX.Y.Z | stable | beta | latest] [--dry-run]`** moves the machine to a
+  newer release: it builds the release as a copy beside the one in use and makes it the
+  default; the old copy stays (`tjs default vOLD` goes back). Alone it follows the
+  remembered channel; a channel named is followed from then on; a release named is gone
+  to once. The copy is built as the default was built (extras, fetch plugin, Python).
+- **`tjs install vX.Y.Z --rebuild`** builds an installed release again in place, with
+  the extras, fetch plugin and Python given now, else as it was built. Each copy
+  records how it was built (`tjs versions --json`: `versions[].built`).
+- **`tjs compare-versions A B`** runs two installed versions (`vX.Y.Z`, `dev`, `default`)
+  on a private copy of the project and lists what differs in the run's reports, books and
+  exports, with the values that moved (each version's, and the change of a number). The
+  project folder is never written; the copy (mode 0700, `work/`, `reports/` and the
+  exports left out) is removed at the end, `--keep` leaves it; one a killed command left
+  is named and removed by the next. Each version runs a full `tjs run` at the same path,
+  offline, with a private copy of the rate caches, so an old release cannot rewrite
+  yours. Everything a run wrote is compared but the named non-results of `work/`
+  (records, fingerprints, stamps, messages, caches), which the result counts, and so are
+  the warnings each run printed and the input files a run wrote; numbers
+  exactly (no tolerance); the lines and top-level keys that only date a file are not.
+  Only what `tjs run` writes is compared, not a figure a command computes when it runs
+  (`tjs sum`, `tjs gains-cra`, `tjs t1135`, `tjs estimate`, `tjs form-export`): the result
+  says so. Exit 0: no difference; 1: a difference; 2: a version not installed (never
+  installed for you), a copy that is not its release, the same one twice, no project, or
+  a run that failed: nothing is then shown as a comparison. `--details`, `--json`
+  (`schema_version` 1). `tjs compare vA vB` points to it. docs/commands.md,
+  `tjs compare-versions` (TJ-5596).
+
+### Changed
+
+- **The installer installs copies.** `install.sh` with no mode option (the install line,
+  and what `tjs upgrade` runs) builds the channel's release as a copy in
+  `~/.local/share/taxjson-versions` and makes it the default, instead of upgrading one
+  checkout in `~/.local/share/taxjson` in place. An install of that older layout is
+  converted by its first upgrade; its folder is left untouched, and `tjs uninstall
+  --older-install` removes it when asked: only a folder that is positively an older
+  install of taxjson; it shows what the folder holds beside the release's own files,
+  then asks (docs/upgrading.md). An older install whose `.git` cannot be read is not
+  converted by a channel: `tjs upgrade vX.Y.Z` names the release. The release an older
+  install is on is read from its own tags too (it may be another repository's
+  checkout): no channel takes it below that release, own tags git cannot list stop
+  the run like a repository it cannot read, and no `tjs install` is offered of a release
+  the folder's repository does not have.
+- Only a channel (`stable`, `beta`, `latest`) is remembered; a release named
+  (`--version`, `tjs upgrade vX.Y.Z`) is gone to once. A remembered `dev` becomes
+  `latest`, a remembered pin `stable`, said first.
+- Extras, the fetch plugin and the Python are fixed when a copy is built: given for an
+  installed release they change nothing, said. A missing wheel of an extra stops the
+  build (also a first install) and names `TAXJSON_EXTRAS=`.
+- `tjs channels` reads the versions folder's mirror of the repository where there is no
+  development checkout; "this box" is the default copy.
+- git 2.20 or newer and a `ps` with `-o lstart=` are needed by every install.
+- A versions folder belongs to one repository (`.repository` in it): a run that names
+  another with `TAXJSON_REPO` is refused, also after the mirror (a cache) is removed.
+- The installer reads `main` by its full ref name: a tag named `main` or `origin/main`
+  on the remote no longer stands in for the branch (a release that was never on main
+  could be installed).
+
+### Removed
+
+- **`tjs deploy`**: retired; it refuses and names `tjs upgrade vX.Y.Z`.
+- The installer's `dev` channel, `TAXJSON_REMEMBER_CHANNEL`, the in-place upgrade of
+  `~/.local/share/taxjson` (`TAXJSON_DIR` now only names where an older install is
+  looked for), and the core-only fallback when an extra has no wheel.
+
+### Security
+
+- **The installer starts every Python isolated** (`python -I`). `python -m venv`, the
+  `import venv, ensurepip` check and `python -m pip` ran with the folder the installer
+  was typed in first on the module path: a file named `venv.py` or `ensurepip.py`, or a
+  `pip` folder, planted there was imported. `PYTHONPATH`, `PYTHONHOME` and the user's
+  site-packages are not read either. An interpreter that does not start isolated is
+  said to be that (TJ-5601).
+- **The installer clears git's repository variables** (`GIT_DIR`, `GIT_WORK_TREE`,
+  `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`, `GIT_NAMESPACE` and the others git lists as
+  local to one repository): typed from a git hook or an alias it could act on the
+  repository they name. Git configuration given in the environment is read as before.
+
+
 ## v3.3.0 (2026-11-30)
 
 ### Fixed

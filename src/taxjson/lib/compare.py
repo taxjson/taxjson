@@ -65,7 +65,10 @@ PARTIAL_MARK = ".partial-run"
 # A report line that says when the file was written, not what it holds
 # (`Generated:  2026-...` in a .rpt, `generated_at = ...` in a holdings
 # TOML, `"generated_at": ...` in a radar JSON): never a difference.
-_STAMP_RE = re.compile(r'^\s*("?generated(_at)?"?\s*[:=]|Generated:)', re.I)
+# (and `# generated     2026-11-30 15:20`, the header line of a gains
+# trace, lib/trace_format: compared by `tjs compare-versions`)
+_STAMP_RE = re.compile(r'^\s*("?generated(_at)?"?\s*[:=]|Generated:'
+                       r'|#\s*generated\s+\d{4}-\d{2}-\d{2}\b)', re.I)
 # A report written before the command's name became `tjs` everywhere has
 # the project's name before the command: the same text, or every older snapshot and filed report
 # would read as changed by the rename alone. Only the word, never a figure.
@@ -424,6 +427,12 @@ def _links_leaving(stage: Path) -> List[str]:
                 except (OSError, ValueError):
                     out.append(p.relative_to(stage).as_posix())
     return sorted(out)
+
+
+# The layout of a copy taxjson can run in, for lib/compare_versions.
+FULL_LEFT_OUT = _FULL_LEFT_OUT
+full_sources = _full_sources
+links_leaving = _links_leaving
 
 
 def take_full(root: Path, cfg: Dict[str, Any],

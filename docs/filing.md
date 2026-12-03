@@ -268,7 +268,7 @@ Canada; a US return: [A US return](#a-us-return).
       its return applied more than the new balance, amend it too
       (`tjs run` there, a T1-ADJ, then `tjs close-year --force`
       there). `tjs check-filed`
-      also catches a taxjson upgrade that moves a filed year.
+      also catches an upgrade of taxjson that moves a filed year.
 - [ ] A year closed by mistake (before it was filed, or from the wrong
       books): `tjs unclose-year` in its folder takes the close back
       (`--dry-run` shows what would change). The lock and the reports as

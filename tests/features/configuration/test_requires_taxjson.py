@@ -28,7 +28,7 @@ CURRENT = REQ.shown(TOP)
 NEWER = f"{TOP[0]}.{TOP[1]}.{TOP[2] + 1}"
 # What init and migrate write now: the newest layout feature's release.
 LAYOUT = REQ.spec(REQ.newest_read())
-UPGRADE = "upgrade: `tjs deploy` or re-run the installer"
+UPGRADE = "upgrade: `tjs upgrade`"
 
 
 def _toml(country="canada", year=2025, extra=""):

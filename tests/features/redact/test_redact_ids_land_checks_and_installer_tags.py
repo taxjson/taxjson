@@ -105,36 +105,69 @@ class TestInstaller(unittest.TestCase):
     """install.sh's release choice (backlog TJ-0703, TJ-0704, TJ-0810)."""
 
     def inst_fixture(self):
-        from _support.release_channel_repos import _Installer
-        return _fixture(self, _Installer, "runTest")
+        from _support.release_upgrades import _Upgrades
+        t = _fixture(self, _Upgrades, "runTest")
+        t.install = lambda *args, ok=True, **env: self.run_it(t, ok, *args,
+                                                              **env)
+        t.set_origin_channels = t.set_channels
+        return t
+
+    def run_it(self, t, ok, *args, **env):
+        r = t.upgrade(*args, **env)
+        if ok:
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r
 
     def dry(self, t, *args, **env):
         return t.install(*args, ok=False, TAXJSON_DRY_RUN="1", **env)
 
     def local_tag(self, t, annotated):
-        """The install moved to a local commit off main with a newer tag."""
-        t.install()
-        t.git(t.inst, "checkout", "-q", "--detach", "origin/main")
-        (t.inst / "local.txt").write_text("synthetic local change\n")
-        t.git(t.inst, "add", "local.txt")
-        t.git(t.inst, "commit", "-q", "-m", "local variation")
+        """An install of the layout before the copies, moved to a local
+        commit off main with a newer tag."""
+        old = t.old_layout("v0.2.0")
+        t.git(old, "checkout", "-q", "--detach", "origin/main")
+        (old / "local.txt").write_text("synthetic local change\n")
+        t.git(old, "add", "local.txt")
+        t.git(old, "commit", "-q", "-m", "local variation")
         if annotated:
-            t.git(t.inst, "tag", "-a", "v99.0.0", "-m", "local tag")
+            t.git(old, "tag", "-a", "v99.0.0", "-m", "local tag")
         else:
-            t.git(t.inst, "tag", "v99.0.0")
+            t.git(old, "tag", "v99.0.0")
+        return old
 
     def test_a_newer_local_tag_that_is_no_release_is_not_kept(self):
+        # TJ-0703: a lightweight tag only the checkout has is no release:
+        # it is not what the install is taken to be on (that is the
+        # newest release under its HEAD, v0.3.0), and the folder that has
+        # it is kept. An ANNOTATED vX.Y.Z tag of the checkout's own is
+        # read as its repository's release (an older install may be
+        # another repository's checkout): no channel goes below it, and
+        # where the versions folder's repository has no such release the
+        # run stops and asks for the release by name.
         for annotated in (False, True):
             with self.subTest(annotated=annotated):
                 t = self.inst_fixture()
-                self.local_tag(t, annotated)
+                old = self.local_tag(t, annotated)
                 r = self.dry(t)
+                if annotated:
+                    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                    self.assertIn("The older install is on v99.0.0, which "
+                                  "is no release of", r.stderr)
+                    self.assertIn("--version vX.Y.Z", r.stderr)
+                    self.assertEqual(t.install(ok=False).returncode, 2)
+                    self.assertIsNone(t.default_is())
+                    self.assertTrue((old / "local.txt").is_file())
+                    continue
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertIn("channel stable → release v0.2.0", r.stdout)
-                self.assertNotIn("release v99.0.0", r.stdout)
-                self.assertIn("on v99.0.0, which is not a release", r.stdout)
+                self.assertNotIn("v99.0.0", r.stdout)
+                self.assertIn("on v0.3.0+2 commits, newer than stable "
+                              "(v0.2.0) — staying on v0.3.0", r.stdout)
                 r = t.install()
-                self.assertEqual(t.on(), "v0.2.0")
+                self.assertEqual(t.default_is(), "v0.3.0")
+                self.assertTrue((old / "local.txt").is_file())
+                self.assertIn("The older install is left where it is, "
+                              "untouched", r.stdout)
 
     def test_a_newer_release_is_still_kept(self):
         t = self.inst_fixture()
@@ -143,7 +176,7 @@ class TestInstaller(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("on v0.3.0, newer than stable (v0.2.0) — staying",
                       r.stdout)
-        self.assertIn("channel stable → release v0.3.0", r.stdout)
+        self.assertIn("the default is v0.3.0 already", r.stdout)
 
     def push_channels(self, t, text):
         (t.dev / "channels.json").write_text(text)
@@ -172,7 +205,7 @@ class TestInstaller(unittest.TestCase):
         t.set_origin_channels("v0.4.0-rc1")
         r = self.dry(t)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertNotIn("v0.4.0-rc1  (dry run", r.stdout)
+        self.assertNotIn("release v0.4.0-rc1", r.stdout)
         self.assertIn("fix channels.json on main", r.stderr)
 
     def test_valid_channels_json_in_any_layout(self):
@@ -191,23 +224,31 @@ class TestInstaller(unittest.TestCase):
 
     def test_a_linked_worktree_is_an_existing_install(self):
         # TJ-0810: TAXJSON_DIR is a linked worktree (its .git a file) on
-        # v0.3.0; stable names v0.2.0.
+        # v0.3.0, with a venv; stable names v0.2.0. It is found as the
+        # install it is (the channel does not go back from it), converted,
+        # and never removed.
         t = self.inst_fixture()
-        t.install()
+        main = t.d / "main-clone"
+        t.git(t.d, "clone", "-q", str(t.origin), str(main))
         wt = t.d / "wt"
-        t.git(t.inst, "worktree", "add", "-q", "--detach", str(wt), "v0.3.0")
+        t.git(main, "worktree", "add", "-q", "--detach", str(wt), "v0.3.0")
         self.assertTrue((wt / ".git").is_file())
+        (wt / "venv" / "bin").mkdir(parents=True)
+        (wt / "venv" / "bin" / "tjs").write_text("#!/bin/sh\n")
         r = self.dry(t, TAXJSON_DIR=str(wt))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertNotIn("does not exist", r.stdout)
         self.assertIn("on v0.3.0, newer than stable (v0.2.0) — staying",
                       r.stdout)
+        self.assertIn("would be left where it is, untouched", r.stdout)
         r = t.install(TAXJSON_DIR=str(wt))
-        self.assertIn("channel stable → release v0.3.0", r.stdout)
+        self.assertEqual(t.default_is(), "v0.3.0")
         got = subprocess.run(["git", "-C", str(wt), "describe", "--tags",
                               "--exact-match"], capture_output=True,
                              text=True, env=GIT_ENV)
         self.assertEqual(got.stdout.strip(), "v0.3.0")
+        self.assertIn("The older install is left where it is, untouched",
+                      r.stdout)
+        self.assertIn(f"     {wt}\n", r.stdout)
 
 
 # The synthetic ids of TJ-0835, as taxjson.toml spells them with escapes.

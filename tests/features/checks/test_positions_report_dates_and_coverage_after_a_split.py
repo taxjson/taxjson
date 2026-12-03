@@ -285,7 +285,9 @@ class TestPeriodCutoffClamp(unittest.TestCase):
     def test_months_and_years_clamp(self):
         from taxjson.cli.common import _tx_period_cutoff
         y = date.today().year
-        self.assertEqual(_tx_period_cutoff(f"{y * 12 - 1}m"), date.min)
+        # (y * 12 months back is year 0 from any month; one fewer is a
+        # real day of year 1 in December)
+        self.assertEqual(_tx_period_cutoff(f"{y * 12}m"), date.min)
         self.assertEqual(_tx_period_cutoff(f"{y * 12 + 500}m"), date.min)
         self.assertEqual(_tx_period_cutoff(f"{y}y"), date.min)
         self.assertEqual(_tx_period_cutoff("12m").year, y - 1)

@@ -8,7 +8,7 @@ Each entry says how to **check** it is this problem: run that first, since sever
 their wording. Most problems are an input (a missing older export, a transfer in, an election not
 made), not a bug.
 **Fixed in** names the release whose code fixed it: on an older install (`tjs --version`) the fix
-starts with upgrading (re-run the installer). `—` means a setting, an input or the design;
+starts with upgrading (`tjs upgrade`; on a release from before that command, re-run the installer). `—` means a setting, an input or the design;
 `unreleased` means fixed on `main`, in the next release.
 A bug an upgrade alone fixes stays listed here, its **Fix** starting with "upgrade", so search this
 file whatever your release. `docs/upgrading.md` lists, release by release, what an upgrade asks of
@@ -17,6 +17,85 @@ upgrade fixes" list stops at v0.28.0.
 **Code** names the file and the function or message to search for; `docs/architecture-map.md` maps
 the rest. taxjson computes and shows its work; it gives no tax advice. The rules it applies are in
 `tjs tax-logic` (with `--ids`).
+
+## Several installed releases: `tjs install`, `tjs default`, `tjs use`
+
+### "tjs: error: no default taxjson is set", "the default taxjson, v3.4.0, is not installed any more" or "... is broken"
+- **Check:** `tjs versions` typed to the program the message names (`<versions folder>/vX.Y.Z/venv/bin/tjs versions`, or your development checkout's `tjs`): the `default:` line says `none set`, `v3.4.0, not installed` or `v3.4.0, broken`, and a `! ` line names the cause. `cat ~/.local/share/taxjson-versions/default` shows the file: one line, the version.
+- **Cause:** `tjs` in `~/.local/bin` is a launcher that runs the release the file `default` names. That file is missing or damaged (not exactly one line naming a version), or the copy it names was removed by hand, or its `venv/` or `bin/` folder is gone. Nothing runs in the default's place.
+- **Fix:** name an installed release: `tjs default vX.Y.Z` (the launcher prints the full command to type while `tjs` itself cannot run). A broken copy: `tjs install v3.4.0` builds it again in place. No copy left at all: install again with the installer line.
+- **Fixed in:** —
+- **Code:** `install.sh` — `launcher_text`, `no default taxjson is set`, `is not installed any more`, `is broken: its bin/ folder is gone`; `src/taxjson/lib/versions.py` — `default_tag`, `DEFAULT_SAID`
+
+### "this copy of v3.4.0 is broken: its program is gone"; `tjs versions` shows "broken"; a `.kept-v3.4.0.1` folder in the versions folder
+- **Check:** `tjs versions`: the copy's line says `broken`, and a `! ` line says what is gone (`venv/bin/tjs`, or the `bin/` shim folder). `ls -a ~/.local/share/taxjson-versions` shows any `.kept-vX.Y.Z.N` or `.rebuild-vX.Y.Z` folder.
+- **Cause:** the copy's `venv/` or `bin/` folder was removed or damaged by hand (a clean-up, a disk problem). The release's checkout and its marker are still there, so it is listed, and not run.
+- **Fix:** `tjs install v3.4.0` builds it again in place, also when it is the default or the manager: the broken folder is moved aside, the release is built, and on any failure the broken folder is put back as it was (run it again when the cause is gone). When the broken folder held files that are not the release's (a note of yours, a tracked file you changed), it is not removed: it is kept as `.kept-v3.4.0.N` in the versions folder and named; look at it and remove it yourself. `tjs versions` and every install list such folders; `tjs uninstall` leaves them. A `.rebuild-v3.4.0` folder is what a rebuild that was stopped left: `tjs install v3.4.0` deals with it.
+- **Fixed in:** —
+- **Code:** `install.sh` — `REBUILD`, `aside_done`, `say_aside`, `is broken: its program is gone`; `src/taxjson/lib/versions.py` — `aside_folders`, `aside_said`, `copy_state`
+
+### "`tjs versions` is run by the manager tjs, and it is gone"
+- **Check:** `cat ~/.local/share/taxjson-versions/manager`: a version (a copy) or the path of a tjs. That copy or program is gone, or the file is damaged. `tjs versions`, typed to a program that still works, shows a `! the manager ... is gone` line.
+- **Cause:** `install`, `versions`, `use`, `default` and `uninstall` are run by one taxjson for every copy, the manager: the newest installed copy that has these commands, or the taxjson outside the versions folder that ran the last install. It was uninstalled by hand, moved, or its folder removed.
+- **Fix:** the message names the program to type the command to: the newest installed copy that has the commands, by its path; its `install vX.Y.Z` (an installed release will do) records the manager again for every shell. With no such copy: your development checkout's `tjs install vX.Y.Z`, or the installer line.
+- **Fixed in:** —
+- **Code:** `install.sh` — `mend_manager`, `is run by the manager tjs, and it is gone`; `src/taxjson/lib/versions.py` — `manager`, `MANAGER_PTR`
+
+### "TAXJSON_VERSIONS_DIR=... names another versions folder than the one this tjs is in"
+- **Check:** `echo $TAXJSON_VERSIONS_DIR`, and `head -5 ~/.local/bin/tjs` (its `versions=` line is the folder the launcher belongs to).
+- **Cause:** a version command typed through a launcher or a copy's shim acts on the versions folder that launcher or copy is in. The variable in this shell names another folder: the command is refused rather than run on one folder by another folder's tjs.
+- **Fix:** `unset TAXJSON_VERSIONS_DIR` for this command. To work on the other folder, run a tjs of that folder (`<that folder>/vX.Y.Z/bin/tjs`) or your development checkout's.
+- **Fixed in:** —
+- **Code:** `install.sh` — `names another versions folder than the one this`; `src/taxjson/lib/versions.py` — `versions_dir`, `VERSIONS_DIR_ENV`
+
+### `tjs default`: "~/.local/bin/tjs is not taxjson's launcher: it is a link to ..." or "is the launcher of another versions folder"
+- **Check:** `ls -l ~/.local/bin/tjs ~/.local/bin/taxjson`.
+- **Cause:** `tjs default` writes its launcher only where there is nothing or a launcher of this versions folder. A link there is another install's: on a machine installed with the one-line installer, `~/.local/bin/tjs` is that install's link (the old layout), which `tjs default` does not replace. A launcher of another versions folder (`TAXJSON_VERSIONS_DIR`) is that folder's.
+- **Fix:** with an install in the old layout no default can be set yet: switch a shell with `tjs use vX.Y.Z`, or one command with `TAXJSON_VERSION=vX.Y.Z`. Another folder's launcher: remove the two launchers by hand if this folder is to have them, then `tjs default vX.Y.Z` again.
+- **Fixed in:** —
+- **Code:** `install.sh` — `set_default`, `is not taxjson's launcher`, `is the launcher of another versions folder`
+
+### `tjs install`: "A release tag of ... is not the commit this machine read before"; `tjs versions` shows "tagged again elsewhere"
+- **Check:** `tjs versions`: the copy concerned has `tagged again elsewhere` on its line and one `! ` line. `git ls-remote --tags <repository> refs/tags/vX.Y.Z` against `git -C ~/.local/share/taxjson-versions/vX.Y.Z rev-parse vX.Y.Z^{commit}` shows the two commits.
+- **Cause:** a release is never moved. The repository's tag of that name is another commit than the one this machine read before (moved, or withdrawn and tagged again on another commit). Nothing is installed from the repository while it differs, for any release; nothing in what was read before is changed, and every later install stops the same way until the repository's tag is the old commit again.
+- **Fix:** nothing on your side when the repository is wrong: the installed copy is the release as it was installed and stays usable. When the repository is right and the copy is the stale one: `tjs uninstall vX.Y.Z`, remove the mirror (`rm -rf ~/.local/share/taxjson-versions/.repo`: a cache), then `tjs install vX.Y.Z`.
+- **Fixed in:** —
+- **Code:** `install.sh` — `mirror_read`, `is not the commit this machine read before`; `src/taxjson/lib/versions.py` — `_remote_says`, `tagged again elsewhere`
+
+### `tjs versions` shows "withdrawn" or "not a release now" beside a copy; `tjs install` says "There is no release v3.3.0"
+- **Check:** `tjs channels all` lists the releases the repository has now; `tjs versions` shows what it had when last read (the day is on the `channel:` line).
+- **Cause:** the repository no longer has that release: its tag was withdrawn (`withdrawn`), or is no annotated tag on the main branch's history any more (`not a release now`). An installed copy stays installed and usable and loses its channel marks; it is not installed again.
+- **Fix:** nothing, or install the release that replaced it (`tjs install latest`).
+- **Fixed in:** —
+- **Code:** `install.sh` — `on_remote`, `There is no release`; `src/taxjson/lib/versions.py` — `_REMOTE_SAID`, `_REMOTE_WORD`
+
+### "Another install or change of the default is running (process 1234) — nothing was done"
+- **Check:** `ls ~/.local/share/taxjson-versions/.state.lock` and `cat` its `pid` file; `ps -p <that id>`.
+- **Cause:** the versions folder has one short lock for the moments the repository is read and the default or the manager is written. Another `tjs install`, `tjs default` or `tjs uninstall` held it for longer than this command waits (a minute; a first install reading a large repository can take that long).
+- **Fix:** wait and run the command again. If nothing is running (a run that was killed is normally taken over by itself), remove the folder the message names. `TAXJSON_STATE_WAIT=1500` waits five minutes.
+- **Fixed in:** —
+- **Code:** `install.sh` — `state_lock`, `Another install or change of the default is running`; `src/taxjson/lib/versions.py` — `state_locked`, `another install or change of the default is running`
+
+### "`uninstall` is a version command: the manager runs it, not this copy of v3.3.0" or "is a version command, and it is not alone on this line"
+- **Check:** the line you typed: a version command (`install`, `versions`, `use`, `default`, `uninstall`, `channels`, `promote`) after another command or in a chain; or one typed to a copy's own program by its path (`<versions folder>/vX.Y.Z/venv/bin/tjs`).
+- **Cause:** the version commands are run by one taxjson for every copy, the manager, and only as the one command of a line. A copy refuses one anywhere else, so that no line makes a copy (which may be an older release) install, remove or switch versions for itself. With no project account of that name, the parser reads `tjs sum default` as `sum`, then `default`.
+- **Fix:** type the version command alone on its own line, as `tjs default vX.Y.Z`: the launcher and every copy's shim hand it to the manager. A value spelled like a command: give it as `--account=default`.
+- **Fixed in:** —
+- **Code:** `src/taxjson/cli/main.py` — `_pinned_guard`; `src/taxjson/lib/versions.py` — `pinned_may_run`, `is a version command: the manager runs it`, `first_kind`
+
+### Installer: a `venv.py`, `ensurepip.py` or `pip` folder in the folder the installer was typed in was imported
+- **Check:** `ls venv.py ensurepip.py pip 2>/dev/null` in the folder where the installer line was typed; on an older installer, `python3 -m venv` run there imports that `venv.py`.
+- **Cause:** the installer started Python (`python -m venv`, the `import venv, ensurepip` check, `python -m pip`) with the current folder first on the module path, so a module of one of those names in that folder was loaded in place of Python's own; `PYTHONPATH` counted too.
+- **Fix:** upgrade the installer (it is read fresh by the one-line install): every Python it starts runs isolated (`python -I`). On an older one, type the installer line from a folder you trust (your home folder). An interpreter that needs `PYTHONHOME` to start is refused with "does not start isolated": name another with `TAXJSON_PYTHON`.
+- **Fixed in:** `v4.0.0`
+- **Code:** `install.sh` — `-I -m venv`, `import venv, ensurepip`, `does not start isolated`, `says_new`
+
+### Installer typed from a git hook or alias changed another repository (`GIT_DIR` set)
+- **Check:** `env | grep '^GIT_'` in the shell (or hook) the installer or `tjs install` was started from: `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` or `GIT_NAMESPACE` is set.
+- **Cause:** git obeys those variables over the folder it is told to work in, so the installer's git commands could act on the repository they name instead of the install's checkout.
+- **Fix:** upgrade: the installer and the version commands clear what names a repository, a work tree, an index, an object store or a namespace. Git configuration given in the environment (`GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS`) is still read. On an older installer, start it from a plain shell.
+- **Fixed in:** `v4.0.0`
+- **Code:** `install.sh` — `GIT_WORK_TREE`, `GIT_QUARANTINE_PATH`; `src/taxjson/lib/versions.py` — `_GIT_ELSEWHERE`
 
 ## US calculation corrections and opening-snapshot evidence
 
@@ -470,12 +549,61 @@ the rest. taxjson computes and shows its work; it gives no tax advice. The rules
 - **Fixed in:** `v0.39.0`
 - **Code:** `src/taxjson/cli/file.py` — `cmd_close_year`; `src/taxjson/pipeline/run.py` — `_acquire_run_lock`
 
+### `tjs upgrade` (or the installer): "The older install is left where it is, untouched (about …)", or "It STILL runs when this is typed: …"
+- **Check:** `tjs versions`: `! an older install is still at …` until the folder is gone. `tjs --version` and `command -v tjs` say what `tjs` runs.
+- **Cause:** an install made before the copies (one checkout in `~/.local/share/taxjson`) was converted: its release is a copy now and the launchers replaced its links. An upgrade never removes that folder, whatever is in it. "It STILL runs when this is typed" names a `tjs` or `taxjson` that still leads into it: a link in a folder the run was not allowed to write the launchers to, or a wrapper script of yours that names the folder; on that path the older install runs, not the default.
+- **Fix:** nothing has to be done. To end "STILL runs": remove that file, or put the launchers there (`TAXJSON_BIN=/that/folder tjs upgrade`). To have the folder gone: `tjs uninstall --older-install`: it removes only a folder that is positively an older install of taxjson (a checkout of this machine's repository, on no branch, whose venv is an install of that folder: "is not taken for an older install of taxjson ... Why: ..." otherwise, exit 2; an install the `dev` channel left on a branch is removed by hand), refuses while anything still leads into the folder, shows what was compared and found, then asks. What it cannot see: a wrapper outside PATH, an alias, a cron line (they stop working), and a repository that borrows the folder's objects (`git clone --shared`).
+- **Fixed in:** —
+- **Code:** `install.sh` — `old_found`, `runs_it`, `old_left`; `src/taxjson/lib/older_install.py` — `not_one`, `still_run_by`, `versions_line`, `reached_by`, `look`, `said`, `remove`, `put_back`, `leftovers`; `src/taxjson/lib/versions.py` — `old_install`, `old_said`
+
+### `tjs upgrade` (or the installer): "The older install's repository could not be read ... nothing was built or switched"
+- **Check:** `git --git-dir ~/.local/share/taxjson/.git rev-parse HEAD` fails, there is no `.git` in that folder, or `git --git-dir ~/.local/share/taxjson/.git for-each-ref --format='%(objecttype)' refs/tags` fails (a tag whose object is missing).
+- **Cause:** the install made before the copies has no `.git` of its own that git can read (removed, damaged, not yours to read), or git failed on its tags or history (one tag whose object is gone hides every tag from the listing: that is not "no tags"). The release it is on is then not known, and a channel is never followed on a guess: it could take the install backwards. Git is asked about that folder's own `.git` only, never a repository the folder is inside of (a home folder kept in git).
+- **Fix:** name the release to go to: `tjs upgrade vX.Y.Z` (the installer: `--version vX.Y.Z`); `tjs --version` of the older install says which one it runs. The folder is left untouched either way.
+- **Fixed in:** —
+- **Code:** `install.sh` — `ogit`, `old_look`, `old_base`; `src/taxjson/lib/older_install.py` — `_git`
+
+### `tjs upgrade` (or the installer): "The older install is on vX.Y.Z, which is no release of ..., and stable (vA.B.C) is older"
+- **Check:** `git --git-dir ~/.local/share/taxjson/.git tag --points-at HEAD` and `git --git-dir ~/.local/share/taxjson/.git remote get-url origin`: the older install's own tags and repository.
+- **Cause:** the install made before the copies is a checkout of another repository than the versions folder's (or carries an annotated `vX.Y.Z` tag of its own), and that release is newer than the channel's and is none of the folder's repository: it cannot be built as a copy, and a channel never takes an install backwards. The run says "the older install is vX.Y.Z by its own repository's tags" where those tags decided, and notes another repository's checkout (another origin whose HEAD is no commit of the folder's repository).
+- **Fix:** name the release to go to: `tjs upgrade vA.B.C` (the installer: `--version vA.B.C`). The folder is left untouched, and it is the way back: the closing lines then offer no `tjs install vX.Y.Z` (no copy of that release can be built from the folder's repository). `tjs uninstall --older-install` does not remove another repository's checkout (by hand).
+- **Fixed in:** —
+- **Code:** `install.sh` — `old_base`, `old_look`, `resolve_target`, `upgrade_said`
+
+### `tjs uninstall --older-install`: "the older install was moved aside and could not be removed whole", or "a removal of the older install was stopped before it finished: finishing it"
+- **Check:** `ls -la ~/.local/share/.taxjson-older-install.removing`: with the file `.taxjson-removing` in it, it is what is left of the older install's folder.
+- **Cause:** the removal renames the folder aside and empties it entry by entry; one entry could not be removed (a file or folder that is not yours to remove: a cache a `sudo tjs` made; a mount point inside, which is never entered), or the command was killed. The rest is gone.
+- **Fix:** run `tjs uninstall --older-install` again: it finishes a folder at one of its own names, beside the older install's real place, that carries its mark for that folder. `tjs versions` shows such a folder until it is gone. What it still cannot remove is named with its path: when it is yours, `chmod -R u+rwx` that path and run the command again (it gives directories their owner's bits itself; a file system mounted read-only or a mount point is what is left); only what another user owns (a cache a `sudo tjs` made) needs `sudo rm -rf`. A folder moved aside whose mark says that nothing was deleted yet (the command was stopped while it listed the folder again) is put back at its place by the next run, said. A folder at that name without the mark is not the command's: it is left, said, and no bar to a removal.
+- **Fixed in:** —
+- **Code:** `src/taxjson/lib/older_install.py` — `empty`, `leftovers`, `MARK`, `ASIDE`
+
+### `tjs upgrade` from a development checkout: "This tjs is a development checkout, not a release …"
+- **Check:** the first lines of the command (on stderr): the checkout, its commit, the repository the releases come from.
+- **Cause:** a `tjs` run from a git clone of taxjson (`source setup.sh`) runs that clone's own, unreleased `install.sh`.
+- **Fix:** nothing: it is a notice. To have a release's installer do the work, type the command to the default (`~/.local/bin/tjs upgrade`) or run the installer line.
+- **Fixed in:** —
+- **Code:** `src/taxjson/lib/versions.py` — `development_checkout`, `development_said`
+
+### "✗ TAXJSON_REPO=…, but this versions folder's copies come from another repository — nothing was done"
+- **Check:** `cat ~/.local/share/taxjson-versions/.repository`: the one repository the versions folder belongs to.
+- **Cause:** every copy in a versions folder is a release of one repository. Another repository's releases are other commits under the same names (the development repository and the public one are such a pair), so they are another install, never an upgrade of this one. Removing `.repo` (the mirror, a cache) does not change which repository the folder belongs to.
+- **Fix:** to stay with this folder's repository: unset `TAXJSON_REPO`. To run the other repository's releases too: a second versions folder (`TAXJSON_VERSIONS_DIR=/another/folder TAXJSON_REPO=… TAXJSON_BIN=/another/bin`: its own copies, default and launchers; the remembered channel and fetch choice in `~/.config/taxjson` are shared by both). To move for good: remove the versions folder and install again from the other repository (every copy is built again; projects are untouched).
+- **Fixed in:** —
+- **Code:** `install.sh` — `repo_bound`, `mirror_sync`; `src/taxjson/lib/versions.py` — `REPOSITORY_FILE`, `_repo_of`
+
+### "✗ A release tag of … is not the commit this machine read before: vX.Y.Z"
+- **Check:** `tjs versions`: an installed copy of that release reads `tagged again elsewhere`; `git --git-dir ~/.local/share/taxjson-versions/.repo rev-parse vX.Y.Z^{commit}` is what was read before.
+- **Cause:** a release is never moved. The repository's tag is another commit now than the one this machine read (moved, or withdrawn and tagged again elsewhere), so nothing is installed from it while it differs: neither `tjs upgrade`, `tjs install` nor a dry run. `tjs channels` shows the last reading and says the releases were not read now.
+- **Fix:** ask the maintainer: a tag that moved is a mistake or worse. Only when the repository is right and what was read before is not: removing `~/.local/share/taxjson-versions/.repo` (a cache) forgets what was read for releases that are NOT installed; an installed copy of that release still refuses by its own tag until it is uninstalled.
+- **Fixed in:** —
+- **Code:** `install.sh` — `mirror_read`
+
 ### Installer: `TAXJSON_DRY_RUN=1` left a full clone (with `.git`) in `TAXJSON_DIR` although it printed "(dry run: nothing checked out or installed)"
 - **Check:** `ls "$TAXJSON_DIR"` (default `~/.local/share/taxjson`) after a dry run into a folder that did not exist before: a clone of `TAXJSON_REPO` is there, and its `origin` is that repository.
 - **Cause:** the installer's "2/4 Source" step cloned (or fetched) before the dry-run exit. Resolving a channel needs the tags and `origin/main:channels.json`, so something has to be fetched, but a missing install folder should not be created for it.
-- **Fix:** upgrade: a dry run with no install resolves the channel in a temporary clone removed on exit and never creates `TAXJSON_DIR` or its parent; on an existing install it only fetches tags (the header, `docs/upgrading.md` and `docs/releasing.md` say so). On an older installer, delete the folder it left (`rm -rf "$TAXJSON_DIR"`) if you did not want an install there.
+- **Fix:** upgrade: a dry run reads the releases into a temporary folder removed on exit and changes nothing on the machine, whether there is an install or not (`tjs upgrade --dry-run`, or `TAXJSON_DRY_RUN=1` on the installer line; before the release that has `tjs upgrade` it resolved the channel in a temporary clone and only fetched tags into an existing install). On an older installer, delete the folder it left (`rm -rf "$TAXJSON_DIR"`) if you did not want an install there.
 - **Fixed in:** `v0.30.4`
-- **Code:** `install.sh` — `DRY_RUN`, `DRY_TMP`, `does not exist and is not created`
+- **Code:** `install.sh` — `dry_mirror`, `DRY_TMP`, `dry run: nothing was built or changed`
 
 ### Installer: "✗ channels.json names v0.30.0 for stable, but https://github.com/taxjson/taxjson.git has no such tag."
 - **Check:** `git ls-remote --tags https://github.com/taxjson/taxjson.git` lists the releases the repository has; `cat ~/.config/taxjson/channel` shows the channel or release this install remembers; the message names the release and the channel it came from.
@@ -494,16 +622,16 @@ the rest. taxjson computes and shows its work; it gives no tax advice. The rules
 ### Installer: "on v0.39.0, which is not a release (not an annotated tag on main's history) — moving to stable (v0.38.0)"; or an older installer stayed on such a tag ("on v0.39.0, newer than stable (v0.38.0) — staying")
 - **Check:** `git -C ~/.local/share/taxjson cat-file -t v0.39.0` (`tag` for an annotated tag, `commit` for a lightweight one) and `git -C ~/.local/share/taxjson merge-base --is-ancestor v0.39.0 origin/main; echo $?` (0: on main's history).
 - **Cause:** the install's checkout carries a newer `vX.Y.Z` tag made by hand (a lightweight tag, or one on a local commit `main` never had). A channel never moves an install backwards, but only a release counts: an older installer kept such a tag without the annotated-tag and main-history checks it applies to the channel's release.
-- **Fix:** nothing: the installer moves to the channel's release. To keep a local build, do not install over it; to delete the stray tag: `git -C ~/.local/share/taxjson tag -d v0.39.0`.
+- **Fix:** nothing: the installer moves to the channel's release. To keep a local build, do not install over it; to delete the stray tag: `git -C ~/.local/share/taxjson tag -d v0.39.0`. From the release that has `tjs upgrade`, the release a checkout of the old layout is on is read in the repository's own tags (a tag only the checkout has is none), the channel's release is built as a copy, and that checkout is left as it is.
 - **Fixed in:** `v0.39.0`
-- **Code:** `install.sh` — `is_release`, `which is not a release`
+- **Code:** `install.sh` — `is_release`, `old_base`
 
 ### Installer: "fatal: destination path '…' already exists and is not an empty directory." (exit 128) with `TAXJSON_DIR` set to a linked git worktree; or a dry run said "(dry run: … does not exist and is not created)" about it
 - **Check:** `ls -la "$TAXJSON_DIR/.git"`: a file (`gitdir: …`), not a folder — a linked worktree (`git worktree add`).
 - **Cause:** the installer took an existing install for one only when `.git` was a folder, so a worktree was treated as missing: a dry run resolved the channel in a temporary clone (and ignored the release the worktree is on), and a real run tried to clone into it.
-- **Fix:** upgrade the installer: a worktree is an existing install (fetched, kept on a newer release, checked out like a clone). On an older one, point `TAXJSON_DIR` at a normal clone.
+- **Fix:** upgrade the installer: a worktree is an existing install (the channel does not go back from the release it is on). On an older one, point `TAXJSON_DIR` at a normal clone. From the release that has `tjs upgrade`, such a folder is converted like any install of the old layout and never removed.
 - **Fixed in:** `v0.39.0`
-- **Code:** `install.sh` — `[ -e "$DIR/.git" ]`; `src/taxjson/lib/channels.py` — `is_checkout`
+- **Code:** `install.sh` — `old_found`, `old_look`; `src/taxjson/lib/channels.py` — `is_checkout`
 
 ### Installer: "✗ A package pip downloaded does not match the sha256 that taxjson's lock (requirements/core.txt requirements/fx.txt) pins for it — refusing to install it."
 - **Check:** above the message pip prints "THESE PACKAGES DO NOT MATCH THE HASHES FROM THE REQUIREMENTS FILE" with the package, the file it downloaded and the "Expected" and "Got" sha256; the whole log is in `~/.local/share/taxjson/venv/pip-install.log`. `pip config list` and `env | grep PIP_` show an index or proxy of your own.
@@ -512,19 +640,19 @@ the rest. taxjson computes and shows its work; it gives no tax advice. The rules
 - **Fixed in:** `v0.28.4`
 - **Code:** `install.sh` — `pip_locked`, `does not match the sha256`, `--require-hashes`; `scripts/lock_deps.py` — `compile_locks`
 
-### Installer: "WARNING: extras [fx] NOT installed: no prebuilt wheel of pandas==… for Python 3.14.0 on Linux armv7l in taxjson's dependency lock"
+### Installer: "✗ No wheel of pandas==… of the extras [fx] for Python 3.14.0 on this platform" (older installers: "WARNING: extras [fx] NOT installed: no prebuilt wheel of pandas==… for Python 3.14.0 on Linux armv7l in taxjson's dependency lock")
 - **Check:** `tjs --version` works but `~/.local/share/taxjson/venv/bin/python -c 'import yfinance'` fails; the Python and platform in the message are outside what the locks cover (Linux x86_64 and aarch64, macOS arm64 and x86_64, Python 3.12–3.13).
-- **Cause:** the locks pin wheels only (nothing is built from source, which would fetch unpinned build tools), and the pinned version has no wheel for this Python or platform. The installer then installs the core package alone, its dependencies pinned too.
-- **Fix:** run the installer with a supported Python first on `PATH` (e.g. `python3.12`; it takes `python3.13`, then `python3.12`, then `python3`). Without `[fx]` taxjson still works with the Bank of Canada rates; Yahoo Finance rates (before 2007-05-01, other currencies, a non-CAD base) are missing.
+- **Cause:** the locks pin wheels only (nothing is built from source, which would fetch unpinned build tools), and the pinned version has no wheel for this Python or platform. The installer then installed the core package alone, its dependencies pinned too. From the release that has `tjs upgrade` it stops instead ("No wheel of pandas==… of the extras [fx] …"): a copy is the whole install asked for, and the message names how to leave the extras out, said (`TAXJSON_EXTRAS=`).
+- **Fix:** run the installer with a supported Python (`TAXJSON_PYTHON=/path/to/python3.12`, or one first on `PATH`: it takes `python3.13`, then `python3.12`, then `python3`). Or leave the extra out, said: `TAXJSON_EXTRAS= bash -c "$(curl -fsSL https://taxjson.com/install.sh)"` (with a `tjs` installed: `TAXJSON_EXTRAS= tjs upgrade`); the copies an upgrade builds later are built the same way. Without `[fx]` taxjson still works with the Bank of Canada rates; Yahoo Finance rates (before 2007-05-01, other currencies, a non-CAD base) are missing.
 - **Fixed in:** `v0.28.4`
-- **Code:** `install.sh` — `pip_locked`, `NOT installed: no prebuilt wheel`; `scripts/lock_deps.py` — `coverage`, `PLATFORMS`, `PYTHONS`
+- **Code:** `install.sh` — `pip_locked`, `No wheel of`; `scripts/lock_deps.py` — `coverage`, `PLATFORMS`, `PYTHONS`
 
 ### Installer: "✗ Python 3.12 or newer is required. macOS: brew install python; Debian/Ubuntu: sudo apt-get install -y python3 python3-venv (Ubuntu 24.04 or Debian 13 ship 3.12 or newer)"
 - **Check:** `python3 --version` (and `python3.12 --version`, `python3.13 --version`): the installer takes the first of `python3.13`, `python3.12` and `python3` that is 3.12 or newer, and none is. Ubuntu 22.04's system Python is 3.10, Debian 12's 3.11.
 - **Cause:** taxjson needs Python 3.12 or newer (`requires-python`; it was 3.10). Python 3.10 reached end of life in October 2026, and the fixes to the vulnerabilities reported against the dependency locks (soupsieve) do not install on Python before 3.11.5. The installer stops before it changes anything, so an existing install stays on its release and keeps working.
-- **Fix:** install Python 3.12 or newer and put it first on `PATH` (macOS: `brew install python`; Ubuntu 24.04 and Debian 13 ship one: `sudo apt-get install -y python3 python3-venv`), then re-run the installer. An install whose environment an older Python made gets it made again with the new one; the installer says so ("… in ~/.local/share/taxjson/venv is older than 3.12: making it again with Python 3.12.…"). A developer checkout: remove `venv/` and re-run `scripts/dev-setup.sh`.
+- **Fix:** install Python 3.12 or newer and put it first on `PATH` (macOS: `brew install python`; Ubuntu 24.04 and Debian 13 ship one: `sudo apt-get install -y python3 python3-venv`), then run `tjs upgrade` (or the installer line) again. Every release is built as a copy with an environment of its own, made by the Python found then (`TAXJSON_PYTHON` names another). A developer checkout: remove `venv/` and re-run `scripts/dev-setup.sh`.
 - **Fixed in:** `v1.0.0`
-- **Code:** `install.sh` — `Python 3.12 or newer is required`, `is older than 3.12: making it again`; `scripts/dev-setup.sh` — `taxjson needs 3.12 or newer`; `pyproject.toml` — `requires-python`
+- **Code:** `install.sh` — `Python 3.12 or newer is required`, `prereqs`; `scripts/dev-setup.sh` — `taxjson needs 3.12 or newer`; `pyproject.toml` — `requires-python`
 
 ### `tjs fetch`: `ImportError: cannot import name 'questrade_cash_events'` (or `'is_option_symbol'`, `'parse_option_underlying'`); or "taxjson-fetch 0.41.0 is installed with taxjson …: the two are released together and run only at the same version, so it is not loaded"
 - **Check:** `tjs --version`, and the plugin's version, which `tjs fetch --list` shows beside its name (`taxjson-fetch (taxjson-fetch 0.41.0)`; since the fix a plugin of another version is listed as `not loaded`, with the line above): the two differ. On an older release `tjs fetch` (`--trim-overlap` on a Questrade overlap, or another step that reaches one of those names) stops with a Python traceback ending in `ImportError: cannot import name … from 'taxjson.lib…'`; since the fix it says the line above, exit 2.
@@ -1286,10 +1414,10 @@ the rest. taxjson computes and shows its work; it gives no tax advice. The rules
 - **Fixed in:** `v1.0.0`
 - **Code:** `src/taxjson/pipeline/config.py` — `load_config`; `src/taxjson/project/toml_io.py` — `parse_toml`, `TOML_ERRORS`
 
-### "Error: this project needs taxjson 0.27.1 or newer (installed: 0.27.0) — upgrade: `tjs deploy` or re-run the installer" (or "2026/ needs taxjson …")
+### "Error: this project needs taxjson 0.27.1 or newer (installed: 0.27.0) — upgrade: `tjs upgrade`" (or "2026/ needs taxjson …")
 - **Check:** `tjs --version`, and `grep requires_taxjson taxjson.toml` (in the folder holding the year folders, each year's): the project records the oldest taxjson its layout runs on. Every command stops here, exit 2, before reading anything else. "Error: [settings] requires_taxjson must be ">=X.Y.Z", …" means the value itself is not that form.
 - **Cause:** the project was made or converted by a newer taxjson (`init`, `new-year`, `migrate`, `update-tobase-map --write`), and its layout needs that release: an older one ignored settings it did not know — a project with one shared tobase.map (`tobase_map = "../tobase.map"`, v0.27.1) run with v0.27.0 read no tobase.map at all and failed on an unrelated line, and could have computed other figures without a word.
-- **Fix:** upgrade: `tjs deploy` on a development checkout, otherwise re-run the installer. Do not lower the value by hand: the layout really needs that release. A malformed value: write it as `requires_taxjson = ">=0.27.1"` (`tjs migrate` writes the right one).
+- **Fix:** upgrade: `tjs upgrade` (on a release from before that command, re-run the installer). Do not lower the value by hand: the layout really needs that release. A malformed value: write it as `requires_taxjson = ">=0.27.1"` (`tjs migrate` writes the right one).
 - **Fixed in:** `v0.28.2`
 - **Code:** `src/taxjson/lib/requires.py` — `FEATURES`, `problem`, `raise_requirement`; `src/taxjson/cli/main.py` — `_refuse_newer_projects`; `src/taxjson/pipeline/config.py` — `_refuse_newer_config`
 
@@ -1977,7 +2105,7 @@ the rest. taxjson computes and shows its work; it gives no tax advice. The rules
 ### `taxjson-xlsx-to-csv`: "Error: the optional `xlsx` extra this tool needs is not installed (no openpyxl in taxjson's environment)" (older releases: "Error: `Import openpyxl` failed. Use pip or conda to install the openpyxl package..")
 - **Check:** `tjs --version` works but the converter stops at once, exit 2. The plain installer line installs the `fx` extra only.
 - **Cause:** the converter needs openpyxl, in the optional `xlsx` extra; getting-started and the account README sent a Questrade user to it without saying so, and the library's own "Use pip or conda" text led the message, which installs outside taxjson's environment.
-- **Fix:** re-run the installer with the extra: `TAXJSON_EXTRAS=fx,xlsx bash -c "$(curl -fsSL https://taxjson.com/install.sh)"` (from a checkout: `pip install -e '.[xlsx]'`). Then convert again.
+- **Fix:** build the release in use again with the extra: `TAXJSON_EXTRAS=fx,xlsx tjs install vX.Y.Z --rebuild` (vX.Y.Z: what `tjs --version` says; the extras are fixed when a copy is built, and an upgrade keeps them. On a release from before `--rebuild`: re-run the installer line with `TAXJSON_EXTRAS=fx,xlsx`; from a checkout: `pip install -e '.[xlsx]'`). Then convert again.
 - **Fixed in:** `v0.38.0`
 - **Code:** `src/taxjson/bin/xlsx_to_csv.py` — `main`, `extra this tool needs is not`; `src/taxjson/lib/install_hint.py` — `extra_hint`
 

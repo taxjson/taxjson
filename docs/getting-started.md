@@ -51,12 +51,14 @@ separate package that does nothing until you run it); add
 **A Questrade account?** Its transaction history downloads as Excel, and
 `taxjson-xlsx-to-csv` (step 3) converts it only with the optional `xlsx`
 extra, which the plain line above leaves out. Install with it instead
-(or re-run this line later to add it):
+(later, for a release that is installed: `TAXJSON_EXTRAS=fx,xlsx tjs
+install vX.Y.Z --rebuild`, vX.Y.Z being what `tjs --version` says; an
+upgrade then keeps the extra):
 
 ```bash
 TAXJSON_EXTRAS=fx,xlsx bash -c "$(curl -fsSL https://taxjson.com/install.sh)"
 ```
-Re-run the same line to upgrade; release channels and what changed
+`tjs upgrade` upgrades; release channels and what changed
 between releases are in [upgrading.md](upgrading.md); installing from a
 checkout is in [CONTRIBUTING.md](../CONTRIBUTING.md#setup).
 

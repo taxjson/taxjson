@@ -53,7 +53,7 @@ one Yahoo had nothing for.
 | `tjs tips --online` | Yahoo Finance | the symbols it probes for a cross-listed twin |
 | `tjs technicals`: a holding or the benchmark with no series fetched today in `work/.history_cache.json` | Yahoo Finance (the `[fx]` extra, yfinance): about 400 days of daily closes: a symbol that came back is asked once a day; one with nothing back is asked again on every run | the Yahoo spelling of each holding (options, futures and crypto left out) and of the benchmark, and the date range |
 | `tjs stress`: the same, through the same cache | Yahoo Finance, as `tjs technicals` | the Yahoo spelling of each share and coin held (a coin's `<COIN>-USD`), of each option's underlying (never the option itself: no option prices are fetched) and of the benchmark, and the date range; futures left out |
-| `tjs channels`; on a development machine `promote` and `deploy` | `git fetch` against the taxjson checkout's own remote (GitHub for an installed copy) | nothing about your books |
+| `tjs channels`, `tjs upgrade`, `tjs install`; on a development machine `promote` | `git fetch` of the taxjson repository (GitHub), into the versions folder's mirror or the development checkout; `upgrade` and `install` then download the release's pinned dependencies | nothing about your books |
 | `tjs fetch` (only with the taxjson-fetch plugin, below) | your broker's API | your credentials and the account and date range to download |
 | `taxjson-generate-parser` (a developer tool, opt-in) | the LLM API you choose (Anthropic or Google, with your API key) | the first `--sample-lines` lines (default 30) of the sample CSV you give it |
 | the installer | taxjson.com (the script), github.com (the release), PyPI (the dependencies, each checked against the release's hash-pinned lock; never taxjson itself) | an ordinary download |
@@ -301,7 +301,7 @@ installer clones that repository over HTTPS and checks out the tag
 Nothing is signed yet: commits, tags and releases carry no GPG/SSH or
 Sigstore signature, so an install trusts GitHub, its HTTPS and the
 maintainer's account. To check an install by hand, compare
-`git -C ~/.local/share/taxjson rev-parse HEAD` with the commit the tag
+`git -C ~/.local/share/taxjson-versions/vX.Y.Z rev-parse HEAD` with the commit the tag
 shows on GitHub.
 
 ## Supported versions

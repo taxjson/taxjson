@@ -6,6 +6,7 @@ from taxjson.cli import (
     books, elections, estimate, explain, file, gains_filing, listings,
     maintainer, maps, migrate, plan, positions, setup,
     slips, stress, summaries, technicals, tips, tools, totals, unclose,
+    versions,
 )
 
 
@@ -58,7 +59,8 @@ _COMMAND_GROUPS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
                            "check-dates", "check-tt", "sanity", "journals",
                            "renames", "spinoffs", "splits")),
     ("Maintainer", ("channels", "deploy", "parser-check", "promote")),
-    ("Tools", ("redact", "help")),
+    ("Tools", ("install", "versions", "use", "default", "upgrade",
+               "uninstall", "compare-versions", "redact", "help")),
 )
 # The group of the maintainer's release commands: listed by `help --all`
 # and on a development checkout only (they stay runnable everywhere).
@@ -171,7 +173,7 @@ class _GroupedHelpParser(argparse.ArgumentParser):
 # names in this order.
 _GROUPS = (setup, maps, migrate, elections, books, summaries, estimate,
            positions, technicals, stress, listings, totals, tips, plan, file, gains_filing, unclose,
-           slips, explain, maintainer, tools)
+           slips, explain, maintainer, versions, tools)
 
 
 def _build_parser(prog: str = "tjs"
@@ -270,7 +272,7 @@ _DETAILS_CMDS = frozenset({
     "carryover", "t1135", "fx-cash", "form-export", "reconcile-slips",
     "slip-audit", "wash-sales", "wash-radar", "sell-check", "buy-check",
     "rebuy", "div-estimate", "harvest", "tips", "sanity", "audit", "list",
-    "check-dates", "compare", "clean",
+    "check-dates", "compare", "compare-versions", "clean",
     "edge-cases", "find-missing-history", "ticker-map",
     "update-tobase-map", "years", "close-year", "unclose-year", "check-filed", "handoff",
     "redact", "migrate", "new-year", "init", "elections", "journals",
@@ -278,4 +280,6 @@ _DETAILS_CMDS = frozenset({
     "fees-sum", "option-boundary", "spinoffs", "splits", "staking", "staking-sum",
     "technicals", "stress", "gains-base", "gains-cra"})
 # A command's own --details help, where the generic one is not true.
-_DETAILS_HELP = {"gains-cra": gains_filing.GAINS_CRA_DETAILS}
+_DETAILS_HELP = {"gains-cra": gains_filing.GAINS_CRA_DETAILS,
+                 "compare-versions": "Every value that differs and each "
+                                     "report's diff"}

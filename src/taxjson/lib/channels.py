@@ -1,6 +1,6 @@
 """Release channels — where `stable`, `beta` and `latest` point, and what
-this machine's production copy runs (`tjs channels`; the release
-verbs `promote` and `deploy` find the development checkout here too).
+this machine runs (`tjs channels`; the release verb `promote` finds the
+development checkout here too).
 
 The model (docs/releasing.md):
 
@@ -9,17 +9,17 @@ The model (docs/releasing.md):
 - `stable` and `beta` name a release in `channels.json` on `main`; they
   move only when scripts/promote.sh says so (a one-line commit, never a
   new tag);
-- the installer resolves stable (the default) | beta | latest | dev |
-  vX.Y.Z, remembers the choice in ~/.config/taxjson/channel and keeps
-  the production copy (~/.local/share/taxjson, or TAXJSON_PROD_DIR) on
-  it.
+- the installer (`tjs upgrade`) resolves stable (the default) | beta |
+  latest, builds that release as a copy in the versions folder, makes
+  it the default and remembers the channel in ~/.config/taxjson/channel.
 
-Everything here reads a git checkout: the development checkout when
-there is one (TAXJSON_DEV_DIR, or the checkout this package is an
-editable install of — unless that checkout IS the production copy),
-otherwise the production copy's own clone. One `git fetch` of the
-checkout's own remote refreshes it; offline (or TAXJSON_OFFLINE=1) it
-says so and shows what the clone already knows.
+`tjs channels` reads the development checkout when there is one
+(TAXJSON_DEV_DIR, or the checkout this package is an editable install
+of), after one `git fetch` of its remote; else the versions folder's
+mirror of the repository (`mirror`), read again by the installer; else,
+on a machine that still has only an install of the layout before the
+copies, that install's checkout (the "production copy": prod_dir).
+Offline (or TAXJSON_OFFLINE=1) it says so and shows what is known.
 """
 
 import json
@@ -33,6 +33,13 @@ CHANNELS_FILE = "channels.json"
 # The maintainer's clone reads the public repo through this remote (its
 # origin is the private dev repo; docs/releasing.md).
 PUBLIC_REMOTE = "public"
+# A side-by-side copy (`tjs install vX.Y.Z`, lib/versions; install.sh
+# PIN_MARK, BUILD_MARK): its folder holds PINNED_MARKER naming the one
+# release it is, written last; BUILDING_MARKER while it is built. The
+# installer never upgrades a folder that holds one, and such a checkout
+# is no development checkout.
+PINNED_MARKER = ".taxjson-pinned"
+BUILDING_MARKER = ".taxjson-building"
 NAMED = ("stable", "beta")             # named in channels.json
 CHANNELS = NAMED + ("latest",)         # latest = the newest release tag
 DEFAULT_LIMIT = 20
@@ -100,9 +107,14 @@ def _git(repo: Path, *args: str, timeout: float = 60
     # read-only looks (and one fetch) at a checkout.
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0",
            "GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C"}
+    # (a bare repository, the releases mirror, is named with --git-dir:
+    # `safe.bareRepository=explicit` refuses it by -C)
+    where = (["--git-dir", str(repo)]
+             if (repo / "HEAD").is_file() and not (repo / ".git").exists()
+             else ["-C", str(repo)])
     return subprocess.run(
         ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
-         "-C", str(repo), *args],
+         *where, *args],
         capture_output=True, text=True, stdin=subprocess.DEVNULL,
         timeout=timeout, env=env)
 
@@ -122,7 +134,7 @@ def is_checkout(path: Path) -> bool:
 
 def fetch(repo: Path, env: Optional[Mapping[str, str]] = None,
           timeout: float = 30) -> Tuple[bool, str]:
-    """`git fetch --tags origin main` in `repo`, then the main of its
+    """`git fetch --tags origin refs/heads/main` in `repo`, then the main of its
     `public` remote when it has one (the maintainer's clone: origin is the
     private dev repo; never the public repo's tags, which the publisher
     made and which would clash with the dev repo's): (True, "") when it
@@ -130,9 +142,13 @@ def fetch(repo: Path, env: Optional[Mapping[str, str]] = None,
     from taxjson.lib.offline import offline_enabled
     if offline_enabled(env):
         return False, "TAXJSON_OFFLINE is set"
-    runs = [("fetch", "--quiet", "--tags", "--force", "origin", "main")]
+    # (the branch by its full name: `main` alone fetches a TAG of that
+    # name where the remote has one)
+    runs = [("fetch", "--quiet", "--tags", "--force", "origin",
+             "refs/heads/main")]
     if _git_out(repo, "remote", "get-url", PUBLIC_REMOTE) is not None:
-        runs.append(("fetch", "--quiet", "--no-tags", PUBLIC_REMOTE, "main"))
+        runs.append(("fetch", "--quiet", "--no-tags", PUBLIC_REMOTE,
+                     "refs/heads/main"))
     for args in runs:
         try:
             r = _git(repo, *args, timeout=timeout)
@@ -153,8 +169,17 @@ def read_channels(repo: Path) -> Tuple[Dict[str, str], Optional[str]]:
     of the public repo), else the local main's, else the working tree's.
     Returns (channels, where) — ({}, None) when no version of the file
     exists."""
-    for ref in (f"{PUBLIC_REMOTE}/main", "origin/main", "main"):
-        text = _git_out(repo, "show", f"{ref}:{CHANNELS_FILE}")
+    # (by full ref names: a tag named main or origin/main on the remote
+    # is never read in the branch's place)
+    for full, ref in ((f"refs/remotes/{PUBLIC_REMOTE}/main",
+                       f"{PUBLIC_REMOTE}/main"),
+                      ("refs/remotes/origin/main", "origin/main"),
+                      ("refs/heads/main", "main")):
+        # (the ref must be there by exactly that name: git would else
+        # answer for a tag whose name ends so)
+        if _git_out(repo, "show-ref", "--verify", "--quiet", full) is None:
+            continue
+        text = _git_out(repo, "show", f"{full}:{CHANNELS_FILE}")
         if text is not None:
             where = f"{CHANNELS_FILE} on {ref}"
             return parse_channels(text, where), where
@@ -270,7 +295,8 @@ def dev_checkout(env: Optional[Mapping[str, str]] = None) -> Optional[Path]:
     """The development checkout — where releases are cut and promoted:
     TAXJSON_DEV_DIR, else the checkout this package is an editable
     install of, unless that is the production copy (the installer's
-    clone is an editable install too). None when there is none."""
+    clone is an editable install too) or a pinned side-by-side copy
+    (`tjs install`: a release's clone too). None when there is none."""
     env = os.environ if env is None else env
     d = env.get("TAXJSON_DEV_DIR")
     if d:
@@ -280,32 +306,68 @@ def dev_checkout(env: Optional[Mapping[str, str]] = None) -> Optional[Path]:
                                 f"of taxjson")
         return p.resolve()
     root = _package_checkout()
-    if root is None or _same(root, prod_dir(env)):
+    if (root is None or _same(root, prod_dir(env))
+            or (root / PINNED_MARKER).exists()):
         return None
     return root
 
 
+MIRROR_KIND = "releases mirror"
+REMOTE_TAGS_FILE = "taxjson-remote-tags"
+
+
+def _versions_folder(env: Optional[Mapping[str, str]] = None) -> Path:
+    env = os.environ if env is None else env
+    d = env.get("TAXJSON_VERSIONS_DIR")
+    home = Path(env["HOME"]) if env.get("HOME") else Path.home()
+    return Path(d) if d else home / ".local" / "share" / "taxjson-versions"
+
+
+def mirror(env: Optional[Mapping[str, str]] = None) -> Optional[Path]:
+    """The versions folder's mirror of the repository (install.sh keeps
+    it: `<versions folder>/.repo`), when it has been read once."""
+    m = _versions_folder(env) / ".repo"
+    return m if (m / REMOTE_TAGS_FILE).is_file() else None
+
+
 def source_checkout(env: Optional[Mapping[str, str]] = None
                     ) -> Tuple[Path, str]:
-    """The checkout `channels` reads: (path, "development checkout" |
-    "production copy")."""
+    """What `channels` reads: (path, kind): the development checkout
+    when there is one, else the releases mirror of the versions folder
+    (what `tjs upgrade` and `tjs install` read the releases through),
+    else an older install's checkout ("production copy")."""
     dev = dev_checkout(env)
     if dev is not None:
         return dev, "development checkout"
+    m = mirror(env)
+    if m is not None:
+        return m, MIRROR_KIND
     prod = prod_dir(env)
     if is_checkout(prod):
         return prod.resolve(), "production copy"
     raise ChannelsError(
-        f"no taxjson git checkout to read: no production copy at {prod} "
-        f"(install with: bash -c \"$(curl -fsSL "
-        f"https://taxjson.com/install.sh)\", or set TAXJSON_PROD_DIR) and no "
-        f"development checkout (set TAXJSON_DEV_DIR)")
+        "the releases have not been read on this machine yet, and there "
+        "is no development checkout (TAXJSON_DEV_DIR)")
 
 
 def this_box(env: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
-    """What the production copy runs: the release tag it is checked out
-    at (None when it is on a branch — the dev channel — or absent), its
-    commit, and the channel the installer remembered."""
+    """What this machine runs: the default copy (the release the file
+    `default` of the versions folder names) and the channel remembered;
+    on a machine with no default, an older install's checkout (the
+    release tag it is at, None on a branch or absent)."""
+    root = _versions_folder(env)
+    try:
+        tag = (root / "default").read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        tag = ""
+    if TAG_RE.match(tag):
+        copy = root / tag
+        ok = (copy / PINNED_MARKER).is_file() and (copy / "bin" / "tjs").is_file()
+        commit = (_git_out(copy, "rev-parse", "--short", "HEAD")
+                  or "").strip() if ok else ""
+        return {"dir": str(copy), "installed": ok, "release": tag,
+                "commit": commit or None, "branch": None,
+                "channel": remembered_channel()}
     prod = prod_dir(env)
     out: Dict[str, Any] = {"dir": str(prod), "installed": is_checkout(prod),
                            "release": None, "commit": None, "branch": None,
@@ -322,46 +384,18 @@ def this_box(env: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
     return out
 
 
-def check_deployed(prod: Path, target: str
-                   ) -> Tuple[Optional[str], str, List[str]]:
-    """After `tjs deploy`: does the production copy run the release
-    it was asked for? `target` is a vX.Y.Z tag or "latest" (the newest
-    release tag the copy knows). Returns (the release expected, what
-    `<prod>/venv/bin/taxjson --version` printed, problems) — problems
-    empty when the copy is checked out at that tag and its installed
-    taxjson reports the same version."""
-    if target == "latest":
-        known = release_tags((_git_out(prod, "tag", "-l", "v*") or "").split())
-        want: Optional[str] = known[0] if known else None
-    else:
-        want = target
-    exe = prod / "venv" / "bin" / "taxjson"
+def _mirror_said(repo: Path) -> Tuple[Optional[str], Optional[set]]:
+    """(the day the mirror was last read, the tags the remote had then)."""
     try:
-        r = subprocess.run([str(exe), "--version"], capture_output=True,
-                           text=True, timeout=120, stdin=subprocess.DEVNULL)
-        got = r.stdout.strip() if r.returncode == 0 else ""
-        why = "" if r.returncode == 0 else f"exited {r.returncode}"
-    except (OSError, subprocess.TimeoutExpired) as e:
-        got, why = "", str(e)
-    if want is None:
-        return None, got, [f"{prod} knows no release tag, so there is no "
-                           f"version to check `{exe} --version` against."]
-    problems = []
-    at_head = (_git_out(prod, "tag", "--points-at", "HEAD") or "").split()
-    if want not in at_head:
-        problems.append(f"{prod} is not checked out at {want} (its HEAD "
-                        f"carries {', '.join(at_head) or 'no tag'}).")
-    if got != f"taxjson {want[1:]}":
-        problems.append(f"`{exe} --version` says {got or 'nothing'!r}"
-                        f"{f' ({why})' if why else ''}, not "
-                        f"'taxjson {want[1:]}': the installed package is "
-                        f"not the release's (re-run the deploy, or "
-                        f"reinstall it: {prod}/venv/bin/python -m pip "
-                        f"install -e {prod}).")
-    return want, got, problems
+        lines = (repo / REMOTE_TAGS_FILE).read_text(
+            encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return None, None
+    day = lines[0][5:].strip() if lines and lines[0].startswith("read ") \
+        else None
+    return day, set(lines[1:])
 
 
-# ------------------------------------------------------------- releases
 def _tag_rows(repo: Path) -> List[Tuple[str, str, str]]:
     out = _git_out(repo, "for-each-ref", "--sort=-creatordate",
                    "--format=%(refname:short)|%(creatordate:short)|"
@@ -412,14 +446,39 @@ def headline(repo: Path, tag: str, tag_subject: str = "") -> str:
 def status(repo: Path, *, fetch_remote: bool = True,
            limit: Optional[int] = DEFAULT_LIMIT,
            env: Optional[Mapping[str, str]] = None,
-           source_kind: str = "") -> Dict[str, Any]:
-    """Everything `tjs channels` shows, as data."""
-    if fetch_remote:
-        online, why = fetch(repo, env)
-    else:
+           source_kind: str = "",
+           read_mirror: Optional[Any] = None) -> Dict[str, Any]:
+    """Everything `tjs channels` shows, as data. `read_mirror`: what
+    reads the remote into the releases mirror (lib/versions read_mirror:
+    the installer, as an install reads it), returning (ok, why)."""
+    of_mirror = source_kind == MIRROR_KIND
+    if not fetch_remote:
         online, why = False, "--offline"
+    elif of_mirror:
+        online, why = (read_mirror() if read_mirror is not None else
+                       (False, "nothing here reads the remote"))
+    else:
+        online, why = fetch(repo, env)
     chans, where = read_channels(repo)
     rows = _tag_rows(repo)
+    if of_mirror and (
+            (_git_out(repo, "rev-parse", "--is-bare-repository") or "").strip()
+            != "true"
+            or _git_out(repo, "show-ref", "--verify", "--quiet",
+                        "refs/heads/main") is None):
+        raise ChannelsError(
+            f"the releases mirror is damaged ({repo}): remove it (a cache; "
+            f"the next `tjs channels` makes it again)")
+    if of_mirror:
+        # The mirror keeps every tag it ever saw: a release is one the
+        # remote had at the last reading. Offline: that reading's day.
+        day, there = _mirror_said(repo)
+        if there is not None:
+            rows = [r for r in rows if r[0] in there]
+        if not online:
+            why = f"{why}; the releases as read {day or 'earlier'}"
+    if why.startswith("offline: "):
+        why = why[len("offline: "):]
     known = {r[0] for r in rows}
     latest = rows[0][0] if rows else None
     box = this_box(env)
@@ -462,8 +521,13 @@ def render(st: Dict[str, Any], prog: str = "tjs",
             + (f" ({st['channels_file']})" if st["channels_file"] else
                " (no channels.json yet)"), width_=width_)
     if not st["online"]:
-        d.para(f"(offline — showing what this clone already knows: "
-               f"{st['offline_reason']})")
+        reason = st["offline_reason"] or ""
+        if reason.startswith("not read: "):
+            d.para(f"(the releases were NOT read now — showing the last "
+                   f"reading: {reason[len('not read: '):]})")
+        else:
+            d.para(f"(offline — showing what this clone already knows: "
+                   f"{reason})")
     d.blank()
     ch = st["channels"]
     pairs = [(name, ch.get(name) or "(not set)") for name in CHANNELS]
@@ -475,7 +539,8 @@ def render(st: Dict[str, Any], prog: str = "tjs",
         extra = f", channel {box['channel']}" if box["channel"] else ""
         pairs.append(("this box", f"{on}  ({box['dir']}{extra})"))
     else:
-        pairs.append(("this box", f"no production copy at {box['dir']}"))
+        pairs.append(("this box", "no default release is set (tjs versions; "
+                      "tjs upgrade installs one)"))
     d.kv(pairs, "  ")
     for p in st["problems"]:
         d.item(p, "  ")

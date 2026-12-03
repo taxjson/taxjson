@@ -193,16 +193,25 @@ class TestCheckCatchesDrift(unittest.TestCase):
         self.assertIn("wheel==0.1 has no --hash", self.problems())
 
 
-# python stand-in: a venv is a directory; pip calls are logged; PIP_MODE
-# makes the extras step (an -r of fx.txt) fail the way pip does.
+# python stand-in: a venv is a directory whose taxjson says the release
+# its checkout is at; pip calls are logged; PIP_MODE makes the extras
+# step (an -r of fx.txt) fail the way pip does.
 _PY_STUB = r"""#!/usr/bin/env bash
+# (every start is noted in STUB_PYLOG: its first argument, its folder, the
+# rest; the installer starts each Python isolated, -I, stepped over here)
+[ -z "${STUB_PYLOG:-}" ] || echo "${1:-}|$PWD|$*" >> "$STUB_PYLOG"
+[ "${1:-}" != -I ] || shift
 case "$1" in
   -c) exit 0 ;;
   --version) echo "Python 3.12.0" ;;
   -m)
     case "$2" in
       venv) mkdir -p "$3/bin"; cp "$0" "$3/bin/python"
-            printf '#!/bin/sh\necho "taxjson 0.0.0"\n' > "$3/bin/taxjson"
+            cat > "$3/bin/taxjson" <<'STUB'
+#!/bin/sh
+here="$(cd "$(dirname "$0")/../.." && pwd)"
+echo "taxjson $(git -C "$here" describe --tags --exact-match | sed 's/^v//')"
+STUB
             chmod +x "$3/bin/taxjson"; cp "$3/bin/taxjson" "$3/bin/tjs" ;;
       pip)
         shift 2
@@ -235,14 +244,17 @@ def _write_locks(root):
 class TestInstallerUsesTheLocks(_Repos):
     def setUp(self):
         super().setUp()
-        # v0.4.0 has the locks and the fetch plugin; v0.1.0-v0.3.0 do not.
+        # v0.4.0 and v0.5.0 have the locks and the fetch plugin;
+        # v0.1.0-v0.3.0 do not.
         pkg = self.dev / "packages" / "taxjson-fetch"
         pkg.mkdir(parents=True)
         (pkg / "pyproject.toml").write_text("[project]\nname = 'x'\n")
         _write_locks(self.dev)
-        self.git(self.dev, "add", "-A")
-        self.git(self.dev, "commit", "-q", "-m", "locks")
-        self.git(self.dev, "tag", "-a", "v0.4.0", "-m", "taxjson v0.4.0")
+        for tag in ("v0.4.0", "v0.5.0"):
+            (self.dev / "f.txt").write_text(f"{tag}\n")
+            self.git(self.dev, "add", "-A")
+            self.git(self.dev, "commit", "-q", "-m", f"locks {tag}")
+            self.git(self.dev, "tag", "-a", tag, "-m", f"taxjson {tag}")
         self.git(self.dev, "push", "-q", "origin", "main", "--tags")
         self.stub = self.d / "stub"
         self.stub.mkdir()
@@ -251,16 +263,20 @@ class TestInstallerUsesTheLocks(_Repos):
             (self.stub / name).chmod(0o755)
         self.home = self.d / "home"
         self.home.mkdir()
-        self.inst = self.d / "inst"
+        # The copies: each release in a folder of its own.
+        self.versions = self.home / ".local" / "share" / "taxjson-versions"
+        self.inst = self.versions / "v0.4.0"
         self.piplog = self.d / "pip.log"
 
     def install(self, *args, ok=True, **env):
         self.piplog.write_text("")
         e = dict(GIT_ENV, HOME=str(self.home), TAXJSON_REPO=str(self.origin),
-                 TAXJSON_DIR=str(self.inst), TAXJSON_BIN=str(self.d / "bin"),
+                 TAXJSON_BIN=str(self.d / "bin"),
                  PIPLOG=str(self.piplog),
                  PATH=f"{self.stub}:{os.environ['PATH']}")
-        e.pop("TAXJSON_EXTRAS", None)
+        for name in ("TAXJSON_EXTRAS", "TAXJSON_VERSIONS_DIR",
+                     "TAXJSON_PYTHON"):
+            e.pop(name, None)
         e.update(env)
         r = subprocess.run(["bash", str(REPO / "install.sh"), *args], env=e,
                            capture_output=True, text=True,
@@ -294,6 +310,7 @@ class TestInstallerUsesTheLocks(_Repos):
         for name in ("python3", "python3.12", "python3.13"):
             (folder / name).write_text(
                 "#!/usr/bin/env bash\n"
+                '[ "${1:-}" != -I ] || shift\n'
                 f'case "$1" in -c) exit 1 ;; --version) echo "Python {version}" ;; esac\n')
             (folder / name).chmod(0o755)
         return folder
@@ -303,24 +320,19 @@ class TestInstallerUsesTheLocks(_Repos):
         r = self.install("--channel", "v0.4.0", ok=False,
                          PATH=f"{old}:{os.environ['PATH']}")
         self.assertIn("Python 3.12 or newer is required", r.stderr)
-        self.assertFalse(self.inst.exists(), "refused before anything is made")
+        self.assertFalse(self.versions.exists(),
+                         "refused before anything is made")
         self.assertEqual(self.installs(), [])
 
-    def test_a_venv_an_older_python_made_is_made_again(self):
+    def test_an_installed_copy_keeps_the_venv_it_was_built_with(self):
+        # A copy is built once, from nothing; a later run never makes
+        # its venv again or installs into it.
         self.install("--channel", "v0.4.0")
-        vpy = self.inst / "venv" / "bin" / "python"
-        old = self._old_python(self.d / "old", "3.10.12")
-        vpy.write_text((old / "python3").read_text())
-        (self.inst / "venv" / "left-from-3.10").write_text("x")
-        r = self.install("--channel", "v0.4.0")
-        self.assertIn("Python 3.10.12 in ", r.stdout)
-        self.assertIn("is older than 3.12: making it again with Python 3.12.0", r.stdout)
-        self.assertFalse((self.inst / "venv" / "left-from-3.10").exists())
-        self.assertEqual(vpy.read_text(), _PY_STUB)
-        self.assertAllPinned(self.installs())
-        # A venv of 3.12 or newer is kept as it is.
+        (self.inst / "venv" / "as-built").write_text("x")
         r = self.install("--channel", "v0.4.0")
         self.assertNotIn("making it again", r.stdout)
+        self.assertTrue((self.inst / "venv" / "as-built").is_file())
+        self.assertEqual(self.installs(), [])
 
     def test_default_extras(self):
         self.install("--channel", "v0.4.0")
@@ -338,7 +350,8 @@ class TestInstallerUsesTheLocks(_Repos):
         calls = self.installs()
         self.assertAllPinned(calls)
         self.assertTrue(calls[1].endswith("requirements/core.txt"), calls)
-        self.install("--channel", "v0.4.0", TAXJSON_EXTRAS="fx, xlsx")
+        # (the extras are fixed when a copy is built: the next copy)
+        self.install("--channel", "v0.5.0", TAXJSON_EXTRAS="fx, xlsx")
         calls = self.installs()
         self.assertIn("fx.txt", calls[1])
         self.assertIn("xlsx.txt", calls[1])
@@ -363,14 +376,26 @@ class TestInstallerUsesTheLocks(_Repos):
         self.assertEqual(len(calls), 2, "nothing after the mismatch")
         self.assertFalse((self.d / "bin" / "taxjson").exists())
 
-    def test_missing_wheel_falls_back_to_the_pinned_core(self):
-        r = self.install("--channel", "v0.4.0", PIP_MODE="nowheel")
-        self.assertIn("extras [fx] NOT installed: no prebuilt wheel of "
-                      "pandas==9.9", r.stdout)
-        self.assertIn("installing the core package only", r.stdout)
+    def test_a_missing_wheel_of_an_extra_stops_the_build(self):
+        # A copy is the whole install asked for, never the core alone in
+        # its place: the build stops, nothing is left, and the message
+        # names the way to leave the extras out, said.
+        r = self.install("--channel", "v0.4.0", ok=False, PIP_MODE="nowheel")
+        self.assertIn("No wheel of pandas==9.9 of the extras [fx]", r.stderr)
+        self.assertIn("Or leave the extras out, said: TAXJSON_EXTRAS= tjs "
+                      "upgrade", r.stderr)
+        self.assertNotIn("core package only", r.stdout)
         calls = self.installs()
         self.assertAllPinned(calls)
-        self.assertTrue(calls[2].endswith("requirements/core.txt"), calls)
+        self.assertEqual(len(calls), 2, "nothing after the missing wheel")
+        self.assertFalse(self.inst.exists())
+        self.assertFalse((self.versions / "default").exists())
+        # Left out, said: the copy is built with the pinned core.
+        self.install("--channel", "v0.4.0", TAXJSON_EXTRAS="",
+                     PIP_MODE="nowheel")
+        calls = self.installs()
+        self.assertAllPinned(calls)
+        self.assertTrue(calls[1].endswith("requirements/core.txt"), calls)
 
     def test_network_error_is_not_a_missing_wheel(self):
         r = self.install("--channel", "v0.4.0", ok=False, PIP_MODE="network")
@@ -385,8 +410,8 @@ class TestInstallerUsesTheLocks(_Repos):
         calls = self.installs()
         self.assertAllPinned(calls)
         self.assertIn("venv/.locks-from-main/fx.txt", calls[1])
-        self.assertTrue((self.inst / "venv" / ".locks-from-main"
-                         / "core.txt").is_file())
+        self.assertTrue((self.versions / "v0.3.0" / "venv"
+                         / ".locks-from-main" / "core.txt").is_file())
 
     def test_no_locks_anywhere_says_so(self):
         for name in ("build", "core", "fx", "xlsx"):

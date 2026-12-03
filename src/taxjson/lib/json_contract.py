@@ -120,6 +120,10 @@ SCHEMAS: Dict[str, int] = {
     "splits": 1,
     # Maintainer
     "channels": 1,
+    # Tools
+    "versions": 2,
+    "default": 1,
+    "compare-versions": 1,
     # The tools' own documents (a tjs command prints none of them)
     "taxjson-sum-gains": 1,
     "taxjson-sum-income": 1,

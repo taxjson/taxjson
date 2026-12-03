@@ -1,10 +1,10 @@
 """Release channels (owner request): tag → latest, promote → beta/stable.
 
 channels.json parsing, scripts/promote.sh's refusals and commit, the
-installer's channel resolution (stable default, beta, latest, dev, a
-pinned vX.Y.Z, the remembered channel, never backwards, only annotated
-tags on main), `tjs channels --json`, and `promote` / `deploy`
-refusing without a development checkout. Every git remote here is a
+installer's channel resolution (stable default, beta, latest, a release
+named once, the remembered channel, never backwards, only annotated
+tags on main), `tjs channels --json`, `promote` refusing without a
+development checkout, and `deploy` retired. Every git remote here is a
 local temporary repository: nothing touches the network.
 
 Formerly: test_fix_release_channels
@@ -15,11 +15,9 @@ import os
 import subprocess
 import sys
 import unittest
-from pathlib import Path
 from _support.release_channel_repos import REPO, GIT_ENV, _channels_json, _Repos, _Installer
 from taxjson.lib import channels as ch
 from taxjson.lib.json_contract import SCHEMAS
-from _support.release_py_stub import _PY_STUB
 
 SRC = REPO / "src"
 
@@ -212,17 +210,25 @@ class TestPromote(_Repos):
 
 # ------------------------------------------------------------ install.sh
 class TestInstallerChannels(_Installer):
+    def launcher(self, name):
+        text = (self.bin / name).read_text()
+        self.assertFalse((self.bin / name).is_symlink())
+        self.assertIn("taxjson launcher of the default copy", text)
+        return text
+
     def test_stable_by_default_then_follows_it(self):
         r = self.install()
         self.assertEqual(self.on(), "v0.2.0")
         self.assertIn("channel stable → release v0.2.0", r.stdout)
         self.assertEqual(self.remembered(), "stable")
-        self.assertTrue((self.bin / "taxjson").is_symlink())
-        self.assertTrue((self.bin / "tjs").is_symlink())
+        self.launcher("taxjson")
+        self.launcher("tjs")
         self.set_origin_channels("v0.3.0")
         r = self.install()
         self.assertEqual(self.on(), "v0.3.0", "re-running follows stable")
         self.assertIn("channel stable → release v0.3.0", r.stdout)
+        # The release it was on stays installed beside the new one.
+        self.assertTrue((self.copy("v0.2.0") / "bin" / "tjs").is_file())
 
     def test_beta_latest_flag_and_env(self):
         self.install("--channel", "beta")
@@ -241,23 +247,31 @@ class TestInstallerChannels(_Installer):
         self.assertEqual(self.remembered(), "beta")
         self.assertIn("newer than beta (v0.3.0) — staying", r.stdout)
 
-    def test_never_backwards_but_a_pin_goes_back(self):
+    def test_never_backwards_but_a_version_goes_back(self):
         self.install("--channel", "latest")
         self.assertEqual(self.on(), "v0.3.0")
         r = self.install("--channel", "stable")
         self.assertEqual(self.on(), "v0.3.0", "a channel never goes back")
         self.assertIn("on v0.3.0, newer than stable (v0.2.0)", r.stdout)
         self.assertEqual(self.remembered(), "stable")
+        # A release named goes back, once: it is never remembered as the
+        # channel, so the next run follows stable again.
         r = self.install("--channel", "0.1.0")
-        self.assertEqual((self.on(), self.remembered()), ("v0.1.0", "v0.1.0"))
-        self.assertIn("channel v0.1.0 → release v0.1.0", r.stdout)
-        self.install()                                   # stays pinned
-        self.assertEqual(self.on(), "v0.1.0")
+        self.assertEqual((self.on(), self.remembered()), ("v0.1.0", "stable"))
+        self.assertIn("release v0.1.0 (named: the stable channel stays",
+                      r.stdout)
+        self.install()
+        self.assertEqual(self.on(), "v0.2.0")
 
-    def test_dev_tracks_main(self):
-        r = self.install("--channel", "dev")
-        self.assertEqual(self.on(), "main")
-        self.assertIn("channel dev → main @", r.stdout)
+    def test_there_is_no_dev_channel(self):
+        for args, env in ((("--channel", "dev"), {}),
+                          ((), {"TAXJSON_CHANNEL": "dev"})):
+            with self.subTest(args=args, env=env):
+                r = self.install(*args, ok=False, **env)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn("There is no dev channel any more", r.stderr)
+                self.assertIn("--channel latest", r.stderr)
+                self.assertFalse(self.versions.exists())
         self.install("--channel", "stable")
         self.assertEqual(self.on(), "v0.2.0")
 
@@ -273,7 +287,7 @@ class TestInstallerChannels(_Installer):
         r = self.install("--channel", "nightly", ok=False)
         self.assertEqual(r.returncode, 2)
         self.assertIn("unknown channel 'nightly'", r.stderr)
-        self.assertFalse(self.inst.exists(), "refused before cloning")
+        self.assertFalse(self.versions.exists(), "refused before reading")
         r = self.install("--channel", ok=False)
         self.assertEqual(r.returncode, 2)
         r = self.install("--channel", "v9.9.9", ok=False)
@@ -289,54 +303,59 @@ class TestInstallerChannels(_Installer):
         r = self.install("--channel", "v0.5.0", ok=False)
         self.assertIn("not an annotated release tag", r.stderr)
         r = self.install("--channel", "latest", ok=False)
-        self.assertIn("v0.6.0 is not on the main branch", r.stderr)
+        self.assertIn("latest names v0.6.0, which is not an annotated "
+                      "release tag on the main branch's history", r.stderr)
         self.assertFalse(self.chfile.exists(), "a refusal remembers nothing")
+        self.assertIsNone(self.on())
 
-    def test_dry_run_and_keep_channel(self):
+    def test_dry_run_and_a_version_keeps_the_channel(self):
         r = self.install("--channel", "beta", TAXJSON_DRY_RUN="1")
-        self.assertIn("channel beta → release v0.3.0  (dry run", r.stdout)
+        self.assertIn("channel beta → release v0.3.0", r.stdout)
+        self.assertIn("(dry run: nothing was built or changed)", r.stdout)
         self.assertFalse(self.chfile.exists())
         self.assertFalse((self.bin / "taxjson").exists())
         self.install()
-        # On an existing install, a dry run fetches tags and nothing else.
+        # On an existing install, a dry run changes nothing either: the
+        # releases are read into a temporary folder.
         self.git(self.dev, "tag", "-a", "v0.4.0", "-m", "taxjson v0.4.0")
         self.git(self.dev, "push", "-q", "origin", "v0.4.0")
         r = self.install("--channel", "latest", TAXJSON_DRY_RUN="1")
-        self.assertIn("channel latest → release v0.4.0  (dry run", r.stdout)
+        self.assertIn("channel latest → release v0.4.0", r.stdout)
         self.assertEqual((self.on(), self.remembered()), ("v0.2.0", "stable"))
-        self.install("--channel", "v0.3.0", TAXJSON_REMEMBER_CHANNEL="0")
+        self.assertNotIn("v0.4.0", self.git(
+            self.versions / ".repo", "for-each-ref", "refs/tags"))
+        self.install("--version", "v0.3.0")
         self.assertEqual((self.on(), self.remembered()), ("v0.3.0", "stable"))
 
     def test_dry_run_creates_no_install(self):
-        """With no install yet, a dry run resolves the channel in a
-        temporary clone: TAXJSON_DIR and its parent are not created, and
-        nothing of the clone is left behind."""
-        inst = self.d / "new" / "taxjson"
+        """With no install yet, a dry run reads the releases into a
+        temporary folder: the versions folder is not created, and
+        nothing of the reading is left behind."""
         tmp = self.d / "tmp"
         tmp.mkdir()
-        for channel, line in [("beta", "channel beta → release v0.3.0"),
-                              ("dev", "channel dev → main")]:
-            r = self.install("--channel", channel, TAXJSON_DRY_RUN="1",
-                             TAXJSON_DIR=str(inst), TMPDIR=str(tmp))
-            self.assertIn(f"{line}  (dry run: nothing checked out", r.stdout)
-            self.assertIn("does not exist and is not created", r.stdout)
-            self.assertFalse(inst.exists(), "a dry run clones nothing there")
-            self.assertFalse(inst.parent.exists(), "nor makes the parent")
-            self.assertEqual(list(tmp.iterdir()), [], "temporary clone removed")
-            self.assertFalse(self.chfile.exists())
-            self.assertFalse((self.bin / "taxjson").exists())
+        r = self.install("--channel", "beta", TAXJSON_DRY_RUN="1",
+                         TMPDIR=str(tmp))
+        self.assertIn("channel beta → release v0.3.0", r.stdout)
+        self.assertIn("v0.3.0 would be built", r.stdout)
+        self.assertFalse(self.versions.exists(), "a dry run makes nothing")
+        self.assertFalse(self.versions.parent.exists(), "nor the parent")
+        self.assertEqual(list(tmp.iterdir()), [], "temporary mirror removed")
+        self.assertFalse(self.chfile.exists())
+        self.assertFalse((self.bin / "taxjson").exists())
 
     def test_help(self):
         r = self.install("--help")
-        self.assertIn("--channel stable|beta|latest|dev|vX.Y.Z", r.stdout)
+        self.assertIn("--channel stable|beta|latest | --version vX.Y.Z",
+                      r.stdout)
         # taxjson-fetch is installed by default: the help names the
         # opt-out, and --with-fetch (old command lines) is still known.
         self.assertIn("--without-fetch", r.stdout)
         self.assertIn("--with-fetch", r.stdout)
 
-    def test_links_only_its_own(self):
-        """Another program's `taxjson` / `tjs` link is left alone (security
-        review L7); the installer's own links are re-pointed."""
+    def test_launchers_only_where_they_are_its_own(self):
+        """Another program's `taxjson` / `tjs` is left alone (security
+        review L7), a link or a file; the installer's own launchers, and
+        a link an older install left, are written."""
         self.bin.mkdir()
         other = self.d / "other-taxjson"
         other.write_text("#!/bin/sh\n")
@@ -345,18 +364,23 @@ class TestInstallerChannels(_Installer):
         r = self.install()
         self.assertEqual(os.readlink(self.bin / "taxjson"), str(other))
         self.assertEqual(os.readlink(self.bin / "tjs"), str(other))
-        self.assertIn("is another program's", r.stdout)
+        self.assertIn("is not taxjson's", r.stdout)
+        self.assertEqual(self.on(), "v0.2.0")
         # A plain file is left alone too (it used to stop the install).
         (self.bin / "taxjson").unlink()
         (self.bin / "taxjson").write_text("#!/bin/sh\n")
         self.install()
-        self.assertFalse((self.bin / "taxjson").is_symlink())
-        # Our own (even a stale one into this install) is replaced.
+        self.assertEqual((self.bin / "taxjson").read_text(), "#!/bin/sh\n")
+        # A stale link into the place of an older install (its folder
+        # gone) is the installer's: the launcher takes its place.
         (self.bin / "taxjson").unlink()
         (self.bin / "taxjson").symlink_to(self.inst / "venv" / "bin" / "gone")
         self.install()
-        self.assertEqual(Path(os.readlink(self.bin / "taxjson")).name,
-                         "taxjson")
+        self.launcher("taxjson")
+        # Its own launcher is kept as it is, and written again when gone.
+        (self.bin / "tjs").unlink()
+        self.install()
+        self.assertEqual(self.launcher("tjs").count("launcher-api"), 1)
 
 
 # ------------------------------------------------------- the CLI verbs
@@ -451,14 +475,13 @@ class TestChannelsCommand(_Repos):
         self.assertEqual(json.loads(r.stdout)["source_kind"],
                          "production copy")
 
-    def test_promote_and_deploy_refuse_without_a_dev_checkout(self):
-        for verb in (("promote", "v0.3.0"), ("deploy",)):
-            r = self.cli(*verb, TAXJSON_DEV_DIR="",
-                         TAXJSON_PROD_DIR=str(REPO))
-            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-            self.assertIn("is for the machine taxjson is developed on",
-                          r.stderr)
-            self.assertIn("re-run the installer", r.stderr)
+    def test_promote_refuses_without_a_dev_checkout(self):
+        r = self.cli("promote", "v0.3.0", TAXJSON_DEV_DIR="",
+                     TAXJSON_PROD_DIR=str(REPO))
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("is for the machine taxjson is developed on",
+                      r.stderr)
+        self.assertIn("To update this machine: tjs upgrade", r.stderr)
         r = self.cli("promote", TAXJSON_DEV_DIR=str(self.d / "nowhere"))
         self.assertEqual(r.returncode, 2)
         self.assertIn("is not a git checkout", r.stderr)
@@ -475,46 +498,29 @@ class TestChannelsCommand(_Repos):
         self.assertIn("promoting what this machine runs: v0.2.0", r.stdout)
         self.assertEqual(self.origin_channels()["beta"], "v0.2.0")
 
-    def _deploy_env(self, stub_text):
-        stub = self.d / "stub"
-        stub.mkdir(exist_ok=True)
-        for name in ("python3", "python3.12", "python3.13"):
-            (stub / name).write_text(stub_text)
-            (stub / name).chmod(0o755)
-        return dict(PATH=f"{stub}:{self.path}",
-                    TAXJSON_BIN=str(self.d / "bin"))
-
-    def test_deploy_moves_the_production_copy_and_keeps_its_channel(self):
-        # The stub install's `tjs --version` reports the release its
-        # checkout is at, as a real editable install would.
-        env = self._deploy_env(_PY_STUB.replace(
-            'echo "taxjson 0.0.0"',
-            'echo "taxjson $(git -C "$(dirname "$0")/../.." tag --points-at '
-            'HEAD --sort=-v:refname | head -1 | cut -c2-)"'))
-        r = self.cli("deploy", **env)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("channel latest → release v0.3.0", r.stdout)
-        self.assertIn("deployed v0.3.0:", r.stdout)
-        on = self.git(self.prod, "describe", "--tags", "--exact-match")
-        self.assertEqual(on, "v0.3.0")
+    def test_deploy_is_retired_and_names_the_upgrade(self):
+        # Refused wherever it is typed, with or without a release, a
+        # development checkout or not: nothing is run or changed.
+        before = self.git(self.prod, "rev-parse", "HEAD")
+        for args, env, line in (
+                ((), {}, "tjs upgrade vX.Y.Z"),
+                (("0.1.0",), {}, "tjs upgrade v0.1.0"),
+                # (never a line that would be refused in its turn)
+                (("v1",), {}, "tjs upgrade vX.Y.Z"),
+                ((), {"TAXJSON_DEV_DIR": "", "TAXJSON_PROD_DIR": str(REPO)},
+                 "tjs upgrade vX.Y.Z")):
+            with self.subTest(args=args, env=env):
+                r = self.cli("deploy", *args, **env)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn("tjs deploy is retired", r.stderr)
+                self.assertIn(f"That release, now, the channel kept: {line}",
+                              r.stderr)
+                self.assertIn("tjs upgrade latest", r.stderr)
+                self.assertEqual(r.stdout, "")
+        self.assertEqual(self.git(self.prod, "rev-parse", "HEAD"), before)
         self.assertEqual((self.home / ".config" / "taxjson" / "channel")
                          .read_text().strip(), "stable")
-        r = self.cli("deploy", "0.1.0", **env)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        # (v0.1.0's commit also carries the v0.0.x tags of setUp.)
-        self.assertEqual(self.git(self.prod, "rev-parse", "HEAD"),
-                         self.git(self.dev, "rev-parse", "v0.1.0^{commit}"))
-        r = self.cli("deploy", "v1", **env)
-        self.assertEqual(r.returncode, 2)
-        self.assertIn("is not a release", r.stderr)
-
-    def test_deploy_fails_loudly_when_the_version_disagrees(self):
-        # The installed package still reports another version.
-        r = self.cli("deploy", **self._deploy_env(_PY_STUB))
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("the production copy does not run v0.3.0", r.stderr)
-        self.assertIn("--version` says 'taxjson 0.0.0'", r.stderr)
-        self.assertIn("not 'taxjson 0.3.0'", r.stderr)
+        self.assertFalse((self.home / ".local").exists())
 
 
 class TestReleaseGroup(unittest.TestCase):

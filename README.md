@@ -33,9 +33,11 @@ source in [REFERENCES.md](REFERENCES.md).
 
 ## Install
 
-One line, no clone — installs the `stable` release into
-`~/.local/share/taxjson` with its own virtualenv and puts `tjs` on
-your PATH (re-run it to upgrade; it needs git and Python 3.12 or newer):
+One line, no clone — installs the `stable` release as a copy of its
+own under `~/.local/share/taxjson-versions`, with its own virtualenv,
+and puts `tjs` on your PATH (`tjs upgrade` upgrades: the newer release
+is built beside it and the old one stays until you remove it; it needs
+git 2.20 or newer and Python 3.12 or newer):
 
 ```bash
 bash -c "$(curl -fsSL https://taxjson.com/install.sh)"
@@ -328,7 +330,7 @@ lists them only there (`tjs help --all` everywhere).
 | Command | Purpose |
 | --- | --- |
 | [`tjs channels`](docs/commands.md#tjs-channels) | Where each release channel points; what this machine runs |
-| [`tjs deploy`](docs/commands.md#tjs-deploy) | Development machine: install a release here |
+| [`tjs deploy`](docs/commands.md#tjs-deploy) | Retired: `tjs upgrade vX.Y.Z` |
 | [`tjs parser-check`](docs/commands.md#tjs-parser-check) | Development machine: the conformance checks on a parser's fixtures |
 | [`tjs promote`](docs/commands.md#tjs-promote) | Development machine: point `stable` or `beta` at a release |
 
@@ -336,6 +338,13 @@ lists them only there (`tjs help --all` everywhere).
 
 | Command | Purpose |
 | --- | --- |
+| [`tjs install`](docs/commands.md#tjs-install) | Install a release as a copy of its own (`tjs install vX.Y.Z`, or `stable`, `beta`, `latest`) |
+| [`tjs versions`](docs/commands.md#tjs-versions) | The installed releases, the default, the one this shell runs |
+| [`tjs use`](docs/commands.md#tjs-use) | Switch this shell to an installed release (or `TAXJSON_VERSION=vX.Y.Z tjs ...`) |
+| [`tjs default`](docs/commands.md#tjs-default) | The installed release every shell runs (`tjs default vX.Y.Z`) |
+| [`tjs upgrade`](docs/commands.md#tjs-upgrade) | Move the default to the newer release of your channel (`tjs upgrade`; `stable`, `beta`, `latest` or `vX.Y.Z`) |
+| [`tjs uninstall`](docs/commands.md#tjs-uninstall) | Remove an installed copy of a release (`--older-install`: the folder of an install made before the copies) |
+| [`tjs compare-versions`](docs/commands.md#tjs-compare-versions) | Run two installed releases on a copy of the project; what differs in the run's reports, books and exports |
 | [`tjs redact`](docs/commands.md#tjs-redact) | Copy exports with account numbers, names and addresses removed |
 | [`tjs help`](docs/commands.md#tjs-help) | The help page, or one command's (`--all`: both countries') |
 

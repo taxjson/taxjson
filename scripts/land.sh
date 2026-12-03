@@ -65,7 +65,7 @@ done
 for f in scripts/hooks/pre-push scripts/check-pii.sh; do
   [ -f "$f" ] || die "$f is missing from this checkout — the pre-push PII gate cannot run, so nothing is landed."
 done
-git fetch -q origin main || die "Could not fetch main from origin."
+git fetch -q origin refs/heads/main || die "Could not fetch main from origin."
 AHEAD="$(git rev-list --count origin/main..HEAD)"
 BEHIND="$(git rev-list --count HEAD..origin/main)"
 [ "$AHEAD" -gt 0 ] || { echo "Nothing to land: main is origin/main."; exit 0; }

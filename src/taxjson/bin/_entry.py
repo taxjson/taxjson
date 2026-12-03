@@ -49,6 +49,21 @@ def private_umask() -> None:
     os.umask(os.umask(0o077) | 0o077)
 
 
+def _version_override(prog: str) -> None:
+    """TAXJSON_VERSION=vX.Y.Z taxjson-<tool> ...: the tool of that
+    installed side-by-side copy runs, as `tjs` does it (lib/versions
+    .override): not installed, or a release without this tool, stops
+    with exit 2, never this taxjson's tool in its place."""
+    if not os.environ.get("TAXJSON_VERSION"):
+        return
+    from taxjson.lib import versions as vs
+    from taxjson.lib.out import fail
+    try:
+        vs.override(None, sys.argv[1:], prog=prog)
+    except vs.VersionsError as e:
+        fail(e.text, prog=prog, details=e.details, code=2)
+
+
 def __getattr__(name: str) -> Callable[[], Any]:
     if not re.fullmatch(r"[a-z][a-z0-9_]*", name):
         raise AttributeError(name)
@@ -62,6 +77,7 @@ def __getattr__(name: str) -> Callable[[], Any]:
         # a closed pipe is a quiet exit (A2-1426).
         prog = os.path.basename(sys.argv[0]) if sys.argv and sys.argv[0] \
             else console_prog(name)
+        _version_override(console_prog(name))
         # Ctrl-C and a closed stdout pipe: one line / a quiet exit, not
         # a traceback (re-audit A2-1425, A2-0785); run_top_level also
         # replaces unencodable characters (A2-1427).

@@ -398,9 +398,16 @@ _NOT_TRACKED = {".git", "__pycache__", ".mypy_cache", ".ruff_cache", ".pytest_ca
 # checkout's fixtures) denied.
 DENIED = MappingProxyType({
     "channels": "a `git fetch` of the install's remote (lib/channels)",
-    "deploy": "installs a release into this machine's production copy (install.sh, git)",
+    "compare-versions": "runs two of this machine's installs on a copy of the project (lib/compare_versions)",
+    "default": "moves this machine's default install and its launchers (install.sh: lib/versions)",
+    "deploy": "retired: refused, naming `tjs upgrade` (it installed a release on this machine)",
     "fetch": "downloads statements from a broker through the fetcher plugins",
+    "install": "builds a side-by-side install of a release (install.sh, git, pip: lib/versions)",
     "promote": "commits, lands and pushes channels.json (scripts/promote.sh)",
+    "uninstall": "deletes a side-by-side install in the versions folder (lib/versions)",
+    "upgrade": "builds a release as a copy and moves this machine's default (install.sh, git, pip: lib/versions)",
+    "use": "reads this machine's installs and PATH, and prints shell text for them (lib/versions)",
+    "versions": "reads this machine's installs, PATH and their git checkouts (lib/versions)",
 })
 DENIED_FORMS = MappingProxyType({
     ("tips", "--online"): "probes Yahoo Finance",
@@ -529,7 +536,9 @@ _UNBOOKED = " # edit: remove work/crypto_gains.json # edit: remove work/crypto_g
 # ticker.map line suggested, written on the terminal's yes and refused
 # off a terminal. Left out:
 # `fetch` (a broker's servers), `channels`, `deploy` and `promote` (the
-# release channels: git remotes, an install).
+# release channels: git remotes, an install), `install`, `versions`, `use`
+# and `uninstall` (this machine's side-by-side installs: lib/versions),
+# `compare-versions` (it runs two of them: lib/compare_versions).
 EXTRA_COMMANDS = (
     ("demo", "elections"),
     ("demo", "elections --pending"),
@@ -836,6 +845,17 @@ _DENIED_CMD = "a DENIED command"
 REVIEWED_OPTIONS = MappingProxyType({
     ("channels", "--offline"): _DENIED_CMD + " (git remotes, the release channels)",
     ("channels", "--json"): _DENIED_CMD + " (git remotes, the release channels)",
+    ("versions", "--json"): _DENIED_CMD + " (this machine's installs)",
+    ("compare-versions", "--json"): _DENIED_CMD + " (this machine's installs)",
+    ("compare-versions", "--details"): _DENIED_CMD + " (this machine's installs)",
+    ("compare-versions", "--keep"): _DENIED_CMD + " (this machine's installs)",
+    ("default", "--json"): _DENIED_CMD + " (this machine's installs)",
+    ("use", "--init"): _DENIED_CMD + " (this machine's installs)",
+    ("use", "--emit"): _DENIED_CMD + " (this machine's installs)",
+    ("uninstall", "--yes"): _DENIED_CMD + " (this machine's installs)",
+    ("uninstall", "--older-install"): _DENIED_CMD + " (this machine's installs)",
+    ("upgrade", "--dry-run"): _DENIED_CMD + " (this machine's installs)",
+    ("install", "--rebuild"): _DENIED_CMD + " (this machine's installs)",
     ("fetch", "--list"): _DENIED_CMD + " (a broker's servers)",
     ("fetch", "--fetcher"): _DENIED_CMD + " (a broker's servers)",
     ("fetch", "--json"): _DENIED_CMD + " (a broker's servers)",

@@ -13,7 +13,6 @@ from pathlib import Path
 import _hermetic
 import _paths
 
-from _support.release_py_stub import _PY_STUB
 
 
 def _src_first(repo):
@@ -127,27 +126,37 @@ class _Repos(unittest.TestCase):
 
 
 class _Installer(_Repos):
-    """_Repos with stub pythons, a HOME, an install folder and a bin
-    folder, and install.sh run against the origin: the fixture of
+    """_Repos with stand-in pythons, a HOME, a versions folder and a
+    folder for the launchers, and install.sh run against the origin with
+    no mode option (a new install, an upgrade): the fixture of
     TestInstallerChannels, and of the installer tests elsewhere."""
 
     def setUp(self):
         super().setUp()
+        # (the stand-in whose venv says the release its checkout is at:
+        # the installer checks what it built; imported here, that module
+        # imports this one)
+        from _support.release_versions import _PY_STUB as stub_text
         self.stub = self.d / "stub"
         self.stub.mkdir()
         for name in ("python3", "python3.12", "python3.13"):
-            (self.stub / name).write_text(_PY_STUB)
+            (self.stub / name).write_text(stub_text)
             (self.stub / name).chmod(0o755)
         self.home = self.d / "home"
         self.home.mkdir()
-        self.inst = self.d / "inst"
+        self.versions = self.home / ".local" / "share" / "taxjson-versions"
+        # Where an install of the layout before the copies would be.
+        self.inst = self.home / ".local" / "share" / "taxjson"
         self.bin = self.d / "bin"
         self.chfile = self.home / ".config" / "taxjson" / "channel"
+        self.piplog = self.d / "pip.log"
+        self.piplog.write_text("")
 
     def install(self, *args, ok=True, **env):
-        e = dict(GIT_ENV, HOME=str(self.home), TAXJSON_REPO=str(self.origin),
-                 TAXJSON_DIR=str(self.inst), TAXJSON_BIN=str(self.bin),
-                 PATH=f"{self.stub}:{os.environ['PATH']}")
+        e = {k: v for k, v in GIT_ENV.items() if k.startswith("GIT_")}
+        e.update(HOME=str(self.home), TAXJSON_REPO=str(self.origin),
+                 TAXJSON_BIN=str(self.bin), PIPLOG=str(self.piplog),
+                 LANG="C.UTF-8", PATH=f"{self.stub}:/usr/bin:/bin")
         e.update(env)
         r = subprocess.run(["bash", str(REPO / "install.sh"), *args], env=e,
                            capture_output=True, text=True,
@@ -157,10 +166,14 @@ class _Installer(_Repos):
         return r
 
     def on(self):
-        r = subprocess.run(["git", "-C", str(self.inst), "describe", "--tags",
-                            "--exact-match"], capture_output=True, text=True)
-        return r.stdout.strip() or self.git(self.inst, "rev-parse",
-                                            "--abbrev-ref", "HEAD")
+        """The default: the release `tjs` runs."""
+        try:
+            return (self.versions / "default").read_text().strip()
+        except OSError:
+            return None
+
+    def copy(self, tag):
+        return self.versions / tag
 
     def remembered(self):
         return self.chfile.read_text().strip()

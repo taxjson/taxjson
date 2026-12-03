@@ -241,7 +241,8 @@ says the export is an **Excel spreadsheet**: convert it with
 `taxjson-xlsx-to-csv` (the parser reads the converted dates). The
 converter needs the optional `xlsx` extra, which the plain installer
 line leaves out: `TAXJSON_EXTRAS=fx,xlsx bash -c "$(curl -fsSL
-https://taxjson.com/install.sh)"`. It writes each cell as the sheet
+https://taxjson.com/install.sh)"` for a new install, `TAXJSON_EXTRAS=fx,xlsx
+tjs install vX.Y.Z --rebuild` for the release in use. It writes each cell as the sheet
 shows it (a label given twice stays twice, an account number formatted
 with leading zeros keeps them); `--sheet NAME` picks a sheet by its
 name first (a year tab `2025`), else by its index from 0.

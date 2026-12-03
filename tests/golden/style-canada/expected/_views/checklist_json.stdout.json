@@ -29,12 +29,17 @@
       "commands": [
         {
           "command": "bash -c \"$(curl -fsSL https://taxjson.com/install.sh)\"",
-          "note": "installs, or upgrades in place",
+          "note": "installs the stable release, as the default",
           "country": null
         },
         {
           "command": "bash -c \"$(curl -fsSL https://taxjson.com/install.sh)\" _ --channel beta",
-          "note": "stable (the default), beta, latest or dev",
+          "note": "a new install on another channel: stable (the default), beta or latest",
+          "country": null
+        },
+        {
+          "command": "tjs upgrade",
+          "note": "the newer release of your channel, built beside the one in use and made the default (the older one stays: `tjs default vOLD` goes back); `tjs upgrade beta` follows another channel (stable, beta, latest), `tjs upgrade vX.Y.Z` goes to one release",
           "country": null
         },
         {
@@ -48,13 +53,18 @@
           "country": null
         },
         {
+          "command": "tjs install vX.Y.Z",
+          "note": "another release beside the default, to compare with: `tjs versions` lists them, `tjs use vX.Y.Z` switches this shell, `tjs default vX.Y.Z` every shell, `tjs uninstall vX.Y.Z` removes one; `tjs compare-versions vA vB` runs two installed releases on a private copy of this project and shows what differs in the run's reports, books and exports",
+          "country": null
+        },
+        {
           "command": "tjs help",
           "note": "every command by group; `tjs COMMAND -h` explains one",
           "country": null
         }
       ],
       "how": "",
-      "why": "The same line upgrades: the fix for a problem you hit starts with the newest release.",
+      "why": "`tjs upgrade` upgrades: the fix for a problem you hit starts with the newest release.",
       "status": "todo",
       "effective": "todo",
       "detail": "not checked yet: `tjs checklist --run`",

@@ -214,8 +214,9 @@ class TestTjsAlias(unittest.TestCase):
     def test_docs_and_installer_mention_it(self):
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn("`tjs`", readme)
+        # (the installer writes a launcher under each name)
         inst = (REPO_ROOT / "install.sh").read_text(encoding="utf-8")
-        self.assertIn('"$BIN/tjs"', inst)
+        self.assertIn("for n in tjs taxjson; do", inst)
 
 
 # ---------------------------------------------------------------- 4. stats

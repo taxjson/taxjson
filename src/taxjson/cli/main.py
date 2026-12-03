@@ -18,6 +18,7 @@ from taxjson.lib.account_list import (
 )
 from taxjson.lib.out import exit_text, show as _show
 from taxjson.lib.stage_msg import emit_line
+from taxjson.lib.versions import MANAGER_CMDS as _VERSION_CMDS
 
 from taxjson.cli.books import (
     _is_configured_account, _refuse_missing_history_file,
@@ -104,7 +105,78 @@ def _warn_config_once(msg: str) -> None:
 # The release verbs (and the parser check, which reads a checkout's
 # fixtures) read a git checkout, never a tax project: -C/--dir and the
 # project guards do not apply to them.
-_RELEASE_CMDS: Tuple[str, ...] = ("channels", "deploy", "promote", "parser-check")
+# The version commands (lib/versions MANAGER_CMDS) read the installs,
+# never a project either.
+# (lib/versions MANAGER_CMDS, the one list of the version commands: the
+# shim's table, the pinned copy's guard and this tuple are it)
+_RELEASE_CMDS: Tuple[str, ...] = ("deploy", "parser-check") + _VERSION_CMDS
+
+
+def _pinned_guard(parser: argparse.ArgumentParser, argv: List[str],
+                  commands: set) -> None:
+    """A taxjson that runs as a pinned copy (the marker beside its own
+    checkout) stops a version command wherever the real parser finds one
+    on the line (its notion of the global options, of a chain and of
+    `help`), before anything runs, unless the line is that one command
+    and this copy runs it as the manager (lib/versions pinned_may_run,
+    which states the invariant). A copy's shim hands on only a line
+    whose FIRST word is a version command; this is the other half."""
+    from taxjson.lib import versions as vs
+    tag = vs.running_pinned()
+    if tag is None:
+        return
+    start = _command_index(parser, argv, commands)
+    i = 0
+    while i < start:
+        tok = argv[i]
+        act, _val = _global_option(parser, tok)
+        if act is not None and act.nargs == 0:
+            return              # -h / --version: argparse answers, exits
+        if act is None and not tok.startswith("-"):
+            # A word that is no command where the command belongs (`tjs
+            # explain promote`): the parser's own "invalid choice", for
+            # the line is none it accepts. (`--` and an unknown option
+            # are not such a word: argparse would go on to the command.)
+            return
+        i += 2 if _takes_separate_value(parser, tok) else 1
+    segments = _split_command_segments(parser, argv, commands)
+    found = [_command_of(parser, seg, commands) for seg in segments]
+    hit = next((c for c in found if c in vs.MANAGER_CMDS), None)
+    if hit is None:
+        return
+    try:
+        vs.pinned_may_run(tag, hit, alone=len(segments) == 1)
+    except vs.VersionsError as e:
+        _die_input(e.text, *e.details)
+
+
+def _version_override(parser: argparse.ArgumentParser, argv: List[str],
+                      commands: set) -> None:
+    """TAXJSON_VERSION=vX.Y.Z: this command line runs in that installed
+    side-by-side copy (lib/versions.override re-executes its tjs and
+    never returns), before anything of a project is read. A version that
+    is not installed stops here, exit 2: never this taxjson in its
+    place. The version commands ignore it, alone: one chained with
+    another command is refused (no part of a command line runs in a
+    version other than the one named); any other chain goes to the copy
+    whole."""
+    import os
+    from taxjson.lib import versions as vs
+    if not (os.environ.get(vs.OVERRIDE_ENV)
+            or os.environ.get(vs.SHIM_FROM_ENV)):
+        return
+    # The command by the dispatcher's own index (a -C folder named like a
+    # command is not one), and the words after it.
+    at = _command_index(parser, argv, commands)
+    cmd = argv[at] if at < len(argv) else None
+    try:
+        # A line a copy's shim handed over: one version command, alone.
+        vs.handed_over(cmd, argv[at + 1:], sorted(commands), prog=_PROG)
+        os.environ.pop(vs.SHIM_FROM_ENV, None)
+        vs.override(cmd, argv, commands=sorted(commands), prog=_PROG,
+                    rest=argv[at + 1:])
+    except vs.VersionsError as e:
+        _die_input(e.text, *e.details)
 
 
 def _help_country(argv: List[str],
@@ -317,6 +389,8 @@ def _main() -> None:
     private_umask()
     p, sub = _build_parser(_PROG)
     argv = sys.argv[1:]
+    _pinned_guard(p, argv, set(sub.choices))
+    _version_override(p, argv, set(sub.choices))
     p.help_country = _help_country(argv, _prefix_dir(
         p, argv[:_command_index(p, argv, set(sub.choices))]))
     if _no_command(argv, set(sub.choices), p):
@@ -807,7 +881,10 @@ def _refuse_no_project(args: argparse.Namespace) -> None:
     # (a taxjson.toml that is a folder or unreadable: load_config says so)
     if _os_path_lexists(root / _PL.CONFIG) or _PL.year_dirs(root):
         return
-    _die(*_no_project_message(root.resolve(), args.cmd))
+    # compare-versions: exit 1 is its finding (the versions differ), so
+    # no project is exit 2 there, as its other refusals.
+    (_die_input if args.cmd == "compare-versions" else _die)(
+        *_no_project_message(root.resolve(), args.cmd))
 
 
 def _refuse_years_root(args: argparse.Namespace) -> None:

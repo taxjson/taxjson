@@ -1204,7 +1204,9 @@ class TestTheByteProof(_Project):
         _p, sub = _build_parser()
         self.assertEqual(set(BP.DENIED) & BP.REVIEWED, set())
         self.assertEqual(set(sub.choices), set(BP.DENIED) | BP.REVIEWED)
-        self.assertEqual(set(BP.DENIED), {"fetch", "channels", "deploy", "promote"})
+        self.assertEqual(set(BP.DENIED), {"fetch", "channels", "deploy", "promote",
+                                          "install", "versions", "use", "default",
+                                          "upgrade", "uninstall", "compare-versions"})
         for (word, opt) in BP.DENIED_FORMS:
             self.assertIn(word, BP.REVIEWED)
             self.assertIn(opt, sub.choices[word]._option_string_actions)
@@ -1221,7 +1223,9 @@ class TestTheByteProof(_Project):
         total = sum(len(o) for o in BP.registry().values())
         self.assertEqual(len(got) + len(BP.REVIEWED_OPTIONS), total)
         self.assertTrue(all(reason for reason in BP.REVIEWED_OPTIONS.values()))
-        details = [c for c, o in BP.registry().items() if "--details" in o]
+        # (a DENIED command is run by no line: its --details is reviewed)
+        details = [c for c, o in BP.registry().items()
+                   if "--details" in o and c not in BP.DENIED]
         self.assertEqual([c for c in details if (c, "--details") not in got], [])
         # a line that states a refusal passes no option (TJ-4624)
         self.assertEqual(BP.options_reached({"demo": ["sum --json # exit 2"]}), set())
@@ -1258,15 +1262,20 @@ class TestTheByteProof(_Project):
         "bin/taxjson_generate_parser.py": "the anthropic and google SDKs: taxjson-generate-parser is not in TOOLS",
         "bin/taxjson_harvest.py": "the price chain (IBKR, yfinance): cache only with TAXJSON_OFFLINE",
         "bin/to_base_curr.py": "rate downloads: cached rates only with TAXJSON_OFFLINE",
-        "cli/maintainer.py": "channels, deploy, promote: DENIED; parser-check --update-golden: DENIED_FORMS",
         "cli/plan.py": "harvest's text naming the price chain (lib/price_chain): cache only with TAXJSON_OFFLINE",
         "cli/tips.py": "tips --online's Yahoo Finance probe (DENIED_FORMS; skipped with TAXJSON_OFFLINE too)",
+        "cli/versions.py": "install, versions, use, default, upgrade, uninstall, compare-versions: DENIED (the "
+                           "installer, this machine's installs)",
         "lib/channels.py": "git rev-parse/status/describe of this checkout (the build); channels' fetch",
         "lib/checklist.py": "`git status` of the project, read only; the installer's command as text",
         "lib/crypto_prices.py": "crypto price downloads: refused with TAXJSON_OFFLINE",
         "lib/fetchers.py": "the fetcher plugins' entry points: `fetch` is DENIED, the others only list them",
         "lib/install_hint.py": "the installer's command as text",
+        "lib/older_install.py": "uninstall --older-install: DENIED; read-only git and ps looks at an older "
+                                "install's folder, no network",
         "lib/price_chain.py": "IBKR and yfinance: skipped with TAXJSON_OFFLINE",
+        "lib/versions.py": "the side-by-side installs: install.sh and `git ls-remote` (install), an install's "
+                           "git describe (versions): DENIED commands; TAXJSON_VERSION re-executes an installed copy",
         "parsers/registry.py": "a parser class by its module's name, from taxjson's own table",
         "pipeline/dispatch.py": "a stage's module by its name, from taxjson's own table",
         "pipeline/stages.py": "a comment naming yfinance (the rates stage runs to_base_curr)",
@@ -1331,7 +1340,9 @@ class TestTheByteProof(_Project):
                 self.assertEqual(set(once), set(cmds) - hand)
         self.assertTrue({b for b, _c in BP.EXTRA_COMMANDS + BP.OPTION_LINES} <= set(BP._golden.books()))
         reached, every, tools = BP.reach({b: BP.default_commands(b) for b in BP._golden.books()})
-        self.assertEqual(sorted(set(every) - set(reached)), ["channels", "deploy", "fetch", "promote"])
+        self.assertEqual(sorted(set(every) - set(reached)),
+                         ["channels", "compare-versions", "default", "deploy", "fetch", "install", "promote",
+                          "uninstall", "upgrade", "use", "versions"])
         self.assertEqual(tools, ["taxjson-audit", "taxjson-diff", "taxjson-explain", "taxjson-fees-sum",
                                  "taxjson-sum-gains", "taxjson-sum-income"])
         self.assertEqual(BP.console_scripts()["taxjson-sum-gains"], "taxjson_sum_gains")
@@ -1343,7 +1354,8 @@ class TestTheByteProof(_Project):
         total = sum(len(o) for o in BP.registry().values())
         got = BP.options_reached({b: BP.default_commands(b) for b in BP._golden.books()})
         self.assertIn(f"reach {len(reached)} of {len(every)} tjs commands", said.getvalue())
-        self.assertIn("not reached (4): channels, deploy, fetch, promote", said.getvalue())
+        self.assertIn("not reached (11): channels, compare-versions, default, deploy, fetch, install, promote, "
+                      "uninstall, upgrade, use, versions", said.getvalue())
         self.assertIn("stand-alone tools (6 of ", said.getvalue())
         self.assertIn(f"options passed: {len(got)} of {total}", said.getvalue())
         self.assertIn(f"(REVIEWED_OPTIONS): {len(BP.REVIEWED_OPTIONS)}", said.getvalue())

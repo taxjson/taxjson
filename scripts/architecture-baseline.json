@@ -432,7 +432,6 @@
    "tests/features/corporate_actions/test_corp_action_rows_by_broker.py": 1,
    "tests/rules/ca/sl/test_engine_area_denials_locks_and_forms.py": 2,
    "tests/test_engine_edge_cases.py": 1,
-   "tests/test_installer_fetch.py": 1,
    "tests/test_missing_history_lib.py": 1,
    "tests/test_transactions_cmd.py": 1
   }
@@ -816,7 +815,7 @@
    250
   ],
   "src/taxjson/lib/checklist.py::_spec": [
-   431
+   430
   ],
   "src/taxjson/lib/checklist.py::d_run_clean": [
    185

@@ -4159,8 +4159,8 @@ SECTIONS = ("Set up", "Get your files", "Build the books", "Fill the gaps",
 # reads this): every other command in cli/parser._COMMAND_GROUPS must be
 # named by an item.
 EXCLUDED: Dict[str, str] = {
-    "deploy": "development machine only: puts a release on this "
-              "machine's production copy",
+    "deploy": "retired: `tjs upgrade vX.Y.Z` puts a release on this "
+              "machine",
     "promote": "development machine only: moves a release channel",
     "parser-check": "development machine only: the conformance checks on a "
                     "parser's fixtures",
@@ -4213,6 +4213,30 @@ def _check(sid: str, why: str = "", cmds: Tuple[Cmd, ...] = (),
     return Item(sid, base[1], "", why, cmds, how, do, us_how)
 
 
+_VERSION_NOTE = ("what is installed; where each channel points: `tjs "
+                 "channels` (a maintainer command: `tjs help --all` lists "
+                 "it)")
+# The install step's upgrade (lib/versions.py upgrade_plan) and the
+# channel of a new install.
+_CHANNEL_NOTE = ("a new install on another channel: stable (the default), "
+                 "beta or latest")
+_UPGRADE = Cmd(
+    "tjs upgrade",
+    "the newer release of your channel, built beside the one in use and "
+    "made the default (the older one stays: `tjs default vOLD` goes "
+    "back); `tjs upgrade beta` follows another channel (stable, beta, "
+    "latest), `tjs upgrade vX.Y.Z` goes to one release")
+# The side-by-side copies (lib/versions.py), named in the install step.
+_SIDE_BY_SIDE = Cmd(
+    "tjs install vX.Y.Z",
+    "another release beside the default, to compare with: `tjs versions` "
+    "lists them, `tjs use vX.Y.Z` switches this shell, `tjs default "
+    "vX.Y.Z` every shell, `tjs uninstall vX.Y.Z` removes one; `tjs "
+    "compare-versions vA vB` runs two installed "
+    "releases on a private copy of this project and shows what differs in "
+    "the run's reports, books and exports")
+
+
 def _spec(year: int, country: Optional[str]) -> List[Item]:
     """Every item, in order, before the country's commands are picked.
     `year` fills the example commands; `country` (None outside a project)
@@ -4222,16 +4246,15 @@ def _spec(year: int, country: Optional[str]) -> List[Item]:
     return [
         # -------------------------------------------------------- set up
         Item("install", "Set up", "Install or upgrade taxjson",
-             "The same line upgrades: the fix for a problem you hit "
+             "`tjs upgrade` upgrades: the fix for a problem you hit "
              "starts with the newest release.",
-             (Cmd(INSTALL, "installs, or upgrades in place"),
-              Cmd(INSTALL + " _ --channel beta",
-                  "stable (the default), beta, latest or dev"),
+             (Cmd(INSTALL, "installs the stable release, as the default"),
+              Cmd(INSTALL + " _ --channel beta", _CHANNEL_NOTE),
+              _UPGRADE,
               Cmd(INSTALL + " _ --without-fetch",
                   "leave out the taxjson-fetch plugin"),
-              Cmd("tjs --version", "what is installed; where each "
-                  "channel points: `tjs channels` (a maintainer command: "
-                  "`tjs help --all` lists it)"),
+              Cmd("tjs --version", _VERSION_NOTE),
+              _SIDE_BY_SIDE,
               Cmd("tjs help", "every command by group; `tjs COMMAND -h` "
                   "explains one"))),
         Item("init", "Set up", "Create the year's project",

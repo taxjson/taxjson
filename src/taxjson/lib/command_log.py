@@ -80,9 +80,12 @@ KEEP_DEFAULT = 20
 HEADER = "# taxjson log: "
 # Commands that write no log: the help page; redact (its old -> new id map
 # is shown here only, never written: bin/taxjson_redact); the release verbs
-# (they read a git checkout, never a project).
+# (they read a git checkout, never a project) and the version commands
+# (the installs: lib/versions); compare-versions (it never writes the
+# project: lib/compare_versions).
 UNLOGGED = frozenset({"help", "redact", "channels", "deploy", "promote",
-                      "parser-check"})
+                      "parser-check", "install", "versions", "use",
+                      "upgrade", "uninstall", "compare-versions"})
 # Set while a log is open to this process's id: a `tjs` it starts (the
 # checklist's `--run` commands, the subprocess dispatch) writes no log of
 # its own when its parent is the one named.

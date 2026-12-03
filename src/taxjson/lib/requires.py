@@ -67,7 +67,7 @@ INIT_FEATURES: Tuple[str, ...] = ("missing_history_tt", "elections_json")
 
 _SPEC_RE = re.compile(r"\s*>=\s*(\d+)\.(\d+)\.(\d+)\s*")
 _EXAMPLE = '">=0.27.1"'
-UPGRADE = "upgrade: `tjs deploy` or re-run the installer"
+UPGRADE = "upgrade: `tjs upgrade`"
 
 Version = Tuple[int, int, int]
 

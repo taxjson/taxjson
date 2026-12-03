@@ -665,6 +665,37 @@ def _crypto_sends_pool_notes(report: Dict[str, Any], doc: Any) -> None:
                              f"{a['symbol']}: {a['id']}" for a in fresh])
 
 
+def _compare_versions_hint(root: Path, name: Optional[str],
+                           other: Optional[str]) -> Optional[str]:
+    """The line that sends `tjs compare vA vB` (two words that read as
+    versions), or `tjs compare vX.Y.Z` naming an installed side-by-side
+    copy and no snapshot, to `tjs compare-versions`; None for anything
+    else. Never changes what a snapshot's name does."""
+    from taxjson.lib import compare as _cmp
+    from taxjson.lib import versions as vs
+
+    def version(word: Optional[str]) -> bool:
+        return bool(word) and (word in (vs.DEV, vs.DEFAULT)
+                               or vs.tag_of(word) is not None)
+    if other is not None:
+        if not (version(name) and version(other)):
+            return None
+        return (f"Two installed versions are compared by another command: "
+                f"tjs compare-versions {name} {other}")
+    tag = vs.tag_of(name)
+    if tag is None or _cmp.snap_dir(root, str(name)).exists():
+        return None
+    try:
+        installed = vs.copy_state(vs.copy_dir(tag), tag)[0] == "installed"
+    except vs.VersionsError:
+        return None
+    if not installed:
+        return None
+    return (f"{tag} is an installed version, and no snapshot has that "
+            f"name. Two installed versions are compared by another "
+            f"command: tjs compare-versions {tag} default")
+
+
 def cmd_compare(args: argparse.Namespace) -> None:
     """`tjs compare [NAME] [--save NAME] [--delete NAME] [--list]`:
     reports/ against a snapshot of an earlier run (lib/compare): the
@@ -673,6 +704,12 @@ def cmd_compare(args: argparse.Namespace) -> None:
     account figure moved."""
     from taxjson.lib import compare as _cmp
     root = Path(args.dir).resolve()
+    hint = _compare_versions_hint(root, args.name, args.other)
+    if args.other is not None:
+        _die_input(f"unrecognized arguments: {args.other}",
+                   *([hint] if hint else
+                     ["`tjs compare` takes one NAME: a snapshot of an "
+                      "earlier run."]))
     cfg = load_config(root)
     _json = getattr(args, "json", False)
     try:
@@ -706,13 +743,14 @@ def cmd_compare(args: argparse.Namespace) -> None:
                     d.line(ln)
             return
         if not (root / "reports").is_dir():
-            _die_input("no reports/ — run `tjs run` first")
+            _die_input("no reports/ — run `tjs run` first",
+                       *([hint] if hint else []))
         doc = _cmp.compare(root, cfg, args.name or _cmp.PREV,
                            details=_details(args) or _json)
     except _cmp.CompareError as e:
         # A refusal (nothing to compare with) is exit 2; exit 1 is the
         # finding, a report that differs (cli_diag's convention).
-        _die_input(str(e))
+        _die_input(str(e), *([hint] if hint else []))
     if _json:
         _json_out(doc, schema="compare")
     else:
@@ -1958,10 +1996,14 @@ def _register_compare(sub: argparse._SubParsersAction) -> None:
              "by close-year), or a full copy made by `tjs snapshot`. "
              "Shows the account figures that moved, the "
              "report files and the inputs that changed; exit 1 when a "
-             "report differs.")
+             "report differs. Two installed versions of the program on "
+             "this project: `tjs compare-versions A B`.")
     p_cmp.add_argument("name", nargs="?", default=None,
                        help="prev (default), filed, a saved name, or a "
                             "`tjs snapshot` name or its folder")
+    # (a second word: two versions meant for `tjs compare-versions`)
+    p_cmp.add_argument("other", nargs="?", default=None,
+                       help=argparse.SUPPRESS)
     p_cmp.add_argument("--save", metavar="NAME",
                        help="Keep the current reports/ as NAME")
     p_cmp.add_argument("--delete", metavar="NAME",

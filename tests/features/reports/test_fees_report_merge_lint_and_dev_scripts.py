@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from _style import CapturedWidth
 import _paths
-from _support.release_py_stub import _PY_STUB
+from _support.release_versions import _PY_STUB
 
 
 # Captured output (TAXJSON_WIDTH=0, as scripts/ci.sh runs the suite):
@@ -397,22 +397,29 @@ class TestInstallerTagSelection(unittest.TestCase):
                 (stub / name).write_text(_PY_STUB)
                 (stub / name).chmod(0o755)
             env = dict(os.environ, HOME=str(d), TAXJSON_REPO=str(src),
-                       TAXJSON_DIR=str(d / "inst"), TAXJSON_BIN=str(d / "bin"),
-                       PATH=f"{stub}:{os.environ['PATH']}",
+                       TAXJSON_BIN=str(d / "bin"), PIPLOG=str(d / "pip.log"),
+                       PATH=f"{stub}:/usr/bin:/bin",
                        GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+            env.pop("TAXJSON_CHANNEL", None)
+            env.pop("TAXJSON_VERSIONS_DIR", None)
+            versions = d / ".local" / "share" / "taxjson-versions"
 
             def install():
                 r = subprocess.run(["bash", str(REPO / "install.sh")], env=env,
                                    capture_output=True, text=True,
                                    stdin=subprocess.DEVNULL)
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-                return self._git(d / "inst", "describe", "--tags",
-                                 "--exact-match")
+                tag = (versions / "default").read_text().strip()
+                self.assertEqual(self._git(versions / tag, "describe",
+                                           "--tags", "--exact-match"), tag)
+                return tag
             self.assertEqual(install(), "v0.10.0",
                              "an rc / four-part / two-part tag never ships")
-            self.assertTrue((d / "bin" / "taxjson").is_symlink())
-            # The short name `tjs` is linked beside it (owner request).
-            self.assertTrue((d / "bin" / "tjs").is_symlink())
+            # `taxjson` and its short name `tjs` (owner request): the
+            # launchers of the default copy.
+            for name in ("taxjson", "tjs"):
+                self.assertIn("taxjson launcher of the default copy",
+                              (d / "bin" / name).read_text())
             (src / "f.txt").write_text("next\n")
             self._git(src, "commit", "-q", "-am", "next")
             self._git(src, "tag", "-a", "v0.10.1", "-m", "v0.10.1")

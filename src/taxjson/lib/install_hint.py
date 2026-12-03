@@ -18,7 +18,9 @@ def extra_hint(extra: str) -> str:
     """How to add an optional extra (fx, ibkr, xlsx...) to taxjson's
     own environment."""
     extras = "fx" if extra == "fx" else f"fx,{extra}"
-    return (f"install the [{extra}] extra into taxjson's environment: "
-            f"re-run the installer with TAXJSON_EXTRAS={extras} "
-            f"(`TAXJSON_EXTRAS={extras} {INSTALLER}`), or from a "
-            f"checkout `pip install -e '.[{extra}]'` — {NOT_ON_PYPI}")
+    return (f"build the release in use again with the [{extra}] extra: "
+            f"`TAXJSON_EXTRAS={extras} tjs install vX.Y.Z --rebuild` "
+            f"(vX.Y.Z: what `tjs --version` says; the extras are fixed "
+            f"when a copy is built, and the next `tjs upgrade` keeps "
+            f"them), or from a checkout `pip install -e '.[{extra}]'` — "
+            f"{NOT_ON_PYPI}")

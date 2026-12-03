@@ -17,7 +17,7 @@ wait ("How a release reaches the public repo", below).
 | `beta` | the release `channels.json` on the public `main` names | you promote (`scripts/promote.sh vX.Y.Z beta`); the publisher copies it on its next run |
 | `stable` | the release `channels.json` on the public `main` names — **what new installs get** | you promote (`scripts/promote.sh vX.Y.Z`); the publisher copies it on its next run |
 
-`dev` (the `main` branch) and a pinned `vX.Y.Z` are installer channels too.
+There are no other channels: the installer's `dev` channel (the `main` branch) is gone, and a version is never remembered as a channel (`tjs upgrade vX.Y.Z` goes to one release, once).
 
 ## How a release reaches the public repo
 
@@ -90,23 +90,29 @@ scripts/promote.sh v0.17.0            # stable → v0.17.0
 scripts/channels.sh                   # where every channel points, and the releases
 ```
 
-On the development machine the CLI has the same verbs. They find the
-development checkout through `TAXJSON_DEV_DIR`, or the git checkout the
-running `taxjson` is an editable install of (as long as that is not the
-production copy):
+On the development machine the CLI has the same verbs. `promote` finds
+the development checkout through `TAXJSON_DEV_DIR`, or the git checkout
+the running `taxjson` is an editable install of:
 
 ```bash
-tjs deploy               # this machine's production copy → the newest published tag   (tjs deploy v0.17.0 for one)
+tjs upgrade v0.17.0      # this machine's default → that release, now (the remembered channel is kept)
+tjs upgrade latest       # ... or follow the newest tag from now on: then `tjs upgrade` after each release
 tjs promote v0.17.0      # stable → v0.17.0   (tjs promote v0.17.0 beta; no version = what this machine runs)
 tjs channels             # where everything points (works on any install; --json, all)
 ```
 
-`deploy` then checks that the production copy is checked out at the tag and that its `tjs --version` reports that release, and fails loudly (exit 1) when either disagrees. `promote` and `deploy` refuse anywhere no development checkout is found;
-everyone else upgrades by re-running the installer.
+`tjs upgrade` builds the release as a copy beside the one in use and
+makes it the default; every build checks that the copy is at the tag
+and that its `tjs --version` reports that release, and stops (exit 1)
+when either disagrees. `tjs deploy`, which did this for the one
+checkout an older installer kept, is retired: it refuses and names
+`tjs upgrade`. `promote` refuses anywhere no development checkout is
+found; everyone upgrades with `tjs upgrade`.
 
-So the rhythm is: tag as often as you like, and `tjs deploy` each tag to
-your own production copy once it is published (the production copy is a
-clone of the public repo; it runs your real books on the release before
+So the rhythm is: tag as often as you like, and `tjs upgrade vX.Y.Z`
+(or `tjs upgrade` on the `latest` channel) on your own machine once the
+tag is published (the copy is a clone of the repository at that tag; it
+runs your real books on the release before
 anyone else moves to it); promote to `beta` when a release is worth testers'
 time; promote to `stable` once it has run for a while without surprises
 — real books run on it, `check-filed` clean. Rolling `stable` back is
@@ -170,28 +176,52 @@ address, else `taxjson/taxjson`), which `check-public.sh` scans.
 
 ### What the installer does with a channel
 
-`install.sh` resolves `stable` (the default), `beta`, `latest`, `dev` or
-`vX.Y.Z` (`--channel NAME`, or `TAXJSON_CHANNEL=NAME`; `release`, the old
-name, means `latest`), prints `channel stable → release v0.17.0`, and
-remembers the channel in `~/.config/taxjson/channel` (outside the clone),
-so re-running the installer upgrades along the same channel. A pinned
-version is remembered too: re-running stays there until another channel
-is named. A channel never moves an install backwards — an install
-running ahead of its channel (after `tjs deploy`, or a switch from
-`latest` to `stable`) stays put until the channel passes it; naming a
+`install.sh` (what `tjs upgrade` runs) resolves `stable` (the default),
+`beta` or `latest` (`--channel NAME`, or `TAXJSON_CHANNEL=NAME`;
+`release`, the old name, means `latest`), prints `channel stable →
+release v0.17.0`, builds that release as a copy in the versions folder
+when it is not installed, makes it the default, and
+remembers the channel in `~/.config/taxjson/channel`,
+so `tjs upgrade` follows the same channel. Only a channel is
+remembered: a version named (`--version vX.Y.Z`, `tjs upgrade vX.Y.Z`)
+moves the default there once. A channel never moves the default
+backwards — a machine running ahead of its channel (after `tjs upgrade
+vX.Y.Z`, or a switch from `latest` to `stable`) stays put until the
+channel passes it; naming a
 version is how to go back. It installs only an annotated tag on
 `main`'s history (tags are not signed; this is not a signature check).
-`TAXJSON_DRY_RUN=1` prints what it would pick and stops: an existing
-install only has its tags fetched; a missing one is not created (the
-channel is resolved in a temporary clone that is removed).
+`TAXJSON_DRY_RUN=1` (`tjs upgrade --dry-run`) prints what it would pick
+and do, and stops: the releases are read into a temporary folder that
+is removed, and nothing on the machine is made or changed.
 
 The installer script is on the `stable` schedule too: taxjson.com's
 `install.sh` shim fetches it from the release `stable` names, not from
-`main` (only the `dev` channel runs `main`'s). A change to `install.sh`
+`main`. A change to `install.sh`
 reaches new users when you promote the release that carries it. The
 first release that carries channels needs promoting to `stable` before
 `--channel` works through the shim: until then the shim runs the older
 installer, which installs the newest release and knows no `--channel`.
+
+### The installer's size, and what it keeps
+
+`install.sh` must stay **under 110,000 bytes**
+(`tests/features/install/test_installer_size_and_start.py`). The install
+line is `bash -c "$(curl -fsSL https://taxjson.com/install.sh)"`: the
+whole script is one argument of `bash`, and Linux allows one argument
+131,072 bytes (`MAX_ARG_STRLEN`); above that nothing runs ("Argument
+list too long"), on every Linux and WSL machine, while macOS would not
+show it. So the script holds only what must run before any taxjson
+exists: reading the releases into the mirror, building a copy, the
+shims and launchers, the default, the locks. What can run in an
+installed taxjson is Python: the look at an older install and its
+removal (`src/taxjson/lib/older_install.py`), `tjs channels`, the
+version commands. Its comments are short for the same reason; the
+layout is described in [commands.md](commands.md#tjs-install) and
+[upgrading.md](upgrading.md#switching-versions).
+
+The releases are read by full ref names (`refs/heads/main` in the
+mirror, `refs/remotes/origin/main` in a copy): a tag named `main` or
+`origin/main` on the remote is never taken for the branch.
 
 ## Dependency locks
 
@@ -679,8 +709,8 @@ which renames the matrix checks: update the ruleset's required checks
 
 ## Rolling back
 
-Never move or delete a published tag — installers may already have it. Roll the channel back instead: `scripts/promote.sh v0.16.0` (it asks before moving `stable` backwards; the fast lane has no wait), and new installs on `stable` get the good release again once the publisher has run (start a run by hand to hurry it). Installs already on the bad release stay there — a channel never moves an install backwards — until the fix ships: fix it on `main` (`scripts/land.sh`), release the next patch (`scripts/release.sh v0.17.1 --prepare`, then `scripts/release.sh v0.17.1`; it publishes after its wait), and promote that. A user who cannot wait pins the good release: `--channel v0.16.0`.
+Never move or delete a published tag — installers may already have it. Roll the channel back instead: `scripts/promote.sh v0.16.0` (it asks before moving `stable` backwards; the fast lane has no wait), and new installs on `stable` get the good release again once the publisher has run (start a run by hand to hurry it). Installs already on the bad release stay there — a channel never moves an install backwards — until the fix ships: fix it on `main` (`scripts/land.sh`), release the next patch (`scripts/release.sh v0.17.1 --prepare`, then `scripts/release.sh v0.17.1`; it publishes after its wait), and promote that. A user who cannot wait goes back to the good release: `tjs upgrade v0.16.0` (or `tjs default v0.16.0` when that copy is still installed).
 
-## Your own production install
+## Your own install
 
-Develop in the clone (`scripts/dev-setup.sh`, then `source setup.sh`), but run real books on a release: the installer's checkout under `~/.local/share/taxjson` (`TAXJSON_PROD_DIR` tells the release verbs when it is elsewhere) is the production copy, and `taxjson` on your PATH points at it. `tjs deploy` puts each new tag there once it is published. `--channel dev` follows the public `main`, which changes only with releases; to try an unreleased fix on real data, run a build of the dev checkout (a `git archive` export, not a clone) from the tax folder. There is no follow-a-channel timer (Hatchabot's `follow-channel.sh`): a tax tool upgrades when you re-run the installer, not behind your back.
+Develop in the clone (`scripts/dev-setup.sh`, then `source setup.sh`), but run real books on a release: the default copy under `~/.local/share/taxjson-versions`, which `tjs` on your PATH runs through the launcher in `~/.local/bin`. `tjs upgrade vX.Y.Z` puts each new tag there once it is published; the release you were on stays beside it (`tjs default vOLD` goes back, `tjs compare-versions vOLD vNEW` shows what differs; [upgrading.md](upgrading.md#switching-versions)). Typed to the development checkout's own `tjs` (after `source setup.sh`), `tjs upgrade` says so first: the checkout's unreleased installer does the work, and the releases come from the repository the versions folder belongs to (the first time: `TAXJSON_REPO`, else the checkout's `origin`). **A versions folder belongs to one repository** (recorded in `~/.local/share/taxjson-versions/.repository`): the development repository and the public one tag the same release names on different commits (above: the publisher makes its own), so the copies of one are never releases of the other, and a run that names another repository is refused. To run releases of the public repository on a machine that was installed from the development one, either keep both (`TAXJSON_VERSIONS_DIR=/another/folder TAXJSON_REPO=<the other> TAXJSON_BIN=/another/bin bash install.sh`: each folder has its own copies, default and launchers), or remove the versions folder and install again from the other repository (every copy is built again; the projects are untouched). Removing only `.repo`, the mirror, changes nothing of this: it is a cache of what was read. There is no `dev` channel: the public `main` changes only with releases; to try an unreleased fix on real data, run a build of the dev checkout (a `git archive` export, not a clone) from the tax folder. There is no follow-a-channel timer (Hatchabot's `follow-channel.sh`): a tax tool upgrades when you type `tjs upgrade`, not behind your back.
