@@ -1840,43 +1840,47 @@ def _foot(values) -> float:
     return M.shown(sum(M.shown(float(v or 0.0), 2) for v in values), 2)
 
 
-def _box18_fractions(root: Path, rules=None
-                     ) -> Optional[Dict[Tuple[str, str], float]]:
-    """{(account, row id): share of the DIVIDEND row that is a T5 box 18
-    capital-gains dividend} from the project's [[capital_gains_dividends]]
-    (taxjson.toml; lib/cg_dividends; tax-logic CA-INC-06), or None
-    without entries. Canada only: a US project's table is refused with
-    the rest of the config (lib/country CONFIG_COUNTRY). Matched over
-    EVERY year in the native books, on the dividend's tax date; an
-    entry without an account covers the taxable accounts."""
-    from taxjson.lib.cg_dividends import (CgDividendMapError, allocate,
-                                          entries_from_config)
+def _box18_split(root: Path, rules=None, *, accounts=None, base=False):
+    """lib/cg_dividends.box18_split over the project's books: the T5 box
+    18 capital-gains dividends its [[capital_gains_dividends]] names
+    (tax-logic CA-INC-06), or None without entries. Canada only: a US
+    project's table is refused with the rest of the config (lib/country
+    CONFIG_COUNTRY). Matched over EVERY year in the native books, on the
+    dividend's tax date; an entry without an account covers the taxable
+    accounts. `base`: the amounts from each account's base book, in the
+    base currency. A book that cannot be read, or a base book that is
+    missing, stops the view naming it (exit 2: backlog TJ-0641,
+    TJ-5621); an entry that cannot be applied stops it naming the entry
+    (exit 1)."""
+    from taxjson.lib import cg_dividends as CGD
+    cfg = load_config(root, missing_ok=True)
     try:
-        entries = entries_from_config(load_config(root, missing_ok=True))
-    except CgDividendMapError as e:
+        if CGD.entries_from_config(cfg) is None:
+            return None
+    except CGD.CgDividendMapError as e:
         _die(str(e))
-    if entries is None:
-        return None
     if rules is None:
         rules = _view_income_rules(root)
-    date_of = (rules.income_date if rules is not None
-               else (lambda t: str(t.get("date") or "")))
     cache = root / "work"
-    rows: List[Tuple[str, dict]] = []
+    natives: Dict[str, List[dict]] = {}
     for acct in _discover_tx_accounts(cache):
         native = _native_tx_file(cache, acct)
-        if native is None:
-            continue
-        for t in _load_json_or_die(native).get("transactions", []):
-            if t.get("action") == "DIVIDEND":
-                rows.append((acct, t))
-    groups = _account_group_of(root)
-    taxable = ({a for a, g in groups.items() if g == "taxable"}
-               if groups else None)
+        if native is not None:
+            natives[acct] = _load_json_or_die(native).get("transactions", [])
     try:
-        return allocate(entries, rows, date_of=date_of,
-                        default_accounts=taxable)
-    except CgDividendMapError as e:
+        return CGD.box18_split(
+            cfg, natives, accounts=accounts, base_books=cache if base else None,
+            date_of=(rules.income_date if rules is not None
+                     else (lambda t: str(t.get("date") or ""))))
+    except CGD.Box18BookError as e:
+        _die_input(f"{_out_relpath(e.path, root)} is missing"
+                   if not e.path.exists() else
+                   f"could not read {_work_read_why(e.path, e.cause, root)}",
+                   f"It holds the T5 box 18 capital-gains dividends "
+                   f"[[capital_gains_dividends]] names in {e.account}; "
+                   f"without it they would be left out. Re-run `tjs run` "
+                   f"to rebuild it.")
+    except CGD.CgDividendMapError as e:
         _die(str(e))
 
 
@@ -2188,20 +2192,22 @@ def _run_state_problems(root: Path, cfg: Dict[str, Any]) -> List[str]:
     books the filing commands read: validation ERRORs in the last run,
     an account deferred on pending elections, inputs changed since the
     last full run (a failed run leaves them newer than the artifacts),
-    an account with inputs but no report. [] when clean or when there
-    is nothing to judge (no reports yet). The report commands used to
-    serve these books with rc 0 and no word (R1-252, S049-11). A
-    "blocked" step with work/ books but no reports/ (a run that died
-    before writing them) is a problem too: close-year locked those with
-    rc 0 (A2-0035, A2-0658)."""
+    an account with inputs but no report, books another taxjson built
+    (TJ-5613). [] when clean or when there is nothing to judge (no
+    reports yet). The report commands used to serve these books with rc 0
+    and no word (R1-252, S049-11). A "blocked" step with work/ books but
+    no reports/ (a run that died before writing them) is a problem too:
+    close-year locked those with rc 0 (A2-0035, A2-0658)."""
     from taxjson.lib.checklist import Ctx, RunHelpersMissing, d_run_clean
+    from taxjson.pipeline.freshness import package_fingerprint
     try:
         from datetime import date as _d
         year = int(settings_of(cfg).year or 0)
         # (No run's readers: d_run_clean asks none; one that came to would
         # stop here, never read as clean books: TJ-3539.)
         res = d_run_clean(Ctx(root, cfg, year, _d.today(),
-                              lambda *a, **k: (0, "", "")))
+                              lambda *a, **k: (0, "", ""),
+                              package_fingerprint=package_fingerprint))
     except RunHelpersMissing:
         raise
     except Exception:                                   # noqa: BLE001
@@ -2245,7 +2251,8 @@ def _books_older_than_inputs(root: Path, cfg: Dict[str, Any], *,
     (a lock of that year or a later one, closed from these books since,
     moves none of its figures: checklist `inputs_changed`)."""
     from taxjson.lib.checklist import inputs_changed
-    from taxjson.lib.fingerprint_record import FINGERPRINT_FILE, books_code
+    from taxjson.lib.fingerprint_record import (BUILT_BY_OTHER_CODE, FINGERPRINT_FILE,
+                                                built_by_other_code)
     from taxjson.pipeline.freshness import package_fingerprint
     try:
         diff = inputs_changed(root, cfg, read_upto=read_upto)
@@ -2256,9 +2263,8 @@ def _books_older_than_inputs(root: Path, cfg: Dict[str, Any], *,
     if diff is None:
         return (f"no full `tjs run` recorded what the books in work/ were built "
                 f"from (work/{FINGERPRINT_FILE})")
-    if books_code(root) != package_fingerprint():
-        return ("the books in work/ were built by another taxjson (the last full "
-                "run's record names other code)")
+    if built_by_other_code(root, package_fingerprint()):
+        return BUILT_BY_OTHER_CODE      # (the views' banner says it: TJ-5613)
     return ""
 
 
@@ -2377,12 +2383,17 @@ def _refuse_other_country_books(root: Path, cfg: Dict[str, Any]) -> None:
 
 def _warn_run_state(root: Path, cfg: Dict[str, Any]) -> List[str]:
     """Loud stderr banner for _run_state_problems; returns them. Books
-    built under the other country are refused outright."""
+    built under the other country are refused outright. The headline
+    alone (shown to a person) names books another taxjson built, as it
+    names a filed year's changed inputs (TJ-5613)."""
+    from taxjson.lib.fingerprint_record import BUILT_BY_OTHER_CODE
     _refuse_other_country_books(root, cfg)
     probs = _run_state_problems(root, cfg)
     if probs and _brief(sys.stderr):
         _filed = ("; the filed year's inputs changed"
                   if _filed_year_stale_hint(root, cfg, probs) else "")
+        if BUILT_BY_OTHER_CODE in probs:
+            _filed += "; built by another taxjson"
         _say("warning", f"these books are not the clean result of the "
              f"current inputs ({_count_noun(len(probs), 'problem')}"
              f"{_filed}): `tjs checklist --run`", prog=_cmd_prog())

@@ -1044,7 +1044,7 @@ def load_books(root: Path, cfg: Dict[str, Any], year: int,
     withholding with its payment, ROC by its ACB date, interest when
     paid. `unread` gets each account with inputs and no readable books:
     its income was not compared (backlog TJ-0305)."""
-    from taxjson.lib.cg_dividends import allocate, entries_from_config
+    from taxjson.lib.cg_dividends import box18_split
     from taxjson.characterize.income_dating import (is_canadian_issuer,
                                                     is_return_of_capital)
     from taxjson.lib.income_dating import IncomeRules
@@ -1053,7 +1053,7 @@ def load_books(root: Path, cfg: Dict[str, Any], year: int,
     problems: List[str] = []
     accounts = list(accounts)
     natives: Dict[str, Dict[str, dict]] = {}
-    native_divs: List[Tuple[str, dict]] = []
+    native_rows: Dict[str, List[dict]] = {}
     for acct in sorted(set(accounts) | set(_all_accounts(cache))):
         doc = _native_doc(cache, acct)
         if doc is None:
@@ -1061,15 +1061,11 @@ def load_books(root: Path, cfg: Dict[str, Any], year: int,
         rows = [t for t in doc.get("transactions") or []
                 if isinstance(t, dict)]
         natives[acct] = {str(t.get("id")): t for t in rows}
-        native_divs += [(acct, t) for t in rows
-                        if t.get("action") == "DIVIDEND"]
-    entries = entries_from_config(cfg)
-    frac: Dict[Tuple[str, str], float] = {}
-    if entries:
-        taxable = {n for n, a in accounts_of(cfg).items()
-                   if str(a.type or "") == "taxable"}
-        frac = allocate(entries, native_divs, date_of=rules.income_date,
-                        default_accounts=taxable)
+        native_rows[acct] = rows
+    # Each named row's box 18 part, native, as the views take it
+    # (lib/cg_dividends, backlog TJ-5621).
+    split = box18_split(cfg, native_rows, date_of=rules.income_date)
+    box18 = split.rows if split is not None else {}
     ystr = str(year)
     out: List[BookRow] = []
     for acct in accounts:
@@ -1142,7 +1138,7 @@ def load_books(root: Path, cfg: Dict[str, Any], year: int,
                         or float(n.get("gross_amount") or 0.0)
             else:
                 ncur, namt = str(t.get("currency") or "CAD").upper(), amt
-            f = frac.get((acct, str(t.get("id")))) \
+            b18 = box18.get((acct, str(t.get("id")))) \
                 if act == "DIVIDEND" else None
             sym = str(t.get("symbol") or "")
             out.append(BookRow(
@@ -1152,7 +1148,7 @@ def load_books(root: Path, cfg: Dict[str, Any], year: int,
                 tax_date=str(d)[:10],
                 source=str(t.get("source") or ""),
                 source_hash=str(t.get("source_account") or ""),
-                category=cat, cg_part=(namt * f) if f else 0.0,
+                category=cat, cg_part=b18.box18 if b18 is not None else 0.0,
                 pil=(act == "DIVIDEND_IN_LIEU"),
                 hashes=((str(t["source_account"]),)
                         if t.get("source_account")

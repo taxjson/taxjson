@@ -223,8 +223,8 @@ class TestUnreadableBooksStopTheView(unittest.TestCase):
     """S041-17: a view never answers from part of the books. A2-0911:
     `gains` reads <acct>_raw_gains.json through _load_json_or_die
     (cmd_gains); A2-1604: the same die-on-unreadable load in
-    _dist_adjust_rows (roc / roc-sum), _box18_fractions (divs-sum,
-    estimate, t1135) and cmd_option_boundary. A warn-and-continue load
+    _dist_adjust_rows (roc / roc-sum), _box18_split (divs-sum,
+    estimate, carryover) and cmd_option_boundary. A warn-and-continue load
     made each answer from the readable part with exit 0.
 
     Formerly: test_fix_a2_pins3_g6b.TestUnreadableBooksStopTheView"""
@@ -267,7 +267,7 @@ class TestUnreadableBooksStopTheView(unittest.TestCase):
         self.assertIn("work/cash_base.json", err.getvalue())
 
     @rule(R.CA_INC_06)
-    def test_box18_fractions_stops_on_a_truncated_native_book(self):
+    def test_box18_split_stops_on_a_truncated_native_book(self):
         from taxjson.cli import common as cli_common
         with tempfile.TemporaryDirectory() as td:
             root = self._proj(td)
@@ -279,7 +279,7 @@ class TestUnreadableBooksStopTheView(unittest.TestCase):
             err = io.StringIO()
             with self.assertRaises(SystemExit) as cm, \
                     contextlib.redirect_stderr(err):
-                cli_common._box18_fractions(root)
+                cli_common._box18_split(root)
         # (exit 2, an input that cannot be read: backlog TJ-0596)
         self.assertEqual(cm.exception.code, 2)
         self.assertIn("work/cash_raw.json", err.getvalue())

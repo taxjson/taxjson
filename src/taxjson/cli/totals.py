@@ -15,7 +15,7 @@ from taxjson.lib.report_fmt import fmt_money
 from taxjson.lib import out as _out
 
 from taxjson.cli.common import (
-    _account_group_of, _accounts, _base_currency, _basis_label, _box18_fractions,
+    _account_group_of, _accounts, _base_currency, _basis_label, _box18_split,
     _CAPITALIZED_LBL,
     _capitalized_pil_shares, _collect_period_txs, _discover_tx_accounts,
     _dist_adjust_rows, _exec_tool, _foot, _gains_all_file, _gains_row_date,
@@ -873,10 +873,10 @@ def cmd_divs_sum(args: argparse.Namespace) -> None:
     staking: Dict[str, float] = {}
     staking_taxable: Dict[str, float] = {}
     staking_accts = set()
-    # T5 box 18 capital-gains dividends named in capital_gains_dividends
-    # .map (Canada, tax-logic CA-INC-06): a capital gain, not a
-    # dividend — shown apart and left out of the dividend totals.
-    _box18 = _box18_fractions(Path(args.dir).resolve(), _rules)
+    # T5 box 18 capital-gains dividends named in [[capital_gains_dividends]]
+    # (Canada, tax-logic CA-INC-06): a capital gain, not a dividend —
+    # shown apart and left out of the dividend totals (lib/cg_dividends).
+    _box18 = _box18_split(Path(args.dir).resolve(), _rules)
     cg_agg: Dict[Tuple[str, str], float] = {}
     cg_by_group: Dict[str, Dict[str, float]] = {"taxable": {},
                                                 "sheltered": {}}
@@ -885,10 +885,10 @@ def cmd_divs_sum(args: argparse.Namespace) -> None:
         # Signed: reversal rows (negative) net against the original posting.
         amt = (float(tx.get("gross_amount") or 0.0)
                or float(tx.get("net_amount") or 0.0))
-        _f = (_box18 or {}).get((acct, str(tx.get("id")))) \
-            if tx.get("action") == "DIVIDEND" else None
-        if _f:
-            _cg = amt * _f
+        _b = _box18.rows.get((acct, str(tx.get("id")))) \
+            if _box18 is not None and tx.get("action") == "DIVIDEND" else None
+        if _b is not None:
+            _cg = _b.box18
             amt -= _cg
             _k = (str(tx.get("symbol") or "?"), cur)
             cg_agg[_k] = cg_agg.get(_k, 0.0) + _cg

@@ -17,7 +17,6 @@ from tax_rules import rule
 from taxjson.rules import ids as R
 
 from taxjson.lib.check_dates import analyze as dates_analyze
-from _run_patch import patch_run
 
 
 def _dates_project(td, rows, year=2025, kind="ib"):
@@ -437,14 +436,21 @@ class TestCarryoverDamagedBaseNamedOnce(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             from _qa_project import toml
             root = Path(td)
-            (root / "taxjson.toml").write_text(toml(year=2025))
+            # A box 18 entry naming margin's one dividend (TJ-5621: read
+            # through lib/cg_dividends.box18_split, as the estimate's).
+            (root / "taxjson.toml").write_text(
+                toml(year=2025) + '\n[[capital_gains_dividends]]\n'
+                'symbol = "ZZS.TO"\nyear = 2025\namount = "all"\n')
             (root / "work").mkdir()
+            (root / "work" / "margin_raw.json").write_text(json.dumps(
+                {"transactions": [{"id": "x1", "action": "DIVIDEND",
+                                   "date": "2025-03-10", "symbol": "ZZS.TO",
+                                   "currency": "CAD", "gross_amount": 60.0,
+                                   "net_amount": 60.0}]}))
             base = root / "work" / "margin_base.json"
             base.write_text("{")
             err = io.StringIO()
-            with patch_run("_box18_fractions",
-                                   return_value={("margin", "x1"): 1.0}), \
-                    contextlib.redirect_stderr(err), \
+            with contextlib.redirect_stderr(err), \
                     self.assertRaises(SystemExit) as cm:
                 cli_file._box18_by_year(root, ["margin"])
         self.assertEqual(cm.exception.code, 2)

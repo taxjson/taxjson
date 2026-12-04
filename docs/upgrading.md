@@ -219,6 +219,22 @@ In each project you keep working in (each year folder):
 Newest first. Each says what changed and what to do. Releases not listed
 needed nothing.
 
+### v4.0.2
+
+After upgrading (as after any upgrade or `tjs use`), the views over books the
+earlier taxjson built warn "the books in work/ were built by another taxjson"
+until the next full `tjs run`, and `tjs checklist --run` reports its run-clean
+step as needing attention (exit 1). Figures, the views' exit codes and `--json`
+are unchanged: run `tjs run` once with the new release.
+
+Questrade: a row that carries cash but no quantity, under an action taxjson
+does not book, is now UNBOOKED: `tjs run` shows it and `tjs run --strict` stops
+on it. No figure moves; enter what the row is in a `.tt` file.
+
+`tjs carryover` and `tjs close-year` now stop (exit 2) when the base book of an
+account holding a `[[capital_gains_dividends]]` payment is missing, where they
+left its box 18 gains out of the year's net; `tjs run` rebuilds it.
+
 ### v4.0.1
 
 `tjs checklist --run` now accepts a quiet January when each checked account

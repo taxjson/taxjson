@@ -3,6 +3,14 @@
 ## Unreleased
 
 
+## v4.0.2 (2026-12-04)
+
+### Fixed
+
+- Warn in every view when the books in work/ were built by another taxjson (an upgrade, `tjs use`, another installed version since the last full `tjs run`), by the rule the filing commands refuse them by: `tjs gains`, `tjs list`, `tjs sell-check`, `tjs harvest` and the other commands with the run-state banner say "the books in work/ were built by another taxjson" on stderr (exit code and `--json` unchanged), and `tjs checklist`'s run-clean step names it. Before, the views showed the old code's figures at exit 0 with no word while `tjs sum` refused.
+- Warn UNBOOKED on the console, and stop `tjs run --strict`, for a Questrade row that carries cash but no quantity under an action the parser does not know (income, a return of capital, merger cash). Before, the row was skipped with a note only in `work/*.diag` and the `.sum`. The same goes for an assignment- or exercise-worded row that is no option leg (it could move shares without a word) and a cash-in-lieu row that states no fraction (`CASH IN LIEU OF 0`). Deposits, withdrawals, contributions, cash transfers and FX conversions stay quiet.
+- Stop `tjs carryover` with exit 2, naming the book and `tjs run`, when the base book (`work/<account>_base.json`) of an account holding a T5 box 18 dividend that `[[capital_gains_dividends]]` names is missing. Before, it left that box 18 gain out of the year's net and exited 0, where the estimate stopped. divs-sum, the estimate, carryover, close-year and slip-audit now all take the box 18 amounts from one split (TJ-5621).
+
 ## v4.0.1 (2026-12-03)
 
 ### Fixed

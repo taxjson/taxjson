@@ -28,7 +28,7 @@ from taxjson.model import money as M
 from taxjson.cli.checklist_run import checklist_run_helpers, default_run_sub
 from taxjson.cli.common import (
     _accounts_skipped_for_no_inputs, _artifact_year_mismatch,
-    _box18_fractions, _carried_back_to, _carry_back, _child_error, _claims_back,
+    _box18_split, _carried_back_to, _carry_back, _child_error, _claims_back,
     _gain_left_out, _stop_on_incomplete_split,
     _carried_in, _stale_opening, _typed_opening,
     _FROZEN_NOTE_PREFIX, _ledger_amount, _ledger_doc, LedgerUnavailable,
@@ -36,8 +36,8 @@ from taxjson.cli.common import (
     _load_json_or_die, _books_older_than_inputs, _refuse_books_older_than_inputs,
     _refuse_cash_older_than_inputs,
     _run_state_problems, _RUN_UNFINISHED, _self_cmd, _unanswered_covers,
-    _uncovered_sales, _view_income_rules, _warn_artifact_year,
-    _warn_run_state, _work_read_why, _year_dir_arg,
+    _uncovered_sales, _warn_artifact_year,
+    _warn_run_state, _year_dir_arg,
 )
 from taxjson.pipeline import run_state
 from taxjson.pipeline.config import (
@@ -566,37 +566,13 @@ def _t1135_cash_doc(root: Path, cache: Path, cfg: Dict[str, Any],
 
 def _box18_by_year(root: Path, accounts) -> Dict[int, float]:
     """{tax year: T5 box 18 capital-gains dividends} named in
-    [[capital_gains_dividends]], in the base currency, dated as the
-    estimate dates them (_box18_into_estimate). {} without the map."""
-    fr = _box18_fractions(root)
-    if not fr:
-        return {}
-    from taxjson.lib.cg_dividends import row_amount
-    rules = _view_income_rules(root)
-    out: Dict[int, float] = {}
-    for acct in sorted(accounts):
-        p = root / "work" / f"{acct}_base.json"
-        if not p.exists():
-            continue
-        try:
-            data = _read_work_doc(p)
-        except (OSError, ValueError) as e:
-            # Named once, from the project; exit 2, as the estimate's
-            # _box18_into_estimate (backlog TJ-0641, TJ-0645).
-            _die_input(f"could not read {_work_read_why(p, e, root)}",
-                       "It holds the capital-gains dividends "
-                       "[[capital_gains_dividends]] names. Re-run "
-                       "`tjs run` to rebuild it.")
-        for t in data.get("transactions", []):
-            f = fr.get((acct, str(t.get("id"))))
-            if not f or t.get("action") != "DIVIDEND":
-                continue
-            d = rules.income_date(t) if rules is not None \
-                else str(t.get("date") or "")
-            if len(str(d)) >= 4 and str(d)[:4].isdigit():
-                y = int(str(d)[:4])
-                out[y] = out.get(y, 0.0) + row_amount(t) * f
-    return out
+    [[capital_gains_dividends]], in the base currency, from the split the
+    estimate takes (lib/cg_dividends.box18_split): a base book that is
+    missing or cannot be read stops carryover and close-year, exit 2, as
+    it stops the estimate — a missing one was skipped without a word
+    (backlog TJ-0641, TJ-0645, TJ-5621). {} without the map."""
+    split = _box18_split(root, accounts=accounts, base=True)
+    return split.by_year() if split else {}
 
 
 def cmd_carryover(args: argparse.Namespace) -> None:
@@ -909,10 +885,12 @@ def _close_year_attention(root: Path, cfg: Dict[str, Any],
     it done: inputs committed, so the filed books can be rebuilt
     (_CLOSE_YEAR_TODO; backlog TJ-0090)."""
     from taxjson.lib import checklist as cl
+    from taxjson.pipeline.freshness import package_fingerprint
     ids = cl.item_ids()
     only = ids[:ids.index("filed-lock")] if "filed-lock" in ids else ids
     ctx = cl.Ctx(root=root, cfg=cfg, year=year, today=date_cls.today(),
-                 run_sub=default_run_sub(root), run=checklist_run_helpers())
+                 run_sub=default_run_sub(root), run=checklist_run_helpers(),
+                 package_fingerprint=package_fingerprint)
     try:
         results = cl.evaluate(ctx, only=only, progress=cl.stderr_progress)
     except cl.StateFileError as e:

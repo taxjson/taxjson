@@ -6979,11 +6979,18 @@ Example: `symbol = "SAMPMI.TO"`, `year = 2025`, `amount = "all"`; or
 `divs-sum` then lists them under CAPITAL-GAINS DIVIDENDS, apart from the
 dividend totals, and the Canadian estimate (`tjs estimate`, and
 `sum` with `--other-income`) moves them from the grossed-up eligible
-dividends into capital gains. The ledger and ACB do not change (box 18
-does not touch ACB). An entry that matches no dividend, an amount above
-the matching dividends, or matches in two currencies stops the view
-naming the entry (`[[capital_gains_dividends]] #2`); a malformed or
-repeated entry stops every command. A US project refuses the table.
+dividends into capital gains; `tjs carryover` and `tjs close-year` add
+them to their year's net, and `tjs slip-audit` compares them with the
+slip's box 18. Each takes the same amounts. The ledger and ACB do not
+change (box 18 does not touch ACB). An entry that matches no dividend,
+an amount above the matching dividends, or matches in two currencies
+stops the view naming the entry (`[[capital_gains_dividends]] #2`); a
+malformed or repeated entry stops every command. A base book
+(`work/<account>_base.json`) holding one of the payments that is missing
+or cannot be read stops the estimate, `tjs carryover` and `tjs
+close-year` with exit 2, naming it: re-run `tjs run`. The `.sum` reports
+and `tjs sum`'s DIVIDEND column still count them as dividends. A US
+project refuses the table.
 
 ## Standalone analysis tools
 

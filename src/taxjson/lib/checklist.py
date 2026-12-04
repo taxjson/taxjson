@@ -78,8 +78,9 @@ from taxjson.project.accounts import AccountSettings, _transfers_accounts, confi
 from taxjson.project.toml_io import decode_toml_bytes, parse_toml, read_toml
 from taxjson.project.settings import Settings, settings_of
 from taxjson.lib import project_layout as _PL
-from taxjson.lib.fingerprint_record import (FINGERPRINT_FILE, SET_ASIDE_FILE,
-                                            FingerprintUnreadable, _load_fingerprint_doc,
+from taxjson.lib.fingerprint_record import (BUILT_BY_OTHER_CODE, FINGERPRINT_FILE,
+                                            SET_ASIDE_FILE, FingerprintUnreadable,
+                                            _load_fingerprint_doc, built_by_other_code,
                                             recorded_booked_twice, recorded_fingerprint)
 from taxjson.lib.json_contract import SCHEMAS
 from taxjson.model import money as M
@@ -496,6 +497,11 @@ class Ctx:
     config_error: str = ""
     # The run's readers three steps ask (RunHelpers; cli builds them).
     run: Optional[RunHelpers] = None
+    # The running taxjson's package fingerprint, asked when run-clean
+    # compares it with the last full run's record (pipeline/freshness
+    # `package_fingerprint`, which cli hands in: lib may not import the
+    # pipeline; backlog TJ-5613). None (a test's Ctx): not compared.
+    package_fingerprint: Optional[Callable[[], str]] = None
     cache: Path = field(init=False)
     reports: Path = field(init=False)
 
@@ -1056,13 +1062,26 @@ def _run_clean_inputs(ctx: Ctx, oldest_report: float) -> Tuple[bool, List[str]]:
     (cp -p, rsync -a, unzip) left this step done over stale reports
     (S067-07). After a run that set that record aside and did not finish
     a full run, what changed since it and that (backlog TJ-4356: with no
-    record, the times called books a scoped run rewrote clean). Older
-    projects without the record fall back to mtimes, now including the
-    project-root inputs `run` reads (R1-249)."""
+    record, the times called books a scoped run rewrote clean). Books
+    another taxjson built (the record's code is not the running taxjson's,
+    as the filing commands compare it: cli/common `_books_older_than_inputs`)
+    are stale too: the views showed the old code's figures with no word
+    (backlog TJ-5613). Older projects without the record fall back to
+    mtimes, now including the project-root inputs `run` reads (R1-249)."""
     diff = inputs_changed(ctx.root, ctx.cfg)
     if diff:
         return True, ["inputs changed since the last full run (" + diff + ")"]
     if diff is not None:
+        if ctx.package_fingerprint is not None:
+            try:
+                other = built_by_other_code(ctx.root, ctx.package_fingerprint())
+            except (OSError, ValueError) as e:
+                # Said, not raised: the banner's caller drops every problem
+                # on an exception (review of TJ-5613).
+                return True, [f"which taxjson built the books in work/ cannot be "
+                              f"told: the running taxjson's code cannot be read ({e})"]
+            if other:
+                return True, [BUILT_BY_OTHER_CODE]
         return False, []
     why = _set_aside_changes(ctx.root, ctx.cfg)
     if why is not None:
@@ -1704,7 +1723,8 @@ def record_input_fingerprint(root: Path, cfg: Dict[str, Any], *,
     the next run: the version read afterwards was never the one
     calculated (backlog TJ-0929). `code`: the package fingerprint of the
     taxjson that built them (pipeline/freshness), so the filing commands
-    refuse books another taxjson built (fingerprint_record `books_code`).
+    refuse books another taxjson built and run-clean says it
+    (fingerprint_record `built_by_other_code`).
     `config_started`: taxjson.toml's run-read part at the start
     (run_config_state): requires_taxjson raised alone meanwhile is no
     edit (_requirement_raised_alone). Returns those inputs' keys."""

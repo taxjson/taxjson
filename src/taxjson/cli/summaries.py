@@ -17,7 +17,7 @@ from taxjson.lib.stage_msg import emit_line
 
 from taxjson.cli.common import (
     _refuse_cash_older_than_inputs, _rerun_hint, _side_doc_or_die,
-    _account_group_of, _base_currency, _box18_fractions, _child_error,
+    _account_group_of, _base_currency, _box18_split, _child_error,
     _accounts, _relay_child_stderr, _discover_tx_accounts, _gains_all_file,
     _gains_row_date, _is_period, _ISO_DATE_RE,
     _load_json_or_die, _option_openings, _out_act_prefix,
@@ -1405,16 +1405,14 @@ def _box18_into_estimate(root: Path, est: Dict[str, float], accounts,
     [[capital_gains_dividends]] out of the estimate's dividends and into
     `est["cg_div"]` (taxed as capital gains by estimate_canada). Base-
     currency amounts from each taxable account's base book (the native
-    row's id is the base row's id); a foreign one out of its security's
+    row's id is the base row's id; lib/cg_dividends.box18_split, as
+    carryover and close-year take them: a base book that is missing or
+    cannot be read stops it, exit 2); a foreign one out of its security's
     dividends in `foreign_by_security` too. No map: nothing changes."""
-    fr = _box18_fractions(root)
+    split = _box18_split(root, accounts=accounts, base=True)
     est.setdefault("cg_div", 0.0)
-    if not fr:
+    if not split or not split.rows:
         return
-    from taxjson.lib.cg_dividends import row_amount
-    rules = _view_income_rules(root)
-    ystr = str(year or "")
-    cache = root / "work"
     # Each bucket's mapped amounts are netted first and taken out once:
     # floored row by row, a 100 dividend and its -60 reversal took
     # max(0, 40 - 100) = 0, then 0 + 60 = 60 of phantom dividends
@@ -1422,35 +1420,17 @@ def _box18_into_estimate(root: Path, est: Dict[str, float], accounts,
     ca_cg = foreign_cg = 0.0
     acct_cg: Dict[str, float] = {}
     sec_cg: Dict[Tuple[str, str], float] = {}
-    for acct in sorted(accounts):
-        p = cache / f"{acct}_base.json"
-        try:
-            data = _read_work_doc(p)
-        except (OSError, ValueError) as e:
-            # Named once, from the project; exit 2 (backlog TJ-0641).
-            _die_input(f"could not read {_work_read_why(p, e, root)}",
-                       "It holds the capital-gains dividends "
-                       "[[capital_gains_dividends]] names. Re-run "
-                       "`tjs run` to rebuild it.")
-        for t in data.get("transactions", []):
-            f = fr.get((acct, str(t.get("id"))))
-            if not f or t.get("action") != "DIVIDEND":
-                continue
-            d = rules.income_date(t) if rules is not None \
-                else str(t.get("date") or "")
-            if ystr and not str(d).startswith(ystr):
-                continue
-            cg = row_amount(t) * f
-            from taxjson.characterize.income_dating import is_canadian_issuer
-            # The issuer test the dividend split uses (A2-0319).
-            if is_canadian_issuer(t):
-                ca_cg += cg
-            else:
-                foreign_cg += cg
-                acct_cg[acct] = acct_cg.get(acct, 0.0) + cg
-                sym = str(t.get("symbol") or "")
-                sec_cg[(acct, sym)] = sec_cg.get((acct, sym), 0.0) + cg
-            est["cg_div"] += cg
+    for r in split.of_year(year):
+        cg = r.box18
+        # The issuer test the dividend split uses (A2-0319).
+        if r.canadian:
+            ca_cg += cg
+        else:
+            foreign_cg += cg
+            acct_cg[r.account] = acct_cg.get(r.account, 0.0) + cg
+            sec_cg[(r.account, r.symbol)] = sec_cg.get(
+                (r.account, r.symbol), 0.0) + cg
+        est["cg_div"] += cg
     if ca_cg:
         est["div_ca"] = max(0.0, est["div_ca"] - ca_cg)
     if foreign_cg:

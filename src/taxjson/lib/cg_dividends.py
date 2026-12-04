@@ -48,9 +48,11 @@ refuses the table.
 parse_map below.)
 
 The ledger and ACB are never touched (a box-18 dividend does not change
-ACB). Only the income views read the entries: `divs-sum` shows the amount
-apart from the dividends, and the Canadian estimate moves it from the
-grossed-up eligible dividends into capital gains.
+ACB). Only the income views read the entries, all through box18_split:
+`divs-sum` shows the amount apart from the dividends, the Canadian
+estimate moves it from the grossed-up eligible dividends into capital
+gains, `tjs carryover` and `tjs close-year` add it to its year's net, and
+`tjs slip-audit` compares it with the T5's box 18.
 
 An entry that matches no dividend row, an amount above the rows' total,
 or matching rows in more than one currency is an error naming the entry.
@@ -58,8 +60,10 @@ or matching rows in more than one currency is an error naming the entry.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
-from typing import Callable, Dict, Iterable, List, Optional, Tuple
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import (Any, Callable, Dict, Iterable, List, Mapping, Optional,
+                    Sequence, Set, Tuple)
 from taxjson.lib.futures_prefixes import canonical_futures_symbol
 from taxjson.model import money as M
 
@@ -314,3 +318,127 @@ def allocate(entries: Iterable[Entry],
                     f"payment")
             out[k] = f
     return out
+
+
+class Box18BookError(Exception):
+    """A base book box18_split reads (`path`, `account`'s) is missing or
+    cannot be read (`cause`). The views stop on it (exit 2), naming the
+    book and `tjs run`: carryover and close-year left that account's box
+    18 out of the year's net without a word, where the estimate stopped
+    (backlog TJ-5621)."""
+
+    def __init__(self, account: str, path: Path, cause: BaseException):
+        super().__init__(str(cause))
+        self.account, self.path, self.cause = account, path, cause
+
+
+@dataclass(frozen=True)
+class Box18Row:
+    """One DIVIDEND row [[capital_gains_dividends]] names, as the book
+    box18_split read carries it: the native book in the row's own
+    currency, the base book in the base currency."""
+    account: str
+    id: str
+    symbol: str
+    currency: str
+    tax_date: str        # its income (tax) date: the row's tax year
+    amount: float        # the dividend (row_amount)
+    box18: float         # its box 18 part: amount x the entry's share
+    canadian: bool       # the dividend split's issuer test (A2-0319)
+
+
+@dataclass
+class Box18Split:
+    """box18_split's answer. `rows`: {(account, row id): Box18Row}, the
+    accounts in order, each in its book's order."""
+    rows: Dict[Tuple[str, str], Box18Row] = field(default_factory=dict)
+
+    def of_year(self, year: Any) -> List[Box18Row]:
+        """The rows whose tax date is in `year` (all of them for None)."""
+        y = str(year or "")
+        return [r for r in self.rows.values() if r.tax_date.startswith(y)]
+
+    def by_year(self) -> Dict[int, float]:
+        """{tax year: box 18} over the accounts. One currency: the base
+        books' (box18_split's `base_books`)."""
+        out: Dict[int, float] = {}
+        for r in self.rows.values():
+            if len(r.tax_date) >= 4 and r.tax_date[:4].isdigit():
+                y = int(r.tax_date[:4])
+                out[y] = out.get(y, 0.0) + r.box18
+        return out
+
+
+def taxable_accounts(cfg: dict) -> Optional[Set[str]]:
+    """The accounts an entry without `account` covers: the taxable ones
+    (only they get a T5); None (every account) when taxjson.toml types no
+    account."""
+    from taxjson.project.accounts import accounts_of
+    types = {n: str(a.type or "").strip().lower()
+             for n, a in accounts_of(cfg).items()}
+    if not any(t in ("taxable", "sheltered") for t in types.values()):
+        return None
+    return {n for n, t in types.items() if t == "taxable"}
+
+
+def box18_split(cfg: dict, natives: Mapping[str, Sequence[dict]], *,
+                date_of: Callable[[dict], str],
+                accounts: Optional[Iterable[str]] = None,
+                base_books: Optional[Path] = None) -> Optional[Box18Split]:
+    """The T5 box 18 capital-gains dividends taxjson.toml's
+    [[capital_gains_dividends]] names, row by row (account, tax date,
+    currency, the box 18 part): the one answer
+    divs-sum, the estimate (and plot-tax), carryover, close-year and
+    slip-audit take (backlog TJ-5621). None without entries; an entry
+    that cannot be applied is a CgDividendMapError naming it.
+
+    `natives`: {account: its native book's rows} for every account in the
+    books (an entry finds its rows in any year and account); `date_of`:
+    the income (tax) date (lib/income_dating); `accounts`: only these
+    accounts' rows (None: every account). The amounts are the native
+    rows', or with `base_books` (the work/ folder) each account's base
+    book's, in the base currency (the native row's id is the base row's).
+    A base book that is missing or cannot be read is a Box18BookError,
+    never left out."""
+    entries = entries_from_config(cfg)
+    if entries is None:
+        return None
+    frac = allocate(entries, ((a, t) for a, rows in natives.items()
+                              for t in rows),
+                    date_of=date_of, default_accounts=taxable_accounts(cfg))
+    keep = None if accounts is None else set(accounts)
+    out = Box18Split()
+    for acct in sorted({a for a, _i in frac}):
+        if keep is not None and acct not in keep:
+            continue
+        book = (natives[acct] if base_books is None
+                else _base_rows(Path(base_books), acct))
+        _split_book(out, acct, book, frac, date_of)
+    return out
+
+
+def _base_rows(work: Path, acct: str) -> Sequence[dict]:
+    """`acct`'s base book rows, or Box18BookError naming the book."""
+    from taxjson.lib.json_input import read_work_doc
+    p = work / f"{acct}_base.json"
+    try:
+        return read_work_doc(p).get("transactions") or []
+    except (OSError, ValueError) as e:
+        raise Box18BookError(acct, p, e) from None
+
+
+def _split_book(out: Box18Split, acct: str, book: Sequence[dict],
+                frac: Dict[Tuple[str, str], float],
+                date_of: Callable[[dict], str]) -> None:
+    """Add `acct`'s DIVIDEND rows of `book` to `out`."""
+    from taxjson.characterize.income_dating import is_canadian_issuer
+    for t in book:
+        if t.get("action") != "DIVIDEND":
+            continue
+        rid, d = str(t.get("id")), str(date_of(t) or "")
+        cur, amt = str(t.get("currency") or "?"), row_amount(t)
+        f = frac.get((acct, rid))
+        if f:
+            out.rows[(acct, rid)] = Box18Row(
+                acct, rid, str(t.get("symbol") or ""), cur, d, amt, amt * f,
+                is_canadian_issuer(t))

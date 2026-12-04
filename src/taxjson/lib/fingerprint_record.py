@@ -1,8 +1,8 @@
 """What the last full run recorded the books were built from
 (work/.inputs_fingerprint.json): the reader of that record, for the
 checklist, the first-run walk, the run's closing summary, `tjs years`,
-the views' banner (the books' country), find-missing-history's refusal
-of stale books and lib/compare. lib/checklist writes it
+the views' banner (the books' country and code), find-missing-history's
+refusal of stale books and lib/compare. lib/checklist writes it
 (record_input_fingerprint) and compares it with the inputs; this module
 reads it alone, so the modules under the checklist read it without
 importing the checklist (step 8 of the architecture plan: lib's import
@@ -57,6 +57,21 @@ def books_code(root: Path) -> Optional[str]:
         return None
     c = (doc or {}).get("code")
     return c if isinstance(c, str) and c else None
+
+
+# Books another taxjson built: the filing commands refuse them (cli/common
+# `_books_older_than_inputs`, TJ-4310), the views' banner and the checklist's
+# run-clean step say it (checklist `_run_clean_inputs`, TJ-5613).
+BUILT_BY_OTHER_CODE = ("the books in work/ were built by another taxjson (the last "
+                       "full run's record names other code)")
+
+
+def built_by_other_code(root: Path, code: str) -> bool:
+    """Whether the last full run's record names other code than `code`, the
+    running taxjson's package fingerprint (pipeline/freshness
+    `package_fingerprint`, which lib may not import: the caller hands it in).
+    A record without one (an older taxjson wrote it) names other code."""
+    return books_code(root) != code
 
 
 class FingerprintUnreadable(ValueError):

@@ -151,6 +151,17 @@ _QT_ACTION_CANON = {'BUY': 'Buy', 'SELL': 'Sell'}
 # account's figure without them). One list for both (TJ-2564).
 _QT_CASH_MOVE_CODES = ('CON', 'DEP', 'EFT', 'EWD', 'WDR', 'CTR')
 _QT_CASH_MOVE_TYPES = ('Deposits', 'Withdrawals', 'Contributions')
+# The action codes a branch of classify books in some shape: a row of one
+# that no branch takes (an INT row naming a security, a CIL row stating no
+# fraction, a deposit code on a row that names a security) is a shape of a
+# known action, not an action the parser has never seen (TJ-5614).
+_QT_KNOWN_CODES = frozenset(('Buy', 'Sell', 'DIV', 'DIS', 'TF6', 'FCH', 'INT',
+                             'LFJ', 'CIL', 'REI', 'BRW', 'FXT', 'EXP', 'ASN',
+                             'EX') + _QT_CASH_MOVE_CODES)
+# The cells a row's money is in, in the order a message names them: a row no
+# branch books with any of them not 0 moved cash, and is never a plain skip
+# (TJ-5614; RBC tests its Value, the generic importer its amount and fee).
+_QT_MONEY_COLUMNS = ('Net Amount', 'Gross Amount', 'Commission')
 
 
 def _canon_action(raw: Optional[str]) -> str:
@@ -1451,6 +1462,48 @@ class QuestradeBrokerage(BaseBrokerage):
         emit_line(f"warning: UNBOOKED: {self._where(lineno)}: {msg}")
         return Outcome.reported(label)
 
+    @staticmethod
+    def _money_cell(row: Dict[str, Any]) -> Optional[Tuple[str, Optional[float], str]]:
+        """(column, amount, the cell as written) of the row's first money
+        cell (`_QT_MONEY_COLUMNS`) that is not 0, the amount None for a cell
+        that is no number; None when each is 0 or blank. A cell that cannot
+        be read counts as money, as RBC, the generic importer and Coinbase
+        count one: never taken for a row that moves nothing."""
+        for col in _QT_MONEY_COLUMNS:
+            raw = row.get(col)
+            try:
+                v = parse_strict_number(raw, field=col, allow_blank=True, blank=0.0)
+            except (ValueError, BrokerageParseError):
+                return col, None, str(raw or '').strip()
+            if abs(v) >= 0.005:
+                return col, v, str(raw or '').strip()
+        return None
+
+    def _not_booked(self, r, why: str, label: str) -> Outcome:
+        """A row no branch books (`why` says what it is): UNBOOKED when it
+        moves a quantity or carries money in any money cell (`_money_cell`),
+        so `tjs run` shows it and `run --strict` refuses it; a skip only
+        when it moves nothing. A row of cash and no quantity was a plain
+        skip, said in work/*.diag and the .sum alone, whatever it paid
+        (TJ-5614)."""
+        row, lineno, desc = r.cells, r.line, r.desc
+        sym = (row.get('Symbol') or '').strip()
+        act = f"action {r.action_raw or '?'!r}"
+        if abs(r.q or 0.0) > 1e-9:
+            return self._unbooked(
+                lineno, f"{act} moves {r.q:g} {sym or '?'} ({desc[:60]!r}) — "
+                f"{why}; NOT booked. Book it in a .tt file.", label)
+        money = self._money_cell(row)
+        if money is None:
+            return Outcome.skip(label)
+        col, v, raw = money
+        what = (f"has {col} {raw!r} (not a number)" if v is None
+                else f"carries {M.shown(v, 2):,.2f} {r.currency} ({col})")
+        return self._unbooked(
+            lineno, f"{act}{' for ' + sym if sym else ''} {what} and no "
+            f"quantity ({desc[:60]!r}) — {why}; NOT booked. Book it in a .tt "
+            f"file.", label)
+
     def _in_real_order(self, path: Path, rows) -> List[tuple]:
         """Rows in the order they happened: `_qt_real_order`."""
         return _qt_real_order(path, rows)
@@ -1718,10 +1771,11 @@ class QuestradeBrokerage(BaseBrokerage):
         chain by action code (the builder kept on the row for `build`):
         the stock split, the stock dividend, the dividend, the transfer,
         the fee, the cash-only rows (a deposit or withdrawal a non-event,
-        the interest, stock-lending income a skip noted as unbooked), the
-        cash in lieu, the reinvestment, the BRW journal, an action the
-        parser does not know (a skip, noted when it moves shares), else
-        the trade with its shape flags. A cash row (`_qt_cash_kind`) is
+        the interest), stock-lending income (unbooked), the cash in lieu,
+        the reinvestment, the BRW journal, an action the parser does not
+        know or a shape of a known one no branch takes (`_not_booked`:
+        unbooked when it moves shares or money, else a skip), else the
+        trade with its shape flags. A cash row (`_qt_cash_kind`) is
         noted for the file's cash events first, whatever the chain makes
         of it."""
         row, lineno = r.cells, r.line
@@ -1770,14 +1824,26 @@ class QuestradeBrokerage(BaseBrokerage):
                                         f"({action_raw or activity_type})")
             if action_raw == 'INT' or activity_type == 'Interest':
                 return r.build(self._build_interest)
-            if action_raw == 'LFJ':
-                _net = self._num(row, 'Net Amount', lineno)
-                if abs(_net) >= 0.005:
-                    return self._unbooked(
-                        lineno, f"stock-lending income {M.shown(_net, 2):,.2f} "
-                        f"{currency} ({desc[:50]!r}) — NOT booked; "
-                        f"take it from the slip (a T5 / 1099-MISC).",
-                        "stock-lending income (LFJ)")
+        if action_raw == 'LFJ' and abs(_cash_q) < 1e-9:
+            # With a Symbol too: the cash events count it as income (a
+            # FLOW) either way, and the parse dropped it without a word
+            # (TJ-5614). On a Symbol row a Net Amount that is no number
+            # stays the cash events' to name (the file's problem), as
+            # before: the row is unbooked, the parse goes on.
+            try:
+                _net: Optional[float] = self._num(row, 'Net Amount', lineno)
+            except BrokerageParseError:
+                if not (row.get('Symbol') or '').strip():
+                    raise
+                _net = None
+            if _net is None or abs(_net) >= 0.005:
+                what = (f"{M.shown(_net, 2):,.2f} {currency}" if _net is not None
+                        else f"with Net Amount {row.get('Net Amount')!r} (not a number)")
+                return self._unbooked(
+                    lineno, f"stock-lending income {what} "
+                    f"({desc[:50]!r}) — NOT booked; "
+                    f"take it from the slip (a T5 / 1099-MISC).",
+                    "stock-lending income (LFJ)")
         if action_raw == 'CIL' and _CIL_RE.search(desc):
             return r.build(self._build_cil)
         if action_raw == 'REI' or activity_type == 'Dividend reinvestment':
@@ -1794,14 +1860,12 @@ class QuestradeBrokerage(BaseBrokerage):
             _q = r.q
             if action_raw == 'BRW' and 'JOURNAL' in _du and abs(_q) > 1e-9:
                 return r.build(self._build_journal)
-            label = f"action {action_raw or activity_type or '?'!s}"
-            if abs(_q) > 1e-9:
-                return self._unbooked(
-                    lineno, f"action {action_raw or '?'!r} moves "
-                    f"{_q:g} {(row.get('Symbol') or '').strip() or '?'}"
-                    f" ({desc[:60]!r}) — not an action the parser "
-                    f"knows; NOT booked. Book it in a .tt file.", label)
-            return Outcome.skip(label)
+            # Its quantity or its money makes it UNBOOKED (TJ-5614).
+            return self._not_booked(
+                r, (f"not a shape of {action_raw} the parser books"
+                    if action_raw in _QT_KNOWN_CODES
+                    else "not an action the parser knows"),
+                f"action {action_raw or activity_type or '?'!s}")
         return r.build(self._build_trade)
 
     def build(self, r) -> "List[Dict[str, Any]] | Outcome":
@@ -2092,11 +2156,22 @@ class QuestradeBrokerage(BaseBrokerage):
     @builds("trade")
     def _build_cil(self, r) -> "List[Dict[str, Any]] | Outcome":
         """A CIL row (`_parse_cash_in_lieu`): the legs, or the Outcome the
-        builder found (no fraction or cash: a skip; a reversal read into
-        the pairing: consumed, nothing booked)."""
+        builder found (a reversal read into the pairing: consumed, nothing
+        booked; no fraction or no cash: `_not_booked`, unbooked when the row
+        still moves money or a quantity, else a skip)."""
         st = self._qt
-        return self._parse_cash_in_lieu(r.cells, r.currency, r.desc, r.line,
-                                        st.rev_originals, st.reversals)
+        out = self._parse_cash_in_lieu(r.cells, r.currency, r.desc, r.line,
+                                       st.rev_originals, st.reversals)
+        if isinstance(out, Outcome) and out.kind == "skip":
+            # Cash in lieu of "0" shares dropped its cash (TJ-5614). A
+            # fraction with no money at all stays a skip: booked, it would
+            # be the fraction bought at $0 and sold for $0.
+            no_cash = abs(self._num(r.cells, 'Net Amount', r.line)) < 0.005
+            return self._not_booked(
+                r, ("a cash-in-lieu row with no cash in its Net Amount" if no_cash
+                    else "a cash-in-lieu row whose description states no fraction "
+                    "of a share above 0"), out.label)
+        return out
 
     @builds("trade")
     def _build_reinvestment(self, r) -> "List[Dict[str, Any]] | Outcome":
@@ -2117,7 +2192,7 @@ class QuestradeBrokerage(BaseBrokerage):
         export gives, the quantity, the multiplier assumed for an option,
         whether the row carries cash and what that makes of the expiry and
         assignment flags (an expiry or an option leg carrying cash refused;
-        a zero-cash row that is no option leg a skip), a Buy with a
+        a zero-cash row that is no option leg `_not_booked`), a Buy with a
         negative quantity refused, the quantity signed."""
         row, lineno, desc = r.cells, r.line, r.desc
         action_raw, activity_type = r.action_raw, r.activity_type
@@ -2196,8 +2271,13 @@ class QuestradeBrokerage(BaseBrokerage):
                     f"booking the shares at $0 would misstate the "
                     f"ACB; refusing to guess.")
             if not (is_trade or is_expired or is_assigned):
-                return Outcome.skip(f"action {action_raw or activity_type or '?'!s} "
-                        f"(zero-cash, not an option leg)")
+                # An assignment or exercise word sent it here: it may still
+                # move shares or a commission (TJ-5614).
+                return self._not_booked(
+                    r, "the description names an assignment or exercise, but "
+                    "the row is no option leg and has no Gross or Net Amount",
+                    f"action {action_raw or activity_type or '?'!s} "
+                    f"(zero-cash, not an option leg)")
         if is_trade:
             if abs(qty) < QTY_ZERO:
                 # A trade of no units, with cash or without, stopped `tjs

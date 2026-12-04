@@ -27,6 +27,7 @@ from taxjson.pipeline.config import (
     _config_shown, _country, _read_config_text, load_config,
 )
 from taxjson.pipeline.diagnostics import _count_noun
+from taxjson.pipeline.freshness import package_fingerprint
 from taxjson.pipeline.inputs import _normalize_country, _US_EXPERIMENTAL_NOTE
 from taxjson.pipeline.messages import (
     _cmd_prog, _details, _die, _die_input, _out_wrap, _PROG, _say,
@@ -168,7 +169,8 @@ def cmd_checklist(args: argparse.Namespace) -> None:
     # Every repeated --done/--undo is recorded (only the last one was,
     # silently — A2-1159); an unknown id stops before any is written.
     ctx = cl.Ctx(root=root, cfg=cfg, year=year, today=_date.today(), run=checklist_run_helpers(),
-                 run_sub=default_run_sub(root), config_error=cfg_error)
+                 run_sub=default_run_sub(root), config_error=cfg_error,
+                 package_fingerprint=package_fingerprint)
     marks = ([(st, "done") for st in steps("--done", args.done)]
              + [(st, None) for st in steps("--undo", args.undo)])
     # The rest of the command line is checked first, so an error in it
