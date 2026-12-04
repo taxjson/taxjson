@@ -2327,7 +2327,10 @@ def cmd_align(args: argparse.Namespace) -> None:
     def _ask(what: str) -> bool:
         if not interactive:
             return True
-        ans = _ask_logged(f"{what}? [y/N/q] ").strip().lower()
+        try:
+            ans = _ask_logged(f"{what}? [y/N/q] ").strip().lower()
+        except EOFError:
+            return False
         if ans.startswith("q"):
             raise SystemExit(0)
         return ans.startswith("y")

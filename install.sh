@@ -92,7 +92,7 @@ BUILD_MARK=".taxjson-building"
 OLD_MANAGER_FILE=".taxjson-manager"     # a copy's own, before shim-api 2
 # The versions folder's layout and its files (lib/versions MANAGER_API).
 LAYOUT=2
-SHIM_API=3
+SHIM_API=4
 LAUNCH_API=2
 VDIR=""
 LOCK=""
@@ -712,7 +712,7 @@ shim_text() {
 #!/bin/sh
 # taxjson side-by-side shim, written by install.sh --add (do not edit):
 # runs this copy's own program, never another version in its place.
-# shim-api: 3
+# shim-api: 4
 here=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P) || exit 2
 name=${0##*/}
 # (the marker is a regular file: a link in its place is no marker, as
@@ -758,7 +758,7 @@ line_of() {
 # a version command (lib/versions `first_kind` is this rule in Python),
 # after the global options that take a folder (-C DIR, -CDIR, --dir DIR,
 # --dir=DIR, --di, --d). A line that cannot be told with certainty is
-# NOT a version command. No later word is looked at here.
+# NOT a version command. Comparison alone checks its two operands here.
 #
 # Why that is enough (the invariant): a copy is a release tag. Every
 # release up to v3.3.0 has no version command at all (its channels,
@@ -768,18 +768,27 @@ line_of() {
 # refused in a pinned copy unless it is the manager's one command).
 case $name in
   tjs|taxjson)
-    first= skip=
+    first= skip= count=0
     for a in "$@"; do
+      if [ "$first" = compare-versions ]; then
+        case $a in
+          -h|--help|--json|--details|--keep) ;;
+          v[0-9]*|[0-9]*|dev|default) count=$((count + 1)) ;;
+          *) count=3 ;;
+        esac
+        [ "$count" -le 2 ] || stop "compare-versions must run alone" "Use two versions and its options."
+        continue
+      fi
       if [ -n "$skip" ]; then skip=; continue; fi
       case $a in
         -C|--dir|--di|--d) skip=1; continue ;;
         -C?*|--dir=*|--di=*|--d=*) continue ;;
-        install|versions|use|default|upgrade|uninstall|channels|promote) first=$a ;;
+        install|versions|use|default|upgrade|uninstall|channels|promote|compare-versions) first=$a ;;
       esac
-      break
+      [ "$first" = compare-versions ] || break
     done
     case $first in
-      install|versions|use|default|upgrade|uninstall|channels|promote)
+      install|versions|use|default|upgrade|uninstall|channels|promote|compare-versions)
         # The manager, <versions folder>/manager: a version (the copy that
         # runs these for every copy: its venv/bin program, never a shim).
         root=${here%/*}
@@ -842,6 +851,8 @@ case $name in
         unset TAXJSON_SHIM_DEV_DIR TAXJSON_SHIM_HOP
         TAXJSON_SHIM_FROM=$own TAXJSON_VERSIONS_DIR=$root
         export TAXJSON_SHIM_FROM TAXJSON_VERSIONS_DIR
+        # v4.0 managers compare, but reject the hand-over marker for it.
+        if [ "$first" = compare-versions ]; then unset TAXJSON_SHIM_FROM TAXJSON_VERSION; fi
         exec "$mgr" "$@" ;;
     esac ;;
 esac

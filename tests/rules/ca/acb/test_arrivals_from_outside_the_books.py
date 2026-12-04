@@ -193,7 +193,7 @@ class TestTransferInBookValue(unittest.TestCase):
         j = json.loads(cli(root, "sum", "--json").stdout)
         return j["filing"]["totals"]["gain"]
 
-    @rule(R.CA_ACB_TRANSFER_BV)
+    @rule(R.CA_ACB_TRANSFER_BV, R.CA_ACB_10)
     def test_canada_book_value_is_the_acb(self):
         with tempfile.TemporaryDirectory() as td:
             root = _bv_project(td, "canada")

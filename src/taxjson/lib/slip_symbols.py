@@ -279,7 +279,13 @@ def load_computed(gains_paths: List[Path],
             view = GainRow(e)
             proceeds = float(view.proceeds or 0.0)
             cost = float((row_cost := view.cost) or 0.0)   # read once
-            outlays = float(view.commission or 0.0) + float(view.fee or 0.0) + float(view.write_outlay or 0.0)   # (an assigned call's write commission: the gross form-export shows, TJ-5462)
+            outlays = float(view.commission or 0.0) + float(view.fee or 0.0)
+            if country == CANADA:
+                # Schedule 3 leaves a net rebate in proceeds. Clamp the
+                # sale's own outlay before adding the write's: a rebate
+                # must not consume an assigned call's write commission.
+                outlays = max(0.0, outlays)
+            outlays += float(view.write_outlay or 0.0)
             short = (e.get("direction") or "LONG") == "SHORT"
             # An unknown-cost cover of a short sale made before the data
             # (form-export's is_short_cover): the cover cost is known,

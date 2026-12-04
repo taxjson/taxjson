@@ -647,6 +647,28 @@ class TestCtrlCWhileTheLogCopies(unittest.TestCase):
             self.cl._Tee(_Taking()).write("Error: x\n")
         self.assertEqual(log.got, ["Error: x\n"])
 
+    def test_after_the_stream_write_before_the_copy_handler_is_installed(self):
+        # TJ-5605: the terminal has the text, but SIGINT still has its
+        # original handler. Exercise that boundary without scheduler luck.
+        swap = signal.signal
+
+        def interrupted_swap(signum, handler):
+            if handler is self.cl._held_sigint:
+                self._kill()
+            return swap(signum, handler)
+
+        for method, args in (("write", ("==> Checking\n",)),
+                             ("writelines", (["a\n", "b\n"],))):
+            with self.subTest(method=method):
+                self.cl._S.log = log = _Copied()
+                inner = io.StringIO()
+                with mock.patch.object(signal, "signal", side_effect=interrupted_swap):
+                    with self.assertRaises(KeyboardInterrupt):
+                        getattr(self.cl._Tee(inner), method)(*args)
+                self.assertTrue(inner.getvalue())
+                self.assertEqual("".join(log.got), inner.getvalue())
+                self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+
     def test_the_handler_in_place_gets_it(self):
         # (lib/write_step's own handler: called once, after the copy)
         calls = []

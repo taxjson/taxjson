@@ -113,7 +113,7 @@ SHIM_FROM_ENV = "TAXJSON_SHIM_FROM"
 # started, whatever TAXJSON_VERSION says.
 # (as a copy's shim lists them, install.sh)
 MANAGER_CMDS = ("install", "versions", "use", "default", "upgrade",
-                "uninstall", "channels", "promote")
+                "uninstall", "channels", "promote", "compare-versions")
 # The shells `use --init` writes a function for (one POSIX text).
 SHELLS = ("bash", "zsh")
 PROFILES = {"bash": "~/.bashrc", "zsh": "~/.zshrc"}
@@ -155,7 +155,8 @@ def first_kind(argv: Sequence[str]) -> str:
     --d. Anything else in first place (-h, --version, `--`, an empty
     argument, another command, an unknown word) makes the line the
     copy's: a line that cannot be told with certainty is not a version
-    command, and no later word is looked at. The copy's own parser is
+    command, and no later word is looked at (but after compare-versions,
+    whose operands the shim counts). The copy's own parser is
     where a version command later in a line is stopped (pinned_may_run)."""
     skip = False
     for a in argv:

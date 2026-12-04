@@ -2445,9 +2445,9 @@ of a listing or of the benchmark, the same whichever accounts are named
 weekend close makes no listing look stale). MOVE is the index's move in
 %, `-10` or `-10%` (a bare negative number is a move, never an option;
 `+5` or `5` a rise); several give one column each; none gives -20, -10,
--5, +5 and +10. The ACCOUNT and the moves go together, the options
-before or after them (`tjs stress margin -10 --details`, not `tjs stress
-margin --details -10`). An account whose name is a number is the ACCOUNT
+-5, +5 and +10. Options can go before, between or after the ACCOUNT
+and moves (`tjs stress margin --details -10` and `tjs stress margin
+-10 --rate 4 -5` both work). An account whose name is a number is the ACCOUNT
 when it comes first (`tjs stress 99900099 -10`). A view only: no tax
 figure reads it, and nothing is written but the history cache. It states
 what it computed and on what assumptions; it is not advice.
@@ -4372,7 +4372,9 @@ every flagged row, whether it is a tool-side problem (dropped rows,
 missing statement months) or a legitimate, documentable difference
 (per-broker box-20 book value vs the blended ACB, the broker's lot
 method vs FIFO). `--tolerance` is the absolute per-symbol tolerance
-(default 1.00).
+(default 1.00). It compares unrounded stored amounts; a tolerance below
+0.01 can flag a difference hidden by the forms' cent rounding. Such a
+proceeds mismatch also shows the unrounded amounts and tolerance.
 
 Slip headers are matched loosely: `Security` / `Box 16` / `Box 21` /
 `Box 20` T5008 spellings work as-is; so do `Symbol` / `Quantity` /
@@ -6731,8 +6733,9 @@ that leads out of it, or one written as an absolute path, or a
 refused (a run in the copy would read, and could write, the real
 place). An old release reads only what it knows in HOME: a file of
 yours there that is neither a rate cache nor a layout is not in the
-private HOME. Run it with the default `tjs` and `TAXJSON_VERSION`
-unset: a release from before this command answers "invalid choice".
+private HOME. The manager runs this command even when an older release
+is the default or selected by `tjs use` or `TAXJSON_VERSION`. It runs
+alone on its command line; `-C` still selects the project to compare.
 
 #### tjs redact
 

@@ -3,6 +3,22 @@
 ## Unreleased
 
 
+## v4.0.1 (2026-12-03)
+
+### Fixed
+
+- Accept a quiet January in `inputs-frozen` when valid RBC export evidence covers the full month for every checked account.
+- Accept `tjs stress` options between account names and percentage moves.
+- Ignore channel metadata tags in the consistency gate while checking every release tag at HEAD.
+- Correct tax-logic descriptions of issuer-country precedence, accepted taxable transfers and the US stock-dividend warning to match existing behavior.
+- Route `tjs compare-versions` through the manager even when an older release is selected. It now always runs in the manager, whatever `TAXJSON_VERSION` or `tjs use` selects, and alone on its command line.
+- Keep terminal text in command logs when Ctrl-C arrives just before copying it.
+- Treat Ctrl-D at `tjs align --write` questions as no.
+- Stop deriving RBC rename advice from warrant-exercise descriptions; fill fractional cash-in-lieu gross proceeds (that sale row's id changes; its net proceeds and gain do not).
+- Match Canadian slip rebate proceeds to Schedule 3 and explain sub-cent reconciliation differences with unrounded amounts.
+- Check known issuer domicile in TFSA tips for Canadian listings too.
+
+
 ## v4.0.0 (2026-12-02)
 
 ### Added

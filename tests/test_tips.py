@@ -94,6 +94,27 @@ class TestTips(unittest.TestCase):
         self.assertIn("unrecoverable", r.stdout)
 
     @rule(R.CA_SCAN_01)
+    def test_known_us_domicile_is_checked_on_a_canadian_listing(self):
+        for domicile, pays, account, expected in [
+                ("USA", True, "tfsa", True),
+                ("CAN", True, "tfsa", False),
+                (None, True, "tfsa", False),
+                ("USA", False, "tfsa", False),
+                ("USA", True, "rrsp", False)]:
+            with self.subTest(domicile=domicile, pays=pays, account=account):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = _project(
+                        tmp, accounts=[(account, "sheltered")],
+                        holdings={account: _holdings_toml("ZZSY.TO")},
+                        raws={account: _raw_json("ZZSY.TO" if pays else None)},
+                        ticker_map=f"T1135 ZZSY.TO {domicile}\n" if domicile else "")
+                    result = _run(root, "--json")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                findings = json.loads(result.stdout)["findings"]
+                self.assertEqual(any(f["check"] == "TFSA-US-DIV" for f in findings), expected)
+                self.assertFalse(any(f["check"] == "US-LISTING" for f in findings))
+
+    @rule(R.CA_SCAN_01)
     @rule_absent(R.CA_SCAN_01, country="usa")
     def test_us_project_has_no_tfsa_or_listing_finding(self):
         # A2-1500: the same books in a US project: no TFSA, no treaty

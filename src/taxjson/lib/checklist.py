@@ -725,6 +725,42 @@ def _rbc_as_of_by_account(paths: List[Path]) -> List[Tuple[str, str]]:
              max([v] + shared)) for a, v in sorted(per.items())]
 
 
+def _rbc_inputs_cover(paths: List[Path], cutoff: str) -> bool:
+    """Positive January coverage when every recognized CSV is an RBC export.
+
+    A late download cannot extend an explicit shorter Date Range. Every
+    broker account must have its own covering export; unnamed exports
+    never certify named accounts. Other formats need their usual checks.
+    """
+    import csv as _csv
+    from taxjson.lib.brokerages.rbc_direct import (
+        _export_span, _norm_account, RbcFormatError, read_rbc_rows)
+    csvs = [p for p in paths if p.suffix.lower() == ".csv"]
+    if not csvs:
+        return False
+    january_start = cutoff[:7] + "-01"
+    known: set[str] = set()
+    covered: set[str] = set()
+    for path in csvs:
+        try:
+            exp = read_rbc_rows(path)
+        except (OSError, RbcFormatError, _csv.Error):
+            return False
+        if exp.date_range_stated and not exp.date_range[0]:
+            return False
+        dates: Dict[str, List[str]] = {}
+        for row in exp.rows:
+            dates.setdefault(_norm_account(row.account), []).append(row.date)
+        if not dates:
+            return False
+        known.update(dates)
+        for account, ds in dates.items():
+            lo, hi = _export_span(exp, ds)
+            if exp.as_of >= cutoff and lo <= january_start <= cutoff <= hi:
+                covered.add(account)
+    return bool(known) and known <= covered and not ("" in known and len(known) > 1)
+
+
 # ---------------------------------------------------------------- detectors
 def _filed_after_year_end(ctx: Ctx) -> bool:
     """The project's year is filed: its filed/<year>.json lock is there
@@ -844,6 +880,15 @@ def _inputs_reach(ctx: Ctx) -> Result:
                       f"the books; re-export the account")
     if latest_d and latest_d >= cutoff:
         return Result("inputs-frozen", "done", f"latest activity {latest[:10]}")
+    required = _accounts_of(ctx, "taxable") + _accounts_of(ctx, "crypto")
+    if ctx.today > cutoff and required and all(
+            n in docs and isinstance(docs[n].get("transactions"), list)
+            and _rbc_inputs_cover(
+                _data_files(_PL.inputs_dir(ctx.root) / n), cutoff.isoformat())
+            for n in required):
+        return Result("inputs-frozen", "done",
+                      f"RBC export coverage reaches {cutoff.isoformat()} "
+                      "for every checked account, including a quiet January")
     if ctx.today <= cutoff:
         return Result("inputs-frozen", "todo",
                       f"year still open — latest activity {latest[:10] or '?'}; "

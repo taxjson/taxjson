@@ -12463,6 +12463,83 @@ the rest. taxjson computes and shows its work; it gives no tax advice. The rules
 
 ## Fixes awaiting release
 
+### `inputs-frozen` asks for January after an RBC export already covers it
+- **Check:** `tjs checklist --run` reports latest activity before January 31 despite later RBC export coverage. Every checked account needs a valid base book, and each broker account needs its own export spanning January 1 through January 31, downloaded on or after the cutoff.
+- **Cause:** the detector used export dates to reject early downloads, but required a later booked activity row to accept coverage.
+- **Fix:** upgrade and run `tjs checklist --run`. Quiet January coverage now passes when the RBC evidence proves it. Explicit range bounds still apply; malformed ranges, mixed formats and ambiguous identities are not certified. Acquisition history remains a separate check.
+- **Fixed in:** `v4.0.1`
+- **Code:** `src/taxjson/lib/checklist.py` — `_inputs_reach`, `_rbc_inputs_cover`; `src/taxjson/lib/brokerages/rbc_direct.py` — `_export_span`, `date_range_stated`
+
+### A US stock dividend with one recent lot has no warning promised by `tjs tax-logic`
+- **Check:** rule US-STKDIV-04 says a recent lot without an entitlement date triggers a warning, but the book holds only one lot.
+- **Cause:** the description omitted the deliberate multiple-lot condition; the engine warns about a recent lot only when multiple lots are held.
+- **Fix:** upgrade for the corrected rule text. The single-lot behavior and computed amounts are unchanged.
+- **Fixed in:** `v4.0.1`
+- **Code:** `src/taxjson/lib/tax_logic.py` — `_usa`; `src/taxjson/engine/us/walk.py` — `_us_walk_stock_dividend`
+
+### `tjs stress margin --details -10` says "unrecognized arguments: -10"
+- **Check:** the command works when its options are moved before or after the account and percentage moves.
+- **Cause:** the parser did not resume reading positional moves after an option.
+- **Fix:** upgrade; stress now accepts options before, between or after the account and moves. On an older release, keep account and moves together.
+- **Fixed in:** `v4.0.1`
+- **Code:** `src/taxjson/cli/stress.py` — `_StressParser`, `_Words`, `register`
+
+### The consistency gate says "HEAD is tagged channels-... but pyproject.toml says ..."
+- **Check:** `git tag --points-at HEAD` lists a channel-promotion tag rather than a conflicting release tag.
+- **Cause:** the gate used one exact tag without checking whether it named a release.
+- **Fix:** upgrade the development checkout. The gate ignores metadata tags and checks all release tags at HEAD for version consistency.
+- **Fixed in:** `v4.0.1`
+- **Code:** `scripts/check-consistency.sh` — `TAG`, `--points-at HEAD`
+
+### `tjs tax-logic` says every taxable transfer stops, or every Canadian listing pays Canadian dividends
+- **Check:** inspect rules CA-ACB-10 and CA-INC-01 in `tjs tax-logic --ids`; compare with an accepted book-value arrival or a dividend whose export records a foreign issuer country.
+- **Cause:** those two descriptions omitted supported exceptions; the computation already handled them.
+- **Fix:** upgrade. The descriptions now name accepted transfer paths and per-payment issuer-country precedence, with the listing used only when issuer country is absent. No recalculation is needed for these wording corrections.
+- **Fixed in:** `v4.0.1`
+- **Code:** `src/taxjson/lib/tax_logic.py` — `_canada`; `src/taxjson/characterize/income_dating.py` — `is_canadian_issuer`
+
+### `tjs compare-versions` says "invalid choice" while an older release is selected
+- **Check:** `tjs versions` shows an old default or a shell using a release from before `compare-versions` existed.
+- **Cause:** the launchers sent the comparison to the selected release instead of the manager.
+- **Fix:** upgrade the manager, then run `tjs default vX.Y.Z` for your chosen installed default (or install an existing release) to refresh the launchers. Comparisons then work with an older release selected too.
+- **Fixed in:** `v4.0.1`
+- **Code:** `install.sh` — `shim_text`, `reshim_all`; `src/taxjson/lib/versions.py` — `MANAGER_CMDS`; `src/taxjson/cli/main.py` — `_version_override`
+
+### A command log omits a line shown just before Ctrl-C
+- **Check:** compare the body of the interrupted command's file in `logs/` with the terminal text; a line just before the interrupt is absent.
+- **Cause:** Ctrl-C could arrive after the terminal accepted text but before the log-copy interrupt handler was installed.
+- **Fix:** upgrade; future interrupted commands retain the text across this boundary.
+- **Fixed in:** `v4.0.1`
+- **Code:** `src/taxjson/lib/command_log.py` — `_Tee`, `write`, `writelines`
+
+### `tjs reconcile-slips` disagrees with a rebate or prints identical amounts for a sub-cent mismatch
+- **Check:** compare a Canadian sale with a negative commission against `tjs form-export`, or check whether the reconciliation used `--tolerance` below 0.01.
+- **Cause:** reconciliation deducted a net rebate from gross proceeds although Schedule 3 left it netted in. Separately, the comparison used unrounded amounts while its diagnostic showed only cents.
+- **Fix:** upgrade and repeat reconciliation. Canadian rebate proceeds follow Schedule 3. A sub-cent mismatch now shows the unrounded amounts and tolerance; comparison still uses stored precision, so cent-rounded form cells can still differ at a tighter tolerance.
+- **Fixed in:** `v4.0.1`
+- **Code:** `src/taxjson/lib/slip_symbols.py` — `load_computed`; `src/taxjson/bin/taxjson_reconcile_slips.py` — `_compare`
+
+### `tjs tips` omits a known US issuer held through a Canadian listing in a TFSA
+- **Check:** the holding pays dividends in the raw book and its ticker.map `T1135` line records USA, but `tjs tips --json` has no `TFSA-US-DIV` finding.
+- **Cause:** the check skipped non-US listings before reading issuer domicile.
+- **Fix:** upgrade and repeat `tjs tips`. Known domicile is checked for every held dividend-paying listing; unknown domicile on a Canadian listing does not create a US finding.
+- **Fixed in:** `v4.0.1`
+- **Code:** `src/taxjson/cli/tips.py` — `_offline_tips`, `_domicile`
+
+### `tjs align --write` prints `EOFError` after Ctrl-D
+- **Check:** the traceback occurs at an interactive keep/write question when input ends.
+- **Cause:** this question did not handle end of input as a declined write.
+- **Fix:** upgrade; Ctrl-D has the same effect as answering no.
+- **Fixed in:** `v4.0.1`
+- **Code:** `src/taxjson/cli/setup.py` — `cmd_align`, `_ask`
+
+### An RBC warrant exercise suggests a false rename, or its fractional sale has zero gross
+- **Check:** the warrant exercise legs share a description and the earlier warrant purchase is absent; or a cash-in-lieu sale has positive net proceeds but zero gross in the parsed book.
+- **Cause:** exercise descriptions were used as evidence of listing identity; the fractional-sale builder left gross at zero.
+- **Fix:** upgrade and run `tjs run` again. Exercise descriptions no longer suggest a rename, and fee-free cash-in-lieu sales have gross equal to net.
+- **Fixed in:** `v4.0.1`
+- **Code:** `src/taxjson/lib/brokerages/rbc_direct.py` — `build_rbc_account_context`, `_emit_stock_reorg`
+
 ### Crypto sends infer a network fee although the arrivals account for every coin
 - **Check:** `tjs crypto-sends --details` shows a fee on competing transfers where one send can have two arrivals, or two sends can share one arrival. Compare only synthetic reproductions when reporting the issue.
 - **Cause:** the matcher formerly chose one-to-one matches before considering split and combined groups. An early choice could prevent the supported zero-loss grouping (TJ-5484).

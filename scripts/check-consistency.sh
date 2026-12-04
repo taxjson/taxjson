@@ -14,10 +14,14 @@ V="$(sed -n 's/^version = "\([^"]*\)"/\1/p' pyproject.toml | head -1)"
 # The broker-fetch plugin ships in lockstep (scripts/release.sh bumps both).
 FV="$(sed -n 's/^version = "\([^"]*\)"/\1/p' packages/taxjson-fetch/pyproject.toml | head -1)"
 [ "$FV" = "$V" ] || { echo "packages/taxjson-fetch is version '$FV' but taxjson is $V (release.sh bumps both)"; exit 1; }
-TAG="$(git describe --tags --exact-match 2>/dev/null || true)"
-if [ -n "$TAG" ] && [ "$TAG" != "v$V" ]; then
-  echo "HEAD is tagged $TAG but pyproject.toml says $V"; exit 1
-fi
+# Channel snapshots can tag the same commit as a release. Check every
+# vX.Y.Z tag at HEAD, rather than whichever tag `describe` prefers.
+TAG="$(git tag --points-at HEAD 2>/dev/null | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true)"
+for t in $TAG; do
+  if [ "$t" != "v$V" ]; then
+    echo "HEAD is tagged $t but pyproject.toml says $V"; exit 1
+  fi
+done
 grep -q "^## Unreleased\|^## v$V " CHANGELOG.md || { echo "CHANGELOG.md lacks '## Unreleased' or '## v$V'"; exit 1; }
 CH="$(PYTHONPATH="$PWD/src" "${PYTHON:-python3}" -c '
 import sys

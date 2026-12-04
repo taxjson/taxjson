@@ -656,7 +656,7 @@ from GitHub does not un-publish it (clones, forks, caches); rotation does.
 Every `uses:` in `.github/workflows/` names a full commit SHA with its
 release beside it (`actions/checkout@<sha>  # v7.0.1`), and every job runs
 on an explicit runner image (`runs-on: ubuntu-24.04`, never
-`ubuntu-latest`) or, for a job of the dev repo only, its self-hosted
+`ubuntu-latest`; the live install also `macos-15`) or, for a job of the dev repo only, its self-hosted
 runner's label (`taxjson-dev`): a moved tag or label cannot change what runs, and the
 runner image changes only when we choose (GitHub moves `ubuntu-latest` to
 Ubuntu 26 from 2026-10-19). The jobs have read-only tokens, a timeout, and
@@ -706,6 +706,24 @@ which renames the matrix checks: update the ruleset's required checks
   owner; the log shows a masked hint and where. The full scan (private
   lists included) runs on the maintainer's machine before every forward
   promote.
+- **Live install** (`.github/workflows/live-install.yml`, on the public
+  repo: the publisher's push of a release tag, Mondays, and by hand):
+  `scripts/live_install_check.sh` on a hosted Linux and a hosted macOS
+  machine. In an empty home it runs the documented installer line with
+  the real git, pip and network; then `tjs --version`, `tjs versions
+  --json`, `tjs channels`, `tjs upgrade` with nothing newer, a demo
+  project's `tjs run`, a second release beside the first (`tjs install`,
+  `tjs default` there and back, `tjs uninstall`); then the conversion:
+  an install made by the installer of the last release before the
+  copies, the new line over it, and the older folder compared byte for
+  byte. The suite's installer tests use a made-up repository and a
+  stand-in for pip, so this is the only run of the real thing. By hand,
+  against another repository or installer file:
+  `scripts/live_install_check.sh --installer install.sh --repo URL`
+  (everything happens in a scratch folder with a home of its own; the
+  caller's install is never read). A release tag's run reads the
+  installer the site serves at that moment; Monday's run follows the
+  latest channel.
 
 ## Rolling back
 

@@ -1136,15 +1136,44 @@ def _details_part(doc: _out.Doc, run: _Run, ctx: Dict[str, Any]) -> None:
 NEGATIVE_WORD = re.compile(r"^-[0-9.]+%?$")
 
 
+class _StressParser(argparse.ArgumentParser):
+    """Intermix stress options with its account/moves positional (TJ-5426).
+
+    Only this leaf parser uses intermixed parsing: the parent still owns
+    subcommands and chain boundaries. argparse itself calls parse_known_args
+    for each of its two passes, which must use the ordinary parser.
+    """
+
+    _intermixed = False
+
+    def parse_known_args(self, args=None, namespace=None):
+        if self._intermixed:
+            return super().parse_known_args(args, namespace)
+        self._intermixed = True
+        try:
+            return self.parse_known_intermixed_args(args, namespace)
+        finally:
+            self._intermixed = False
+
+
+def _add_parser(sub, **kwargs):
+    """Choose a parser for this command only; subsequent commands keep
+    the parent's normal parser class."""
+    previous = sub._parser_class
+    try:
+        sub._parser_class = _StressParser
+        return sub.add_parser("stress", **kwargs)
+    finally:
+        sub._parser_class = previous
+
+
 def register(sub: argparse._SubParsersAction) -> None:
     """This module's command, for the `tjs` parser."""
-    p = sub.add_parser(
-        "stress",
+    p = _add_parser(
+        sub,
         help="Holdings' estimated change for an index move",
         usage="%(prog)s [ACCOUNT[,ACCOUNT...]] [MOVE ...] [--benchmark SYMBOL] "
-              "[--beta SYMBOL=X] [--rate R] [--details] [--json]\n"
-              "       (the ACCOUNT and the MOVEs together, the options "
-              "before or after them)",
+              "[--beta SYMBOL=X] [--rate R] [--details] [--json]",
         description="A crude estimate of what a move of the benchmark index "
                     "does to every position the books hold at their end (one "
                     "row a symbol, the accounts named or all), valued at the "
@@ -1153,8 +1182,8 @@ def register(sub: argparse._SubParsersAction) -> None:
                     "benchmark), an option is re-priced with Black-Scholes at "
                     "the underlying's moved price, its volatility held. MOVE "
                     "is the index's move in %, -10 or -10% (default: -20 -10 "
-                    "-5 5 10); the ACCOUNT and the moves go together, the "
-                    "options before or after them. The closes come from "
+                    "-5 5 10). Options may go between the ACCOUNT and the "
+                    "moves. The closes come from "
                     "Yahoo Finance (the [fx] extra), cached in "
                     "work/.history_cache.json; with TAXJSON_OFFLINE set, "
                     "only the cache is read. Values in the base currency at "

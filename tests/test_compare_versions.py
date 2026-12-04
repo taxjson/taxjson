@@ -156,6 +156,16 @@ def _tree_state(top: Path):
     return out
 
 
+def _written(mark):
+    """The stand-in run's pid is in its marker file. The file exists a
+    moment before its text does: a reader that waits only for the file
+    can read an empty string on a loaded machine."""
+    try:
+        return bool(mark.read_text().strip())
+    except FileNotFoundError:
+        return False
+
+
 class _Box(unittest.TestCase):
     """A private HOME with made-up rates, this tree's `tjs` on PATH (the
     default), the versions folder, a temp folder of the command's own
@@ -248,7 +258,7 @@ class _Box(unittest.TestCase):
         self.addCleanup(lambda: p.poll() is None and p.kill())
         mark = self.versions / tag / "started"
         end = time.monotonic() + 120
-        while not mark.is_file():
+        while not _written(mark):
             self.assertIsNone(p.poll(), "the command ended early")
             self.assertLess(time.monotonic(), end)
             time.sleep(0.05)
@@ -285,6 +295,54 @@ class _Box(unittest.TestCase):
 
 
 class TestTheComparison(_Box):
+    def test_an_old_copy_hands_comparison_to_the_manager(self):
+        """TJ-5602: the copy need not know compare-versions. The
+        `default` operand, -C project and override survive routing."""
+        old = self.copy("v1.0.0")
+        self.copy("v1.1.0")
+        (self.versions / vs.DEFAULT_FILE).write_text("v1.1.0\n")
+        before = _tree_state(self.top)
+        for legacy in (False, True):
+            with self.subTest(legacy_manager=legacy):
+                if legacy:
+                    # The v4.0 manager already compares, but its list of
+                    # hand-over commands does not include comparison.
+                    self.tjs.write_text(self.tjs.read_text().replace(
+                        "from taxjson.cli.main import main; main()",
+                        "from taxjson.lib import versions as vs; "
+                        "vs.MANAGER_CMDS = tuple(c for c in vs.MANAGER_CMDS "
+                        "if c != 'compare-versions'); "
+                        "from taxjson.cli.main import main; main()"))
+                r = subprocess.run(
+                    [str(old / "bin" / "tjs"), "-C", str(self.project),
+                     cv.COMMAND, "v1.0.0", "default", "--json"],
+                    capture_output=True, text=True, cwd=self.d,
+                    env=self.env(TAXJSON_VERSION="v9.9.9"),
+                    stdin=subprocess.DEVNULL)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertTrue(json.loads(r.stdout)["compared"])
+                self.assertEqual(_tree_state(self.top), before)
+                for tag in ("v1.0.0", "v1.1.0"):
+                    self.assertEqual(len(self.calls(tag)), 2 if legacy else 1)
+
+    def test_a_handed_comparison_refuses_a_following_command(self):
+        old = self.copy("v1.0.0")
+        self.copy("v1.1.0")
+        (self.versions / vs.DEFAULT_FILE).write_text("v1.1.0\n")
+        for tail in (("default", "v1.0.0"), ("--", "sum")):
+            with self.subTest(tail=tail):
+                r = subprocess.run(
+                    [str(old / "bin" / "tjs"), "-C", str(self.project),
+                     cv.COMMAND, "default", "v1.0.0", *tail],
+                    capture_output=True, text=True, cwd=self.d,
+                    env=self.env(), stdin=subprocess.DEVNULL)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn("Nothing was run", r.stderr)
+                self.assertEqual(self.calls("v1.0.0"), [])
+                self.assertEqual(self.calls("v1.1.0"), [])
+                self.assertEqual((self.versions / vs.DEFAULT_FILE).read_text(),
+                                 "v1.1.0\n")
+
     def test_a_moved_figure_is_a_difference_and_the_project_is_untouched(self):
         moved = json.loads(json.dumps(GAINS))
         moved["summary"]["realized"] = 2697.31          # one cent
@@ -623,7 +681,7 @@ class TestARunThatFails(_Box):
                     stderr=subprocess.PIPE, text=True)
                 try:
                     end = time.monotonic() + 120
-                    while not (folder / "started").is_file():
+                    while not _written(folder / "started"):
                         self.assertIsNone(p.poll(), p.stderr.read()
                                           if p.poll() is not None else "")
                         self.assertLess(time.monotonic(), end)
@@ -1000,7 +1058,7 @@ class TestTheCommandIsKilled(_Box):
         self.addCleanup(lambda: first.poll() is None and first.kill())
         mark = self.versions / "v1.0.0" / "started"
         end = time.monotonic() + 120
-        while not mark.is_file():
+        while not _written(mark):
             self.assertIsNone(first.poll())
             self.assertLess(time.monotonic(), end)
             time.sleep(0.05)

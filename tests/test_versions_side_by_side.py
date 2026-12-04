@@ -1077,14 +1077,16 @@ class TestShims(_Box):
                      ("--dir", "deploy", "versions"), ("default",),
                      ("default", "v0.3.0"), ("upgrade",),
                      # no tjs is left outside the copies to run these
-                     ("channels", "all"), ("promote", "v0.3.0")):
+                     ("channels", "all"), ("promote", "v0.3.0"),
+                     ("compare-versions", "v0.2.0", "default")):
             with self.subTest(argv=argv):
                 r = self.in_copy(a, *argv, TAXJSON_VERSION=" 0.2.0")
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual(r.stdout.splitlines()[0],
                                  f"manager: {' '.join(argv)}")
                 # marked, so the manager runs that command and no other
-                self.assertIn("from=v0.2.0 ", r.stdout)
+                self.assertIn("from=unset " if argv[0] == "compare-versions"
+                              else "from=v0.2.0 ", r.stdout)
         # Everything else is the copy's own, arguments as typed: the
         # release commands too (no word of a line is looked at,
         # `tjs help deploy` is not refused), with a development checkout
@@ -1092,7 +1094,6 @@ class TestShims(_Box):
         # and hides its Maintainer group by itself.
         for argv in (("sum", "--json"), ("-C", "promote", "sum"), ("help",),
                      ("--version",), (), ("deploy",),
-                     ("compare-versions", "v0.2.0", "v0.3.0"),
                      ("parser-check", "all"),
                      ("help", "deploy"), ("sum", "--", "deploy"),
                      ("sum", "deploy"), ("explain", "promote"),

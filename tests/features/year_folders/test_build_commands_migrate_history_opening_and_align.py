@@ -9,12 +9,16 @@ made-up tickers (ZZ*), account 99900001.
 Formerly: test_fix_1027_build
 """
 import hashlib
+import argparse
+import contextlib
+import io
 import json
 import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from taxjson.lib.dispatch import python_module_argv
 from tax_rules import rule
@@ -411,6 +415,25 @@ class TestAlignWriteJson(unittest.TestCase):
                           "kept as ticker.map.bak)", r.stdout)
             self.assertIn("Run `tjs run` to rebuild the books with "
                           "them.", r.stdout)
+
+    def test_end_of_input_declines_map_and_setting_changes(self):
+        """TJ-5397: Ctrl-D behaves like no, without writing or a traceback."""
+        from taxjson.cli.setup import cmd_align
+
+        with tempfile.TemporaryDirectory() as d:
+            top = self._years(d, map25="GLOBAL ZZOLD.US ZZQ.US\n",
+                              toml25_extra='local_timezone = "America/Toronto"\n')
+            before = _snapshot(top)
+            args = argparse.Namespace(dir=str(top / "2024"), from_year=2025,
+                                      write=True, all=False, json=False)
+            shown = io.StringIO()
+            with mock.patch("sys.stdin.isatty", return_value=True), \
+                    patch_run("_ask_logged", side_effect=EOFError) as ask, \
+                    contextlib.redirect_stdout(shown):
+                cmd_align(args)
+            self.assertEqual(ask.call_count, 2)
+            self.assertIn("Nothing brought over.", shown.getvalue())
+            self.assertEqual(_snapshot(top), before)
 
 
 class TestFetchListBesideALegacyFile(unittest.TestCase):

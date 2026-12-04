@@ -800,10 +800,10 @@
    152
   ],
   "src/taxjson/lib/brokerages/rbc_direct.py::build_rbc_account_context": [
-   189
+   192
   ],
   "src/taxjson/lib/brokerages/rbc_direct.py::read_rbc_rows": [
-   207
+   210
   ],
   "src/taxjson/lib/brokerages/schema.py::validate_transactions": [
    212
@@ -974,7 +974,7 @@
    190
   ],
   "src/taxjson/lib/slip_symbols.py::load_computed": [
-   222
+   228
   ],
   "src/taxjson/lib/staking_report.py::_reward": [
    153
@@ -992,7 +992,7 @@
    393
   ],
   "src/taxjson/lib/tax_logic.py::_canada": [
-   2773
+   2780
   ],
   "src/taxjson/lib/tax_logic.py::_usa": [
    2078

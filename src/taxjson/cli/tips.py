@@ -456,12 +456,10 @@ def _offline_tips(lst: _Listings, accounts: Dict[str, Any],
                     # received (backlog TJ-0914).
                     continue
                 rt, suf = _MH.symbol_root(sym)
-                if suf != "US":
-                    continue
                 sym_u = sym.upper()
-                # The US line itself must pay: borrowing the .TO line's
-                # dividends through the bare root flagged a US holding
-                # that pays nothing (audit S049-09).
+                # The held listing itself must pay: borrowing another
+                # listing's dividends through the bare root flags a
+                # holding that pays nothing (audit S049-09).
                 pays = sym_u in div_syms
                 if not pays:
                     continue
@@ -471,7 +469,7 @@ def _offline_tips(lst: _Listings, accounts: Dict[str, Any],
                 # twin branch called a declared US issuer Canadian and
                 # hid TFSA-US-DIV (backlog TJ-0913).
                 dom = lst._domicile(sym_u)
-                if dom in (None, "CAN") and lst._has_ca_twin(rt, sym_u):
+                if suf == "US" and dom in (None, "CAN") and lst._has_ca_twin(rt, sym_u):
                     _ca = " or ".join(lst._ca_twins(rt, sym_u))
                     _chk = ("" if lst._twins_proved(rt, sym_u) else
                             f" (verify {_ca} is the same security first: "
@@ -495,7 +493,7 @@ def _offline_tips(lst: _Listings, accounts: Dict[str, Any],
                             "withholding is unrecoverable here. Prefer the "
                             "RRSP (treaty-exempt) or a taxable account "
                             "(foreign tax credit claimable)."))
-                    elif dom is None:
+                    elif dom is None and suf == "US":
                         findings.append((
                             "TFSA-US-DIV", name, sym,
                             f"US-listed dividend payer inside a TFSA: if "

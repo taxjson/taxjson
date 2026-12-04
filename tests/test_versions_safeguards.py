@@ -941,7 +941,7 @@ class TestMovedTagsLocksAndManagerRules(_Installed):
                 self.assertEqual(exe.read_text(),
                                  newer + "# a newer installer's\n")
         # A lower number, or none, is written again.
-        for old in (re.sub(r"# shim-api: \d+\n", "# shim-api: 1\n", SHIM),
+        for old in (re.sub(r"# shim-api: \d+\n", "# shim-api: 3\n", SHIM),
                     re.sub(r"# shim-api: \d+\n", "", SHIM)):
             (a / "bin" / "tjs").write_text(old)
             r = self.run_tjs("install", "v0.2.0")
@@ -1042,6 +1042,7 @@ FIRST = (
     (("channels", "all"), "manager"), (("promote", "v0.3.0"), "manager"),
     (("install", "--help"), "manager"), (("versions", "--", "sum"), "manager"),
     (("versions", "default"), "manager"),
+    (("compare-versions", "v0.2.0", "default"), "manager"),
     # ... after the global options that take a folder, in every spelling
     (("-C", "x", "versions"), "manager"), (("-Cx", "versions"), "manager"),
     (("--dir", "x", "versions"), "manager"),
@@ -1055,7 +1056,6 @@ FIRST = (
     ((), "copy"), (("sum",), "copy"), (("help",), "copy"),
     (("help", "install"), "copy"), (("help", "--", "versions"), "copy"),
     (("help", "--all", "--", "versions"), "copy"),
-    (("compare-versions", "v0.2.0", "default"), "copy"),
     (("checklist", "--done", "install"), "copy"),
     (("checklist", "--only", "install"), "copy"),
     (("sum", "default"), "copy"), (("run", "--account", "default"), "copy"),
@@ -1149,7 +1149,7 @@ class TestVersionCommandsAndBrokenCopies(_Pinned):
     def test_the_version_commands_are_one_list(self):
         """One list (lib/versions MANAGER_CMDS) is what the shim
         hands on, what a pinned copy refuses and what the dispatcher
-        treats as reading no project; a version command added to the
+        guards (compare-versions still reads a project); a command added to the
         parser and not to the list fails here."""
         from taxjson.cli import main as cli_main
         from taxjson.cli.parser import _build_parser
@@ -1159,15 +1159,17 @@ class TestVersionCommandsAndBrokenCopies(_Pinned):
         registered = {name for name, sp in sub.choices.items()
                       if sp.get_default("func").__module__
                       == "taxjson.cli.versions"}
-        self.assertEqual(registered - {"compare-versions"},
+        self.assertEqual(registered,
                          set(vs.MANAGER_CMDS) - {"channels", "promote"})
         self.assertLessEqual({"channels", "promote"}, set(sub.choices))
         # The shim's two lists are that list, word for word.
         lists = re.findall(r"^\s+(install\|(?:[a-z-]+\|)*[a-z-]+)\)", SHIM,
                            re.M)
         self.assertEqual(lists, ["|".join(vs.MANAGER_CMDS)] * 2)
-        # The dispatcher's: no project is read for any of them.
-        self.assertLessEqual(set(vs.MANAGER_CMDS), set(cli_main._RELEASE_CMDS))
+        # Only compare-versions reads a project and keeps its guards.
+        self.assertLessEqual(set(vs.MANAGER_CMDS) - {"compare-versions"},
+                             set(cli_main._RELEASE_CMDS))
+        self.assertNotIn("compare-versions", cli_main._RELEASE_CMDS)
         # The invariant is written at the rule, in both halves.
         self.assertIn("Every\n# release up to v3.3.0 has no version command",
                       SHIM)

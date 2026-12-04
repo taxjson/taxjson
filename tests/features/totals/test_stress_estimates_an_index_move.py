@@ -25,8 +25,8 @@ tier, ends six months later, on 2025-12-19, the valuation date:
   accounts, futures, no holdings at all (text and the full --json);
 - offline with and without the cache, an injected tier (the view writes
   the history cache and nothing else), the refusal without a benchmark;
-- the parser: -10, -10%, -2.5 and 10 are moves, the options go before or
-  after them.
+- the parser: -10, -10%, -2.5 and 10 are moves; options may go before,
+  between or after them, with command-chain boundaries preserved.
 
 The series: the index's daily log returns alternate +A and -A, so the
 sample standard deviation of any 252 of them x sqrt(252) is 0.2; ZZQA.TO
@@ -699,7 +699,7 @@ class TestTheMoves(unittest.TestCase):
     def test_the_parser_reads_negative_numbers_as_moves(self):
         """argparse's private `_negative_number_matcher`, set on this
         command's parser alone: -10, -10% and -2.5 are moves, as 10 is;
-        the options go before or after the ACCOUNT and the moves."""
+        the options may also go between the ACCOUNT and the moves."""
         from taxjson.cli.parser import _build_parser
         from taxjson.cli.stress import NEGATIVE_WORD
         p = _build_parser()[0]
@@ -712,6 +712,13 @@ class TestTheMoves(unittest.TestCase):
                 (["--json", "-10"], None, ["-10"]),
                 (["margin,tfsa", "-10"], "margin,tfsa", ["-10"]),
                 (["margin", "-10", "--details"], "margin", ["-10"]),
+                (["margin", "--details", "-10"], "margin", ["-10"]),
+                (["margin", "-10", "--rate", "4", "-5"], "margin", ["-10", "-5"]),
+                (["-10%", "--rate=-0.5", "-2.5%", "--json", "+5"],
+                 None, ["-10%", "-2.5%", "+5"]),
+                (["99900099", "--details", "-10"], None, ["99900099", "-10"]),
+                (["margin,tfsa", "--beta", "ZZQA.TO=1", "-5", "--rate", "4%", "5"],
+                 "margin,tfsa", ["-5", "5"]),
                 (["--details", "--rate", "-0.5", "margin", "-10"], "margin",
                  ["-10"]),
                 ([], None, [])):
@@ -723,7 +730,8 @@ class TestTheMoves(unittest.TestCase):
         for word in ("10", "--json", "-x", "-", "--10"):
             self.assertFalse(NEGATIVE_WORD.match(word), word)
         for bad in (["-10", "margin"], ["-10", "x%"],
-                    ["margin", "--details", "-10"]):
+                    ["margin", "--rate"], ["margin", "--json", "-10", "other"],
+                    ["margin", "--missing", "-10"]):
             with self.subTest(bad=bad), \
                     redirect_stderr(io.StringIO()), \
                     self.assertRaises(SystemExit) as e:
@@ -731,11 +739,29 @@ class TestTheMoves(unittest.TestCase):
             self.assertEqual(e.exception.code, 2)
         sub = next(a for a in p._actions if a.dest == "cmd").choices["stress"]
         self.assertIs(sub._negative_number_matcher, NEGATIVE_WORD)
-        self.assertIn("(the ACCOUNT and the MOVEs together, the options "
-                      "before or after them)", sub.format_usage())
+        self.assertNotIn("the options before or after", sub.format_usage())
         r = _stress("-150", "--benchmark", INDEX)
         self.assertEqual(r.returncode, 2)
         self.assertIn("move '-150' is not a % from above -100", r.stderr)
+
+    def test_options_between_moves_keep_command_chain_boundaries(self):
+        from taxjson.cli.main import _split_command_segments
+        from taxjson.cli.parser import _build_parser
+        p, sub = _build_parser()
+        first = ["stress", "margin", "--details", "-10", "--rate", "4", "-5"]
+        for separator in ([], ["--"]):
+            with self.subTest(separator=separator):
+                self.assertEqual(_split_command_segments(
+                    p, first + separator + ["sum", "--json"], set(sub.choices)),
+                    [first, ["sum", "--json"]])
+        # A command name consumed by an option stays an option's value.
+        argv = ["stress", "margin", "--benchmark", "sum", "-10"]
+        self.assertEqual(_split_command_segments(p, argv, set(sub.choices)), [argv])
+
+    def test_options_between_moves_produce_the_same_estimate(self):
+        expected = _json("margin", "-10", "-5", "--rate", "4", "--benchmark", INDEX)
+        actual = _json("margin", "--rate", "4", "-10", "--benchmark", INDEX, "-5")
+        self.assertEqual(actual, expected)
 
 
 class TestTheOutputs(unittest.TestCase):

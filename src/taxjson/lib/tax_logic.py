@@ -1472,8 +1472,12 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
                   "(foreign_return_of_capital = \"acb\").",
                   keys=("foreign_return_of_capital",))),
             Rule(R.CA_ACB_10,
-                 "A transfer into a taxable account stops the run until "
-                 "the original purchase is declared (.tt ACQUIRED line)."),
+                 "An unresolved transfer left in the taxable gains input "
+                 "stops the run until its original purchase is declared (.tt ACQUIRED "
+                 "line). Accepted own-account moves (CA-ACB-OWN-MOVE), "
+                 "arrivals using stated book value (CA-ACB-TRANSFER-BV), "
+                 "and transfers covered by declared history are handled "
+                 "before this refusal."),
             Rule(R.CA_ACB_OWN_MOVE,
                  "A move of shares between two of your taxable accounts "
                  "(a transfer-out paired with a transfer-in as one move "
@@ -2526,8 +2530,11 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
         ]),
         ("Income", [
             Rule(R.CA_INC_01,
-                 "Dividends on Canadian listings (.TO, .V, .CN, .NE) count "
-                 "as Canadian, all others as foreign."),
+                 "Each dividend's issuer country from the export takes "
+                 "precedence: CA counts as Canadian, another stated "
+                 "country as foreign. Only when that payment has no "
+                 "issuer country does its listing decide: a Canadian "
+                 "exchange counts as Canadian, all others as foreign."),
             Rule(R.CA_INC_02,
                  "Take the return's line numbers from your slips.",
                  cont=True),
@@ -4575,7 +4582,7 @@ def _usa(s: Dict[str, Any]) -> List[RuleSection]:
             Rule(R.US_STKDIV_04,
                  "A broker's stock-dividend row carries no record or "
                  "ex-dividend date: the lots held on the pay date are "
-                 "taken as entitled, and when one of them was bought "
+                 "taken as entitled. When multiple lots are held and one was bought "
                  "within the 90 days before the pay date a warning names "
                  "it as the open question (a JSON book's row can carry "
                  "ex_date / record_date).", cont=True),

@@ -557,26 +557,26 @@ class _Tee:
     def write(self, s: Any) -> Any:
         texts = [s] if isinstance(s, str) and s else []
         main = threading.current_thread() is _MAIN
+        prev = None
         try:
             n = self._tj_inner.write(s)
+            if not texts or _S.log is None:
+                return n
+            # Keep installing the copy's handler in this try too: SIGINT
+            # can arrive after write returned but before that handler is
+            # in place (TJ-5605). The terminal already has the text.
+            if main:
+                try:
+                    prev = signal.signal(signal.SIGINT, _held_sigint)
+                except (ValueError, TypeError, OSError):
+                    prev = None
         except KeyboardInterrupt:
             # (the stream took the text, or holds it until the flush the
             # interrupt's own message makes: the log has it too)
             self._logged(texts)
             raise
-        if not texts or _S.log is None:
-            return n
-        # A Ctrl-C between the stream taking the text and the log copying
-        # it lost the copy: the log then ended unlike the terminal. It
-        # waits for the copy, then goes to the handler that was in place
-        # (Python's, or lib/write_step's). The handler is swapped inline,
-        # with no Python call before it: one would take the Ctrl-C first.
-        prev = None
-        if main:
-            try:
-                prev = signal.signal(signal.SIGINT, _held_sigint)
-            except (ValueError, TypeError, OSError):
-                prev = None
+        # Once installed, SIGINT waits for the whole copy, then goes to
+        # the previous handler (Python's, or lib/write_step's).
         try:
             self._logged(texts)
         finally:
@@ -588,19 +588,19 @@ class _Tee:
         lines = list(lines)
         texts = [x for x in lines if isinstance(x, str) and x]
         main = threading.current_thread() is _MAIN
+        prev = None
         try:
             self._tj_inner.writelines(lines)
+            if not texts or _S.log is None:
+                return
+            if main:
+                try:
+                    prev = signal.signal(signal.SIGINT, _held_sigint)
+                except (ValueError, TypeError, OSError):
+                    prev = None
         except KeyboardInterrupt:
             self._logged(texts)
             raise
-        if not texts or _S.log is None:
-            return
-        prev = None
-        if main:
-            try:
-                prev = signal.signal(signal.SIGINT, _held_sigint)
-            except (ValueError, TypeError, OSError):
-                prev = None
         try:
             self._logged(texts)
         finally:

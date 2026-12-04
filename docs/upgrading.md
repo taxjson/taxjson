@@ -219,6 +219,28 @@ In each project you keep working in (each year folder):
 Newest first. Each says what changed and what to do. Releases not listed
 needed nothing.
 
+### v4.0.1
+
+`tjs checklist --run` now accepts a quiet January when each checked account
+has valid books and RBC export evidence covering all of January. Explicit
+range bounds and account identities still apply; tax figures do not change.
+
+Re-run `tjs reconcile-slips` for Canadian sales with a net commission rebate:
+the computed gross now follows Schedule 3. Sub-cent mismatches show the
+unrounded amounts; the comparison's precision is unchanged.
+
+Re-run `tjs run` on RBC books to fill a fractional cash-in-lieu sale's gross
+proceeds (previously zero) and remove false warrant-exercise rename advice.
+The sale's net proceeds and computed gain do not change; that row's id
+does. `tjs tips` can now
+include a known US issuer on a Canadian listing in a TFSA.
+
+For `tjs compare-versions` under an older selected release, upgrade the
+manager and refresh launchers with `tjs default vX.Y.Z` for your chosen
+installed default (or install an existing release). The command now always
+runs in the manager, whatever `TAXJSON_VERSION` or `tjs use` selects, and
+is refused when another command follows it on the line.
+
 ### v4.0.0
 
 New commands, nothing to do for a project: several releases installed

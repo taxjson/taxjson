@@ -342,7 +342,7 @@
   "date_settle": "2024-12-09",
   "description": "cash in lieu of 0.5 fractional share(s) of SAMPLC.TO after the 2024-12-02 reorganization: CIL - SAMPLC CORP NEW CASH IN LIEU OF FRAC SHARES",
   "fee": 0.0,
-  "gross_amount": 0.0,
+  "gross_amount": 4.5,
   "net_amount": 4.5,
   "price": 9.0,
   "quantity": -0.5,

@@ -615,8 +615,9 @@ def register(sub: argparse._SubParsersAction) -> None:
              "Exit 0: no difference; 1: a difference; 2: refused (a "
              "version not installed: `tjs install` is named; the same "
              "one twice), or a run failed: its errors are shown and "
-             "nothing is presented as a comparison. TAXJSON_VERSION is "
-             "read as for any command: leave it unset.")
+             "nothing is presented as a comparison. The manager runs "
+             "this command regardless of TAXJSON_VERSION or the "
+             "release in use; run it alone on its command line.")
     p_cv.add_argument("a", metavar="A", help="The first version: vX.Y.Z, "
                                              "dev or default")
     p_cv.add_argument("b", metavar="B", help="The second version")

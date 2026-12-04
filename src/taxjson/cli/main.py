@@ -105,11 +105,13 @@ def _warn_config_once(msg: str) -> None:
 # The release verbs (and the parser check, which reads a checkout's
 # fixtures) read a git checkout, never a tax project: -C/--dir and the
 # project guards do not apply to them.
-# The version commands (lib/versions MANAGER_CMDS) read the installs,
-# never a project either.
+# The manager also runs compare-versions, which reads the project named
+# by -C and keeps the usual project guards. The other version commands
+# (lib/versions MANAGER_CMDS) read only the installs.
 # (lib/versions MANAGER_CMDS, the one list of the version commands: the
 # shim's table, the pinned copy's guard and this tuple are it)
-_RELEASE_CMDS: Tuple[str, ...] = ("deploy", "parser-check") + _VERSION_CMDS
+_RELEASE_CMDS: Tuple[str, ...] = ("deploy", "parser-check") + tuple(
+    c for c in _VERSION_CMDS if c != "compare-versions")
 
 
 def _pinned_guard(parser: argparse.ArgumentParser, argv: List[str],
@@ -169,12 +171,20 @@ def _version_override(parser: argparse.ArgumentParser, argv: List[str],
     # command is not one), and the words after it.
     at = _command_index(parser, argv, commands)
     cmd = argv[at] if at < len(argv) else None
+    rest = argv[at + 1:]
+    if cmd == "compare-versions":
+        # `default` is a comparison operand as well as a command. Only
+        # the real parser can distinguish it from a later `default`
+        # command; give the hand-over checks the actual later commands.
+        segments = _split_command_segments(parser, argv, commands)
+        rest = [c for seg in segments[1:]
+                if (c := _command_of(parser, seg, commands)) is not None]
     try:
         # A line a copy's shim handed over: one version command, alone.
-        vs.handed_over(cmd, argv[at + 1:], sorted(commands), prog=_PROG)
+        vs.handed_over(cmd, rest, sorted(commands), prog=_PROG)
         os.environ.pop(vs.SHIM_FROM_ENV, None)
         vs.override(cmd, argv, commands=sorted(commands), prog=_PROG,
-                    rest=argv[at + 1:])
+                    rest=rest)
     except vs.VersionsError as e:
         _die_input(e.text, *e.details)
 

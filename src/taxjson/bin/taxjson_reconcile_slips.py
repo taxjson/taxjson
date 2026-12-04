@@ -554,6 +554,13 @@ def _compare(label: str, s: Dict[str, Any], c: Dict[str, Any],
                         f"(slip {M.shown(s['proceeds'], 2):,.2f} vs computed "
                         f"gross {M.shown(c['proceeds_gross'], 2):,.2f} / net "
                         f"{M.shown(c['proceeds_net'], 2):,.2f})")
+        if tolerance < 0.01:
+            # A requested sub-cent comparison uses the stored amounts,
+            # not the rounded form cells. Show what was compared even
+            # when all three amounts display as the same whole cent.
+            problems.append(f"unrounded: slip {s['proceeds']:.6f} vs computed "
+                            f"gross {c['proceeds_gross']:.6f} / net "
+                            f"{c['proceeds_net']:.6f}; tolerance {tolerance:g}")
         if _timed:
             problems.extend(grant_note)
     _oq = float(c.get("open_grant_qty") or 0.0)

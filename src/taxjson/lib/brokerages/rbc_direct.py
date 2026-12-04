@@ -221,6 +221,9 @@ class RbcExport:
     # line (the dates the export was asked for), ISO; ('', '') when the
     # preamble has none (backlog TJ-5348: an option series' coverage).
     date_range: Tuple[str, str] = ('', '')
+    # A stated but unreadable range must not become positive evidence
+    # of January coverage merely because the file was downloaded later.
+    date_range_stated: bool = False
 
 
 def _err(path: Path, line: int, msg: str) -> RbcFormatError:
@@ -694,7 +697,10 @@ def read_rbc_rows(path: Path) -> RbcExport:
     return RbcExport(path=path, rows=rows, n_footers=n_footers, notes=notes, date_fmt=date_fmt,
                      columns=[c for c in canon if c], settle_fmt=settle_fmt,
                      newest_first=newest_first, as_of=_export_as_of(records, hpos),
-                     date_range=_export_date_range(records, hpos))
+                     date_range=_export_date_range(records, hpos),
+                     date_range_stated=any(
+                         re.search(r'\bDate\s+Range\b', ' '.join(cells), re.I)
+                         for _line, cells in records[:hpos]))
 
 
 # The tax words in the parser's notes, by the project's country
@@ -1421,7 +1427,10 @@ def build_rbc_account_context(paths, *, helper=None) -> RbcAccountContext:
             r.currency, _Listing(r.symbol, r.currency))
         company = rbc_row_company(r)
         nm = rbc_norm_company(company)
-        if nm:
+        # Exercise legs repeat the warrant's name on the received shares.
+        # Keep their quantities, but do not infer ticker identity from that
+        # description: a missing warrant purchase is not a share rename.
+        if nm and 'Exercise' not in r.activity:
             li.names.setdefault(nm, ' '.join(company.split()))
         li.events.append((r.date, r.k, fi, _signed_qty(r)))
         li.by_account.setdefault(_norm_account(r.account), []).append(
@@ -3578,7 +3587,8 @@ class RbcBrokerage(BaseBrokerage):
                 'symbol': tgt, 'quantity': -frac,
                 'currency': c0.currency,
                 'price': M.units(cil_total / frac, 6), 'fee': 0.0,
-                'net_amount': M.units(cil_total, 2), 'gross_amount': 0.0,
+                'net_amount': M.units(cil_total, 2),
+                'gross_amount': M.units(cil_total, 2),
                 'account': self.DEFAULT_ACCOUNT,
                 'description': (f"cash in lieu of {frac:.6g} fractional "
                                 f"share(s) of {tgt} after the {rem.date} "

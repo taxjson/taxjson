@@ -72,7 +72,8 @@ class TestWorkflowPins(unittest.TestCase):
                     lab = lab.strip().strip('"\'')
                     self.assertNotRegex(lab, r"-latest$", lab)
                     if not lab.startswith("${{") and lab != "taxjson-dev":
-                        self.assertRegex(lab, r"^ubuntu-\d\d\.\d\d$", lab)
+                        self.assertRegex(
+                            lab, r"^(ubuntu-\d\d\.\d\d|macos-\d\d)$", lab)
                 self.assertRegex(text, r"\npermissions:\n  contents: read\n")
                 if wf.name == "release.yml":
                     text = text.replace(
@@ -119,7 +120,8 @@ class TestRunners(unittest.TestCase):
         self.assertIn("\n        os: [ubuntu-24.04]\n", wf)
 
     def test_public_only_workflows_use_hosted_runners(self):
-        for name in ("release.yml", "privacy-watch.yml"):
+        for name in ("release.yml", "privacy-watch.yml",
+                     "live-install.yml"):
             wf = (REPO / ".github" / "workflows" / name).read_text()
             self.assertNotIn("taxjson-dev", wf, name)
             self.assertNotIn("self-hosted", wf, name)

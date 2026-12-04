@@ -1,0 +1,55 @@
+name: live install
+
+# The installer, run for real (scripts/live_install_check.sh): the
+# documented line in an empty home on a hosted Linux and a hosted macOS
+# machine, with the real git, pip and network; then the version commands,
+# and the conversion of an install of the layout before the copies. The
+# suite's installer tests use a made-up repository and a stand-in for pip,
+# so they cannot see what only a real machine shows.
+#
+# It runs only on the public repo, never in the private dev repo the same
+# file lives in: the documented line installs from the public repo. When:
+# the publisher's push of a release tag (that release is installed), once
+# a week (the latest channel), and by hand. Not on every commit: it needs
+# the network and several minutes of pip builds.
+on:
+  push:
+    tags: ["v*.*.*"]
+  schedule:
+    - cron: "41 7 * * 1"     # Mondays (UTC)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  live-install:
+    name: ${{ matrix.os }} / the installer for real
+    if: github.repository == 'taxjson/taxjson'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python 3.12
+        id: py
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: "3.12"
+      - name: The installer for real
+        env:
+          TAXJSON_PYTHON: ${{ steps.py.outputs.python-path }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$REF_TYPE" = tag ]; then
+            [[ "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "not a release tag: $REF_NAME"; exit 1; }
+            bash scripts/live_install_check.sh --release "$REF_NAME"
+          else
+            bash scripts/live_install_check.sh
+          fi
