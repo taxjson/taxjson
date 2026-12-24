@@ -17,6 +17,7 @@ a no-op row, and a ratio that leaves a fractional share.
 """
 from __future__ import annotations
 
+import functools
 import re
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -38,6 +39,22 @@ _FMV_RE = re.compile(r"FMV\s+([\d,]+(?:\.\d+)?)\s+([A-Z]{3})")
 class ViewError(ValueError):
     """An input the view cannot read: the command refuses with this one
     line rather than reporting an empty (and wrongly clean) view."""
+
+
+def pending_next_line(open_n: int, events: int) -> str:
+    """The line `tjs elections --pending` ends with (cli/elections
+    `_print_pending`), what to do about its `events` pending events, `open_n`
+    of them with no election saved (else the saved elections another
+    country's rules do not know are what it lists): the checklist's
+    elections step shows it, from the two commands' --json (lib/checklist
+    `d_elections`, TJ-5676)."""
+    if open_n:
+        return (f"{open_n} election{'s' if open_n != 1 else ''} pending: "
+                f"set each with `tjs elections ACCOUNT --set`, then `tjs run`.")
+    if events:
+        return "Every pending event has an election saved: run `tjs run` to apply them."
+    return ("Replace each of them with `tjs elections ACCOUNT --redo "
+            "--event ID`, then run `tjs run`.")
 
 
 def cash_in_lieu_line(received: float, fraction: float, cash: float,
@@ -119,6 +136,20 @@ def _rows(path: Path) -> List[Dict[str, Any]]:
     return list(doc.get("transactions") or [])
 
 
+def _walked(cache: Path, acct: str,
+            rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """`rows` (the account's book in work/, `cache`) as the balance walks
+    read them: each split copy the engine applied on another copy's
+    earlier date (another account's, a registered account's: CA-CORP-12 /
+    US-CORP-13) dated on it, as the account's filing books record it
+    (`split_dates`, lib/positions_check `engine_split_dates`); the trades
+    between are then held through the split, as the engine holds them
+    (backlog TJ-6029). The same rows, in the same order."""
+    from taxjson.lib.corporate_timeline import at_split_dates
+    from taxjson.lib.positions_check import engine_split_dates
+    return at_split_dates(rows, engine_split_dates(cache, acct)) or []
+
+
 def _manifest(root: Path, acct: str) -> Dict[str, Any]:
     """The account's saved elections, read the way `tjs elections` reads
     them (Manifest.load, inputs/<acct>/elections.json — a filed year's
@@ -163,15 +194,22 @@ def _held(rows: List[Dict[str, Any]], sym: str, until: str,
 
 
 def _held_before_split(rows: List[Dict[str, Any]],
-                       split: Dict[str, Any]) -> float:
+                       split: Dict[str, Any], *, clock: bool = False) -> float:
     """Shares of the split row's symbol just before it applies: the
     holding at the start of its day (_held) and what an earlier split
     of that day carried into the symbol — the second link of a same-day
     rename chain, FIRST to SECOND then SECOND to THIRD, held the first
     link's shares and read 0 (backlog TJ-0853). The day's splits are
     taken in the walk's order (balance_on: by clock time, then as the
-    books list them; the run lists a chain link by link)."""
+    books list them; the run lists a chain link by link). `clock` (a US
+    project): the rows before it in the US engine's order, which takes
+    the day by the clock, so a split stamped 20:25 holds that morning's
+    purchase (positions_check `positions_before`; backlog TJ-6029)."""
     from taxjson.lib.unit_balance import balance_on
+    if clock:
+        from taxjson.lib.positions_check import positions_before
+        return positions_before(rows, split, clock=True).get(
+            str(split.get("symbol") or ""), 0.0)
     d = split.get("date") or ""
     day = sorted((r for r in rows if r.get("action") == "SPLIT"
                   and (r.get("date") or "") == d),
@@ -281,6 +319,7 @@ def spinoffs(root: Path, cfg: Dict[str, Any], account: Any = None, *,
             continue
         sheltered = not acfg.taxable
         rows = _rows(cache / f"{acct}_base.json")
+        walked = functools.cache(functools.partial(_walked, cache, acct, rows))  # (once)
         man = _manifest(root, acct)
         events = {k: v for k, v in _current_events(root, acct, extractor_for).items()
                   if v.action_type == "spinoff"}
@@ -355,8 +394,7 @@ def spinoffs(root: Path, cfg: Dict[str, Any], account: Any = None, *,
             new_cost = sum(float(r.get("net_amount") or 0) for r in buys)
             date = booked[0].get("date") if booked else (
                 ev.date[:10] if ev else eid[:8])
-            now = _held(rows, child, "9999-12-31", True) \
-                if child != "?" else 0.0
+            now = _held(walked(), child, "9999-12-31", True) if child != "?" else 0.0
             election = (SHELTERED_DEFAULT if defaulted
                         else rec.get("election") or "(none)")
             flags: List[str] = []
@@ -522,6 +560,9 @@ def splits(root: Path, cfg: Dict[str, Any],
     cache = root / "work"
     out = []
     only = names_of(account)            # None: every account
+    # The US engine takes a day by the clock (corporate_timeline
+    # 'us_main'), Canada's walk a split at the open (CA-DATE-14).
+    clock = settings_country(settings_of(cfg)) == USA
     for acct, acfg in sorted(accounts_of(cfg).items()):
         if only is not None and acct not in only:
             continue
@@ -529,18 +570,23 @@ def splits(root: Path, cfg: Dict[str, Any],
         sp = [r for r in rows if r.get("action") == "SPLIT"]
         from taxjson.lib.corporate_timeline import (SPLIT_DATE_WINDOW_DAYS,
                                                     split_copies)
-        copies = split_copies(rows, per_account=True)
+        # The holdings are walked with each copy on the date the engine
+        # applied it (_walked); the row keeps its own date.
+        walk = _walked(cache, acct, rows)
+        walked_as = {id(a): b for a, b in zip(rows, walk)}
+        copies = split_copies(walk, per_account=True)
         for r in sorted(sp, key=lambda r: (r.get("date") or "",
                                            r.get("symbol") or "")):
             sym = r.get("symbol") or ""
             new = (r.get("symbol_new") or "").strip()
             ratio = float(r.get("quantity") or 0.0)
             d = r.get("date") or ""
-            before = _held_before_split(rows, r)
+            w = walked_as.get(id(r), r)
+            before = _held_before_split(walk, w, clock=clock)
             # after: the rename target from the split on
             after_sym = new or sym
             # A later copy of an event already applied changes nothing.
-            after = (before if id(r) in copies
+            after = (before if id(w) in copies
                      else before * ratio if ratio else before)
             flags: List[str] = []
             why: List[str] = []
@@ -582,6 +628,7 @@ def splits(root: Path, cfg: Dict[str, Any],
             except ValueError:
                 dd = None
             twins, same_event = [], []
+            same_applied: List[str] = []    # their dates as walked (_walked)
             if dd:
                 for o in sp:
                     if o is r or o.get("symbol") != sym:
@@ -596,11 +643,21 @@ def splits(root: Path, cfg: Dict[str, Any],
                         (same_event if abs((od - dd).days)
                          <= SPLIT_DATE_WINDOW_DAYS
                          else twins).append(o.get("date"))
+                        if abs((od - dd).days) <= SPLIT_DATE_WINDOW_DAYS:
+                            same_applied.append(str(walked_as.get(id(o), o).get("date") or ""))
+            applied = str(w.get("date") or "")
+            if applied != d:
+                why.append(f"applied on {applied}, another account's copy of "
+                           f"the event: held is that day's")
+            elif clock and w.get("time") != r.get("time"):
+                why.append(f"applied at {w.get('time')}, another account's copy "
+                           f"of the event: held is that moment's")
             if same_event:
                 # Within the window the copies are ONE event, applied
-                # once on the earliest date (split_copies, CA-CORP-12).
+                # once on the earliest date (split_copies, CA-CORP-12),
+                # or another account's earlier copy's.
                 flags.append("TWO-SOURCES")
-                first = min([d] + same_event)
+                first = min([applied] + same_applied)
                 why.append(f"the same {ratio:g} split of {sym} is also "
                            f"booked on {', '.join(sorted(same_event))}: one "
                            f"corporate event reported by two sources, "

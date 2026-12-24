@@ -8,6 +8,7 @@ from typing import Dict, List, Optional
 
 from taxjson.pipeline.messages import _die_input, _PROG
 from taxjson.lib import out as _out
+from taxjson.lib.exit_codes import EXIT_FAILURE
 
 
 def cmd_channels(args: argparse.Namespace) -> None:
@@ -19,7 +20,6 @@ def cmd_channels(args: argparse.Namespace) -> None:
     remote), else the versions folder's mirror of the repository (read
     again by this taxjson's installer, as an install reads it); offline
     it shows the last reading, said."""
-    import json
     from taxjson.lib import channels as ch
     try:
         try:
@@ -44,8 +44,8 @@ def cmd_channels(args: argparse.Namespace) -> None:
     # A live exact Doc prints the line as the raw print() did.
     d = _out.Doc(exact=True, width_=0, live=True)
     if args.json:
-        from taxjson.lib.json_contract import versioned
-        d.line(json.dumps(versioned(st, "channels"), indent=2))
+        from taxjson.lib.json_out import ORDERED, json_out
+        json_out(st, schema="channels", said=None, form=ORDERED)
     else:
         d.line(ch.render(st, _PROG))
 
@@ -295,7 +295,7 @@ def cmd_parser_check(args: argparse.Namespace) -> None:
                 lines += [f"  {d}" for d in detail.split("\n") if d]
     show(lines, sys.stdout)
     if bad:
-        sys.exit(1)
+        sys.exit(EXIT_FAILURE)
 
 
 def _register_parser_check(sub: argparse._SubParsersAction) -> None:

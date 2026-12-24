@@ -60,6 +60,7 @@ TAXJSON_OFFLINE=1: no fetch at all; rows come from the cache. The stage
 never fails for want of a rate — only the dates a transaction actually
 needs matter, and those are checked at conversion time.
 """
+from taxjson.lib.exit_codes import EXIT_FAILURE, EXIT_OK
 from taxjson.lib.stage_msg import emit_line
 import argparse
 import json
@@ -1183,9 +1184,9 @@ def main(argv=None):
     if to_curr != "CAD" and yf is None and not offline:
         emit_line(f"{PROG} needs the [fx] extra for a {to_curr} target "
               f"(Yahoo Finance): {extra_hint('fx')}")
-        return 1
+        return EXIT_FAILURE
     if from_curr == to_curr:
-        return 0
+        return EXIT_OK
 
     rows, errors, notes = build_rates(from_curr, to_curr, args.start, end,
                                       today=today, offline=offline,
@@ -1212,7 +1213,7 @@ def main(argv=None):
               f"have covered have no rate this run.")
     emit_line(f"{PROG}: note: FX {from_curr}→{to_curr}: "
               f"{summarize([r[:3] for r in rows])}")
-    return 0
+    return EXIT_OK
 
 
 if __name__ == "__main__":

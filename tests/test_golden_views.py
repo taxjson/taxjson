@@ -111,7 +111,7 @@ class TestHowAViewIsRecorded(unittest.TestCase):
     def test_a_tool_view(self):
         """A tool's document no command prints: the taxjson.bin module run
         with the view's argv instead of `tjs`, named for it, the module in
-        index.json; its words (what the byte proof and the views A/B run)
+        index.json; its words (what the views A/B runs)
         start with the tool's console script."""
         out, calls = self.run_views([{"tool": "taxjson_sum_gains", "argv": "--json work/x.json"}, "sum"],
                                     {"taxjson-sum-gains": lambda cwd: _done('{"a": 1}\n'),

@@ -74,7 +74,7 @@ def _run_gains(country):
         with contextlib.redirect_stderr(err):
             r = run_gains(_book(sym, cur), (), (), GainsRequest(
                 country=country, year=2025, taxable=True,
-                incomplete_history=ph))
+                incomplete_history=ph), unconverged='caller')
     return sym, cur, r, err.getvalue()
 
 

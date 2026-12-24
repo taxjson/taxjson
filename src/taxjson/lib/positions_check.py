@@ -63,6 +63,33 @@ class BaseBookError(ValueError):
     cannot be read: the message names the file and why."""
 
 
+def unchecked_line(names: List[str], tail: str = "") -> str:
+    """`tjs sanity`'s UNCHECKED line (pipeline/sanity): `names`, the
+    accounts with positions no holdings file was compared with, then
+    `tail`. The checklist's sanity step shows it, built from `sanity
+    --json` (lib/checklist `_sanity_verdict`: TJ-5676)."""
+    return (f"UNCHECKED: {len(names)} account(s) with positions and no holdings "
+            f"file: " + ", ".join(names[:3])
+            + (f" +{len(names) - 3} more" if len(names) > 3 else "") + tail)
+
+
+def incomplete_line(notes: int, accounts: int, unread: int, holdings: str) -> str:
+    """`tjs sanity`'s INCOMPLETE line: `notes` notes leave something
+    unchecked, `accounts` of them an account's `holdings` in taxjson.toml,
+    `unread` a file in the holdings folder (`holdings`, as shown) that is
+    not read, the rest snapshots there not compared. Its --json's
+    `incomplete` carries the three counts, from which the checklist's
+    sanity step shows it (TJ-5676)."""
+    snaps = notes - accounts - unread
+    return ("INCOMPLETE: " + "; ".join(
+        ([f"{accounts} account(s) with `holdings` in taxjson.toml not checked"]
+         if accounts else [])
+        + ([f"{snaps} snapshot(s) in {holdings}/ not compared"] if snaps > 0 else [])
+        + ([f"{unread} file(s) in {holdings}/ not read"] if unread else []))
+        + " (the notes on stderr): fix "
+        + ("them" if snaps > 0 or unread else "the paths") + ", then re-run")
+
+
 def load_base_rows(cache: Path, account: str, *,
                    strict: bool = False) -> List[Dict[str, Any]]:
     """The account's merged books (work/<acct>_base.json) rows, [] when
@@ -114,43 +141,116 @@ def pool_splits(pool_rows: Iterable[Dict[str, Any]],
     exports report: a walk of one account's books left its shares
     unsplit, so its share of a pool was apportioned on the old count and
     `sanity` compared the old count (backlog TJ-0696). An event the
-    account reports itself (the same symbol and new symbol within
-    SPLIT_DATE_WINDOW_DAYS: its own ratio, a merger's per-account one)
-    is not added, and an event several other accounts report is added
-    once, its earliest copy — as the T1135 custody walk reads them
-    (taxjson_t1135 Custody.book)."""
-    from datetime import date as _d
-    from taxjson.lib.corporate_timeline import (SPLIT_DATE_WINDOW_DAYS,
-                                                normalize_symbol_new)
-
-    def _event(t: Dict[str, Any]) -> Tuple[str, str]:
-        sym = str(t.get("symbol") or "")
-        return sym, normalize_symbol_new(sym, t.get("symbol_new"))
-
-    def _day(t: Dict[str, Any]) -> Optional[Any]:
-        try:
-            return _d.fromisoformat(str(t.get("date") or "")[:10])
-        except ValueError:
-            return None
+    account reports itself is not added, and an event several other
+    accounts report is added once, its earliest copy. A split that keeps
+    its ticker is one event by `_events_lacked` (two splits one account
+    reports are two, one split two accounts report at two ratios one:
+    backlog TJ-6100). A rename is one event by its symbol and
+    new symbol within SPLIT_DATE_WINDOW_DAYS, whatever its ratio (an
+    account's own, a merger's per-account one, which the engines fold
+    into one event: CA-CORP-13; `_rename_seen`)."""
     splits = [r for r in pool_rows if isinstance(r, dict)
               and str(r.get("action") or "").upper() == "SPLIT"]
-    seen: Dict[Tuple[str, str], List[Any]] = {}
-    for r in splits:
-        if str(r.get("account") or "") == account:
-            seen.setdefault(_event(r), []).append(_day(r))
+    own = [r for r in splits if str(r.get("account") or "") == account]
+    others = sorted((r for r in splits if str(r.get("account") or "") != account),
+                    key=lambda r: str(r.get("date") or ""))
+    lacked = _events_lacked(own + others, account)
+    renames: Dict[Tuple[str, str], List[Any]] = {}
+    for r in own:
+        if _kept_ratio(r) is None:
+            _rename_seen(r, renames)
     out = []
-    for r in sorted((r for r in splits
-                     if str(r.get("account") or "") != account),
-                    key=lambda r: str(r.get("date") or "")):
-        d = _day(r)
-        if any(o is None or d is None
-               or abs((o - d).days) <= SPLIT_DATE_WINDOW_DAYS
-               for o in seen.get(_event(r), ())):
+    for r in others:
+        if (id(r) not in lacked if _kept_ratio(r) is not None
+                else _rename_seen(r, renames)):
             continue            # the account's own copy, or one added
-        seen.setdefault(_event(r), []).append(d)
         out.append(dict(r, account=account,
                         pool_split_of=str(r.get("account") or "")))
     return out
+
+
+def _kept_ratio(r: Dict[str, Any]) -> Optional[float]:
+    """The ratio of a SPLIT row that keeps its ticker; None for a rename
+    or a ratio that does not read."""
+    from taxjson.lib.corporate_timeline import normalize_symbol_new
+    if normalize_symbol_new(str(r.get("symbol") or ""), r.get("symbol_new")):
+        return None
+    try:
+        return float(r.get("quantity") or 0)
+    except (TypeError, ValueError):
+        return None
+
+
+def _events_lacked(rows: List[Dict[str, Any]], account: str) -> Set[int]:
+    """id() of the copy added for each split event that keeps its ticker
+    and that `account` reports no copy of (`rows`: its own splits first,
+    then the others' by date; the earliest copy of the others'). Copies
+    are one event first by the engines' identity (corporate_timeline
+    `split_seen`, engine/splits `_dedupe_corporate_splits`: the same
+    symbol and ratio, up to rounding, within SPLIT_DATE_WINDOW_DAYS;
+    CA-CORP-12 / US-CORP-13), each joining the first event it repeats.
+    Then two events of a symbol within the window that no one account
+    reports both of are one event at two ratios, the nearest ratios
+    first: each split an account reports covers one other account's
+    (a broker derives a ratio from the whole shares it delivered: 1.48
+    for a 3-for-2 of 25 shares, 1.5 for one of 10; the engines apply
+    both, backlog TJ-6145). Two splits one account reports are two
+    events (TJ-6100: a reverse split and a forward split a day apart)."""
+    import math
+    from taxjson.lib.corporate_timeline import SPLIT_DATE_WINDOW_DAYS, split_seen
+    events: List[Dict[str, Any]] = []
+    for r in rows:
+        ratio = _kept_ratio(r)
+        if ratio is None:
+            continue
+        sym, day = str(r.get("symbol") or ""), str(r.get("date") or "")
+        ev = next((e for e in events if split_seen(set(e["seen"]), sym, day, ratio, "",
+                                                   note=False) is not None), None)
+        if ev is None:
+            ev = {"seen": set(), "row": r, "sym": sym, "ratio": ratio, "day": _iso_day(r),
+                  "accounts": set()}
+            split_seen(ev["seen"], sym, day, ratio, "", note=False)
+            events.append(ev)
+        ev["accounts"].add(str(r.get("account") or ""))
+    while True:
+        pairs = [(abs(math.log(a["ratio"] / b["ratio"])), i, j)
+                 for i, a in enumerate(events) for j, b in enumerate(events)
+                 if i < j and a["sym"] == b["sym"] and a["ratio"] > 0 < b["ratio"]
+                 and not a["accounts"] & b["accounts"]
+                 and (a["day"] is None or b["day"] is None
+                      or abs((a["day"] - b["day"]).days) <= SPLIT_DATE_WINDOW_DAYS)]
+        if not pairs:
+            break
+        _dist, i, j = min(pairs)
+        events[i]["accounts"] |= events.pop(j)["accounts"]
+    return {id(e["row"]) for e in events if account not in e["accounts"]}
+
+
+def _iso_day(r: Dict[str, Any]) -> Optional[Any]:
+    """A row's date as a date; None where it does not read."""
+    from datetime import date as _d
+    try:
+        return _d.fromisoformat(str(r.get("date") or "")[:10])
+    except ValueError:
+        return None
+
+
+def _rename_seen(r: Dict[str, Any],
+                 renames: Dict[Tuple[str, str], List[Any]]) -> bool:
+    """Whether the SPLIT row `r` (a rename, or a row whose ratio does
+    not read) is a copy of an event already in `renames`, recording it
+    when not (`pool_splits`): by its symbols and date, within
+    SPLIT_DATE_WINDOW_DAYS (an unreadable date matches every copy)."""
+    from taxjson.lib.corporate_timeline import (SPLIT_DATE_WINDOW_DAYS,
+                                                normalize_symbol_new)
+    sym = str(r.get("symbol") or "")
+    d = _iso_day(r)
+    days = renames.setdefault((sym, normalize_symbol_new(sym, r.get("symbol_new"))), [])
+    if any(o is None or d is None or abs((o - d).days) <= SPLIT_DATE_WINDOW_DAYS
+           for o in days):
+        return True
+    days.append(d)
+    return False
 
 
 def without_pool_cut(rows: List[Dict[str, Any]],
@@ -199,6 +299,108 @@ def blended_pool_rows(cache: Path, account: str) -> List[Dict[str, Any]]:
                 for r in rows):
             return rows
     return []
+
+
+# The blended passes' gains documents, beside their merged books
+# (BLEND_BASES).
+BLEND_GAINS = (".blend_gains_wash.json", ".cryptoblend_gains_wash.json")
+
+
+def split_dates_of(gains: Path) -> Dict[str, Dict[str, str]]:
+    """The `split_dates` the engine wrote for the books of a gains file
+    (lib/corporate_timeline `split_dates_key`: {id of a SPLIT copy:
+    {"date", "time"}, the moment its event was applied at, another
+    account's earlier copy's}, `split_moments`): the file's own, or, for
+    an account's filing books split from a blended pass (its metadata's
+    `split_from`), that pass's document beside it, the equity blend's or
+    the crypto blend's. {} when there is none, or it cannot be read. A
+    walk of an account's own rows places each copy so (`at_split_dates`),
+    as the engine did (CA-CORP-12 / US-CORP-13; backlog TJ-6029)."""
+    from taxjson.lib.corporate_timeline import SPLIT_DATES, split_moments
+    gains = Path(gains)
+    try:
+        doc = json.loads(gains.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(doc, dict):
+        return {}
+    own = split_moments(doc.get(SPLIT_DATES))
+    if own:
+        return own
+    meta = doc.get("metadata")
+    if not (isinstance(meta, dict) and meta.get("split_from")):
+        return {}
+    out: Dict[str, Dict[str, str]] = {}
+    for name in BLEND_GAINS:
+        try:
+            blend = json.loads((gains.parent / name).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(blend, dict):
+            out.update(split_moments(blend.get(SPLIT_DATES)))
+    return out
+
+
+def engine_split_dates(cache: Path, account: str) -> Dict[str, Dict[str, str]]:
+    """`split_dates_of` the account's filing books in work/ (`cache`):
+    work/<account>_gains_wash.json, else its own pass's _gains.json."""
+    for name in (f"{account}_gains_wash.json", f"{account}_gains.json"):
+        p = Path(cache) / name
+        if p.exists():
+            return split_dates_of(p)
+    return {}
+
+
+def dated_between_copies(cache: Path, accounts: Iterable[str],
+                         rows: List[Dict[str, Any]], day: str, *,
+                         others: Iterable[str] = (),
+                         clock: bool = False) -> Dict[str, Dict[str, Any]]:
+    """The splits of `rows` (the books of `accounts`, in work/ `cache`)
+    the run applied at another account's copy (`split_dates`) on or
+    before `day`: {symbol: {"day", "applied": the date applied,
+    "applied_at": it, with its clock time where a copy of the accounts
+    shares that date (a US project's day), "applied_by": the accounts of
+    `others` with a copy on that date, "own": [(the date, or the moment,
+    of each of the accounts' copies, account)], "own_qty": the books'
+    units on `day` walked on the accounts' own copies, "engine_qty":
+    walked as the engine applied it}} for each symbol the two walks hold
+    differently on `day`, which they can from the date applied to the
+    books' end. A broker statement of that day can show either (`tjs
+    sanity` compares it with the own copy: the broker's paper; backlog
+    TJ-6029)."""
+    from taxjson.lib.corporate_timeline import at_split_dates
+    accounts = list(accounts)
+    dates: Dict[str, Dict[str, str]] = {}
+    for a in accounts:
+        dates.update(engine_split_dates(cache, a))
+    moved = [r for r in rows if r.get("action") == "SPLIT"
+             and str(r.get("id")) in dates and dates[str(r.get("id"))]["date"] <= day]
+    if not moved:
+        return {}
+    own = positions_on(rows, day, clock=clock)
+    eng = positions_on(at_split_dates(rows, dates) or [], day, clock=clock)
+
+    def when(d: str, tm: str, timed: bool) -> str:
+        return f"{d} {tm or '00:00:00'}" if timed else d
+    out: Dict[str, Dict[str, Any]] = {}
+    for r in moved:
+        sym = str(r.get("symbol") or "")
+        at = dates[str(r.get("id"))]
+        mine = [t for t in moved if str(t.get("symbol") or "") == sym]
+        timed = any(str(t.get("date") or "") == at["date"] for t in mine)
+        for s in dict.fromkeys((str(r.get("symbol_new") or "").strip() or sym, sym)):
+            if s in out or abs(own.get(s, 0.0) - eng.get(s, 0.0)) <= 1e-9:
+                continue
+            by = sorted(a for a in others if a not in accounts and any(
+                t.get("action") == "SPLIT" and str(t.get("symbol") or "") == sym
+                and str(t.get("date") or "") == at["date"]
+                for t in load_base_rows(cache, a)))
+            out[s] = {"day": day, "applied": at["date"], "applied_at": when(at["date"], at["time"], timed),
+                      "applied_by": by,
+                      "own": sorted({(when(str(t.get("date") or ""), str(t.get("time") or ""), timed),
+                                      str(t.get("account") or "")) for t in mine}),
+                      "own_qty": own.get(s, 0.0), "engine_qty": eng.get(s, 0.0)}
+    return out
 
 
 def book_rows(cache: Path, account: str, *,
@@ -333,6 +535,21 @@ def positions_on(rows: Iterable[Dict[str, Any]], day: str, *,
             q = pos.pop(sym, 0.0) * float(r.get("quantity") or 0.0)
             pos[new] = pos.get(new, 0.0) + q
     return {s: q for s, q in pos.items() if abs(q) > 1e-9}
+
+
+def positions_before(rows: Iterable[Dict[str, Any]], row: Dict[str, Any], *,
+                     clock: bool = False) -> Dict[str, float]:
+    """{symbol: quantity} just before `row` (one of `rows`, by identity)
+    in the books' order (_ordered; `clock`: the US engine's, which takes
+    a day by the clock, so a split stamped 20:25 comes after that
+    morning's trades). The rows after it, `row` itself too, are left out;
+    {} when `row` is not among them."""
+    order = _ordered(list(rows), clock=clock)
+    k = next((i for i, r in enumerate(order) if r is row), None)
+    if k is None:
+        return {}
+    pre = order[:k]
+    return positions_on(pre, "9999-12-31", in_order=pre)
 
 
 def touched_after(rows: Iterable[Dict[str, Any]], day: str) -> Set[str]:

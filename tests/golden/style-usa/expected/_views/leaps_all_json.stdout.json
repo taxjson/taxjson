@@ -1,5 +1,9 @@
 {
   "basis": "wash-adjusted, full history",
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "currency": "USD",
   "rows": [],
   "schema_version": 1,

@@ -191,6 +191,22 @@ class TestASymbolWithNoTicker(unittest.TestCase):
         self.assertEqual(legs, [('SAMPLF.TO', -10.0, '2025-09-02#1'),
                                 ('SAMPLF.U.TO', 10.0, '2025-09-02#1')])
 
+    def test_a_leg_the_journal_plan_does_not_read_keeps_its_own_symbol(self):
+        # TJ-5903: a BRW row whose words say JOURNAL, but not "JOURNAL
+        # POSITION TO <CUR>": the journal plan gives it no listing, and the
+        # leg is booked on the one its Symbol cell names, never on a symbol
+        # of "". (That such a leg is booked unpaired, with no word: TJ-5904.)
+        txs, _ = _parse(
+            _trade(td='2025-07-10', sym='SAMPLF.TO',
+                   desc='SAMPLF US DOLLAR FUND WE ACTED AS AGENT',
+                   price='13.00', gross='-130.00', net='-134.95', cur='CAD')
+            + qrow(td='2025-09-02', action='BRW', sym='SAMPLF',
+                   desc='SAMPLF US DOLLAR FUND JOURNALED TO USD', qty='-10',
+                   price='0.00', gross='0.00', comm='0.00', net='0.00', cur='CAD',
+                   act='Other'))
+        self.assertEqual([(t['action'], t['symbol'], t['quantity']) for t in txs[1:]],
+                         [('TRANSFER', 'SAMPLF.TO', -10.0)])
+
 
 class TestASplitRowCarryingCash(unittest.TestCase):
     """TJ-4548 (n), and (d) pinned."""

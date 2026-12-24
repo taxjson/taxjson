@@ -11,7 +11,8 @@ from tax_rules import rule
 from taxjson.rules import ids as R
 
 from taxjson.lib.tax_forms import build_8949, build_schedule3
-from taxjson.bin.taxjson_form_export import load_dispositions, main
+from taxjson.bin.taxjson_form_export import main
+from taxjson.lib.filing_figures import load_dispositions
 from taxjson.lib.json_contract import SCHEMAS
 from _support.us_form_entries import us_entry
 from _support.filing_run_record import record_full_run

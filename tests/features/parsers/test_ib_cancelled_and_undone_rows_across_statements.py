@@ -528,6 +528,16 @@ class TestStatementCoveragePerAccountAndYear(unittest.TestCase):
                                        'December 31, 2024')}, tax_year=2025)
         self.assertIn('none covers 2025', err)
 
+    def test_statement_ending_on_the_years_first_day_is_flagged(self):
+        # TJ-5625 (the mutation run of ib, #825): a statement that ends on
+        # Jan 1 of the tax year holds one day of it, and the rest of the
+        # year is missing from the books. Taken as covering none of the
+        # year (`_year_shortfall`'s end test at its edge), it was not
+        # "earlier" than the year either, and nothing was said.
+        err = _prepare({'a.csv': _stmt('January 2, 2024', 'January 1, 2025')},
+                       tax_year=2025)
+        self.assertIn('end 2025-01-01, before the end of 2025', err)
+
     def test_weekend_split_and_a_statement_into_next_year_are_quiet(self):
         # Two downloads split over a weekend: Jan 1 - Fri Dec 20 and
         # Mon Dec 23 - Jan 1 2025.

@@ -29,7 +29,7 @@ def gains_one(country, book, **req):
     with contextlib.redirect_stderr(err):
         res = run_gains(copy.deepcopy(list(book)), [], [],
                         req=GainsRequest(country=country, taxable=True,
-                                         **req))
+                                         **req), unconverged='caller')
     res["_stderr"] = err.getvalue()
     return res
 
@@ -94,7 +94,7 @@ class TestScheduleThreeWrittenPremiumGross(unittest.TestCase):
 
     @rule(R.CA_DISP_06)
     def test_line_totals_and_filing_lines_agree(self):
-        from taxjson.bin.taxjson_form_export import filing_lines
+        from taxjson.lib.filing_figures import filing_lines
         rows = [_grant_row(), _grant_row(symbol="ZZQ250919P00070000.US",
                                          cost=-100.0, fee=1.0,
                                          commission=0.5)]

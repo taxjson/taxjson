@@ -81,34 +81,37 @@ in a ``taxjson`` subprocess.
 from __future__ import annotations
 
 from typing import Any, Dict, Iterable, List, Mapping, Optional
+from taxjson.lib.exit_codes import EXIT_INPUT
 from taxjson.project.accounts import accounts_of
 from taxjson.project.settings import as_settings, settings_of
 from taxjson.rules.country import (
     CANADA, USA, COUNTRIES, ALIASES, DISPLAY_NAME, ENGINE_GUARD_ENV, CountryError, _SPELLINGS,
     canonical_country, PLANS_TAXED_AS_ORDINARY, stablecoin_model, NEUTRAL_BASIS, parse_basis,
     plans_taxed_as_ordinary, check_engine_allowed, foreign_roc_choice, marked_close_decides,
+    HOME_CURRENCY, home_currency, COST_TERM,
 )
 
-# The leaf's names, re-exported (PLAN step 10: what moved from here, and B7's foreign_roc_choice).
+# The leaf's names, re-exported (PLAN step 10: what moved from here, B7's
+# foreign_roc_choice, and the home currency and cost noun the parse words its
+# notes with: backlog TJ-5623).
 __all__ = [
     "CANADA", "USA", "COUNTRIES", "ALIASES", "DISPLAY_NAME", "ENGINE_GUARD_ENV", "CountryError",
     "_SPELLINGS", "canonical_country", "PLANS_TAXED_AS_ORDINARY", "stablecoin_model",
     "NEUTRAL_BASIS", "parse_basis", "plans_taxed_as_ordinary", "check_engine_allowed",
-    "foreign_roc_choice", "marked_close_decides",
+    "foreign_roc_choice", "marked_close_decides", "HOME_CURRENCY", "home_currency", "COST_TERM",
 ]
 
 BOTH = "both"
 
-HOME_CURRENCY = {CANADA: "CAD", USA: "USD"}
 DEFAULT_TAX_DATE = {CANADA: "settle", USA: "trade"}
 TAX_DATES = ("settle", "trade")
 
 # Report wording owned by each country: a report never names the other
 # country's form, cost term or loss-denial rule (re-audit A2-0735). The
 # None entry is a standalone tool run without --country: neutral words.
+# The cost term, COST_TERM, is the leaf's: the parse words its notes with it.
 GAINS_FORM = {CANADA: "Schedule 3", USA: "Form 8949",
               None: "the return's capital-gains form"}
-COST_TERM = {CANADA: "ACB", USA: "basis", None: "cost"}
 LOSS_RULE = {CANADA: "superficial-loss", USA: "wash-sale",
              None: "loss-denial"}
 # A lock's `disallowed` (close-year's CLOSED block, `tjs years`), named for
@@ -167,10 +170,6 @@ def display_name(country: str) -> str:
     return DISPLAY_NAME[canonical_country(country)]
 
 
-def home_currency(country: str) -> str:
-    return HOME_CURRENCY[canonical_country(country)]
-
-
 # Whether a taxpayer's identical property is ONE pool across all their
 # taxable accounts: Canada averages the ACB across them (ITA s.47 — a
 # move between two of your own accounts changes nothing); the US keeps
@@ -180,6 +179,18 @@ BASIS_POOLED_ACROSS_ACCOUNTS = {CANADA: True, USA: False}
 
 def basis_pooled_across_accounts(country: str) -> bool:
     return BASIS_POOLED_ACROSS_ACCOUNTS[canonical_country(country)]
+
+
+# A coin trade under 1e-9 units, over its own zero (backlog TJ-6007): the
+# Canadian pool holds it, a coin kept to its own float-noise zero
+# (lib/pool_eps, CA-SL-09 places a denial on it too); the US lots leave out
+# a row under their epsilon (engine/us/terms `_US_EPSILON`), as its gains
+# file says.
+DUST_ROW_BOOKED = {CANADA: True, USA: False}
+
+
+def dust_row_booked(country: str) -> bool:
+    return DUST_ROW_BOOKED[canonical_country(country)]
 
 
 # How a sale takes cost from the units held: Canada's average cost (the
@@ -777,4 +788,4 @@ def refuse_foreign_flags(args, tool: str) -> None:
     if problems:
         for p in problems:
             print(p, file=sys.stderr)
-        sys.exit(2)
+        sys.exit(EXIT_INPUT)

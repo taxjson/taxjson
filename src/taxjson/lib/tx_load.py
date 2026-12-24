@@ -10,8 +10,9 @@ import re
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, List
+from typing import Any, Dict, List, Tuple
 
+from taxjson.lib.assumed_withholding import stated_rate
 from taxjson.lib.futures_prefixes import canonical_futures_symbol
 from taxjson.model import money as M
 from taxjson.model.transaction import TaxTransaction
@@ -185,9 +186,11 @@ def fold_row_symbols(row: dict, ctx: str = "") -> dict:
 
 
 def _check_row_evidence(clean_t: dict, _ctx: str) -> None:
-    """A row's reward evidence (on its DIVIDEND leg only) and its
+    """A row's reward evidence (on its DIVIDEND leg only), its
     `cash_leg` (one of row_types CASH_LEG_KINDS: an unknown kind read as
-    none at all would move the row's cash with no word)."""
+    none at all would move the row's cash with no word) and its
+    `withholding_basis` and a stated row's `withholding_rate`
+    (lib/assumed_withholding `stated_rate`)."""
     if clean_t.get('staking_reward') is not None:
         validate_staking_reward(clean_t['staking_reward'], _ctx)
         if clean_t.get('action') != 'DIVIDEND':
@@ -198,6 +201,10 @@ def _check_row_evidence(clean_t: dict, _ctx: str) -> None:
             raise ValueError(
                 f"{_ctx}: cash_leg={clean_t['cash_leg']!r} is not one of "
                 f"{', '.join(CASH_LEG_KINDS)} — fix the input data.")
+    # Read as none, an unknown word would drop the word that the row's
+    # gross and tax are inferred: every reader asks one helper (TJ-5548);
+    # a stated row's rate too (TJ-6176).
+    stated_rate(clean_t, _ctx)
 
 
 def coerce_transaction_row(t, i: int, ctx_prefix: str) -> TaxTransaction:
@@ -251,10 +258,10 @@ def coerce_transaction_row(t, i: int, ctx_prefix: str) -> TaxTransaction:
     # phantom walk's arithmetic, and `"symbol": 0` crashed the engines
     # — none of them caught by the tools' ValueError handlers.
     for _fld in ('quantity', 'price', 'proceeds', 'commission', 'fee',
-                 'net_amount', 'gross_amount', 'multiplier',
+                 'net_amount', 'gross_amount', 'multiplier', 'withholding_rate',
                  'market_value', 'delivered_cost', 'corp_parent_qty'):
-        if _fld not in clean_t:
-            continue
+        if _fld not in clean_t or (_fld == 'withholding_rate' and clean_t[_fld] is None):
+            continue  # a null withholding_rate is no rate, its default (TJ-6176)
         _v = clean_t[_fld]
         if _v is None or isinstance(_v, bool) \
                 or not isinstance(_v, (int, float, Decimal, str)):
@@ -279,8 +286,8 @@ def coerce_transaction_row(t, i: int, ctx_prefix: str) -> TaxTransaction:
                  'dealer_country', 'issuer_country', 'broker_time',
                  'security_name', 'open_close', 'short_marks', 'no_clock', 'broker_basis',
                  'broker_lots', 'exercise_of', 'corp_cash', 'no_cash',
-                 'cash_leg',
-                 'no_share_count', 'contract_size_basis',
+                 'cash_leg', 'withholding_symbol', 'withholding_line', 'withholding_reverses',
+                 'no_share_count', 'contract_size_basis', 'withholding_basis',
                  'lot_date', 'opening_cut_legs', 'journal_pair', 'isin',
                  'event_source', 'listing_currency', 'settle_native',
                  'commission_refunds', 'trade_currency', 'swap_fee', 'security_type'):
@@ -376,8 +383,48 @@ def load_transactions(path: Path) -> List[TaxTransaction]:
       when an in-memory pipeline composes loaders).
     * The FUZZ #K hard input guards (via coerce_transaction_row).
     """
-    return [coerce_transaction_row(t, i, f"load_transactions({path})")
-            for i, t in enumerate(read_book_rows(path))]
+    rows, metadata = _read_book(path)
+    txs = [coerce_transaction_row(t, i, f"load_transactions({path})")
+           for i, t in enumerate(rows)]
+    _mark_tt_lines(txs, metadata)
+    return txs
+
+
+# The mark a row read from a .tt line carries (`_mark_tt_lines`): ((file,
+# line), ...). A row relabelled by the dedup as a separate record
+# (`<id>~<n>`) is named in its file's line map by the plain id.
+TT_LINES_MARK = '_tt_lines'
+_RELABELLED = re.compile(r"~\d+\Z")
+
+
+def _mark_tt_lines(txs: List[TaxTransaction], metadata: Any) -> None:
+    """Each row a converted .tt file's line map names (`source_lines`, {id:
+    line}, beside the file's `source_file`, at any depth of the book's
+    metadata: a merged book keeps each input's under
+    `sources[].original_metadata`, the pass across the accounts each
+    account's book's), marked with each such file and its line, beside
+    `_row_ctx` (`TT_LINES_MARK`). Which is the row's own file is lib/tt_format
+    `tt_row_place`'s to read: what an engine's warning names a hand line by
+    (backlog TJ-5971). A mark, not a field: no figure, no --json key moves."""
+    found: Dict[str, List[Tuple[str, int]]] = {}
+    todo = [metadata]
+    while todo:
+        meta = todo.pop()
+        if not isinstance(meta, dict):
+            continue
+        lines, path = meta.get("source_lines"), meta.get("source_file")
+        if isinstance(lines, dict) and path:
+            for rid, line in lines.items():
+                if isinstance(line, int) and not isinstance(line, bool):
+                    found.setdefault(str(rid), []).append((str(path), line))
+        sources = meta.get("sources")
+        todo += [x.get("original_metadata") for x in
+                 (sources if isinstance(sources, list) else ()) if isinstance(x, dict)]
+    for tx in txs if found else ():
+        rid = str(tx.id or '')
+        hits = found.get(rid) or found.get(_RELABELLED.sub('', rid))
+        if hits:
+            setattr(tx, TT_LINES_MARK, tuple(hits))
 
 
 def read_book_rows(path: Path) -> list:
@@ -386,6 +433,12 @@ def read_book_rows(path: Path) -> list:
     comments stripped, an object with a "transactions" list or a bare
     list. Raises InputReadError (not UTF-8), JSONDecodeError naming the
     file, or ValueError (no list of rows)."""
+    return _read_book(path)[0]
+
+
+def _read_book(path: Path) -> Tuple[list, Any]:
+    """`read_book_rows`, and the document's metadata (None for a bare list
+    or an object without it)."""
     from taxjson.lib.cli_diag import InputReadError
     with open(path, 'rb') as f:
         raw = f.read()
@@ -421,4 +474,4 @@ def read_book_rows(path: Path) -> list:
         raise ValueError(f"{path}: expected a JSON object with a "
                          f"\"transactions\" list (or a bare list of "
                          f"rows), got {type(txs).__name__}")
-    return txs
+    return txs, (data.get("metadata") if isinstance(data, dict) else None)

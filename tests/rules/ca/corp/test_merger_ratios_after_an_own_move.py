@@ -73,7 +73,7 @@ class TestMergerAfterOwnMove(unittest.TestCase):
         with contextlib.redirect_stderr(err):
             r = run_gains(self._book(), req=GainsRequest(
                 country="canada", year=2025, taxable=True,
-                phantom_hint=False))
+                phantom_hint=False), unconverged='caller')
         # 50 x 1 + 150 x 1.02 = 203 shares, the 1000 of cost: the sale
         # of all 203 gains 200, and nothing is left (no phantom short).
         self.assertEqual(

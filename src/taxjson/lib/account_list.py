@@ -54,13 +54,14 @@ accounts read, which stays as it is.
 from typing import Collection, Iterable, List, Optional, Tuple, Union
 
 from taxjson.lib.config_check import (
-    ACCOUNT_NAME_RE, ACCOUNT_NAME_RULE, RESERVED_NAME_SUFFIXES,
+    ACCOUNT_NAME_RE, ACCOUNT_NAME_RULE, RESERVED_NAME_SUFFIXES, RESERVED_NAMES,
 )
 
 __all__ = ("ACCOUNT_NAME_RE", "AccountListError", "SEPARATOR",
            "artifact_suffix", "is_account_list", "names_of",
            "not_an_account", "not_an_account_name", "parse_accounts",
-           "refusal", "unknown_accounts_text")
+           "refusal", "reserved_name", "reserved_name_text",
+           "unknown_accounts_text")
 
 SEPARATOR = ","
 
@@ -203,6 +204,24 @@ def not_an_account(token: str, suffix: str) -> str:
             f"are pipeline work files (an account's native or "
             f"intermediate books), never accounts — use an account name "
             f"from [accounts] in taxjson.toml.")
+
+
+def reserved_name(name: str) -> bool:
+    """`name` is the combined registered-account book's own name
+    (`sheltered`: work/sheltered_base.json), which the config check
+    refuses for an account (config_check RESERVED_NAMES): never an
+    account's, whatever taxjson.toml says."""
+    return name.lower() in RESERVED_NAMES
+
+
+def reserved_name_text(name: str, configured: Iterable[str]) -> str:
+    """The refusal of the combined book's name given as an account,
+    naming the accounts when the project has any."""
+    have = ", ".join(sorted(configured))
+    return (f"{name!r} is not an account: work/{name.lower()}_base.json "
+            f"is the combined registered-account book — use an account "
+            f"name from [accounts] in taxjson.toml"
+            + (f" (configured: {have})." if have else "."))
 
 
 def unknown_accounts_text(names: Iterable[str],

@@ -22,6 +22,7 @@ from taxjson.lib import checklist as cl
 from taxjson.lib import export_coverage as EC
 from taxjson.project.settings import Settings
 from _support.ca_t1135_cash import _t1135_project, _t1135, _generic
+from _support.filing_checklist_docs import t1135_doc
 
 
 # ============================================== TJ-1228 a one-end-counted
@@ -61,9 +62,9 @@ class TestTJ1228TransitIsNotAMissingBalance(unittest.TestCase):
         self.assertIn("in transit during the year", brief)
 
     def test_a_missing_base_balance_still_asks(self):
-        rep = {"total_settled": True, "cash_not_counted": [
+        rep = t1135_doc(total_settled=True, cash_not_counted=[
             {"account": "us", "currency": "CAD", "unknown": False,
-             "why": "no balance"}], "year_complete": True}
+             "why": "no balance"}], year_complete=True)
         ctx = type("Ctx", (), {
             "settings": Settings.from_table({"country": "canada"}), "year": 2025,
             "today": date(2026, 10, 30),

@@ -18,7 +18,10 @@ class TestZeroValueSpinoffInChecklist(unittest.TestCase):
         from pathlib import Path
         from taxjson.lib import checklist as cl
         from _support.filing_checklist_ctx import _cl_ctx, _cl_project
-        table = {"elections": (0, "No pending elections.\n", "")}
+        # `tjs elections --pending --json` with nothing pending (the step reads
+        # its --json, never its text: TJ-5676).
+        table = {"elections": (0, '{"accounts": {}, "schema_version": 2, '
+                                  '"wrong_country": []}\n', "")}
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             cfg = _cl_project(root)

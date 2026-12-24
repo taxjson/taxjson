@@ -1,5 +1,9 @@
 {
   "adjustment_unrounded": 903.4,
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "currency": "USD",
   "form": "8949",
   "gain_unrounded": 329.2468,
@@ -280,10 +284,10 @@
   ],
   "part_II": [],
   "part_II_totals": {
-    "adjustment": 0,
-    "cost": 0,
-    "gain": 0,
-    "proceeds": 0
+    "adjustment": 0.0,
+    "cost": 0.0,
+    "gain": 0.0,
+    "proceeds": 0.0
   },
   "part_I_totals": {
     "adjustment": 903.4,

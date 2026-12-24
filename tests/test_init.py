@@ -11,13 +11,15 @@ from taxjson.cli.setup import cmd_init
 from taxjson.pipeline.config import load_config
 
 
-_CA_ACCOUNTS = ["crypto", "margin", "rrsp", "tfsa"]
-_US_ACCOUNTS = ["401k", "crypto", "margin", "roth"]
+# The crypto account is written commented out (TJ-6230): no table, no folder.
+_CA_ACCOUNTS = ["margin", "rrsp", "tfsa"]
+_US_ACCOUNTS = ["401k", "margin", "roth"]
 
 
 def _init(path, force=False, country="canada", year=None):
-    # A machine whose zone can be read: the scaffold names it, so its
-    # crypto account loads (there is no default zone; a UTC machine's
+    # A machine whose zone can be read: the scaffold names it, so a
+    # crypto account loads once uncommented (there is no default zone;
+    # a UTC machine's
     # scaffold leaves the key commented — rules.ca.date.test_no_owner_defaults_zone_leaps_and_province).
     from unittest import mock
     with redirect_stdout(io.StringIO()), \
@@ -82,9 +84,9 @@ class TestInit(unittest.TestCase):
             # 401k parses as a TOML bare key and is sheltered.
             self.assertEqual(cfg["accounts"]["401k"]["type"], "sheltered")
             self.assertEqual(cfg["accounts"]["margin"]["type"], "taxable")
-            # Crypto is scaffolded in both countries.
-            self.assertEqual(cfg["accounts"]["crypto"],
-                             {"type": "taxable", "crypto": True})
+            # Crypto is written commented out in both countries (TJ-6230).
+            self.assertNotIn("crypto", cfg["accounts"])
+            self.assertIn("\n# [accounts.crypto]\n", (root / "taxjson.toml").read_text())
             for acct in _US_ACCOUNTS:
                 self.assertTrue((root / "inputs" / acct / "README.txt").exists(),
                                 f"missing README for {acct}")
@@ -190,8 +192,9 @@ class TestScaffoldCoversCurrentFeatures(unittest.TestCase):
             self.assertEqual(sorted(doc), ["accounts", "settings"])
             for key in ("province", "fx_cash_gains"):
                 self.assertNotIn(key, doc["settings"], key)
-            # Only crypto opts in to a key beyond type/transfers.
-            self.assertEqual(doc["accounts"]["crypto"].get("crypto"), True)
+            # No account opts in to a key beyond type/transfers (the crypto
+            # account is commented out: TJ-6230).
+            self.assertNotIn("crypto", doc["accounts"])
             for acct in doc["accounts"].values():
                 self.assertNotIn("brokerage", acct)
 

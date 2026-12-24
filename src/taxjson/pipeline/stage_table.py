@@ -33,7 +33,9 @@ is kept by output (run_state's `stage_outputs`), so a sweep of the outputs no
 row built (step 7) never takes one another row now builds. A row whose `when`
 reads what another row's every_run found (the native books: the raw row's
 `raw_mixed`) names that row in `after`; `execute` refuses it unless that row
-ran first on the same context.
+ran first on the same context. On a full run, `execute` refuses a row that
+would read an output of another row this run has not built, an earlier
+run's file (`_refuse_unbuilt`, TJ-5619).
 
 The references (`resolve`):
 
@@ -69,7 +71,7 @@ from typing import (
 )
 
 from taxjson.lib.pipeline import tt_json_path
-from taxjson.lib.safe_write import write_changed
+from taxjson.lib.safe_write import move_file, write_changed
 from taxjson.lib.project_layout import _GAINS_ALL_SUFFIX
 from taxjson.pipeline.config import CORP_ACTION_BROKERS, RATE_READING_BROKERS
 from taxjson.lib import project_layout as _PL
@@ -124,6 +126,9 @@ class StageCtx:
     manifest: Optional[Path] = None         # the elections manifest
     mh: Optional[Path] = None               # what --incomplete-history names
     dists: bool = False                     # [[distributions]] apply
+    # the other taxable accounts whose merged books the base row sizes the
+    # [[distributions]] with (`beside`)
+    peers: Sequence[str] = ()
     siblings: Sequence[str] = ()            # longer account names' prefixes
     # a blend's (or the sheltered merge's) accounts, and which are crypto
     members: Sequence[str] = ()
@@ -133,10 +138,12 @@ class StageCtx:
     sheltered: Optional[Path] = None
     root_dir: Optional[Path] = None         # the project, when not work/'s parent
     # the rates: their source currencies, the window the inputs need and
-    # the one the file was built from (stages.RATES_START_STAMP)
+    # the one the file was built from (stages.RATES_START_STAMP), and the
+    # last day the books need a rate for (lib/rates_window `need_end`)
     currencies: Sequence[str] = ()
     window: Optional[str] = None
     built_from: Optional[str] = None
+    rates_need: Optional[str] = None
     # the native books pool mixed currencies (the raw row's every_run): their
     # gains and base are not built
     raw_mixed: bool = False
@@ -355,6 +362,44 @@ def _refuse_folder(e: FolderInputError, root: Path) -> None:
                f"expected — rename or remove it, then run again")
 
 
+def _refuse_unbuilt(st: Stage, i: Inst) -> None:
+    """On a full run, a row reads only what this run built (TJ-5619): each
+    `Out` of another row `st` declares for `i` whose file is there must be
+    an output the executor ran in this run (run_state's `stage_outputs`),
+    or the build would read an earlier run's bytes (a stage moved before
+    its producer, a producer whose `when` is false now: a run does not
+    empty work/, and its sweep runs after the reads). LookupError naming
+    both rows. A file that is not there is read as absent, as declared.
+
+    A stamp (STAMPS) is no row's output: the run writes it itself before
+    a stage reads it (stage_account's source stamps, each other in the
+    prepare of a row that reads it), so it is not asked here. No row is
+    excepted, and none needs to be: a crypto account's first pass and its
+    books pass both run the parse in this run (the second takes the
+    first's bytes: run_state `parsed`), a merge across accounts (the
+    sheltered books, a blend) reads books their own contexts built in this
+    run, and the empty rates file of a project with no source currency is
+    the rates row's too (stages.stage_currency_rates). A view's build
+    (`at_once`) is outside a run: it reads the last full run's books."""
+    built: Optional[FrozenSet[str]] = None
+    for r in st.inputs:
+        if not isinstance(r, Out) or r.row not in TABLE:
+            continue
+        for j in instances(r.row, i):
+            p = output(j)
+            if not r.when(j) or not os.path.lexists(p):
+                continue
+            if built is None:
+                built = frozenset(os.path.abspath(q) for q in run_state.current.stage_outputs)
+            if os.path.abspath(p) in built:
+                continue
+            raise LookupError(
+                f"the stage table's {st.name} row reads {_PL.shown(p, i.ctx.root)}, "
+                f"the {r.row} row's output, which this run has not built (an "
+                f"earlier run's file): run {r.row} first, or remove its file when "
+                f"it does not run")
+
+
 class Steps(NamedTuple):
     """What builds a row: its build, the stamps it writes before the ask
     (`prepare`, whose return is the build's `Ready.prep`), and its every-run
@@ -390,10 +435,13 @@ def execute(table: Mapping[str, Stage], ctx: StageCtx, *rows: str,
     that builds a view of its own, outside a run); else the run's
     `commit_records` vouches for it when the run completes, and its bytes
     are noted as the run's as it ends (`record_written`: a run that stops
-    later still wrote them, TJ-5273). Each output run
+    later still wrote them, TJ-5273); a build that kept the file it found
+    (`unmark`ed it) is neither (TJ-6188). Each output run
     is kept in run_state's `stage_outputs`, with what names its instance
-    (what work/.deps/run.json lists: `commit_run`). Returns the
-    instances run, in order."""
+    (what work/.deps/run.json lists: `commit_run`). On a full run, an
+    instance whose row reads another row's output this run has not built
+    is refused before it prepares (`_refuse_unbuilt`, LookupError). Returns
+    the instances run, in order."""
     ran: List[Inst] = []
     for row in rows:
         st = table[row]
@@ -409,6 +457,8 @@ def execute(table: Mapping[str, Stage], ctx: StageCtx, *rows: str,
         for i in instances(row, Inst(row, ctx)):
             if not st.when(i):
                 continue
+            if run_state.current.full_run and not at_once:
+                _refuse_unbuilt(st, i)
             prep = st.prepare(i) if st.prepare is not None else None
             out = output(i)
             try:
@@ -425,6 +475,10 @@ def execute(table: Mapping[str, Stage], ctx: StageCtx, *rows: str,
                 built = st.build(i, ready) is not False
                 if not built:
                     unmark(out)
+            # A build that kept the file it found (unmarked it: a refresh of
+            # the rates that failed) wrote no bytes of this run's: its record
+            # stays as it was, no note (TJ-6188).
+            built = built and out in run_state.current.pending_records
             if built and at_once:
                 record_now(out)
             elif built:
@@ -451,7 +505,7 @@ VIEW_ROWS = ("gains_all", "gains_all_split")
 # What names an instance in work/.deps/run.json: its row, and the account,
 # broker group, .tt file and blend tag it is for. The sweep takes the files
 # from the table by these (`derived`), never a name the list holds.
-_ID = ("row", "account", "broker", "tt", "tag")
+_ID = _R.RUN_ID
 # The export groups an account's BROKER rows run per: a parser's id, or a
 # generic mapping's own (`generic-<name>`: pipeline/inputs).
 _GROUPS = frozenset(s.id for s in _PARSERS)
@@ -486,11 +540,9 @@ def companions(row: str, out: Path) -> List[Path]:
     return also
 
 
-def _name_part(v: object) -> bool:
-    """`v` (an account, a broker group, a .tt file, a tag) can be one part
-    of a file name: text with no folder separator, not `.` or `..`."""
-    return (isinstance(v, str) and v not in ("", ".", "..")
-            and not any(c in v for c in "/\\\0"))
+# `v` (an account, a broker group, a .tt file, a tag) can be one part of a
+# file name (lib/records: the filing checks read the list by it too, TJ-6185).
+_name_part = _R.name_part
 
 
 def _group(b: str) -> bool:
@@ -557,6 +609,16 @@ def _sweepable(root: Path, p: Path) -> bool:
     return stat.S_ISREG(mode) or stat.S_ISLNK(mode)
 
 
+def _is_record_place(root: Path, p: Path) -> bool:
+    """`p` is in the records' folders (work/.deps/, its reports/): a record,
+    which has no record of its own."""
+    try:
+        rel = Path(os.path.abspath(p)).relative_to(root)
+    except ValueError:
+        return False
+    return rel.parts[:-1] in _SWEPT_DIRS[2:]
+
+
 def _linked_work(root: Path) -> bool:
     """Whether the project's work/ is a link to a folder in the project
     (`.w`, say: every command refuses one leading out of it), resolved
@@ -590,6 +652,24 @@ def _vouched(p: Path) -> Optional[bool]:
     except OSError:
         return False
     return _R.sha256_file(p) in hashes
+
+
+def vouched_for(p: Path) -> bool:
+    """Whether taxjson wrote `p` as it is now (`_vouched`): what a step that
+    removes a file of the run's by its name asks first, so that one it cannot
+    tie to a run stays (pipeline/run `_run_taxable`'s stale wash file, TJ-6185)."""
+    return _vouched(p) is True
+
+
+def radar_gains(found: Dict[str, Path], work: Path, name: str) -> Optional[Path]:
+    """The gains of account `name` the wash radar's engine pools: the one
+    `found` (lib/report_model `resolve_gains_files`) names, as the run reads
+    it (lib/report_model `vouched_gains`: for a wash file no record shows
+    taxjson wrote, the plain gains), so such a file never reaches the radar
+    (it failed on one and stopped the run); the filing commands refuse it,
+    naming it (TJ-6185)."""
+    from taxjson.lib.report_model import vouched_gains
+    return vouched_gains(Path(work), name, found.get(name))
 
 
 # Where the stale-parse cleanup moves what it cannot vouch for (work/kept/:
@@ -634,13 +714,13 @@ def stale_parse_fates(work: Path, account: str,
     the sweep may not touch (`_sweepable`: a folder, a path through a
     link other than work/ itself), which stays where it is.
 
-    With records in work/ (`_has_records`), what goes is what its record
-    vouches for (`_vouched`), and the _transfers.json beside a parse that
-    goes (the parse's companion, which has no record of its own:
-    `companions`; a file, not a link). With none at all (a work/ from
-    before the records), a file, not a link, named as an export group's
-    parse (<account>_<group>.json, and the _corp.json and _transfers.json
-    beside it: `_group`)."""
+    With records in work/ (`_has_records`), what goes is what its own
+    record vouches for (`_vouched`): the _transfers.json beside a parse
+    too, which taxjson notes as it writes it (lib/safe_write `noted`), and
+    never by the parse's (a file of yours at its name goes aside: TJ-6194).
+    With none at all (a work/ from before the records), a file, not a
+    link, named as an export group's parse (<account>_<group>.json, and
+    the _corp.json and _transfers.json beside it: `_group`)."""
     work = Path(os.path.abspath(work))
     records = _has_records(work)
     out: Dict[Path, Optional[str]] = {}
@@ -657,20 +737,17 @@ def stale_parse_fates(work: Path, account: str,
                     stem.endswith(s) and _group(stem[:-len(s)])
                     for s in ("_corp", "_transfers")))
             out[p] = None if ours else NO_RECORD
-    for p, fate in list(out.items()):
-        parse = p.with_name(p.name[:-len("_transfers.json")] + ".json")
-        if records and fate == NO_RECORD and p.name.endswith("_transfers.json") \
-                and not os.path.islink(p) and parse in out and out[parse] is None:
-            out[p] = None
     return out
 
 
 def move_aside(work: Path, p: Path) -> Path:
     """`p` (a file of work/, or a link: the link itself, still leading
     where it led) moved to work/kept/ (KEPT_DIR), with the .diag beside
-    it, under its own name or, when that is taken, <stem>-<n><suffix>;
-    returns where it went. OSError when work/kept/ is not a folder of its
-    own (a link, a file) or the move fails."""
+    it, under its own name or, when that is taken, <stem>-<n><suffix>,
+    the record of each left behind removed; returns where it went. From
+    another file system, copied and then removed (lib/safe_write
+    `move_file`). OSError when work/kept/ is not a folder of its own (a
+    link, a file) or the move fails."""
     kept = Path(os.path.abspath(work)) / KEPT_DIR
     if not os.path.lexists(kept):
         kept.mkdir(mode=0o700)
@@ -687,11 +764,46 @@ def move_aside(work: Path, p: Path) -> Path:
                                    os.path.realpath(kept)), dest)
         os.unlink(p)
     else:
-        os.rename(p, dest)
+        move_file(p, dest)
     diag = p.with_name(p.name + ".diag")
-    if _sweepable(Path(os.path.abspath(work)).parent, diag):
-        os.rename(diag, f"{dest}.diag")
+    root = Path(os.path.abspath(work)).parent
+    moved = [p]
+    if _sweepable(root, diag):
+        move_file(diag, f"{dest}.diag")
+        moved.append(diag)
+    for q in moved:
+        # (a record vouches for nothing where its file was: TJ-6194)
+        rec = _R.record_path(Path(os.path.abspath(q)))
+        if os.path.lexists(rec) and _sweepable(root, rec):
+            try:
+                os.unlink(rec)
+            except OSError:
+                pass
     return dest
+
+
+def aside_why(got: str, path: Optional[Path] = None) -> str:
+    """Why a run moves the file `path` at a place it writes to work/kept/
+    (`move_aside`), by lib/records `vouched`'s answer for it (`got`; a
+    record an older taxjson wrote is none, as a note reads it: `older_record`):
+    the words of each such note (`moved_aside_text`: a report out of the
+    stage table, pipeline/run `_drop_unwritten`, TJ-6194; the rates file,
+    pipeline/stages `_rates_ours`, TJ-6212)."""
+    if got == _R.BAD and path is not None and _R.older_record(path):
+        got = _R.NONE
+    return {_R.CHANGED: "edited since taxjson wrote it", _R.LINK: "a link",
+            _R.SPECIAL: "no regular file", _R.BAD: "its record is no record taxjson writes",
+            _R.UNREADABLE: "it or its record cannot be read"}.get(
+                got, "no record shows taxjson wrote it")
+
+
+def moved_aside_text(rel: str, to: str, why: str, tail: str = "; this run writes its own"
+                     ) -> str:
+    """The note of a file a run moved from a place it writes to work/kept/
+    (`rel` and `to` as shown, `why` from `aside_why`; `tail` what the run
+    writes in its place)."""
+    return (f"moved {rel} ({why}) to {to}{tail}: taxjson reads nothing in work/{KEPT_DIR}/ "
+            f"and deletes nothing there")
 
 
 def _run_file(work: Path) -> Path:
@@ -700,37 +812,10 @@ def _run_file(work: Path) -> Path:
 
 def last_run(work: Path) -> Dict[str, Dict[str, Optional[str]]]:
     """The row instances work/.deps/run.json lists, by output (relative to
-    the project), each its `_ID` names. Empty when there is none or it is
-    an older format's; an entry of another shape is left out."""
-    try:
-        doc = json.loads(_run_file(work).read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError):
-        return {}
-    if not isinstance(doc, dict) or doc.get("format") != _R.RECORD_FORMAT:
-        return {}
-    got = doc.get("instances")
-    if not isinstance(got, dict):
-        return {}
-    out: Dict[str, Dict[str, Optional[str]]] = {}
-    for k, v in got.items():
-        if not _ours(k) or not isinstance(v, dict):
-            continue
-        ident = {f: v.get(f) for f in _ID}
-        if isinstance(ident["row"], str) and all(
-                x is None or isinstance(x, str) for x in ident.values()):
-            out[k] = ident
-    return out
-
-
-def _ours(rel: object) -> bool:
-    """Whether `rel` (read from run.json) names a file of the run's own: in
-    work/ or reports/, relative, with no `..` (a damaged list never names an
-    input or taxjson.toml)."""
-    if not isinstance(rel, str):
-        return False
-    parts = rel.split("/")
-    return parts[0] in ("work", "reports") and len(parts) > 1 and all(
-        p not in ("", ".", "..") for p in parts)
+    the project), each its `_ID` names (lib/records `run_instances`, the one
+    reader of the list). Empty when there is none or it is an older
+    format's; an entry of another shape is left out."""
+    return {k: v for k, v in (_R.run_instances(work) or {}).items() if v is not None}
 
 
 def _ran_now() -> Dict[Path, Dict[str, Optional[str]]]:
@@ -743,6 +828,22 @@ def _this_run(root: Path) -> Dict[str, Dict[str, Optional[str]]]:
     """The row instances this run executed, as run.json lists them."""
     return {rel: ident for p, ident in _ran_now().items()
             for rel in [_inside(p, root)] if rel is not None}
+
+
+def listed_as(work: Path, rel: str) -> bool:
+    """Whether the last run's list names `rel` (a file of the project, by its
+    path from it) by an instance whose output it is (`derived`): what the
+    sweep takes as that run's (TJ-6185)."""
+    ident = last_run(work).get(rel)
+    p = derived(work, ident) if ident is not None else None
+    return p is not None and p == Path(os.path.abspath(Path(work).parent / rel))
+
+
+def ran_now(work: Path) -> Dict[str, Dict[str, Optional[str]]]:
+    """What a full run's commit lists (`commit_run`): the row instances this
+    run executed, as run.json lists them; what a check before that commit
+    judges the books by (pipeline/run's filed-year check, TJ-6185)."""
+    return _this_run(Path(os.path.abspath(work)).parent)
 
 
 def _inside(p: Path, root: Path) -> Optional[str]:
@@ -782,6 +883,44 @@ def swept_accounts(work: Path, accounts: Sequence[str]) -> List[str]:
     report reads the books (`sweep_vanished`)."""
     return sorted({str(v.get("account")) for v in last_run(work).values()}
                   & set(accounts))
+
+
+def unfinished(work: Path, accounts: Sequence[str]) -> Dict[str, Dict[str, Optional[str]]]:
+    """The row instances of `accounts` whose output a run's stage wrote and no
+    run that completed vouched for since (its record holds that run's note of
+    the bytes alone: `pending`, no `out`), by output relative to the project,
+    each its `_ID`: what a run that stopped or failed built, which run.json,
+    the list of the last run that completed, does not name (TJ-6038). A
+    per-.tt row's from the work/ files named as one's, a broker row's for
+    each export group (a generic mapping's from the files named as one's)."""
+    work = Path(os.path.abspath(work))
+    root = work.parent
+    try:
+        names = os.listdir(work)
+    except OSError:
+        return {}
+    out: Dict[str, Dict[str, Optional[str]]] = {}
+    for a in accounts:
+        if not _name_part(a):
+            continue
+        mine = [n[len(a) + 1:-len(".json")] for n in names
+                if n.startswith(f"{a}_") and n.endswith(".json")]
+        groups = sorted(_GROUPS | {s for m in mine if m.startswith("generic-")
+                                   for s in (m, m.removesuffix("_corp"))})
+        tts = [m[len("tt_"):] + ".tt" for m in mine if m.startswith("tt_")]
+        idents = [{"row": r, "account": a, **x} for r, st in TABLE.items()
+                  for x in ([{}] if st.per == ACCOUNT else
+                            [{"broker": b} for b in groups] if st.per == BROKER else
+                            [{"tt": t} for t in tts] if st.per == TT else [])]
+        for ident in idents:
+            p = derived(work, ident)
+            rec = _R.read_record(p) if p is not None else None
+            if rec is None or rec.get("out") is not None or not isinstance(rec.get(PENDING), str):
+                continue
+            rel = _inside(p, root)
+            if rel is not None:
+                out.setdefault(rel, {f: ident.get(f) for f in _ID})
+    return out
 
 
 def account_files(work: Path, account: str, brokers: Sequence[str] = ()) -> List[Path]:
@@ -840,6 +979,7 @@ class SweepMoveError(OSError):
 
 def sweep_vanished(work: Path, *, spare: Sequence[str] = (),
                    configured: Optional[Sequence[str]] = None,
+                   unnamed: Sequence[str] = (),
                    move: bool = True) -> Swept:
     """A full run, once the instances of every row but `spare`'s ran: what
     the last run's instances built and this run's did not goes, so an
@@ -859,7 +999,12 @@ def sweep_vanished(work: Path, *, spare: Sequence[str] = (),
     account ran nothing now (a removed account's radar, with its books). An
     account `configured` no longer names, that ran nothing and whose
     outputs went, leaves none of its own files either (`account_files`:
-    TJ-4264). What a current instance writes or keeps beside its output
+    TJ-4264). An account `configured` names that ran nothing (skipped: no
+    inputs) is swept the same whether its books came from a run that
+    completed or from one that stopped or failed (`unfinished`, TJ-6038),
+    and so is an account `unnamed` (books in work/ of a name `configured`
+    no longer names: lib/checklist `orphan_work_accounts`).
+    What a current instance writes or keeps beside its output
     stays, and so do the stamps of an account that ran. `move` False: what
     it cannot vouch for is left where it is (`Swept.kept`; the run's commit,
     after the run's own sweeps moved each one and said so). A move that
@@ -904,23 +1049,34 @@ def sweep_vanished(work: Path, *, spare: Sequence[str] = (),
             remove(rec)
 
     def remove_beside(files: Sequence[Path], *, moved: bool = False) -> None:
-        # `moved`: beside an output moved aside, where a file with no record
-        # of its own goes too.
+        # Each file beside an output only as its own record says taxjson
+        # wrote it, never by the output's: one with none is moved aside
+        # (`moved`: beside an output moved aside, BESIDE), a record (in the
+        # records' folders) goes as one (TJ-6194).
         for q in files:
             q = Path(os.path.abspath(q))
             if q in keep or not _sweepable(root, q):
                 continue
-            if _R.read_record(q) is not None:
+            if not _is_record_place(root, q):
                 ok = _vouched(q)
                 if ok is not True:
-                    aside(q, EDITED if ok is False else NOT_OURS)
+                    aside(q, EDITED if ok is False else BESIDE if moved else NOT_OURS)
                     continue
-            elif moved:
-                aside(q, BESIDE)
+                if remove(q):                   # (its note goes with it)
+                    rec = _R.record_path(q)
+                    if os.path.lexists(rec) and _sweepable(root, rec):
+                        remove(rec)
                 continue
             remove(q)
 
     listed = last_run(work)
+    if configured is not None:
+        # An account it names that ran nothing (skipped: no inputs), or one
+        # it no longer names, leaves what a run that stopped or failed built
+        # for it as what the last run built (TJ-6038).
+        for rel, ident in unfinished(work, sorted((set(configured) | set(unnamed))
+                                                  - ran)).items():
+            listed.setdefault(rel, ident)
     owners: Dict[str, List[str]] = {}     # an account whose outputs went: their brokers
     for rel, ident in sorted(listed.items()):
         account = ident["account"]
@@ -954,11 +1110,23 @@ def sweep_vanished(work: Path, *, spare: Sequence[str] = (),
     return swept
 
 
-# What an older taxjson kept beside the records, gone with the first run that
-# writes run.json: the wash passes' own record (in the records now: TJ-1804),
-# the markers and `invalidate`'s bumps (the inputs are declared: TJ-1807).
+# What an older taxjson kept beside the records, moved to work/kept/ by the
+# first run that writes run.json (no record can show taxjson wrote it,
+# TJ-6194): the wash passes' own record (in the records now: TJ-1804), the
+# markers and `invalidate`'s bumps (the inputs are declared: TJ-1807), the
+# code stamp (the records hold the code: TJ-1800).
 _LEGACY = (".wash_inputs.json", ".missing_history_applied", ".phantoms_applied",
-           ".project_maps_applied")
+           ".project_maps_applied", ".code_fingerprint")
+
+
+def list_rejected(work: Path) -> bool:
+    """Whether something is at the last run's list's place
+    (work/.deps/run.json) that is no list a run writes (lib/records
+    `read_strict`: a link, no regular file, one that cannot be read, of
+    another shape): never a first run's, so the run keeps an older
+    taxjson's files on its account (`commit_run`, TJ-6185)."""
+    got, _doc = _R.read_strict(_run_file(work), _R.run_list_shape)
+    return got not in (_R.ABSENT, _R.OK)
 
 
 def commit_run(work: Path, *, full: bool) -> List[Path]:
@@ -968,7 +1136,14 @@ def commit_run(work: Path, *, full: bool) -> List[Path]:
     `sweep_vanished`; what it cannot vouch for left where it is, unsaid: a
     run's own sweeps, `stage_sweep`, moved each such file aside and said
     so), a partial run's added to them; the run's record of what checked
-    each account's gains (lib/report_model `record_loss_checks`) kept.
+    each account's gains (lib/report_model `record_loss_checks`) kept, and
+    why this run kept an earlier run's rates (run_state `rates_kept`: in
+    this run's list alone, never carried from the last one, TJ-6184), and
+    the rows of its books dated after the last published rate (`rates_late`,
+    TJ-6213). An older taxjson's files (`_LEGACY`, the bumps) are moved to
+    work/kept/ (`move_aside`; run_state `older_files`, which the run says) by
+    the first run that lists, never after a list that is rejected
+    (`list_rejected`): no record can show taxjson wrote one (TJ-6194).
     Returns the files that could not be written (the next run writes them
     again)."""
     work = Path(os.path.abspath(work))
@@ -976,7 +1151,10 @@ def commit_run(work: Path, *, full: bool) -> List[Path]:
     last = last_run(work)
     if full:
         sweep_vanished(work, move=False)
-    if not last:
+    _R.drop_gone_notes(work)    # (no note outlives its file: TJ-6186)
+    # (a list rejected as the run began, run_state `list_rejected`, whatever
+    # its passes wrote at its place since, is no first run's either)
+    if not last and not run_state.current.list_rejected and not list_rejected(work):
         deps = work / _R.DEPS_DIR
         try:
             bumps = sorted(deps.glob("*.bump")) if not deps.is_symlink() else []
@@ -984,19 +1162,31 @@ def commit_run(work: Path, *, full: bool) -> List[Path]:
             bumps = []
         for p in [*(work / name for name in _LEGACY), *bumps]:
             if _sweepable(work.parent, p):
-                p.unlink()
+                # no record can show taxjson wrote it: moved aside, said by
+                # the run (run_state `older_files`, TJ-6194)
+                rel = _inside(p, work.parent) or str(p)
+                try:
+                    to = move_aside(work, p)
+                except OSError as e:
+                    run_state.current.older_files.append((rel, None, e.strerror or str(e)))
+                    continue
+                run_state.current.older_files.append(
+                    (rel, _inside(to, work.parent) or str(to), None))
     now = _this_run(work.parent)
     listed = now if full else {**last, **now}
     if not listed and not last:
         return unwritten
-    from taxjson.lib.report_model import LOSS_CHECKS_FIELD
-    try:
-        kept = json.loads(_run_file(work).read_text(encoding="utf-8")).get(LOSS_CHECKS_FIELD)
-    except (OSError, UnicodeDecodeError, ValueError, AttributeError):
-        kept = None
+    from taxjson.lib.report_model import LOSS_CHECKS_FIELD, RATES_KEPT_FIELD, RATES_LATE_FIELD
+    # (read as every reader reads it, lib/records `run_doc`: a link at its
+    # place, or JSON nested too deeply, carries none, TJ-6185)
+    kept = _R.run_doc(work).get(LOSS_CHECKS_FIELD)
     doc: Dict[str, Any] = {"format": _R.RECORD_FORMAT, "instances": listed}
     if kept is not None:
         doc[LOSS_CHECKS_FIELD] = kept
+    if run_state.current.rates_kept is not None:
+        doc[RATES_KEPT_FIELD] = run_state.current.rates_kept
+    if run_state.current.rates_late:
+        doc[RATES_LATE_FIELD] = run_state.current.rates_late
     try:
         _run_file(work).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         write_changed(_run_file(work), json.dumps(doc, indent=1, sort_keys=True) + "\n")
@@ -1089,6 +1279,13 @@ def _not_washed(i: Inst) -> bool:
     return not washed(i)
 
 
+def box18(_i: Inst) -> bool:
+    """taxjson.toml names T5 box 18 capital-gains dividends
+    ([[capital_gains_dividends]]): the box18 row splits them, and the
+    summaries read its split (run_state `box18`, TJ-5651)."""
+    return run_state.current.box18
+
+
 def _diags(i: Inst, keep: Callable[[str], bool]) -> List[Path]:
     """The account's persisted stage diagnostics a banner folds
     (diagnostics.collect_diagnostics: every `<account>_*.diag`)."""
@@ -1111,6 +1308,21 @@ def _taxable(i: Inst) -> bool:
     return i.ctx.taxable
 
 
+def _dists(i: Inst) -> bool:
+    """[[distributions]] apply to the account: its merge is the merged row's,
+    and the base row applies them (stages `_base_build`)."""
+    return i.ctx.dists
+
+
+def _merged_here(i: Inst) -> bool:
+    return not i.ctx.dists
+
+
+def _only(when: Pred, refs: Tuple[Ref, ...]) -> Tuple[Ref, ...]:
+    """`refs`, each declared only where `when` holds too."""
+    return tuple(replace(r, when=both(r.when, when)) for r in refs)
+
+
 def _venue_books(i: Inst) -> List[Path]:
     """A crypto account's per-venue books its holdings read (`--venue-book`)."""
     return sorted(i.ctx.work.glob(f"{i.account}_*_transfers.json"))
@@ -1129,16 +1341,21 @@ def _radar_bases(i: Inst) -> List[Path]:
 
 def _radar_gains(i: Inst) -> List[Path]:
     """The gains the radar's engine pools: each taxable book's, as the
-    queries resolve them (the wash file when there is one)."""
+    queries resolve them (the wash file when there is one), and the
+    blended passes' documents beside them, whose `split_dates` place each
+    split copy where the engine applied it (TJ-6029)."""
+    from taxjson.lib.positions_check import BLEND_GAINS
     from taxjson.lib.report_model import resolve_gains_files
     out: List[Path] = []
     for b in i.ctx.own.bases:
         b = Path(b)
         if b.name.endswith("_base.json"):
-            g = resolve_gains_files(b.parent, b.name[:-len("_base.json")],
-                                    warn_stale=False).get(b.name[:-len("_base.json")])
+            name = b.name[:-len("_base.json")]
+            g = radar_gains(resolve_gains_files(b.parent, name, warn_stale=False),
+                            b.parent, name)
             if g is not None:
                 out.append(g)
+    out += [Path(i.ctx.work) / n for n in BLEND_GAINS]   # (absent too: one appearing is a change)
     return out
 
 
@@ -1240,6 +1457,14 @@ def _mappings(i: Inst) -> List[Path]:
     return [p for c in TREES["csvs"](i) for p in i.ctx.choices[c].deps]
 
 
+def beside_books(ctx: "StageCtx", account: str) -> List[Path]:
+    """The merged books (the merged row's) of the taxable accounts `ctx`
+    names as its `peers`, `account`'s own left out: what an account's
+    [[distributions]] are sized with beside its own books (stages
+    `_distributions_build`)."""
+    return [output(Inst("merged", ctx, member=m)) for m in ctx.peers if m != account]
+
+
 def _mh_maps(i: Inst) -> List[Path]:
     from taxjson.lib.missing_history import missing_history_maps
     return missing_history_maps(i.ctx.mh) if i.ctx.mh is not None else []
@@ -1261,6 +1486,7 @@ TREES: Dict[str, Callable[[Inst], Sequence[Path]]] = {
     "radar_bases": _radar_bases,
     "radar_gains": _radar_gains,
     "fees_books": _fees_books,
+    "beside": lambda i: beside_books(i.ctx, i.account),
 }
 
 
@@ -1302,13 +1528,23 @@ GAINS_READS: Tuple[Ref, ...] = (File(_loss_state), Tree("locks")) + _mh()
 
 
 def _rates_grounds(i: Inst) -> bool:
-    """The rates' own grounds: a source currency's rates end before the last
-    few days (a refresh that failed for one currency, S046-06), or the file
-    was built from a later start than the window the inputs need
-    (lib/rates_window)."""
-    from taxjson.pipeline.inputs import _rates_coverage_stale
+    """The rates' own grounds: a source currency's rates hold no rate
+    published on the last day the books need one for (inputs
+    `_rates_coverage_stale`, `rates_need`: today while the project's year
+    runs; a row dated after the last published rate is asked of the source,
+    TJ-6213; a refresh that failed for one currency, S046-06), unless its
+    source answered within the hour (inputs `_rates_asked`), or the file was built from a later
+    start than the window the inputs need (lib/rates_window), or the file
+    there is none a completed run's record holds as `tjs clean` and the
+    filing commands read it (a link among them: lib/records `vouched`; the
+    build moves it to work/kept/, TJ-6212)."""
+    from taxjson.pipeline.inputs import _rates_asked, _rates_coverage_stale
     c = i.ctx
-    return (_rates_coverage_stale(output(i), currencies=list(c.currencies))
+    if not c.currencies:
+        return False        # nothing to fetch: the file is empty (TJ-5619)
+    return (_R.vouched(output(i), completed=True) not in (_R.OK, _R.ABSENT)
+            or _rates_coverage_stale(output(i), currencies=list(c.currencies),
+                                     need=c.rates_need, asked=_rates_asked(c.work))
             or (c.window is not None and c.built_from is not None
                 and c.built_from > c.window))
 
@@ -1362,16 +1598,29 @@ ROWS: Tuple[Stage, ...] = (
            Out("crypto_map")), when=_crypto),
     Stage("crypto_base", ACCOUNT, "{work}/{a}_base.json",
           (Out("crypto_filled"), Out("rates")), when=_crypto),
-    # 4: the equity merge (and [[distributions]]): crypto_base's output, for
-    # an account that is not crypto. The fingerprint, and the
-    # arrivals file declared present or absent whatever the account: every
-    # change they carry moves a parse, a .tt, the corporate actions, the map
-    # or taxjson.toml too (the review of step 12's table, 65 edits). They
-    # stay as the merge's ask named them (FUZZ #J, R1-253), their record
-    # checked (tests/test_record_edges, TJ-4184).
-    Stage("base", ACCOUNT, "{work}/{a}_base.json",
+    # 4: the equity merge of a taxable account when taxjson.toml has
+    # [[distributions]]: the base row applies them once every taxable account
+    # is merged, sized on all their merged books (`beside`: its context's
+    # peers, the taxable accounts merged in the run) and the registered ones,
+    # so a split another account reports dates the record-date count as the
+    # engine does (backlog TJ-6029). Hidden, as a blend's files are: an account's own
+    # globs (`<a>_*.diag`, `<a>_*.json`) never read it beside its base.
+    Stage("merged", ACCOUNT, "{work}/.{a}_merged.json",
           SOURCES + (Out("rates"), Out("sources"), Out("fingerprint"),
                      File(TRANSFER_COSTS), File("@ticker_map")) + _mh(),
+          when=both(_equity, _dists)),
+    # 4: the equity merge, or the [[distributions]] applied to the merged
+    # row's books: crypto_base's output, for an account that is not crypto.
+    # The fingerprint, and the arrivals file declared present or absent
+    # whatever the account: every change they carry moves a parse, a .tt, the
+    # corporate actions, the map or taxjson.toml too (the review of step 12's
+    # table, 65 edits). They stay as the merge's ask named them (FUZZ #J,
+    # R1-253), their record checked (tests/test_record_edges, TJ-4184).
+    Stage("base", ACCOUNT, "{work}/{a}_base.json",
+          _only(_merged_here, SOURCES + (Out("rates"), Out("sources"), Out("fingerprint"),
+                                         File(TRANSFER_COSTS))) + (File("@ticker_map"),) + _mh()
+          + (Out("merged", when=_dists), Tree("beside", when=_dists),
+             File("@sheltered", when=_dists)),
           when=_equity),
     # 5: gains
     Stage("gains", ACCOUNT, "{work}/{a}_gains.json", BOOK + GAINS_READS),
@@ -1424,16 +1673,26 @@ ROWS: Tuple[Stage, ...] = (
     Stage("crypto_holdings", ACCOUNT, "{root}/reports/{a}_holdings.toml",
           (Out("gains"), Out("parse"), Tree("venue_books")) + BOOK + MOVED_COST,
           when=_crypto),
+    # run._box18_build: the T5 box 18 capital-gains dividends taxjson.toml's
+    # [[capital_gains_dividends]] names (lib/cg_dividends `box18_split`), each
+    # row's part from its base book, once every account's books are built: an
+    # amount is shared over the matching rows of every account, its members
+    # (TJ-5651). The summaries below read it; with it, an account's summary is
+    # rendered after it, not in the account's own stage.
+    Stage("box18", PROJECT, "{work}/box18.json",
+          (File("{root}/taxjson.toml"), Out("raw", when=_equity),
+           Out("crypto_filled", when=_crypto)) + BOOK, when=box18),
     Stage("sum", ACCOUNT, "{root}/reports/{a}.sum",
-          (Out("gains"),) + BOOK + (Tree("sum_diags"),)),
+          (Out("gains"),) + BOOK + (Tree("sum_diags"), Out("box18", when=box18))),
     # stages._render_wash_outputs: the wash twin, after its pass (split's
     # or wash's every_run); stages.stage_report: the report model once the
     # passes ran, on the basis this run's pass gave it (`washed`).
     Stage("wash_sum", ACCOUNT, "{root}/reports/{a}_wash.sum",
-          (File("{work}/{a}_gains_wash.json"),) + BOOK + (Tree("wash_sum_diags"),)),
+          (File("{work}/{a}_gains_wash.json"),) + BOOK
+          + (Tree("wash_sum_diags"), Out("box18", when=box18))),
     Stage("report", ACCOUNT, "{work}/{a}_report.json",
           (Out("gains", when=_not_washed), File("{work}/{a}_gains_wash.json", when=washed))
-          + BOOK),
+          + BOOK + (Out("box18", when=box18),)),
     # stages.stage_cross_reports: the reports across accounts. The radar
     # pools every taxable book's gains and counts from today (its sidecar
     # JSON beside it); the COMBINED pair is every row.

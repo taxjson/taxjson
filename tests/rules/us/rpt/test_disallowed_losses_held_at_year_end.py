@@ -223,7 +223,7 @@ class TestUSRetroWash(unittest.TestCase):
                 records = (str(path),)
             doc = run_gains(copy.deepcopy(rows), [], req=GainsRequest(
                 country="usa", year=year, taxable=True, tax_date="trade",
-                locked_years=(2024,), locked_records=records))
+                locked_years=(2024,), locked_records=records), unconverged='caller')
             if records:
                 self.assertEqual(path.read_text(), original)
         self.assertFalse(any(str(g.get("id", "")).endswith("-wash-basis")

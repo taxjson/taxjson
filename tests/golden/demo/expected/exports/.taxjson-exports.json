@@ -23,5 +23,28 @@
     "wash_radar_webull.json",
     "wash_radar_webull.rpt",
     "webull_holdings.toml"
-  ]
+  ],
+  "sha256": {
+    "README.txt": "<sha256 ok>",
+    "crypto_holdings.toml": "<sha256 ok>",
+    "ib_holdings.toml": "<sha256 ok>",
+    "lira_holdings.toml": "<sha256 ok>",
+    "margin_holdings.toml": "<sha256 ok>",
+    "questrade_holdings.toml": "<sha256 ok>",
+    "rrsp_holdings.toml": "<sha256 ok>",
+    "tfsa_holdings.toml": "<sha256 ok>",
+    "wash_radar_COMBINED.json": "<sha256 ok>",
+    "wash_radar_COMBINED.rpt": "<sha256 ok>",
+    "wash_radar_crypto.json": "<sha256 ok>",
+    "wash_radar_crypto.rpt": "<sha256 ok>",
+    "wash_radar_ib.json": "<sha256 ok>",
+    "wash_radar_ib.rpt": "<sha256 ok>",
+    "wash_radar_margin.json": "<sha256 ok>",
+    "wash_radar_margin.rpt": "<sha256 ok>",
+    "wash_radar_questrade.json": "<sha256 ok>",
+    "wash_radar_questrade.rpt": "<sha256 ok>",
+    "wash_radar_webull.json": "<sha256 ok>",
+    "wash_radar_webull.rpt": "<sha256 ok>",
+    "webull_holdings.toml": "<sha256 ok>"
+  }
 }

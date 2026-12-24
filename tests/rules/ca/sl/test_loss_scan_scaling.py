@@ -247,12 +247,23 @@ def _digest(res):
 # Re-captured for backlog TJ-4985 (a rename's destination is part of its
 # row's id): the id of the book's one rename row, named in two losses'
 # window rows, changed; every figure, denial and pool is the same.
+# Re-captured for backlog TJ-5995 (the owner's ruling of 2026-12-12: fills
+# of one trade day are one sale only when they also settle on one day):
+# the book's same-day sales of one account whose settlement lags differ
+# are separate sales now, each in its own window. The 2024-03-04 ZZB.TO
+# margin sale of 101 + 15 + 24 units, its 24 units settling a day later,
+# is two: the 24 units' loss of 65.34 goes in full to the first taxable
+# purchase in their window, in CA-SL-10's order (14.47 of it was lost
+# for good), and the sale of 101 + 15 = 116 units takes the affiliated
+# holder's 31 units as 31/116 of it where it was 31/140 (lost for good
+# 48.33 and 6.54 become 58.32 and 7.89). The later ZZB.TO figures follow
+# from the changed ACBs. 91 denied sales as before.
 _PINNED = {
-    'digest': '246c5603cc331225d776a443a9186d5e'
-              '3962526a61fda065d1a7c7d82a7c4b4d',
+    'digest': '32a22a0ff34744db2bea4a0e6f7efcf3'
+              '321f3430b36470f00c2593590cffe94f',
     'denied_sales': 91,
-    'total_disallowed': 29180.315851,
-    'total_permanent': 14732.53997,
+    'total_disallowed': 29169.558597,
+    'total_permanent': 14726.16379,
 }
 
 

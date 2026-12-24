@@ -34,6 +34,7 @@ import textwrap
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Set, Tuple
 
+from taxjson.lib.exit_codes import EXIT_FAILURE
 from taxjson.lib import channels as ch
 from taxjson.lib import safe_write as sw
 from taxjson.lib import versions as vs
@@ -989,7 +990,7 @@ def remove(old: Path, seen: Optional[Iterable[str]] = None) -> List[str]:
             f"{real}",
             f"Nothing was removed. This command must be able to write in "
             f"the folder and beside it: chmod u+w {real} {real.parent}, "
-            f"then run it again.", code=1) from None
+            f"then run it again.", code=EXIT_FAILURE) from None
     if seen is not None:
         # (until the listing agrees the mark says that nothing is
         # deleted yet: a run stopped here is put back by the next)
@@ -1002,7 +1003,7 @@ def remove(old: Path, seen: Optional[Iterable[str]] = None) -> List[str]:
                     f"shown, and it could not be put back: it is at "
                     f"{aside}", *[shown(p) for p in new[:SHOWN]],
                     "Nothing was deleted. Run the command again: it puts "
-                    "it back.", code=1)
+                    "it back.", code=EXIT_FAILURE)
             raise vs.VersionsError(
                 f"{len(new)} file(s) appeared in the older install after "
                 f"it was shown: not removed",

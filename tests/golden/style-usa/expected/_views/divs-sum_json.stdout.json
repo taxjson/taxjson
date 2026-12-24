@@ -1,4 +1,14 @@
 {
+  "assumed_withholding": [],
+  "assumed_withholding_sheltered": [],
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
+  "box18_split": {
+    "applied": false,
+    "why": "no_entries"
+  },
   "capital_gains_dividends": null,
   "crypto_staking": {
     "USD": 37.29

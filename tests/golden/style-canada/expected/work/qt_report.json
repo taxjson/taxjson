@@ -2,6 +2,7 @@
   "account": "qt",
   "basis": "wash-adjusted",
   "gains": {
+    "assumed_withholding": [],
     "manual_rows": [],
     "option_fees": {
       "CAD": 0.0
@@ -33,7 +34,7 @@
     "ticker_stats": {
       "AAPL.US": {
         "CAD": {
-          "cap": 84.64500000000001,
+          "cap": 84.645,
           "cost": 36463.365,
           "div": 24.3,
           "hold_days": [
@@ -56,6 +57,7 @@
   },
   "generated_at": "<stamp>",
   "income": {
+    "assumed_withholding": [],
     "interest_paid_totals": {},
     "interest_totals": {},
     "missing_amount": [],

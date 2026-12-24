@@ -64,6 +64,17 @@ class TestAssignmentHeuristic(unittest.TestCase):
         self.assertIn("inferred", err)
         self.assertIn("XYZ250321C00050000.US", err)
 
+    def test_a_trade_cents_off_the_strike_is_no_exercise(self):
+        # TJ-5846: the stock leg is at the strike to the half cent. A buy
+        # at 50.03 that carries the exercise charge (its gross plus the
+        # 1.00 charge) is an ordinary trade: the expired call stays an
+        # expiry and the shares keep their own cost.
+        rows = _LONGCALL.replace("100,50.00,,", "100,50.03,,")
+        tx, err = _parse(rows.format(net="5,004.00"))
+        self.assertFalse([t for t in tx if t["action"] == "ASSIGN"], err)
+        stock = [t for t in tx if t["symbol"] == "XYZ.US"][0]
+        self.assertEqual((stock["action"], stock["price"]), ("BUYSELL", 50.03), err)
+
 
 @rule(R.CA_OPT_06)
 @rule(R.US_OPT_02)
@@ -147,6 +158,25 @@ class TestAssignmentAcrossFiles(unittest.TestCase):
         files = {"wb_2025.csv": self.F25, "notes.csv": "a,b,c\n1,2,3\n"}
         tx25, _ = _parse_folder(files, "wb_2025.csv")
         self.assertEqual(tx25[0]["action"], "BUYSELL")
+
+    def test_a_folder_too_big_to_scan_finds_the_other_year_by_its_name(self):
+        # Past SIBLING_SCAN_LIMIT CSVs a folder's files are not read for
+        # their broker: an export named wb_* or *webull* is the other
+        # year's. With either name test alone the other was missed, and
+        # the pair was an expiry and an ordinary purchase, with no word
+        # (TJ-5767's run of webull, #129).
+        from unittest import mock
+        from taxjson.lib.brokerages import detect
+        for other in ("wb_2024.csv", "my_webull_2024.csv"):
+            files = {other: self.F24, "wb_2025.csv": self.F25,
+                     "notes.csv": "a,b,c\n1,2,3\n"}
+            with self.subTest(other=other), \
+                    mock.patch.object(detect, "SIBLING_SCAN_LIMIT", 1):
+                tx24, _ = _parse_folder(files, other)
+                tx25, _ = _parse_folder(files, "wb_2025.csv")
+                self.assertEqual([t["action"] for t in tx24 if t["quantity"] > 0],
+                                 ["ASSIGN"])
+                self.assertEqual([t["action"] for t in tx25], ["ASSIGN"])
 
 
 _TRADES = (_PRE + _H25 +
@@ -269,6 +299,19 @@ class TestTradeMoneyIdentity(unittest.TestCase):
                 'USD,10-03-2025,SELL,AAPL,APPLE INC,SHS,-100,185.00,,"19,500.00"\n')
         with self.assertRaises(BrokerageParseError):
             _parse(text)
+
+    def test_a_rebate_at_the_bound_books_and_a_cent_past_it_is_refused(self):
+        # The least commission a row may imply is a rebate of 5 cents plus
+        # half a percent of the gross: 25 cents on 40.00, which books; 26
+        # cents does not fit (TJ-5767's run of webull, #68: the bound is
+        # met in cents, so `<` and `<=` differ).
+        row = 'USD,10-03-2025,BUY,QQQX,QQQX CORP,SHS,1,40.00,,"({net})"\n'
+        tx, _ = _parse(_PRE + _H25 + row.format(net="39.75"))
+        self.assertEqual([(t["quantity"], t["net_amount"]) for t in tx],
+                         [(1.0, 39.75)])
+        with self.assertRaises(BrokerageParseError) as cm:
+            _parse(_PRE + _H25 + row.format(net="39.74"))
+        self.assertIn("does not fit", str(cm.exception))
 
     def test_normal_commissions_accepted(self):
         text = (_PRE + _H25 +

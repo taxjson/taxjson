@@ -100,10 +100,11 @@ class TestSumBasisMatchesBanner(unittest.TestCase):
         # sum served the freshly-rebuilt PRE-wash report under a
         # wash-adjusted banner after `run --account`; then the wash-adjusted
         # report the account run left behind. Now it refuses books a full
-        # run did not finish, as the filing commands do (TJ-4356, TJ-4347).
+        # run did not finish, as the filing commands do (TJ-4356, TJ-4347),
+        # naming the unfinished run (TJ-5664).
         self.assertEqual(s2.returncode, 1, s2.stdout)
         self.assertEqual(s2.stdout, "")
-        self.assertIn("no full `tjs run` recorded", s2.stderr)
+        self.assertIn("the last `tjs run` did not finish a full run", s2.stderr)
 
 
 if __name__ == '__main__':

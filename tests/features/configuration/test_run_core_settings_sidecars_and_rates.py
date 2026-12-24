@@ -317,6 +317,10 @@ class TestRatesRebuiltByDefaultRun(unittest.TestCase):
                 (cache / "to_base.csv").write_text(
                     self._line(date.today() - timedelta(days=9), "USD")
                     + self._line(date.today(), "AUD"))
+                # A file a run of taxjson wrote: its record holds its bytes
+                # (a refresh never writes over one with none, TJ-6212).
+                from _planted_rates import as_a_run_wrote
+                as_a_run_wrote(cache / "to_base.csv")
                 with redirect_stdout(io.StringIO()):
                     pipeline_stages.stage_currency_rates(
                         Settings.from_table({"base_currency": "CAD",

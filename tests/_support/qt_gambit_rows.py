@@ -9,6 +9,7 @@ from datetime import date, timedelta
 from pathlib import Path
 
 import _paths
+from _planted_rates import as_a_run_wrote
 
 
 REPO = _paths.REPO
@@ -55,6 +56,7 @@ def _rates_file(path: Path, pair='USD CAD', rate='1.3500'):
         lines.append(f"{d.isoformat()} 12:00:00 {pair} {rate} boc")
         d += timedelta(days=1)
     path.write_text("\n".join(lines) + "\n")
+    as_a_run_wrote(path)
 
 
 def _run(root, *args):

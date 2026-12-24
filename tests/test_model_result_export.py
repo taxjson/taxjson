@@ -45,6 +45,7 @@ from taxjson.lib import tax_forms
 from taxjson.bin import taxjson_split_gains as SG
 from taxjson.lib.json_input import gains_row_kind
 from taxjson.model.result import GainRow, Holding
+from _support.cli_inproc import tool_inproc
 from _support.view_lock import _docs, _manual_of, _both
 
 
@@ -163,16 +164,9 @@ class TestExportReport(unittest.TestCase):
 
 
     def _stdin(self, doc, *argv):
-        out, err = io.StringIO(), io.StringIO()
-        with mock.patch("taxjson.lib.cli_diag.read_stdin_utf8", return_value=json.dumps(doc)), \
-                mock.patch.object(sys, "argv", ["taxjson-export", *argv]), \
-                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            try:
-                EX.main()
-                code = 0
-            except SystemExit as e:
-                code = e.code or 0
-        return code, out.getvalue(), " ".join(err.getvalue().split())
+        with mock.patch("taxjson.lib.cli_diag.read_stdin_utf8", return_value=json.dumps(doc)):
+            code, out, err = tool_inproc(EX.main, argv, prog="taxjson-export")
+        return code, out, " ".join(err.split())
 
     def test_the_stdin_document_goes_through_the_row_funnel(self):
         """TJ-2899: a huge integer on stdin was a holding of `inf` units at

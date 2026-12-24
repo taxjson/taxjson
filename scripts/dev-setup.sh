@@ -29,14 +29,16 @@ install_hook() {
     echo "   NOTE: $hook already exists and is not ours — left alone; make it run scripts/hooks/pre-push."
     return 0
   fi
-  cat > "$hook.tmp" <<HOOK
-#!/bin/sh
-$HOOK_MARK: the tag guard and PII scan
+  # The wrapper's text from a quoted heredoc (scripts/check-shell.sh lints
+  # it as written), after its #! line and its mark.
+  { printf '%s\n' '#!/bin/sh' "$HOOK_MARK: the tag guard and PII scan"
+    cat <<'HOOK'
 # of the checkout being pushed from (any worktree of this clone).
-h="\$(git rev-parse --show-toplevel)/scripts/hooks/pre-push"
-[ -x "\$h" ] || { echo "pre-push: \$h is missing — the taxjson tag guard and PII scan cannot run; push from a checkout that has it" >&2; exit 1; }
-exec "\$h" "\$@"
+h="$(git rev-parse --show-toplevel)/scripts/hooks/pre-push"
+[ -x "$h" ] || { echo "pre-push: $h is missing — the taxjson tag guard and PII scan cannot run; push from a checkout that has it" >&2; exit 1; }
+exec "$h" "$@"
 HOOK
+  } > "$hook.tmp"
   chmod 755 "$hook.tmp" && mv -f "$hook.tmp" "$hook"
   echo "   pre-push hook installed: $hook (tag guard + scripts/check-pii.sh; every worktree of this clone)"
   hp="$(git config --path core.hooksPath || true)"
@@ -104,6 +106,10 @@ DL
   echo "   scaffolded $DENY — add your account numbers, name and e-mail to it"
 fi
 
+# The gate's shell stage (scripts/check-shell.sh) needs shellcheck, which no
+# pip lock provides: Ubuntu's package (0.9.0 on 24.04, as CI has).
+command -v shellcheck >/dev/null 2>&1 \
+  || echo "   Info: shellcheck is not on PATH: scripts/ci.sh's shell stage fails without it (sudo apt install shellcheck)"
 echo "✅ taxjson installed. Activate with: source setup.sh"
 echo "   Optional: venv/bin/pip install -e '.[ibkr]' for the harvest IBKR price tier"
 

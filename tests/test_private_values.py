@@ -1,6 +1,9 @@
 """scripts/private-values, the publisher's fingerprint provider: what it leaves out.
 
 Run on made-up lists in a throwaway directory (TAXJSON_PII_DENYLIST, PII_SCAN_PRIVATE).
+The publisher never publishes the provider (publish.toml's `values`): it is reached
+through _support.suite_unpublished, which skips the test where the file is absent, as on
+the public repo (backlog TJ-5881).
 """
 import json
 import os
@@ -9,19 +12,18 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-import _paths
-
-REPO = _paths.REPO
+from _support.suite_unpublished import PRIVATE_VALUES, unpublished_path
 
 
 class TestPrivateValues(unittest.TestCase):
     def run_provider(self, private: dict, denylist: str = "") -> list[str]:
+        provider = unpublished_path(self, PRIVATE_VALUES)
         with tempfile.TemporaryDirectory() as td:
             deny, priv = Path(td) / "denylist", Path(td) / "private.json"
             deny.write_text(denylist)
             priv.write_text(json.dumps(private))
             env = dict(os.environ, TAXJSON_PII_DENYLIST=str(deny), PII_SCAN_PRIVATE=str(priv))
-            r = subprocess.run([sys.executable, "-I", str(REPO / "scripts" / "private-values")],
+            r = subprocess.run([sys.executable, "-I", str(provider)],
                                capture_output=True, text=True, env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
         return [json.loads(ln)["value"] for ln in r.stdout.splitlines()]

@@ -16,6 +16,7 @@ import tempfile
 import unittest
 from pathlib import Path
 import _paths
+from _support.suite_unpublished import PUBLISH_TOML, unpublished_text
 
 REPO = _paths.REPO
 _BASH = shutil.which("bash")
@@ -68,7 +69,7 @@ class _CiSandbox(unittest.TestCase):
         for f in ("ci.sh", "gate-record.sh"):
             shutil.copy(REPO / "scripts" / f, s / f)
         for f in ("check-consistency.sh", "check-pii.sh", "ci_no_extras.sh",
-                  "check_tax_rules.py", "run_tests_parallel.py"):
+                  "check-shell.sh", "check_tax_rules.py", "run_tests_parallel.py"):
             (s / f).write_text("exit 0\n")
         (self.repo / "src" / "taxjson").mkdir(parents=True)
         (self.repo / "src" / "taxjson" / "__init__.py").write_text("")
@@ -264,7 +265,7 @@ args = sys.argv[1:]
 if args[:1] != ["api"]:
     sys.exit(0)
 path = args[1]
-if "actions/workflows/tests.yml/runs" in path:
+if any(f"actions/workflows/{w}/runs" in path for w in ("tests.yml", "live-install.yml", "live-install-site.yml")):
     print(os.environ["CI_FIRST"]); sys.exit(0)
 if path.endswith("/actions/runs/4242"):
     polls = os.environ["CI_POLLS"]
@@ -309,11 +310,11 @@ class TestCiWaitIsBounded(unittest.TestCase):
     def tearDown(self):
         self._td.cleanup()
 
-    def wait(self, *polls, **env):
+    def wait(self, *polls, args=(), **env):
         self.polls.write_text("\n".join(polls) + "\n")
         (self.d / "polls.n").unlink(missing_ok=True)
         return _run("bash", str(self.d / "repo" / "scripts" / "github-ci.sh"),
-                    _SHA, "the version commit of v0.2.0", "--slug", "owner/dev",
+                    _SHA, "the version commit of v0.2.0", "--slug", "owner/dev", *args,
                     cwd=self.d, env=dict(self.env, **env), timeout=30)
 
     def polled(self):
@@ -324,8 +325,36 @@ class TestCiWaitIsBounded(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("✗ CI for the version commit of v0.2.0 is still queued "
                       "after 0 min (TAXJSON_CI_WAIT_MINS): "
-                      "https://github.com/owner/dev/actions/runs/4242", r.stderr)
+                      "https://github.com/owner/dev/actions/runs/4242 — is the runner online? Once the "
+                      "run has finished, cut (or promote) again.", r.stderr)
+        self.assertIn("waiting for it, up to 0 min: https://github.com/owner/dev/actions/runs/4242",
+                      r.stdout)
         self.assertEqual(self.polled(), 1)
+        # Another workflow runs on GitHub's hosted machines: no runner of ours to ask about.
+        r = self.wait("queued null", args=("--workflow", "live-install.yml", "--ref", "v0.2.0"),
+                      TAXJSON_CI_WAIT_MINS="0")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("✗ live-install.yml for the version commit of v0.2.0 is still queued after 0 min "
+                      "(TAXJSON_CI_WAIT_MINS): https://github.com/owner/dev/actions/runs/4242. Once the "
+                      "run has finished, cut (or promote) again.", r.stderr)
+        self.assertNotIn("runner online", r.stderr)
+
+    def test_no_wait_says_a_run_still_going_and_polls_nothing(self):
+        # Backlog TJ-5860: promote.sh reads the site's line so, a verdict
+        # it says and never waits on (exit 4).
+        for state in ("queued null", "in_progress null"):
+            with self.subTest(state=state):
+                r = self.wait("completed success", args=("--workflow", "live-install-site.yml",
+                                                        "--ref", "v0.2.0", "--no-wait"),
+                              CI_FIRST=f"4242 {state}")
+                self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+                self.assertEqual(r.stdout, f"live-install-site.yml for the version commit of v0.2.0 is "
+                                           f"still {state.split()[0]} (not waited for): "
+                                           "https://github.com/owner/dev/actions/runs/4242\n")
+                self.assertFalse((self.d / "polls.n").exists(), "never polled")
+        r = self.wait("completed success", args=("--no-wait",), CI_FIRST="4242 completed success")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("✓ CI passed on the version commit of v0.2.0", r.stdout)
 
     def test_a_run_that_finishes_in_time_is_judged(self):
         r = self.wait("in_progress null", "in_progress null", "completed success")
@@ -466,7 +495,8 @@ class TestLandOnlyOntoTheGatedBase(unittest.TestCase):
                      '`mode = "squash"` in `publish.toml`',
                      "the release cut tags only a version commit"):
             self.assertIn(part, why)
-        self.assertIn('mode = "squash"', (REPO / "publish.toml").read_text())
+        # (publish.toml is the dev repo's: the public repo's run skips this, TJ-5869)
+        self.assertIn('mode = "squash"', unpublished_text(self, PUBLISH_TOML))
 
 
 @unittest.skipUnless(_BASH, "bash required")

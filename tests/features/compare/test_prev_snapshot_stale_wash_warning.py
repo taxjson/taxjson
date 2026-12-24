@@ -33,15 +33,14 @@ Formerly: test_fix_backlog_runcon
 """
 import io
 import json
-import os
 import tempfile
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
 from unittest import mock
 
-from tax_rules.dual import settings_for
 from _style import CapturedWidth
+from _support.suite_projects import canada_2024_project as _project
 
 _WIDTH = CapturedWidth()
 
@@ -52,17 +51,6 @@ def setUpModule():
 
 def tearDownModule():
     _WIDTH.stop()
-
-
-def _project(root: Path, accounts: str, **settings) -> Path:
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "taxjson.toml").write_text(
-        settings_for("canada", **dict({"year": 2024,
-                                       "source_currencies": []},
-                                      **settings))
-        + accounts, encoding="utf-8")
-    os.chmod(root, 0o700)
-    return root
 
 
 class TestStaleWashBeforeAFullRun(unittest.TestCase):

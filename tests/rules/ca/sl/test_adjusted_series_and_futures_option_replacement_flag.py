@@ -38,7 +38,7 @@ def gains_one(country, book, **req):
     with contextlib.redirect_stderr(err):
         res = run_gains(copy.deepcopy(list(book)), [], [],
                         req=GainsRequest(country=country, taxable=True,
-                                         **req))
+                                         **req), unconverged='caller')
     res["_stderr"] = err.getvalue()
     return res
 
@@ -159,7 +159,7 @@ class TestAffiliatedWorkaroundDocumented(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             res = run_gains(copy.deepcopy(book), copy.deepcopy(spouse), [],
                             req=GainsRequest(country=C.CANADA, taxable=True,
-                                             year=2025))
+                                             year=2025), unconverged='caller')
         self.assertAlmostEqual(res["summary"]["total_disallowed"], 2000.0)
         (sale,) = [t for t in res["transactions"] if t.get("qty")]
         self.assertAlmostEqual(sale["permanently_disallowed"], 2000.0)

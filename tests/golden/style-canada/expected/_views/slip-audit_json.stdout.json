@@ -239,6 +239,15 @@
       "source": "the mean of the 262 Bank of Canada daily rates of 2024 in the FX cache"
     }
   },
+  "assumed_withholding": [],
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
+  "box18_split": {
+    "applied": false,
+    "why": "no_entries"
+  },
   "country": "canada",
   "coverage": {
     "no_slip": [],

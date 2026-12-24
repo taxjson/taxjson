@@ -56,7 +56,7 @@ def _report(rows, gains=True, **kw):
                 g.write_text(json.dumps(run_gains(
                     copy.deepcopy(list(rows)), [], [], GainsRequest(
                         country="canada", taxable=True, year=2025,
-                        phantom_hint=False))))
+                        phantom_hint=False), unconverged='caller')))
                 gpaths.append(g)
             return T.build_report([p], gpaths, 2025, {}, "CAD",
                                   today="2026-10-29", **kw)
@@ -167,7 +167,7 @@ class TestTJ0646IntradayCustodyHolding(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             doc = run_gains(rows, [], [], GainsRequest(
                 country="canada", taxable=True, year=None,
-                phantom_hint=False, cost_timeline=True))["cost_timeline"]
+                phantom_hint=False, cost_timeline=True), unconverged='caller')["cost_timeline"]
         self.assertEqual(CT.row_seqs(doc), {"b1": 0, "s1": 1})
 
 

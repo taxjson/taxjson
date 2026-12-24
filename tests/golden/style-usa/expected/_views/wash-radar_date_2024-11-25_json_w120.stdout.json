@@ -2,6 +2,10 @@
   "account": "",
   "account_names": null,
   "as_of_date": "<stamp>",
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "country": "usa",
   "generated_at": "<stamp>",
   "include_all": false,

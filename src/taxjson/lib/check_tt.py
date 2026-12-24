@@ -27,7 +27,7 @@ import io
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 from taxjson.project.accounts import AccountSettings, configured_accounts, typed_account
 from taxjson.lib import out as _out
 
@@ -113,78 +113,252 @@ def _captured_warnings(buf: io.StringIO, where: str) -> List[str]:
 
 def _refuse_inkind_total(ln: Dict[str, Any],
                          row_sizes: Optional[Dict[str, List[float]]],
-                         unread: Optional[Callable[[], bool]] = None) -> None:
+                         unread: Optional[Callable[[str], bool]] = None) -> None:
     """The run's stop on an option's INKIND line whose price and total
     disagree (backlog TJ-1163): at a size the project's transfer rows state,
     which the run values the line at (it outranks 100, backlog TJ-1289), else
     at the contract's size (a MULT line, else 100). (Its "assumed 100" note
     is not this line's.)
-    `unread` (_sizes_unread) true: a row the run has yet to read may state
-    the size, so the line is a warning for now (backlog TJ-1288)."""
+    `unread(symbol)` (_sizes_unread, of the line's option) true: a row the
+    run has yet to read may state the size, so the line is a warning for
+    now (backlog TJ-1288); and a
+    line that agrees, at a size the last run's transfer rows state or at
+    the contract's own when they state none, is a warning then too, since
+    the export may now state another (the line's own word of the books'
+    state: TJ-5850's reviews, TJ-5859)."""
     from taxjson.lib import in_kind as IK
+    sizes = (row_sizes or {}).get(str(ln.get("symbol")), [])
     with contextlib.redirect_stderr(io.StringIO()):
-        bad = IK.line_total_problem(
-            ln, *(row_sizes or {}).get(str(ln.get("symbol")), []))
+        bad = IK.line_total_problem(ln, *sizes)
     if bad:
         text = bad.replace(
             f"the INKIND line {ln.get('source') or ''}: ", "INKIND ", 1)
-        if unread is not None and unread():
+        if unread is not None and unread(str(ln.get("symbol"))):
             _out.put(f"warning: {text}; the broker's transfer row may state "
                      f"another contract size: `tjs run` reads it and checks the "
                      f"line at that size", sys.stderr)
             return
         raise ValueError(text)
+    if IK.total_judged(ln) and unread is not None and unread(str(ln.get("symbol"))):
+        # (it agreed at a size an export the run has not read may change)
+        if sizes:
+            at = ("the contract size the last run's transfer rows state ("
+                  + "/".join(f"{s:g}" for s in sorted(set(sizes))) + ")")
+        else:
+            with contextlib.redirect_stderr(io.StringIO()):
+                own = IK.contract_size(IK.Leg("", "", {"symbol": str(ln.get("symbol") or "")}, ""))
+            at = (f"the contract size {own:g} (no transfer row the last run read "
+                  f"states one)")
+        _out.put(f"warning: INKIND {ln.get('symbol') or ''}: its total agrees at {at}, but "
+                 f"an export the run has not read as it is now may state another: `tjs run` "
+                 f"reads it and checks the line at that size", sys.stderr)
 
 
-def _row_sizes(root: Path, names: Iterable[str]) -> Dict[str, List[float]]:
-    """symbol -> the contract sizes the accounts' transfer rows in work/
-    state (IB's), when a run has parsed them."""
+def _sized_rows(root: Path, names: Iterable[str]) -> Iterator[Tuple[str, str, str, float]]:
+    """(account, broker, symbol, size) of each transfer row in work/ of the
+    accounts that states an option's contract size (IB's), when a run has
+    parsed them."""
     from taxjson.lib.transfer_in import sidecar_rows
-    out: Dict[str, List[float]] = {}
-    for _a, _b, t in sidecar_rows(Path(root) / "work", list(names)):
+    for a, b, t in sidecar_rows(Path(root) / "work", list(names)):
         try:
             size = float(t.get("multiplier") or 0.0)
         except (TypeError, ValueError):
             continue
         if size > 0 and t.get("contract_size_basis") != "assumed":
-            out.setdefault(str(t.get("symbol") or "").upper(), []).append(size)
+            yield a, b, str(t.get("symbol") or "").upper(), size
+
+
+def _row_sizes(root: Path, names: Iterable[str]) -> Dict[str, List[float]]:
+    """symbol -> the contract sizes the accounts' transfer rows in work/
+    state (`_sized_rows`)."""
+    out: Dict[str, List[float]] = {}
+    for _a, _b, sym, size in _sized_rows(root, names):
+        out.setdefault(sym, []).append(size)
     return out
 
 
-def _sizes_unread(root: Path, names: Iterable[str]) -> bool:
+def _row_sources(root: Path, names: Iterable[str]) -> Dict[str, Set[Tuple[str, str]]]:
+    """symbol -> the (account, broker) whose transfer rows in work/ state
+    its contract size (`_sized_rows`): the exports a line of that option is
+    judged by (`_export_gone`), keyed as `_row_sizes` keys the sizes."""
+    out: Dict[str, Set[Tuple[str, str]]] = {}
+    for a, b, sym, _size in _sized_rows(root, names):
+        out.setdefault(sym, set()).add((a, b))
+    return out
+
+
+def _sizes_unread(root: Path, names: Iterable[str],
+                  relied: Iterable[Tuple[str, str]] = ()) -> bool:
     """An export of the accounts whose transfer rows can state a contract
-    size (IB's, a generic mapping's) has not been read by a run: no parsed
-    file in work/, not in the account's sources list, or newer than the
-    parsed files. _row_sizes cannot know the size (backlog TJ-1330)."""
+    size (IB's, a generic mapping's) that the books do not hold as it is
+    now, by its content, never by its time alone (backlog TJ-1330, TJ-5850):
+    no parsed file in work/; else by the last full run's record of what it
+    read (lib/fingerprint_record `recorded_fingerprint`, the record the
+    books' check reads: `_recorded_as_now`), added or changed since; a
+    record there that cannot be read says nothing of what the run read, so
+    every export is unread (A2-1155); with none (no full run, or a run that
+    stopped after its parse and set it aside), by the parse's own stamp of
+    each file's content (work/<account>_inputs.fingerprint, which the run
+    writes before the parse: `_stamped_as_now`), unread too when the
+    parse's files are older than that stamp (a run that stopped between
+    the two: the stamp holds the new bytes, the parse the old sizes) or the
+    account's sources list does not name it; never by the export's time.
+    An export the books were built from that is gone from the inputs makes
+    them unread too, when it is one of an account and broker whose rows
+    state the option's size (`relied`: `_row_sources` of the line's option;
+    `_export_gone`: its transfer rows stay in work/). _row_sizes cannot
+    know the size."""
+    from taxjson.lib.fingerprint_record import FINGERPRINT_FILE, recorded_fingerprint
+    work = Path(root) / "work"
+    exports = _sized_exports(root, names)
+    if any(not list(work.glob(f"{acct}_{b}*.json")) for acct, b, _p in exports):
+        return True
+    record = recorded_fingerprint(Path(root))
+    if _export_gone(root, names, exports, record[0] if record is not None else None, relied):
+        return True
+    if not exports:
+        return False
+    if record is not None:
+        return not all(_recorded_as_now(record[0], acct, p) for acct, _b, p in exports)
+    if (work / FINGERPRINT_FILE).exists() or (work / FINGERPRINT_FILE).is_symlink():
+        return True         # (a record that cannot be read: what the run read is unknown)
+    for acct, b, p in exports:
+        try:
+            listed: Optional[List[str]] = (work / f"{acct}_sources.list").read_text(
+                encoding="utf-8").splitlines()
+        except OSError:
+            listed = None
+        stamp = work / f"{acct}_inputs.fingerprint"
+        if (not _stamped_as_now(stamp, p)
+                or (listed is not None and f"{b}/{p.name}" not in listed)
+                or _parsed_before(work, acct, b, stamp)):
+            return True
+    return False
+
+
+# The brokers whose transfer rows can state an option's contract size
+# (`_sized_exports`).
+_SIZED_BROKERS = ("ib", "generic")
+
+
+def _export_gone(root: Path, names: Iterable[str], exports: List[Tuple[str, str, Path]],
+                 files: Optional[Dict[str, str]], relied: Iterable[Tuple[str, str]] = ()) -> bool:
+    """An export the line's contract size may come from is no longer in the
+    inputs (removed, renamed, or now a file the run skips: lib/
+    project_layout `input_file_skipped`), while the transfer rows its parse
+    wrote stay in work/ (lib/transfer_in `sidecar_rows` reads an account's
+    sidecars whatever its inputs hold now): a size they state may have gone
+    with it (backlog TJ-5871). Only an export of an account and broker whose
+    transfer rows state the option's size (`relied`, `_row_sources`): one of
+    another account, or of a broker whose rows state none, moves no size the
+    line is judged at (TJ-5897: any removed export of the project made a
+    wrong total a warning, exit 0). Asked of the last full run's record
+    (`files`: an export's key ends in `<account>/<file name>`, lib/checklist
+    `_fp_key`; one the account's sources list names under another broker
+    is not the line's, one it does not name may be), of each account's
+    sources list (work/<account>_sources.list, `<broker>/<file name>` per
+    export its parse read: a run that stopped after it left no record), and
+    of each sized broker's transfer rows in work/ with no export of that
+    broker in the account now (`exports`: `_sized_exports`)."""
+    from taxjson.lib import project_layout as _PL
+    work = Path(root) / "work"
+    relied = set(relied)
+    accts = sorted({a for a, _b in relied} & set(names))
+    present = set()
+    for acct in accts:
+        folder = _PL.inputs_dir(root) / acct
+        if folder.is_dir():
+            present |= {(acct, p.name) for p in folder.iterdir()
+                        if p.is_file() and not _PL.input_file_skipped(p)}
+    broker_of: Dict[Tuple[str, str], str] = {}
+    for acct in accts:
+        try:
+            listed = (work / f"{acct}_sources.list").read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError):
+            listed = []
+        for line in listed:
+            broker, sep, name = line.partition("/")
+            if not sep:
+                continue
+            broker_of[(acct, name)] = broker
+            if (acct, broker) in relied and (acct, name) not in present:
+                return True
+    for acct, broker in sorted(relied):
+        if broker in _SIZED_BROKERS and not any(a == acct and b == broker
+                                                for a, b, _p in exports):
+            return True
+    for key in files or {}:
+        parts = key.split("/")
+        if (len(parts) >= 2 and parts[-2] in accts and parts[-1].lower().endswith(".csv")
+                and (parts[-2], parts[-1]) not in present):
+            broker = broker_of.get((parts[-2], parts[-1]))
+            if broker is None or (parts[-2], broker) in relied:
+                return True
+    return False
+
+
+def _parsed_before(work: Path, acct: str, broker: str, stamp: Path) -> bool:
+    """The parse of the account's `broker` exports (the transfer rows its
+    sizes come from, work/<account>_<broker>_transfers.json, else its
+    parsed files) was written before the stamp of their content: the run
+    that wrote the stamp did not parse them (the stamp is written first)."""
+    sidecar = work / f"{acct}_{broker}_transfers.json"
+    parsed = [sidecar] if sidecar.is_file() else list(work.glob(f"{acct}_{broker}*.json"))
+    try:
+        return max(q.stat().st_mtime for q in parsed) < stamp.stat().st_mtime
+    except (OSError, ValueError):
+        return True
+
+
+def _stamped_as_now(stamp: Path, p: Path) -> bool:
+    """The parse's own stamp of its account's inputs (`stamp`: one line a
+    file, `name size sha256`, pipeline/inputs `_inputs_fingerprint`) holds
+    the export `p` with its bytes now; an unreadable stamp holds none."""
+    import hashlib
+    try:
+        data = p.read_bytes()
+        lines = stamp.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return False
+    return f"{p.name} {len(data)} {hashlib.sha256(data).hexdigest()}" in lines
+
+
+def _recorded_as_now(files: Dict[str, str], acct: str, p: Path) -> bool:
+    """The record's `files` ({key: sha256}, lib/checklist
+    `input_fingerprint`) hold the export `p` of account `acct` with its
+    bytes now: under its key, which ends in `<account>/<file name>` whatever
+    the inputs folder is called or where it is (lib/checklist `_fp_key`)."""
+    import hashlib
+    try:
+        now = hashlib.sha256(p.read_bytes()).hexdigest()
+    except OSError:
+        return False
+    return any(v == now and k.split("/")[-2:] == [acct, p.name] for k, v in files.items())
+
+
+def _sized_exports(root: Path, names: Iterable[str]) -> List[Tuple[str, str, Path]]:
+    """(account, broker, file) of each export of the accounts whose transfer
+    rows can state a contract size (IB's, a generic mapping's: `_sizes_unread`),
+    each a file the run reads (lib/project_layout `input_file_skipped`, the
+    rule of pipeline/config `input_files`: a redacted copy beside its export
+    read as an export the run had not read, for good)."""
     from taxjson.lib import project_layout as _PL
     from taxjson.lib.brokerages.detect import detect_broker
-    work = Path(root) / "work"
+    out: List[Tuple[str, str, Path]] = []
     for acct in names:
         folder = _PL.inputs_dir(root) / acct
         if not folder.is_dir():
             continue
-        try:
-            listed = (work / f"{acct}_sources.list").read_text(
-                encoding="utf-8").splitlines()
-        except OSError:
-            listed = None
         for p in sorted(folder.iterdir()):
-            if (not p.is_file() or p.suffix.lower() != ".csv"
-                    or p.name.startswith((".", "~$"))):
+            if not p.is_file() or p.suffix.lower() != ".csv" or _PL.input_file_skipped(p):
                 continue
             try:
                 b = detect_broker(p)
             except (OSError, ValueError):   # the run names a bad export
                 continue
-            if b not in ("ib", "generic"):
-                continue
-            parsed = list(work.glob(f"{acct}_{b}*.json"))
-            if (not parsed
-                    or (listed is not None and f"{b}/{p.name}" not in listed)
-                    or p.stat().st_mtime > max(q.stat().st_mtime
-                                               for q in parsed)):
-                return True
-    return False
+            if b in _SIZED_BROKERS:
+                out.append((acct, b, p))
+    return out
 
 
 def _reads_inkind(acfg: Any) -> bool:
@@ -198,7 +372,7 @@ def _reads_inkind(acfg: Any) -> bool:
 def parse_line(line: str, where: str, *, account: str, crypto: bool,
                equity: bool, rows: Optional[List[Dict[str, Any]]] = None,
                row_sizes: Optional[Dict[str, List[float]]] = None,
-               sizes_unread: Optional[Callable[[], bool]] = None,
+               sizes_unread: Optional[Callable[[str], bool]] = None,
                inkind_read: bool = True
                ) -> Tuple[str, List[str]]:
     """One line through the readers `tjs run` applies, in the run's
@@ -257,6 +431,9 @@ def parse_line(line: str, where: str, *, account: str, crypto: bool,
             if not tx:
                 continue
             n += 1
+            # A trade under 1e-9 units: refused, or passed on and said,
+            # as tt_to_json judges it (backlog TJ-6007).
+            CT._check_dust_trade(tx, one, where)
             if crypto and is_opening_row(tx):
                 # The run refuses it after the conversion
                 # (pipeline/inputs._refuse_crypto_openings).
@@ -275,7 +452,7 @@ def parse_line(line: str, where: str, *, account: str, crypto: bool,
 def check_file(path: Path, *, file: str, account: str, crypto: bool,
                equity: bool,
                row_sizes: Optional[Dict[str, List[float]]] = None,
-               sizes_unread: Optional[Callable[[], bool]] = None,
+               sizes_unread: Optional[Callable[[str], bool]] = None,
                inkind_read: bool = True
                ) -> FileReport:
     """Every line of one file. `row_sizes`, `sizes_unread`, `inkind_read`:
@@ -315,6 +492,13 @@ def check_file(path: Path, *, file: str, account: str, crypto: bool,
             rep.events += 1
         for w in warns:
             rep.problems.append(Problem(WARNING, where, file, n, w, shown))
+    # The file's marked dividends and their TAX lines, as tt_to_json checks
+    # them (one fact, one answer: TJ-6177), each line it refuses named.
+    from taxjson.lib.tt_format import withholding_mark_problems
+    shown_at = {n: shown for n, shown, _tx in rep.txs}
+    for n, why in withholding_mark_problems(
+            [dict(tx, source_line=n) for n, _shown, tx in rep.txs]):
+        rep.problems.append(Problem(ERROR, f"{file}:{n}", file, n, why, shown_at.get(n, "")))
     # As tt_to_json warns: a file cut short still parses, its last number
     # possibly truncated.
     if text and not text.endswith(("\n", "\r")):
@@ -530,7 +714,9 @@ def _not_own_accounts(reports: List[FileReport], root: Path, acct: str,
 
 
 def check_project(root: Path, accounts: Dict[str, Any],
-                  only: Optional[Iterable[str]] = None) -> Dict[str, Any]:
+                  only: Optional[Iterable[str]] = None,
+                  before_books: Optional[Callable[[Path], None]] = None
+                  ) -> Dict[str, Any]:
     """The .tt files of the project's accounts (`only`: these accounts),
     as `tjs run` finds them (inputs/<account>/*.tt, the shared
     folder with `inputs_dir`), then the checks across lines the run
@@ -539,14 +725,19 @@ def check_project(root: Path, accounts: Dict[str, Any],
     unknown cost (lib/missing_history.read_tt_openings), a symbol with
     known-cost OPENING snapshots of two dates (_opening_snapshots), a
     TRANSFER row a taxable account's books cannot hold
-    (_taxable_transfers), and a file name the run refuses."""
-    return _doc(*_project_reports(root, accounts, only))
+    (_taxable_transfers), and a file name the run refuses.
+    `before_books`: called with the project's folder before the first
+    read of its books (work/'s transfer rows, `_row_sizes`): the
+    command's check of them (cli/explain `cmd_check_tt`)."""
+    return _doc(*_project_reports(root, accounts, only, before_books))
 
 
 def _project_reports(root: Path, accounts: Dict[str, Any],
-                     only: Optional[Iterable[str]] = None
+                     only: Optional[Iterable[str]] = None,
+                     before_books: Optional[Callable[[Path], None]] = None
                      ) -> Tuple[List[FileReport], List[Problem]]:
-    """check_project's file reports and its problems of no one file."""
+    """check_project's file reports and its problems of no one file
+    (`before_books`: check_project)."""
     from taxjson.lib import project_layout as _PL
     from taxjson.lib.brokerages.base import shown_name
     from taxjson.lib.config_check import RESERVED_NAME_SUFFIXES
@@ -559,10 +750,14 @@ def _project_reports(root: Path, accounts: Dict[str, Any],
     reports: List[FileReport] = []
     extra: List[Problem] = []
     country, base_currency = _project_openings_rule(root)
+    if before_books is not None:
+        before_books(root)
     row_sizes = _row_sizes(root, sorted(accounts or {}))
+    row_sources = _row_sources(root, sorted(accounts or {}))
 
-    def unread() -> bool:
-        return _sizes_unread(root, sorted(accounts or {}))
+    def unread(symbol: str) -> bool:
+        # (an export gone counts when it is one the option's size comes from)
+        return _sizes_unread(root, sorted(accounts or {}), row_sources.get(symbol, set()))
     for acct in names:
         acfg = (accounts or {}).get(acct)
         crypto = _is_crypto(acfg)
@@ -603,6 +798,8 @@ def _project_reports(root: Path, accounts: Dict[str, Any],
             _opening_snapshots(mine, acct)
             _country_openings(mine, acct, country, base_currency)
         _not_own_accounts(mine, root, acct, acfg, accounts or {})
+        _dust_of_sends(mine, root, acct)
+        _dust_not_booked(mine, country)
     # Across lines and files: the run's own up-front readers. A line
     # already refused above is not named twice.
     seen = {p.where for r in reports for p in r.problems
@@ -692,14 +889,17 @@ def _reads(root: Path, acct: str, path: Path) -> bool:
 
 
 def _as_in_project(root: Path, accounts: Dict[str, Any], acct: str,
-                   path: Path, label: str
+                   path: Path, label: str,
+                   before_books: Optional[Callable[[Path], None]] = None
                    ) -> Tuple[FileReport, List[Problem]]:
     """The file as `check_project` checks it in its account — its own
     lines, its name, the checks across its account's lines (a symbol
     opened twice at an unknown cost, two RENAME declarations that
     disagree, a TRANSFER the run does not net) — named `label`; and the
-    problems of the account's other files that name it."""
-    reports, loose = _project_reports(root, accounts, only=[acct])
+    problems of the account's other files that name it (`before_books`:
+    check_project)."""
+    reports, loose = _project_reports(root, accounts, only=[acct],
+                                      before_books=before_books)
     me = Path(path).resolve()
     rep = next(r for r in reports if r.path.resolve() == me)
     old = rep.file
@@ -716,7 +916,9 @@ def _as_in_project(root: Path, accounts: Dict[str, Any], acct: str,
 def check_paths(paths: Iterable[Path], account: Optional[str] = None,
                 crypto: Optional[bool] = None,
                 shown: Optional[Iterable[str]] = None,
-                root: Optional[Path] = None) -> Dict[str, Any]:
+                root: Optional[Path] = None,
+                before_books: Optional[Callable[[Path], None]] = None
+                ) -> Dict[str, Any]:
     """The files named, each read as the account `account` (default: the
     name of the folder it sits in, as inputs/<account>/x.tt names it),
     each named in the report as `shown` gives it (default: its path).
@@ -730,7 +932,8 @@ def check_paths(paths: Iterable[Path], account: Optional[str] = None,
     `account` or `crypto` reads it as another account or kind. A file in
     no project, or of an account the project does not declare, is
     checked as a share account's without the bare-symbol warning (its
-    kind is not known)."""
+    kind is not known). `before_books`: check_project, for the project
+    whose account a file is read in."""
     reports: List[FileReport] = []
     extra: List[Problem] = []
     loose: Dict[str, List[FileReport]] = {}
@@ -755,7 +958,7 @@ def check_paths(paths: Iterable[Path], account: Optional[str] = None,
         if (acfg is not None and is_crypto == _is_crypto(acfg)
                 and acct == p.resolve().parent.name
                 and _reads(proj, acct, p)):
-            rep, more = _as_in_project(proj, accts, acct, p, label)
+            rep, more = _as_in_project(proj, accts, acct, p, label, before_books)
             reports.append(rep)
             extra.extend(x for x in more if x not in extra)
             continue
@@ -768,6 +971,45 @@ def check_paths(paths: Iterable[Path], account: Optional[str] = None,
     for acct, reps in loose.items():
         _opening_snapshots(reps, acct)
     return _doc(reports, extra)
+
+
+def _dust_of_sends(reports: List[FileReport], root: Path, acct: str) -> None:
+    """A trade under 1e-9 units in the file `tjs crypto-sends` writes
+    (lib/tt_dust `written_by_sends`): its warning names the send, as the
+    run's does (`sends_words`), not a quantity to check (backlog TJ-6007)."""
+    from taxjson.lib.brokerages.schema import DUST_RE
+    from taxjson.lib.tt_dust import sends_words, written_by_sends
+    for r in reports:
+        if not written_by_sends(r.path, root, acct):
+            continue
+        for p in (p for p in r.problems if p.severity == WARNING):
+            m = DUST_RE.match(p.message)
+            if m is not None:
+                p.message = sends_words(m.group(0), r.path, str(p.line))
+
+
+def _dust_not_booked(reports: List[FileReport], country: Optional[str]) -> None:
+    """A trade under 1e-9 units in a project whose lots leave such a row
+    out (the US: lib/country `dust_row_booked`, backlog TJ-6007): its
+    warning says the run does not book it (lib/tt_dust NOT_BOOKED), its
+    rows are not counted as rows of the books, and `render` lists it apart
+    from the lines the run books as written."""
+    from taxjson.lib.brokerages.schema import DUST_RE
+    from taxjson.lib.country import dust_row_booked
+    from taxjson.lib.tt_dust import NOT_BOOKED
+    if not country or dust_row_booked(country):
+        return
+    for r in reports:
+        left_out = set()
+        for p in (p for p in r.problems if p.severity == WARNING):
+            m = DUST_RE.match(p.message)
+            if m is None:
+                continue
+            left_out.add(p.line)
+            p.message = (f"{p.message}, {NOT_BOOKED}" if "`tjs crypto-sends`" in p.message
+                         else f"{m.group(0)}, {NOT_BOOKED} — enter the trade with its "
+                              f"real units: {p.text!r}")
+        r.rows -= len({n for n, _t, _tx in r.txs if n in left_out})
 
 
 def _status(f: Dict[str, Any]) -> str:
@@ -796,10 +1038,17 @@ def render(doc: Dict[str, Any], width_: Optional[int] = None) -> List[str]:
                 [[f["file"], f["account"], str(f["lines"]), str(f["rows"]),
                   str(f["events"]), _status(f)] for f in doc["files"]],
                 indent="  ")
-    for sev, head in ((ERROR, "ERRORS — lines the run refuses"),
-                      (WARNING, "WARNINGS — lines the run books as "
-                                "written")):
-        ps = [p for p in doc["problems"] if p["severity"] == sev]
+    from taxjson.lib.tt_dust import NOT_BOOKED
+    # (a US project's trade under 1e-9 units: `_dust_not_booked`)
+    left_out = [p for p in doc["problems"]
+                if p["severity"] == WARNING and NOT_BOOKED in p["message"]]
+    for head, ps in (
+            ("ERRORS — lines the run refuses",
+             [p for p in doc["problems"] if p["severity"] == ERROR]),
+            ("WARNINGS — lines the run does not book", left_out),
+            ("WARNINGS — lines the run books as written",
+             [p for p in doc["problems"]
+              if p["severity"] == WARNING and p not in left_out])):
         if not ps:
             continue
         d.section(f"{head} ({len(ps)})")

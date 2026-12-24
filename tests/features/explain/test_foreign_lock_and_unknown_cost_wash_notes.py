@@ -21,6 +21,7 @@ from pathlib import Path
 
 from taxjson.lib.dispatch import python_module_argv
 import _paths
+from _support.suite_projects import accounts_files_project as _project
 
 REPO = _paths.REPO
 
@@ -38,29 +39,6 @@ def _tjs(root, *args, cwd=None, env_extra=None):
     return subprocess.run(argv + list(args), capture_output=True,
                           text=True, env=env, cwd=cwd,
                           stdin=subprocess.DEVNULL, timeout=600)
-
-
-def _project(root, *, country="canada", year=2025, accounts=None,
-             files=None, settings=""):
-    """A project at `root`: taxjson.toml, an empty ticker.map and one
-    inputs/<account>/ per account; `files` maps "account/name" to its
-    text."""
-    root = Path(root)
-    root.mkdir(parents=True, exist_ok=True)
-    accounts = accounts or {"margin": "taxable"}
-    cur = "CAD" if country == "canada" else "USD"
-    (root / "taxjson.toml").write_text(
-        f'[settings]\nyear = {year}\ncountry = "{country}"\n'
-        f'base_currency = "{cur}"\nsource_currencies = []\n{settings}\n'
-        + "".join(f'[accounts.{a}]\ntype = "{t}"\n'
-                  for a, t in accounts.items()))
-    (root / "ticker.map").write_text("")
-    for a in accounts:
-        (root / "inputs" / a).mkdir(parents=True, exist_ok=True)
-    for name, text in (files or {}).items():
-        acct, _, fn = name.partition("/")
-        (root / "inputs" / acct / fn).write_text(text)
-    return root
 
 
 _QT_HEAD = ("Transaction Date,Settlement Date,Action,Symbol,Description,"

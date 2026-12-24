@@ -21,7 +21,6 @@ import os
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from datetime import date, timedelta
 from pathlib import Path
@@ -167,13 +166,87 @@ class TestRunConsole(unittest.TestCase):
             self.assertNotIn(b"\\x1b", data, name)
 
 
+class _Read(str):
+    """A str that counts the characters its own methods read (iteration,
+    indexing and slicing, find / rfind / index / rindex / count, in,
+    startswith / endswith): split_message's work as a count, not a time
+    (backlog TJ-5648)."""
+
+    def __new__(cls, text):
+        s = super().__new__(cls, text)
+        s.read = 0
+        return s
+
+    def _span(self, start, end):
+        lo, hi, _ = slice(start, end).indices(len(self))
+        return max(0, hi - lo)
+
+    def __iter__(self):
+        self.read += len(self)
+        return super().__iter__()
+
+    def __getitem__(self, key):
+        got = super().__getitem__(key)
+        self.read += len(got)
+        return got
+
+    def __contains__(self, sub):
+        self.read += len(self)
+        return super().__contains__(sub)
+
+    def find(self, sub, start=None, end=None):
+        i = super().find(sub, start, end)
+        lo = slice(start, end).indices(len(self))[0]
+        self.read += i + len(sub) - lo if i >= 0 else self._span(start, end)
+        return i
+
+    def index(self, sub, start=None, end=None):
+        i = self.find(sub, start, end)
+        if i < 0:
+            raise ValueError("substring not found")
+        return i
+
+    def rfind(self, sub, start=None, end=None):
+        self.read += self._span(start, end)
+        return super().rfind(sub, start, end)
+
+    def rindex(self, sub, start=None, end=None):
+        self.read += self._span(start, end)
+        return super().rindex(sub, start, end)
+
+    def count(self, sub, start=None, end=None):
+        self.read += self._span(start, end)
+        return super().count(sub, start, end)
+
+    def startswith(self, prefix, start=None, end=None):
+        self.read += max(map(len, (prefix,) if isinstance(prefix, str) else prefix))
+        return super().startswith(prefix, start, end)
+
+    def endswith(self, suffix, start=None, end=None):
+        self.read += max(map(len, (suffix,) if isinstance(suffix, str) else suffix))
+        return super().endswith(suffix, start, end)
+
+
 class TestSplitMessageLinear(unittest.TestCase):
+    def test_the_counter_counts(self):
+        t = _Read("abcdef")
+        self.assertEqual((t[:3], t.find("e"), t.find("z", 2), t.count("a", 1)),
+                         ("abc", 4, -1, 0))
+        self.assertEqual(t.read, 3 + 5 + 4 + 5)
+
     def test_unclosed_backtick_with_many_breaks(self):
+        """Linear: the characters split_message reads, counted, not timed
+        (backlog TJ-5648). Two passes (the backticks, the paren depth),
+        one forward scan per kind of break and a 3-character look at each
+        of the 100,000 breaks come to under eight times the text; reading
+        the text before each break again, as a per-break count of the
+        backticks did, would be tens of thousands of times it."""
         from taxjson.lib.out import split_message
         text = "x" * 50 + " `" + "a. b" * 100_000
-        t0 = time.perf_counter()
-        self.assertEqual(split_message(text), (text, ""))
-        self.assertLess(time.perf_counter() - t0, 2.0)
+        t = _Read(text)
+        self.assertEqual(split_message(t), (text, ""))
+        self.assertGreater(t.read, 2 * len(text))     # it was counted
+        self.assertLess(t.read, 8 * len(text))
         # Unchanged where it splits: a break past a closed span.
         msg = ("warning: " + "y" * 40 + " `a. b` closed. Then the fix")
         self.assertEqual(split_message(msg),

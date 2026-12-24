@@ -14,6 +14,7 @@ from taxjson.lib import checklist as cl
 from taxjson.lib.dispatch import python_module_argv
 
 from _support.filing_checklist_run_project import _ctx, _project
+from _support.suite_child_env import child_env
 from taxjson.lib.years_report import years_report
 import _paths
 
@@ -26,11 +27,9 @@ def _tjs(*a, cwd=None, width=0):
     cmd = python_module_argv("taxjson.bin.taxjson_run", list(a))
     return subprocess.run(cmd, cwd=cwd or REPO_ROOT, capture_output=True,
                           text=True, stdin=subprocess.DEVNULL,
-                          env={"TAXJSON_WIDTH": str(width), "NO_COLOR": "1",
-                               "PATH": "/usr/bin:/bin",
-                               "HOME": str(cwd or REPO_ROOT),
-                               "TAXJSON_OFFLINE": "1",
-                               "PYTHONPATH": str(REPO_ROOT / "src")})
+                          env=child_env(TAXJSON_WIDTH=str(width), NO_COLOR="1",
+                                        PATH="/usr/bin:/bin", HOME=str(cwd or REPO_ROOT),
+                                        TAXJSON_OFFLINE="1"))
 
 
 class TestInitHintsRunTheChecks(unittest.TestCase):
@@ -88,7 +87,8 @@ class TestJsonSchemaVersions(unittest.TestCase):
                     f'[settings]\nyear = {y}\ncountry = "canada"\n')
             cl.set_override(top / "2024", 2024, "t5008", cl.MARK_FORCED)
             yrs = years_report(top)
-            self.assertEqual(yrs["schema_version"], 2)
+            # (2 for `forced`; 3 since a lock's box 18 left out of `income`: TJ-5660)
+            self.assertEqual(yrs["schema_version"], 3)
             self.assertEqual(yrs["years"][0]["marks"],
                              {"done": 0, "forced": 1})
         settings = (REPO_ROOT / "docs" / "settings.md").read_text()
@@ -96,7 +96,7 @@ class TestJsonSchemaVersions(unittest.TestCase):
         years = years.split("\n## ", 1)[0]
         self.assertIn('`marks` (`{"done", "forced"}`', years)
         self.assertNotIn('"skipped"', years)
-        self.assertIn("while `schema_version` is 2", years)
+        self.assertIn("while `schema_version` is 3", years)
         ck = settings.split("## `tjs checklist --json`", 1)[1]
         self.assertIn("`schema_version` is 3", ck.split("\n## ", 1)[0])
         upgrading = (REPO_ROOT / "docs" / "upgrading.md").read_text()

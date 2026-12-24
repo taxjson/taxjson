@@ -67,7 +67,7 @@ def gains(book, year=2025):
     err = io.StringIO()
     with contextlib.redirect_stderr(err), contextlib.redirect_stdout(err):
         g = run_gains(copy.deepcopy(book), req=GainsRequest(
-            country='canada', year=year, taxable=True, phantom_hint=False))
+            country='canada', year=year, taxable=True, phantom_hint=False), unconverged='caller')
     return g, err.getvalue()
 
 

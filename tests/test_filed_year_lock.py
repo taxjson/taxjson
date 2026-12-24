@@ -81,11 +81,12 @@ class TestFiledYearLock(unittest.TestCase):
             r = _run_cli(root, "run", "--strict", "--no-input")
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("filed year(s) drifted", r.stderr)
-            # A run that stopped leaves no record of a full run: the books
-            # are refused until one finishes (backlog TJ-4356).
+            # A run that stopped sets the last full run's record aside: the
+            # books are refused until one finishes, the refusal naming the
+            # unfinished run (backlog TJ-4356, TJ-5664).
             r = _run_cli(root, "close-year", "--yes", "--force")
             self.assertEqual(r.returncode, 1, r.stderr)
-            self.assertIn("no full `tjs run` recorded", r.stderr)
+            self.assertIn("the last `tjs run` did not finish a full run", r.stderr)
             r = _run_cli(root, "run", "--no-input")
             self.assertEqual(r.returncode, 0, r.stderr)
             # Refreshing the lock clears everything.

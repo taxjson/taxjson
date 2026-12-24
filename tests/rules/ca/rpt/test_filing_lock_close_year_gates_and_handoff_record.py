@@ -176,16 +176,20 @@ class TestHandoffBrokenBooks(_Base):
         st = b.stat()
         b.write_text(good[:50])
         os.utime(b, (st.st_atime, st.st_mtime))
+        # A base book that is not the one the last full run's wash pass read
+        # is refused before handoff reads it, as sum refuses it (TJ-5617);
+        # a damaged book handoff reads still names its file
+        # (tests/test_model_result_handoff.py).
+        refused = "the wash-adjusted gains of margin (older than margin_base.json)"
         r = _run_cli(q, "handoff")
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("could not read work/margin_base.json", r.stderr)
-        self.assertNotIn("A lot or a sale is missing", r.stdout)
+        self.assertEqual((r.returncode, r.stdout), (1, ""), r.stderr)
+        self.assertIn(refused, r.stderr)
         doc = json.loads(good)
         doc["transactions"][0]["quantity"] = "abc"
         b.write_text(json.dumps(doc))
         r = _run_cli(q, "handoff")
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("work/margin_base.json", r.stderr)
+        self.assertEqual((r.returncode, r.stdout), (1, ""), r.stderr)
+        self.assertIn(refused, r.stderr)
         self.assertNotIn("/tmp/taxjson-handoff-", r.stderr)
 
 

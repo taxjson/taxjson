@@ -921,7 +921,10 @@ Sources: [Services in My Account](https://www.canada.ca/en/revenue-agency/servic
 
 ## Something not recognised?
 
-1. Look up the exact message in [troubleshooting.md](troubleshooting.md):
+1. Look up the exact message in [troubleshooting.md](troubleshooting.md)
+   and [troubleshooting-history.md](troubleshooting-history.md) (the
+   bugs an upgrade to the stable release fixes; `grep -n 'text' docs/troubleshooting*.md`
+   searches both):
    [Reading the broker files](troubleshooting.md#reading-the-broker-files)
    covers detection, encoding and spreadsheet errors; each broker has a
    section of its own.

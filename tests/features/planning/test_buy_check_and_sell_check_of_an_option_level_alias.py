@@ -14,7 +14,7 @@ from datetime import date, timedelta
 from pathlib import Path
 
 from _qa_project import tj
-from _support.planning_toml import _ago, _toml
+from _support.planning_toml import _ago, _toml, _year_of
 
 from taxjson.lib.json_contract import SCHEMAS
 
@@ -45,7 +45,10 @@ class TestOptionAliasBuyCheck(unittest.TestCase):
         ex = _expiry()
         cls.syn = f"SYN{ex}P00001000.TO"
         cls.alt = f"ALT{ex}P00001000.TO"
-        (root / "taxjson.toml").write_text(_toml())
+        # The year the loss sale nine days back counts in: its last loss
+        # is "this tax year's" (on 1 January it was the year before's:
+        # backlog TJ-5629).
+        (root / "taxjson.toml").write_text(_toml(year=_year_of(_ago(9), is_option=True)))
         (root / "ticker.map").write_text(f"GLOBAL {cls.syn} {cls.alt}\n")
         (root / "inputs" / "margin").mkdir(parents=True)
         (root / "inputs" / "margin" / "m.tt").write_text(

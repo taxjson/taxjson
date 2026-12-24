@@ -14,6 +14,7 @@ from taxjson.pipeline.config import _country, load_config
 from taxjson.pipeline.messages import _die_input
 from taxjson.pipeline.sanity import _has_inputs
 from taxjson.pipeline.stages import _account_plan, _read_work_doc
+from taxjson.lib.exit_codes import EXIT_INPUT, EXIT_OK
 
 
 # Boilerplate an exchange appends to a listing's name that carries no
@@ -110,7 +111,6 @@ def cmd_tips(args: argparse.Namespace) -> None:
     Exit 0 with or without tips (advice never fails a command); 2 when
     the project cannot be read (no holdings reports, a damaged report or
     book, an account left unread)."""
-    import json
     root = Path(args.dir).resolve()
     cache = root / "work"
     reports = root / "reports"
@@ -138,16 +138,15 @@ def cmd_tips(args: argparse.Namespace) -> None:
         # cross-listing loss findings are `tjs ticker-map --suggest`'s
         # now. A live exact Doc: the document printed when it is added,
         # as the print() it replaces printed it.
-        from taxjson.lib import out as _out
-        from taxjson.lib.json_contract import versioned
-        d = _out.Doc(exact=True, width_=0, live=True)
-        d.line(json.dumps(versioned({"findings": [
+        from taxjson.lib.json_contract import said_by
+        from taxjson.lib.json_out import SORTED, json_out
+        json_out({"findings": [
             {"check": c, "account": a, "symbol": sy, "message": m}
             for c, a, sy, m in findings],
             "unscanned": [{"account": n, "missing": w}
-                          for n, w in sorted(unscanned.items())]}, "tips"),
-            indent=2, sort_keys=True))
-        raise SystemExit(2 if unscanned else 0)
+                          for n, w in sorted(unscanned.items())]}, schema="tips",
+            said=said_by(args), form=SORTED)
+        raise SystemExit(EXIT_INPUT if unscanned else EXIT_OK)
 
     from taxjson.lib import out
     doc = out.Doc(f"TIPS — tax-efficiency advice for next year, {country}"
@@ -165,7 +164,7 @@ def cmd_tips(args: argparse.Namespace) -> None:
                      f"{', '.join(sorted(unscanned))} could not be read "
                      f"(see above).")
             doc.print()
-            raise SystemExit(2)
+            raise SystemExit(EXIT_INPUT)
         doc.line("No tips — nothing to change in where you hold what.")
         doc.print()
         return
@@ -181,7 +180,7 @@ def cmd_tips(args: argparse.Namespace) -> None:
              f"number of this year.")
     doc.print()
     if unscanned:
-        raise SystemExit(2)
+        raise SystemExit(EXIT_INPUT)
 
 
 def _tips_holdings(root: Path, accounts: Dict[str, Any],

@@ -93,7 +93,7 @@ def _report(base_rows, cash_doc, basis, gains=False):
                 g.write_text(json.dumps(run_gains(
                     list(base_rows), [], [], GainsRequest(
                         country="canada", taxable=True, year=2025,
-                        tax_date=basis, phantom_hint=False))))
+                        tax_date=basis, phantom_hint=False), unconverged='caller')))
                 gpaths.append(g)
             return T.build_report([p], gpaths, 2025, {}, "CAD",
                                   today="2026-10-29", cash=cash_doc,
@@ -313,11 +313,13 @@ def _toml(trade):
 
 
 def _rates(path):
+    from _planted_rates import as_a_run_wrote
     d, lines = _date(2025, 1, 1), []
     while d <= _date.today():
         lines.append(f"{d.isoformat()} 12:00:00 USD CAD 1.3500 boc")
         d += _td(days=1)
     path.write_text("\n".join(lines) + "\n")
+    as_a_run_wrote(path)     # a refresh writes over it (TJ-6212)
 
 
 def _cli(root, *args):

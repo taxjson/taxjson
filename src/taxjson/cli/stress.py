@@ -31,7 +31,8 @@ from taxjson.lib import stress as S
 from taxjson.lib import technicals as T
 from taxjson.model import money as M
 from taxjson.pipeline.messages import _details, _die, _die_input
-from taxjson.pipeline.sanity import _json_out
+from taxjson.lib.json_contract import said_by
+from taxjson.lib.json_out import json_out
 
 PROG = "tjs stress"
 DETAILS = "tjs stress --details"
@@ -663,7 +664,7 @@ def cmd_stress(args: argparse.Namespace, *, fetchers=None,
                moves, rate, (valued, coins), _declared_sizes(
                    cache, list(files), {s for s, _e in book.options}))
     if getattr(args, "json", False):
-        _json_out(_json_doc(run, ctx), schema="stress")
+        json_out(_json_doc(run, ctx), schema="stress", said=said_by(args))
     elif not book.symbols:
         _empty(run, ctx)
     else:

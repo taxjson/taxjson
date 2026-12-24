@@ -8,7 +8,6 @@ Synthetic data only.
 Formerly: test_fix_prerelease_021"""
 import io
 import os
-import time
 import unittest
 from contextlib import redirect_stderr
 from _run_patch import patch_run
@@ -23,12 +22,30 @@ class TestRewordIsLinear(unittest.TestCase):
     is now shown as is."""
 
     def test_long_whitespace_is_fast(self):
-        from taxjson.lib.stage_msg import reword
-        for n in (1999, 50_000, 500_000):
-            line = " " * n + "x"
-            t = time.perf_counter()
-            self.assertEqual(reword(line), [line])
-            self.assertLess(time.perf_counter() - t, 0.5, n)
+        # What a 0.5-second bound stood for, counted (backlog TJ-5710): the
+        # display regexes read a line only under the cap (_REWORD_MAX), each
+        # at most once and the line itself; a longer one reaches none of
+        # them, whatever its length.
+        from unittest import mock
+        from taxjson.lib import stage_msg
+        read = []
+
+        class Counted:
+            def __init__(self, rx):
+                self.rx = rx
+
+            def fullmatch(self, text):
+                read.append((self.rx.pattern, len(text)))
+                return self.rx.fullmatch(text)
+        table = [(Counted(rx), build) for rx, build in stage_msg._REWORD]
+        self.assertGreater(len(table), 5)
+        with mock.patch.object(stage_msg, "_REWORD", table):
+            for n in (1999, 50_000, 500_000):
+                read.clear()
+                line = " " * n + "x"
+                self.assertEqual(stage_msg.reword(line), [line])
+                under = len(line) <= stage_msg._REWORD_MAX
+                self.assertEqual(read, [(c.rx.pattern, len(line)) for c, _b in table] if under else [], n)
 
     def test_long_line_is_not_reworded(self):
         from taxjson.lib.stage_msg import reword

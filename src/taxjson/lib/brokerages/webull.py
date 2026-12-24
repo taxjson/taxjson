@@ -13,8 +13,8 @@ from taxjson.lib.brokerages.base import (BaseBrokerage, BrokerageParseError,
                                          ticker_map_joins,
                                          answered_rename_note,
                                          declared_rename_where,
-                                         OPTION_STRIKE_RE, parse_strict_number,
-                                         read_broker_text,
+                                         OPTION_STRIKE_RE, carried_text, parse_strict_number,
+                                         read_broker_text, unbooked_text,
                                          refuse_pasted_overlap,
                                          shown_name, zero_units_refusal)
 from taxjson.lib.option_symbols import is_option_symbol, parse_option_expiry
@@ -204,11 +204,14 @@ class WebullBrokerage(BaseBrokerage):
     def classify(self, r) -> Outcome:
         """A statement preamble's Account Number line (a segment boundary;
         a second account refused), a row cut short refused, a short line a
-        non-event; the row's currency, date and action read: a repeated
-        page header or preamble row (no USD / CAD currency) a non-event, a
-        trade with one refused; a non-trade action a skip, kept for the
-        warning after the loop (a blank action with trade cells refused);
-        else a trade."""
+        non-event; the row's currency, date and action read, the action
+        first (backlog TJ-5670): a trade in a currency other than USD or
+        CAD refused; the header repeated on a page or a preamble, footer,
+        total or page line (`_label_line`: the header's labels, or no date
+        and no symbol) a non-event; any other action a reported
+        skip, kept for the warning after the loop, whatever its currency
+        (UNBOOKED when it carries a quantity or an amount; a blank action
+        with trade cells refused); else a trade."""
         st = self._wb
         row = r.cells
         where = r.where
@@ -245,26 +248,79 @@ class WebullBrokerage(BaseBrokerage):
                     f"USD or CAD; refusing to drop the trade. Fix "
                     f"the cell (a continuation row repeats its "
                     f"security's currency).")
-            # Repeated page headers, the preamble.
-            return Outcome.nonevent("repeated page header or preamble row")
+            # Repeated page headers, the preamble, a footer, a total or a
+            # page line: told by their cells, never by the currency alone
+            # (what the currency cell holds, a label or `EURO` or `US$`,
+            # decides nothing). A row of another action with a blank or a
+            # third currency fell here whatever money it carried, a
+            # non-event in the files only (TJ-5670): a row with a date, a
+            # symbol or an action code goes on to the branches below.
+            why = self._label_line(row, action_raw)
+            if why:
+                return Outcome.nonevent("repeated page header or preamble row",
+                                        money_ok=why)
         if not is_trade:
             if action_raw:
+                # (its key: the UNBOOKED line names the row by it, TJ-5652)
                 st.skipped_actions.setdefault(action_raw, []).append(
-                    (where, self._cell(row, 'symbol').lstrip('@'),
-                     self._cell(row, 'quantity'), self._cell(row, 'proceeds')))
+                    (self._cell(row, 'date'), self._cell(row, 'symbol').lstrip('@'),
+                     self._cell(row, 'quantity'), self._cell(row, 'proceeds'),
+                     self.unbooked_key(st.path, r.line, row)))
                 return Outcome.reported(f"action {action_raw}")
-            if any(self._cell(row, k) for k in ('date', 'quantity',
-                                                'price', 'proceeds')):
+            held = [f"{k} {self._cell(row, k)}" for k in (
+                'date', 'quantity', 'price', 'proceeds') if self._cell(row, k)]
+            if held:
+                # (each cell that makes it a trade's row, named: the
+                # message said "date -, quantity -, proceeds -" for a row
+                # whose price cell alone was filled)
                 raise BrokerageParseError(
                     f"{where}: a row with a blank Action Code carries "
-                    f"trade cells (date {self._cell(row, 'date') or '-'}, "
-                    f"quantity {self._cell(row, 'quantity') or '-'}, "
-                    f"proceeds {self._cell(row, 'proceeds') or '-'}) — "
+                    f"trade cells ({', '.join(held)}) — "
                     f"refusing to drop the trade or guess BUY/SELL. "
                     f"Restore the Action Code from the original "
                     f"export.")
             return Outcome.nonevent("row with no action code")
         return Outcome.build()
+
+    def _label_line(self, row, action_raw: str) -> str:
+        """Why a row that is no USD or CAD row carries no figure, '' when
+        it may: the header repeated on a page (its cells are the header's
+        labels, `label_hits`); or a line with no date and no symbol and no
+        action code (a preamble line, `Account Number / ...:` with the
+        account under a trade column, a footer, a `TOTAL` of the rows
+        above), or with text in the action cell that is no code (`Page
+        2`) and no quantity or proceeds. A security's row has a date or a
+        symbol; an action code with neither is the action's branch's."""
+        if set(self._REQUIRED) <= set(self.label_hits(row)):
+            return "the header's labels repeated on a page: text, not amounts"
+        if self._cell(row, 'date') or self._cell(row, 'symbol'):
+            return ""
+        if not action_raw:
+            return ("no date, no symbol and no action code: a preamble, footer, "
+                    "total or page line of the statement, not a security's row")
+        if not re.fullmatch(r'[A-Z]{1,6}', action_raw) and not carried_text((
+                ("quantity", self._cell(row, 'quantity'), True),
+                ("proceeds", self._cell(row, 'proceeds'), False))):
+            return ("no date and no symbol, text that is no action code and no "
+                    "quantity or proceeds: a page or label line")
+        return ""
+
+    def money_of(self, r) -> str:
+        """What the row carries (the template's money rule, TJ-5668): its
+        quantity or its proceeds, after its date, action code and symbol;
+        '' for a short line (a preamble or an account line has no such
+        cells)."""
+        row = r.cells
+        if len(row) < 3:
+            return ""
+        carried = carried_text((("quantity", self._cell(row, 'quantity'), True),
+                                ("proceeds", self._cell(row, 'proceeds'), False)))
+        if not carried:
+            return ""
+        facts = " ".join(x for x in (
+            self._cell(row, 'date'), self._cell(row, 'action').upper(),
+            self._cell(row, 'symbol').lstrip('@')) if x)
+        return f"{facts or '?'} {carried}"
 
     def _check_type_code(self, where: str, action_raw: str,
                          is_contract: bool) -> None:
@@ -645,20 +701,27 @@ class WebullBrokerage(BaseBrokerage):
                 f"events (a dividend, a transfer) are NOT booked. Enter "
                 f"any that matter via a .tt file, and check no position "
                 f"is left holding shares it no longer has.")
+            said = False
             for code, rows in sorted(skipped_actions.items()):
-                for where, sym, qty, amount in rows:
+                for day, sym, qty, amount, key in rows:
                     if not (qty or amount):
                         continue
                     what = ", ".join(x for x in (
                         f"quantity {qty}" if qty else "",
                         f"amount {amount}" if amount else "") if x)
-                    emit_line(f"warning: UNBOOKED: {where}: Webull {code} row "
-                          f"{sym or '-'} ({what}) is not booked — if it "
-                          f"matters, enter it as a .tt line: a dividend "
-                          f"as DIVIDEND; shares transferred in as a "
-                          f"BUYSELL dated the original purchase, at its "
-                          f"cost (a .tt TRANSFER is refused in a taxable "
-                          f"account).")
+                    # The row's date, code, symbol and amounts first, what
+                    # to do once per file (TJ-5663).
+                    emit_line(unbooked_text(key, f"{day or '?'} {code} "
+                          f"{sym or '-'} ({what}): a Webull row of an action "
+                          f"code the parser does not book — NOT booked."))
+                    said = True
+            if said:
+                self.say_unbooked_advice(
+                    path, "if a row of another action code matters, "
+                          "enter it as a .tt line: a dividend as "
+                          "DIVIDEND; shares transferred in as a BUYSELL "
+                          "dated the original purchase, at its cost (a "
+                          ".tt TRANSFER is refused in a taxable account).")
         return transactions
 
     def release(self) -> None:

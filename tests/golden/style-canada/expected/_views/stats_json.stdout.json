@@ -7,6 +7,10 @@
   ],
   "assigned_written_options": 0,
   "basis": "economic P/L before any superficial-loss denial",
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "classes": {
     "crypto": {
       "avg_loss": -150.57,

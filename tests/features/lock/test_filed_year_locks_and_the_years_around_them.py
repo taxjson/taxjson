@@ -57,6 +57,7 @@ from _run_patch import patch_run
 from taxjson.project.settings import Settings
 from taxjson.lib.years_report import years_report
 import _paths
+from _support.cli_captured_runs import handed
 
 REPO_ROOT = _paths.REPO
 _PYPATH = os.pathsep.join(str(REPO_ROOT / p) for p in (
@@ -609,18 +610,17 @@ class TestCloseYearOneLedgerBuild(unittest.TestCase):
     def _block(self, est, ledger_back, filed_gain=None):
         from unittest import mock
         from taxjson.cli import file as cli_file
-        from taxjson.cli.common import CarryBack
+        from taxjson.cli.carry_ledger import CarryBack
         doc = {"estimate": dict(est, carry_sources={}),
                "filing": {"totals": {"gain": -est["losses_created"]}},
                "totals": {"realized": -est["losses_created"]}}
-        res = subprocess.CompletedProcess([], 0, stdout=json.dumps(doc),
-                                          stderr="")
+        res = handed(doc)
         calls = []
 
         def _cb(root, year, created=0.0, filed_net=None, balance=0.0, **more):
             calls.append(year)
             return CarryBack(ledger_back)
-        with mock.patch("taxjson.pipeline.dispatch.run_cmd",
+        with mock.patch("taxjson.cli.estimate._estimate_run",
                         return_value=res), \
                 patch_run("_carry_back", side_effect=_cb):
             block = cli_file._carryforwards_for_lock(

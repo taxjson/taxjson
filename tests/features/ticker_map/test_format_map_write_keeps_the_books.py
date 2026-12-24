@@ -25,8 +25,8 @@ Formerly: test_fix_rename_review
 """
 import json
 import os
+import re
 import tempfile
-import time
 import unittest
 from pathlib import Path
 
@@ -317,12 +317,46 @@ class TestStateAndHints(unittest.TestCase):
             RN.late_rows(rows[:1], ev)
 
     def test_hint_regexes_are_bounded(self):
+        """Every repeat in the two hint patterns has an upper bound, so a
+        search of a long warning cannot backtrack without end: what a
+        2-second bound on five searches stood in for, read from the
+        patterns rather than timed (backlog TJ-5648)."""
+        from re import _parser as P
+
+        def repeats(tokens):
+            for op, av in tokens:
+                if op in (P.MAX_REPEAT, P.MIN_REPEAT, P.POSSESSIVE_REPEAT):
+                    yield av[1]
+                    yield from repeats(av[2])
+                elif op is P.SUBPATTERN:
+                    yield from repeats(av[3])
+                elif op is P.BRANCH:
+                    for alt in av[1]:
+                        yield from repeats(alt)
+                elif op in (P.ASSERT, P.ASSERT_NOT):
+                    yield from repeats(av[1])
+                elif op is P.ATOMIC_GROUP:
+                    yield from repeats(av)
+                elif op is P.GROUPREF_EXISTS:
+                    yield from repeats(av[1])
+                    if av[2] is not None:
+                        yield from repeats(av[2])
+
+        def upper_bounds(rx):
+            return list(repeats(P.parse(rx.pattern, rx.flags)))
+
+        for rx in (RN._LOOKS_RE, RN._LOOKS_TT_RE):
+            with self.subTest(pattern=rx.pattern[:40]):
+                bounds = upper_bounds(rx)
+                self.assertGreaterEqual(len(bounds), 6)
+                self.assertNotIn(P.MAXREPEAT, bounds)
+                self.assertLessEqual(max(bounds), 300)
+        # The reader sees an unbounded repeat, nested or not.
+        for loose in (r"a.*b", r"(?:x|(y+))z", r"(?=q.+)r"):
+            self.assertIn(P.MAXREPEAT, upper_bounds(re.compile(loose)), loose)
         text = ("RBC symbol A looks renamed to B " + "x " * 5000) * 2
-        t0 = time.perf_counter()
-        for _ in range(5):
-            self.assertIsNone(RN._LOOKS_RE.search(text))
-            self.assertIsNone(RN._LOOKS_TT_RE.search(text))
-        self.assertLess(time.perf_counter() - t0, 2.0)
+        self.assertIsNone(RN._LOOKS_RE.search(text))
+        self.assertIsNone(RN._LOOKS_TT_RE.search(text))
         ok = ("warning: ATTENTION: x.csv: Questrade symbol QZA looks renamed "
               "to QZB — if they are one security, add to a .tt file of this "
               "account:  RENAME 2025-04-01 QZA.TO QZB.TO  — QZA stops")

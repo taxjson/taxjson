@@ -17,7 +17,7 @@ import json
 import re
 import sys
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from taxjson.lib.brokerages.base import source_identity
 from taxjson.lib.cli_diag import InputContentError, guard_main
@@ -25,6 +25,7 @@ from taxjson.lib import out as _out
 from taxjson.model.transaction import TaxTransaction
 from taxjson.lib.tx_load import load_transactions
 from taxjson.model import money as M
+from taxjson.lib.exit_codes import EXIT_FAILURE
 
 PROG = "taxjson-sort"
 
@@ -147,6 +148,107 @@ def _row_brief(tx) -> str:
             f"{_row_get(tx, 'symbol', '') or '-'} {qty}")
 
 
+def _overlap(ia: Dict[str, Set[Any]], ib: Dict[str, Set[Any]]
+             ) -> Tuple[str, str, Set[Any], Set[Any]]:
+    """The dates both of two files cover (`lo`..`hi`, from their rows'
+    {date: ids}) and the ids of each file's rows on them."""
+    lo = max(min(ia), min(ib))
+    hi = min(max(ia), max(ib))
+    in_a = set().union(*(u for d, u in ia.items() if lo <= d <= hi))
+    in_b = set().union(*(u for d, u in ib.items() if lo <= d <= hi))
+    return lo, hi, in_a, in_b
+
+
+def _overlap_is_copy(in_a: Set[Any], in_b: Set[Any]) -> bool:
+    """Two exports overlap as copies: within the dates both cover, one
+    file's rows are a subset of the other's, and they share at least two."""
+    return (in_a <= in_b or in_b <= in_a) and len(in_a & in_b) >= 2
+
+
+# How a parse reads two of its exports (`export_pairs`): copies of one
+# broker account's statement, the dedup's own reading (`_overlap_is_copy`);
+# one broker account's (or none told) not read as copies, their periods
+# overlapping or not known (THIN); one broker account's whose statements'
+# periods are known and apart (APART). Anything else is "": two broker
+# accounts or brokers, an export the parse did not read.
+COPY, THIN, APART = "copy", "thin", "apart"
+
+
+def export_pairs(text: str, periods: Optional[Dict[str, Tuple[str, str]]] = None
+                 ) -> Callable[[str, str], Tuple[str, str]]:
+    """How a parse (its stage document's `text`) reads two of its exports,
+    each named as the run's row keys name it (base `unique_shown_names`):
+    (COPY, ""), (THIN, why), (APART, why) or ("", ""). Two exports are of
+    two broker accounts when their broker-account stamps share none
+    (metadata.source_accounts and the rows' own `source_account`) or their
+    named brokers differ (metadata.source_brokers); else copies when their
+    booked rows overlap as copies on the dates both cover, as `plan_dedup`
+    reads them; else APART when `periods` ({input path: (first, last)
+    ISO date}, the statements' own: lib/export_coverage `export_period`)
+    gives both and they do not meet; else THIN, `why` saying what the
+    booked rows hold. An export with no booked row is read from the
+    metadata's input files. What a `.tt` line that books a row the parse
+    left UNBOOKED books in another export too, and what the run says of
+    one it does not (lib/booked_rows `booked_text`, backlog TJ-6004)."""
+    from taxjson.lib.brokerages.base import source_key, unique_shown_names
+    from taxjson.lib.tx_load import strip_json_comments
+    try:
+        doc = json.loads(strip_json_comments(text))
+    except ValueError:
+        doc = None
+    rows = doc.get("transactions") if isinstance(doc, dict) else None
+    meta = doc.get("metadata") if isinstance(doc, dict) else None
+    inputs = meta.get("input_files") if isinstance(meta, dict) else None
+    inputs = [str(p) for p in inputs] if isinstance(inputs, list) else []
+    blocks = _doc_metadata_blocks(text)
+    accounts = {k: set(v) for k, v in source_accounts_of(blocks).items()}
+    brokers = source_brokers_of(blocks)
+    ident: Dict[str, str] = {}
+    span: Dict[str, Tuple[str, str]] = {}
+    for path, name in unique_shown_names(inputs).items():
+        ident[name] = source_identity(name, source_key(path))
+        if periods and path in periods:
+            span[name] = periods[path]
+    index: Dict[str, Dict[str, Set[Any]]] = {}
+    for t in rows if isinstance(rows, list) else ():
+        name = str(_row_get(t, "source", "") or "")
+        uid = _row_uid(t) if isinstance(t, dict) else None
+        if not name or uid is None:
+            continue
+        ident[name] = s = source_identity(name, _row_get(t, "source_key", ""))
+        if _row_get(t, "source_account", ""):
+            accounts.setdefault(s, set()).add(str(t["source_account"]))
+        d = str(_row_get(t, "date", "") or "")
+        index.setdefault(s, {}).setdefault(d, set()).add(uid)
+
+    def pair(a: str, b: str) -> Tuple[str, str]:
+        ia, ib = ident.get(a), ident.get(b)
+        if ia is None or ib is None or ia == ib:
+            return "", ""
+        acc_a, acc_b = accounts.get(ia, set()), accounts.get(ib, set())
+        if acc_a and acc_b and not acc_a & acc_b:
+            return "", ""
+        bk, bi = brokers.get(ia), brokers.get(ib)
+        if bk and bi and bk != bi:
+            return "", ""
+        in_a: Set[Any] = set()
+        in_b: Set[Any] = set()
+        if index.get(ia) and index.get(ib):
+            in_a, in_b = _overlap(index[ia], index[ib])[2:]
+            if _overlap_is_copy(in_a, in_b):
+                return COPY, ""
+        pa, pb = span.get(a), span.get(b)
+        if pa and pb and (pa[1] < pb[0] or pb[1] < pa[0]):
+            return APART, (f"their periods do not meet: {a} {pa[0]} to {pa[1]}, "
+                           f"{b} {pb[0]} to {pb[1]}")
+        if in_a - in_b and in_b - in_a:
+            return THIN, "each holds booked rows the other lacks on the dates both cover"
+        if in_a & in_b:
+            return THIN, "one booked row in common, too few to read them as copies"
+        return THIN, "no booked row in common"
+    return pair
+
+
 class DedupPlan:
     """What dedup does to a row list: `keep`/`drop` (indices, input
     order), `relabel` (index -> new id for a row kept although another
@@ -241,13 +343,9 @@ def plan_dedup(rows, source_accounts: Optional[Dict[str, Any]] = None,
             v = "copy-ambiguous"
             why = "a hand-kept .tt line equals an exported row"
         else:
-            ia, ib = src_index(a), src_index(b)
-            lo = max(min(ia), min(ib))
-            hi = min(max(ia), max(ib))
-            in_a = set().union(*(u for d, u in ia.items() if lo <= d <= hi))
-            in_b = set().union(*(u for d, u in ib.items() if lo <= d <= hi))
+            lo, hi, in_a, in_b = _overlap(src_index(a), src_index(b))
             shared = in_a & in_b
-            if (in_a <= in_b or in_b <= in_a) and len(shared) >= 2:
+            if _overlap_is_copy(in_a, in_b):
                 v = "copy"
             elif len(shared) < 2 and not (in_a - in_b and in_b - in_a):
                 v = "copy-ambiguous"
@@ -624,16 +722,26 @@ def _fill_income_facts(plan: DedupPlan, rows, k: int, i: int,
     The content id leaves those facts out, so the copy the file names
     sorted first decided them, and a known Canadian dealer was lost
     when the plainer statement came first (backlog TJ-0980). A fact the
-    two copies state differently keeps k's, with a note."""
+    two copies state differently keeps k's, with a note. So is a gross
+    inferred at an assumed withholding rate (backlog TJ-5548)."""
     from taxjson.model.transaction import INCOME_FACT_FIELDS
     have = plan.fill.setdefault(k, {})
-    for f in INCOME_FACT_FIELDS:
+    # A gross inferred at an assumed rate (`withholding_basis`), or got at
+    # the payer's stated rate, stays said whichever copy is kept (TJ-5548);
+    # a stated rate comes with its mark (TJ-6176).
+    for f in INCOME_FACT_FIELDS + ('withholding_basis',):
         new = _row_get(rows[i], f, "") or ""
         if not new:
             continue
         cur = have.get(f) or _row_get(rows[k], f, "") or ""
         if not cur:
             have[f] = new
+            if f == 'withholding_basis':
+                # Its rate, line, symbol and reversal with it (TJ-6176).
+                for g in ('withholding_rate', 'withholding_line',
+                          'withholding_symbol', 'withholding_reverses'):
+                    if _row_get(rows[i], g, None) not in (None, ""):
+                        have[g] = _row_get(rows[i], g, None)
         elif str(cur) != str(new):
             plan.notes.append(
                 f"dedup: {_row_brief(rows[k])}: its copy in {src} says "
@@ -843,7 +951,7 @@ def main():
             meta_lines = source_lines_of(_doc_metadata_blocks(_stdin))
     except ValueError as e:
         emit_line(f"{PROG}: error: {e}")
-        sys.exit(1)
+        sys.exit(EXIT_FAILURE)
 
     # Validate transactions (unless disabled). NEVER drops a row:
     # without --strict each schema error is a `<prog>: warning:` line
@@ -858,7 +966,7 @@ def main():
             if args.strict:
                 emit_line(f"{PROG}: error: aborting due to {len(errors)} "
                           f"validation error(s) (--strict)")
-                sys.exit(1)
+                sys.exit(EXIT_FAILURE)
             emit_line(f"{PROG}: warning: {len(errors)} validation error(s) "
                       f"above; every row was KEPT (no row is dropped by "
                       f"validation) — fix the input or run with --strict "

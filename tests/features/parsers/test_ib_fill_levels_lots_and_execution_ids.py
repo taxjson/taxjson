@@ -164,7 +164,7 @@ class TestStatedSettleDate(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()):
             g = run_gains(book, req=GainsRequest(
                 country='canada', year=2024, taxable=True,
-                phantom_hint=False))
+                phantom_hint=False), unconverged='caller')
         # The sale settles in 2025: no 2024 disposition.
         self.assertEqual(round(g['summary']['total_gain'], 2), 0.0)
 

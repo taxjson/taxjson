@@ -24,11 +24,15 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from _support.filing_run_record import record_full_run
 from tax_rules.dual import cli, projects_both
 
 
 class TestWritePurchasesAccountName(unittest.TestCase):
-    """Formerly: test_fix_prerelease_018.TestWritePurchasesAccountName"""
+    """Formerly: test_fix_prerelease_018.TestWritePurchasesAccountName
+
+    The books built by hand are recorded as a full run's: the write flags
+    refuse books no full `tjs run` recorded (backlog TJ-5617)."""
     def _book(self, account):
         from _support.ib_basis_drafts import SINGLE, _parsed
         return {"work/margin_base.json": json.dumps(
@@ -39,6 +43,7 @@ class TestWritePurchasesAccountName(unittest.TestCase):
         for acct in ("../../escape", "other"):
             with tempfile.TemporaryDirectory() as td:
                 root = projects_both(td, files=self._book(acct))["usa"]
+                record_full_run(root)
                 r = cli(root, "find-missing-history", "--write-purchases")
                 self.assertNotEqual(r.returncode, 0, (acct, r.stdout))
                 self.assertIn("account", r.stderr)
@@ -49,6 +54,7 @@ class TestWritePurchasesAccountName(unittest.TestCase):
         from taxjson.lib.missing_history import DRAFT_NAME
         with tempfile.TemporaryDirectory() as td:
             root = projects_both(td, files=self._book("margin"))["usa"]
+            record_full_run(root)
             draft = root / "inputs" / "margin" / DRAFT_NAME
             victim = Path(td) / "victim.txt"
             victim.write_text("keep me\n")

@@ -5,7 +5,6 @@ Formerly: test_cli_audit_2026_09"""
 
 import argparse
 import io
-import json
 import os
 import subprocess
 import sys
@@ -17,6 +16,7 @@ from taxjson.cli import estimate as cli_estimate
 from _style import CapturedWidth
 import _paths
 from _support.filing_run_record import record_full_run
+from _support.suite_projects import margin_crypto_project as _project, MARGIN_CRYPTO_TOML as _TOML
 
 REPO_ROOT = _paths.REPO
 
@@ -32,7 +32,6 @@ def setUpModule():
 
 def tearDownModule():
     _WIDTH.stop()
-
 
 
 def _tj(root, *args):
@@ -57,32 +56,6 @@ def _call(fn, **kw):
             os.environ.clear()
             os.environ.update(saved)
     return code, out.getvalue(), err.getvalue()
-
-
-_TOML = ('[settings]\nlocal_timezone = "America/Toronto"\nyear = {year}\ncountry = "canada"\n'
-         'base_currency = "CAD"\nsource_currencies = []\n'
-         '[accounts.margin]\ntype = "taxable"\n'
-         '[accounts.crypto]\ntype = "taxable"\ncrypto = true\n')
-
-_GAINS = {"summary": {"year": "2024", "total_gain": 100.0},
-          "transactions": [{"action": "BUYSELL", "symbol": "AAA.TO",
-                            "date": "2024-03-01",
-                            "date_settle": "2024-03-04",
-                            "quantity": -10, "qty": 10, "gain": 100.0,
-                            "proceeds": 1100.0, "cost": 1000.0,
-                            "id": "abc", "account": "margin"}]}
-
-
-def _project(td, year=2024, gains_year="2024"):
-    root = Path(td)
-    (root / "taxjson.toml").write_text(_TOML.format(year=year))
-    (root / "work").mkdir()
-    (root / "inputs" / "margin").mkdir(parents=True)
-    (root / "inputs" / "crypto").mkdir(parents=True)
-    g = json.loads(json.dumps(_GAINS))
-    g["summary"]["year"] = gains_year
-    (root / "work" / "margin_gains.json").write_text(json.dumps(g))
-    return root
 
 
 class TestEstimateProvinceFirst(unittest.TestCase):  # B20
@@ -118,6 +91,9 @@ class TestEstimateProvinceFirst(unittest.TestCase):  # B20
     def test_province_without_estimate_warns(self):
         with tempfile.TemporaryDirectory() as td:
             root = _project(td)
+            # (and crypto's gains file: a taxable account with no books and
+            # no activity input is refused, TJ-6002)
+            (root / "work" / "crypto_gains.json").write_text('{"transactions": []}')
             record_full_run(root)       # (sum reads books a full run recorded)
             _c, _o, err = _call(cli_estimate.cmd_summary, dir=str(root), account=None,
                                 json=False, province="ON")

@@ -20,10 +20,11 @@ import tempfile
 from _tmpfiles import private_tmpfile
 from taxjson.lib.brokerages.base import BaseBrokerage
 import unittest
-from contextlib import redirect_stderr
+from contextlib import ExitStack, redirect_stderr
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
+from _support.cli_inproc import tool_inproc
 from _style import CapturedWidth
 import _paths
 
@@ -147,19 +148,11 @@ class TestExplainNoMatch(unittest.TestCase):
 class TestBrokerageExitCodes(unittest.TestCase):
     def _main_exit(self, argv, **patches):
         from taxjson.bin import taxjson_brokerage
-        err = StringIO()
-        ctxs = [patch.object(taxjson_brokerage, k, v)
-                for k, v in patches.items()]
-        with patch.object(sys, 'argv', argv), redirect_stderr(err):
-            for c in ctxs:
-                c.start()
-            try:
-                with self.assertRaises(SystemExit) as cm:
-                    taxjson_brokerage.main()
-            finally:
-                for c in ctxs:
-                    c.stop()
-        return cm.exception.code, err.getvalue()
+        with ExitStack() as stack:
+            for k, v in patches.items():
+                stack.enter_context(patch.object(taxjson_brokerage, k, v))
+            code, _out, err = tool_inproc(taxjson_brokerage.main, argv[1:], prog=argv[0])
+        return code, err
 
     def test_missing_input_file_exits_2(self):
         code, err = self._main_exit(

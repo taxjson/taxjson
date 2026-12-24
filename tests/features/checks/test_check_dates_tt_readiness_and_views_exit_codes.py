@@ -212,7 +212,7 @@ def _timeline():
     with contextlib.redirect_stderr(io.StringIO()):
         res = run_gains(rows, [], [], GainsRequest(
             country="canada", taxable=True, year=2025, cost_timeline=True,
-            phantom_hint=False))
+            phantom_hint=False), unconverged='caller')
     return json.loads(json.dumps(res["cost_timeline"]))
 
 
@@ -425,41 +425,32 @@ class TestViewsWithoutGainsExit2(unittest.TestCase):
 
 
 class TestCarryoverDamagedBaseNamedOnce(unittest.TestCase):
-    """TJ-0645: carryover's capital-gains-dividends reader names a
-    damaged work/<account>_base.json once, from the project, with exit
-    2, as the estimate's twin does (TJ-0641)."""
+    """TJ-0645: carryover's capital-gains-dividends reader names a damaged
+    file once, from the project, with exit 2, as the estimate's twin does
+    (TJ-0641). The file is the run's split, work/box18.json: the reader
+    reads no base book (TJ-5674)."""
 
     def test_named_once_exit_2(self):
         import contextlib
         import io
-        from taxjson.cli import file as cli_file
+        from taxjson.cli import carry_ledger
         with tempfile.TemporaryDirectory() as td:
             from _qa_project import toml
             root = Path(td)
-            # A box 18 entry naming margin's one dividend (TJ-5621: read
-            # through lib/cg_dividends.box18_split, as the estimate's).
             (root / "taxjson.toml").write_text(
                 toml(year=2025) + '\n[[capital_gains_dividends]]\n'
                 'symbol = "ZZS.TO"\nyear = 2025\namount = "all"\n')
             (root / "work").mkdir()
-            (root / "work" / "margin_raw.json").write_text(json.dumps(
-                {"transactions": [{"id": "x1", "action": "DIVIDEND",
-                                   "date": "2025-03-10", "symbol": "ZZS.TO",
-                                   "currency": "CAD", "gross_amount": 60.0,
-                                   "net_amount": 60.0}]}))
-            base = root / "work" / "margin_base.json"
-            base.write_text("{")
+            (root / "work" / "box18.json").write_text("{")
             err = io.StringIO()
             with contextlib.redirect_stderr(err), \
                     self.assertRaises(SystemExit) as cm:
-                cli_file._box18_by_year(root, ["margin"])
+                carry_ledger._box18_by_year(root, ["margin"], refuse=True)
         self.assertEqual(cm.exception.code, 2)
         text = " ".join(err.getvalue().split())
-        self.assertIn("could not read work/margin_base.json: not valid "
-                      "JSON", text)
-        self.assertEqual(text.count("margin_base.json"), 1, text)
+        self.assertIn("could not read work/box18.json", text)
+        self.assertEqual(text.count("box18.json"), 1, text)
         self.assertNotIn(str(root), text)
-        self.assertIn("[[capital_gains_dividends]]", text)
 
 
 if __name__ == "__main__":

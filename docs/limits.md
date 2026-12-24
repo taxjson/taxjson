@@ -112,12 +112,19 @@ error on the console and fatal under `tjs run --strict`; a failed price is not c
 **Instead:** re-export the ledger, or re-run online.
 **Code:** `src/taxjson/parsers/toolbox/staking.py` — `ledger_reward_legs`; `src/taxjson/bin/fill_crypto_prices.py`
 
-#### RBC foreign dividends are grossed up at 15%
+#### RBC foreign dividends are grossed up at 15% unless ticker.map gives the rate
 
 An RBC dividend row marked `NON-RES TAX WITHHELD` carries only the net amount, so the gross is taken as
-net / 0.85 (the US treaty rate) whatever the payer's country.
-**Instead:** for a payer taxed at another rate, take the gross and the tax from the T5 or NR4 slip.
-**Code:** `src/taxjson/lib/brokerages/rbc_direct.py` — `_build_dividend`
+net / 0.85 (the US treaty rate) unless a ticker.map `WITHHOLD` line gives the payer's rate on the payment's day.
+At 15% assumed, `tjs run` says so for each account, and so do the filing reports that show the figure (`tjs sum`,
+`tjs estimate`, `tjs divs-sum`, `tjs t1135`, `tjs slip-audit`, `tjs fx-cash`, the year's lock) and a `.tt` line's
+`withholding=assumed_15%`; the planning views do not yet. One rate a line: a payer's rate per payment, or another
+broker's net-only rows (Questrade), cannot be given yet.
+**Instead:** `WITHHOLD SYMBOL PERCENT [since=YYYY-MM-DD]` in ticker.map, the symbol as the warning names it (15
+confirms the assumed rate). Only a statement that gives each payment's gross and tax confirms a rate; in Canada `tjs
+slip-audit` checks the year's totals against the slip, in the boxes the books use (in the US, compare them with Form
+1099-DIV or Form 1042-S).
+**Code:** `src/taxjson/lib/brokerages/rbc_direct.py` — `_build_dividend`; `src/taxjson/parsers/toolbox/withholding.py` — `restate_withholding`; `src/taxjson/lib/assumed_withholding.py` — `attention`
 
 #### Questrade dividends with tax withheld are booked at the net amount
 
@@ -346,7 +353,7 @@ unless `[settings] foreign_return_of_capital = "acb"`. Questrade and RBC rows ca
 listing does not prove a foreign issuer, so their return of capital stays an ACB reduction; so does an IB
 row without an ISIN, and every return of capital in a US project.
 **Instead:** check a US issuer's return of capital on Questrade or RBC by hand against the slip.
-**Code:** `src/taxjson/lib/brokerages/ib_extractor.py` — `Return of Capital`
+**Code:** `src/taxjson/lib/brokerages/ib_extractor.py` — `_ib_dividend_roc`
 
 #### US January fund and REIT dividends need a list
 
@@ -403,19 +410,30 @@ distinct property, even though their cost carries over. See
 [ITA s.85.1(5)](https://laws-lois.justice.gc.ca/eng/acts/I-3.3/section-85.1.html) and
 [the superficial-loss definition](https://laws-lois.justice.gc.ca/eng/acts/I-3.3/section-54.html).
 
-The partial-exchange and per-account-ratio limits above and below still apply. If the
-taxable books hold the old shares but only a registered or affiliated account supplies
-the exchange row, the calculation stops: supply the taxable account's corporate action
-so its cost can move too. A symbol change without an explicit exchange election remains
-a ticker change; taxjson does not infer an acquisition from the new ticker alone.
-**Code:** `src/taxjson/engine/ca/share_exchange.py` — `replacement_balances`, `place_acquisition_facts`; `src/taxjson/rules/corporate.py` — `is_share_exchange`, `SHARE_EXCHANGE_ELECTIONS`
+The partial-exchange limit above still applies; a merger whose accounts received
+different ratios gives each registered or affiliated account the shares it received
+(CA-SL-07), with or without an exchange election, the taxable pool the
+holdings-weighted ratio (CA-CORP-13). A registered or affiliated account's own row
+says whether it exchanged its shares (the event's election where its row names none);
+one with no row of its own takes the pool's ratio (below). If the taxable books hold
+the old shares but only a registered or affiliated account supplies the exchange row,
+the calculation stops: supply the taxable account's corporate action so its cost can
+move too. A symbol change without an explicit exchange election remains a ticker
+change; taxjson does not infer an acquisition from the new ticker alone.
+**Code:** `src/taxjson/engine/ca/share_exchange.py` — `replacement_balances`, `place_acquisition_facts`, `exchange_for`; `src/taxjson/rules/corporate.py` — `is_share_exchange`, `SHARE_EXCHANGE_ELECTIONS`
 
-#### A merger's per-account ratios are blended
+#### A registered account with no row of its own of a merger at different ratios per account
 
-When one merger shows a slightly different share ratio in each account, the ratios are folded into one
-holdings-weighted ratio (with a NOTE). Totals and the shared ACB pool are right; each account's own
-superficial-loss balance can be a fraction of a share off.
-**Code:** `src/taxjson/engine/splits.py` — `_fold_per_account_rename_ratios`
+When a merger's rows give the accounts different share ratios and a registered or affiliated account that
+held the old shares has no row of the merger of its own, the shares it received are not known: the
+superficial-loss rule counts them at the taxable pool's holdings-weighted ratio (12 held, 12.48 counted at a
+weighted 1.04), with or without an exchange election. The run's NOTE names the ratios, not the account.
+Where a loss's window reads those shares (their receipt, where the merger is an exchange for the account; its
+purchase in the window carried through the merger to day 30; its trades between the merger and day 30), the
+denied units can be off; elsewhere the figures are the same at any ratio. Add the account's row of the merger
+as a `.tt` SPLIT line at the ratio its broker delivered (`SPLIT <date> <time> <OLD> <NEW> <ratio>`), then
+`tjs run`.
+**Code:** `src/taxjson/engine/ca/share_exchange.py` — `replacement_balances`; `src/taxjson/lib/corporate_timeline.py` — `delivered_ratio`
 
 ### Engine scope: Canada
 
@@ -705,7 +723,8 @@ The issuer's country comes from its ISIN when the books carry one (IB rows); oth
 the dividend is booked under (`.TO` Canadian, `.US` foreign). In a Canada project tobase.map books a
 known interlisted share under its home listing, so those are right; a pair the shipped list lacks, a
 ticker.map line that keeps the two lines apart, or a depositary receipt is still classified by its
-listing. The foreign tax credit uses the books' TAX rows (15% assumed only when there are none, and never on a spin-off's deemed dividend), capped
+listing. The foreign tax credit uses the books' TAX rows (15% assumed only when there are none, and never on a spin-off's deemed dividend;
+an RBC net-only dividend's TAX row is itself inferred at 15%, and the estimate says so), capped
 at 15% of each security's foreign dividends and at the Canadian tax on them (forms T2209 and T2036), all foreign
 dividends taken as one country's: a dividend classified on the wrong side moves both.
 **Instead:** `tjs tips` flags a Canadian payer held on its US line when it sees the `.TO` line.
@@ -846,7 +865,7 @@ The figures go on real returns, so correctness is checked in layers, not by test
   ACB or FIFO and the superficial-loss / wash-sale decision, and ties each figure to the pipeline's
   saved gains; any disagreement exits 1. The other filing commands (`sum`, `carryover`, `form-export`,
   `t1135`) are checked against it.
-- **18,000+ tests** (`scripts/ci.sh` prints the exact count): every fix lands with a regression test that
+- **20,000+ tests** (`scripts/ci.sh` prints the exact count): every fix lands with a regression test that
   failed before it. This figure is the one the deck and the website quote (`tests/test_deck.py`).
 - **Property fuzzers.** Seeded generators build thousands of random books per run and check
   conservation, determinism and ordering laws (the engine, custody transfers, settlement-lag and split

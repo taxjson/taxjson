@@ -9,13 +9,13 @@ Formerly: test_fix_a2_spec
 import os
 import tempfile
 import unittest
-from pathlib import Path
 
 from tax_rules import rule
-from tax_rules.dual import cli, settings_for
+from tax_rules.dual import cli
 from taxjson.rules import ids as R
 
 from taxjson.lib import tax_logic as TL
+from _support.suite_projects import country_files_project as _project
 
 
 def setUpModule():
@@ -33,23 +33,6 @@ def _text(country, rid, **settings):
             if r.id == rid:
                 return r.text
     raise AssertionError(f"{rid} not stated for {country}")
-
-
-def _project(td, country, files, *, accounts=("margin",), year=2025,
-             **settings):
-    root = Path(td) / country
-    root.mkdir(parents=True, exist_ok=True)
-    if not isinstance(accounts, dict):
-        accounts = {a: "taxable" for a in accounts}
-    acc = "".join(f'[accounts.{a}]\ntype = "{t}"\n'
-                  for a, t in accounts.items())
-    (root / "taxjson.toml").write_text(
-        settings_for(country, year=year, **settings) + acc)
-    for rel, text in files.items():
-        p = root / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(text)
-    return root
 
 
 class TestUsShelteredOutOfTheTotals(unittest.TestCase):

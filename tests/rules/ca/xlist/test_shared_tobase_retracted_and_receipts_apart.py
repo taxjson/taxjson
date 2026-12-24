@@ -145,10 +145,10 @@ class TestReceiptsApart(unittest.TestCase):
                        "inputs/margin/x.tt:1",
                        line="JOURNAL 2025-03-03 QZD.US QZD.TO 10",
                        pair="tt1")
-        try:
-            legs = DE.journal_legs([j])
-        except Exception as e:                       # noqa: BLE001
-            self.skipTest(f"journal legs need more fields: {e}")
+        # No skip: a journal_legs that cannot read this whole JOURNAL line
+        # is a break of the rule, not a reason to pass over it (it was
+        # skipped on any exception; audit N3, 2026-12-04).
+        legs = DE.journal_legs([j])
         name = "QZDELTA INC"
         names = {"QZD.US": {exact_name(name)}, "QZD.TO": {exact_name(name)}}
         refused = []

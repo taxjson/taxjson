@@ -302,6 +302,29 @@ def gains_json(doc: Mapping[str, Any]) -> Dict[str, Any]:
     return out
 
 
+# The summary's word that the Canadian superficial-loss solver ran out of
+# passes (engine/ca/solve `_MAX_PASSES`): written by engine/ca/taxrules.
+SOLVER_CONVERGED_KEY = "wash_solver_converged"
+
+
+def solver_converged(doc: Any) -> bool:
+    """Whether a gains document (run_gains's dict, a gains file's JSON, a
+    Result) is one the superficial-loss solver converged on: False only
+    when its summary says `wash_solver_converged` false. A document
+    without the key has no solver's verdict (the US engine has no solver;
+    a file an older taxjson wrote): read as converged. The one reading of
+    the verdict (backlog TJ-5656): lib/pipeline `check_solver`,
+    pipeline/run `_solver_not_converged_in`."""
+    return verdict_converged(doc.get("summary") if hasattr(doc, "get") else None)
+
+
+def verdict_converged(part: Any) -> bool:
+    """`solver_converged` of the object that holds the key itself: a gains
+    document's `summary`, or a report's document (lib/gain_summary
+    `summarize_gains` carries the key at its top)."""
+    return not (isinstance(part, Mapping) and part.get(SOLVER_CONVERGED_KEY) is False)
+
+
 @dataclass(frozen=True, slots=True)
 class Result:
     """A gains document (`doc`: its parts as held, in its order), its
@@ -350,6 +373,11 @@ class Result:
     @property
     def by_ticker(self) -> Mapping[str, Any]:
         return self._part("by_ticker", _object)
+
+    @property
+    def solver_converged(self) -> bool:
+        """`solver_converged` of the document."""
+        return solver_converged(self.doc)
 
     def get(self, key: str, default: Any = None) -> Any:
         """A part of the document, read-only (`metadata`,

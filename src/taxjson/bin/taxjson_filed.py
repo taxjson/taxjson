@@ -23,7 +23,9 @@ the filing basis recorded at close time): realized total (non-tainted),
 total disallowed, disposition count, dividend and PIL income, tainted
 count, the engine's net proceeds, ST/LT gain, and the form lines the
 export puts on the return (Schedule 3 line codes, or Form 8949 part
-totals). NOT locked: interest, foreign tax withheld and the FX gain on
+totals); with [[capital_gains_dividends]], the T5 box 18 part of the
+dividend a lock records (its `dividend` and `income` stay the gross: a
+lock closed before compares as it did). NOT locked: interest, foreign tax withheld and the FX gain on
 foreign cash (line 15300 / §988) — check-filed says so with every OK.
 
 Reading a lock, its problems and the aggregates it holds is
@@ -32,7 +34,7 @@ this module writes a lock, recomputes a year and reports the drift.
 """
 
 from taxjson.project.settings import Settings, as_settings
-from taxjson.lib.pipeline import income_dating_flags, option_timing_flags
+from taxjson.lib.pipeline import option_timing_flags
 import json
 import tempfile
 from datetime import datetime
@@ -44,12 +46,13 @@ from taxjson.lib.tx_load import finite_num
 from taxjson.lib import cli_diag
 from taxjson.model import money as M
 from taxjson.lib.filed_locks import (
+    CG_DIVIDENDS,
     PROG,
     _canonical_country,
     aggregates_from_gains,
-    locked_year_flags,
     project_locks,
 )
+from taxjson.lib.exit_codes import EXIT_INPUT
 
 
 # A figure a cent or less from the lock's is no drift, in whole cents
@@ -103,7 +106,7 @@ def write_snapshot(root: Path, year, country: str, basis: str,
     filed under close timing. `raw`: each account's UNROUNDED money
     aggregates (aggregates_from_gains(rounded=False)) — the totals are
     their sum rounded once, as wash-sales and the engine round it, not a
-    sum of per-account cents (S031-20)."""
+    sum of per-account cents (S031-20), added exactly (TJ-5056)."""
     path = snapshot_path(root, year)
     if path.exists() and not force:
         from taxjson.lib.out import fail
@@ -115,7 +118,7 @@ def write_snapshot(root: Path, year, country: str, basis: str,
               "proceeds", "st_gain", "lt_gain")
     src = raw if raw else accounts
     totals = {
-        k: M.shown(sum(a.get(k, 0) for a in src.values()), 2)
+        k: M.json_money(M.exact_sum(a.get(k, 0) for a in src.values()), 2)
         if k in _money
         else sum(a.get(k, 0) for a in accounts.values())
         for k in ("realized", "disallowed", "dispositions", "income",
@@ -154,7 +157,7 @@ def write_snapshot(root: Path, year, country: str, basis: str,
         from taxjson.lib.out import fail
         fail(f"cannot write filed/{path.name}: {e}",
              prog="tjs close-year", details=["Nothing was written."],
-             code=2)
+             code=EXIT_INPUT)
     return path
 
 
@@ -228,14 +231,17 @@ def recompute_accounts(cache: Path, equity_accounts: List[str],
                        crypto_accounts: List[str], year: int,
                        settings: Dict[str, Any], basis: str,
                        run_gains_cmd, *,
-                       option_timing: Optional[Dict[str, Any]] = None
+                       option_timing: Optional[Dict[str, Any]] = None,
+                       box18: Any = None
                        ) -> Dict[str, Optional[Dict[str, Any]]]:
     """Recompute a filed year's aggregates the way the pipeline
     computed them at close time: equity accounts via ONE blended
     combined run (Canada s.47 ACB blending; US --per-account-basis) —
     recomputing each in isolation falsely drifted every multi-account
     book — and crypto accounts per-account, except a Canadian project's
-    two or more crypto accounts, which the pipeline blends too."""
+    two or more crypto accounts, which the pipeline blends too. `box18`:
+    the run's split (filed_locks `run_parts`) whose parts each account's
+    aggregates count a row named whole at, as close-year did (TJ-6106)."""
     out: Dict[str, Optional[Dict[str, Any]]] = {}
     # US crypto runs --taxable --no-wash in the pipeline (§1091 does
     # not reach digital assets) — the recompute must match or every US
@@ -253,17 +259,17 @@ def recompute_accounts(cache: Path, equity_accounts: List[str],
                                       per_account_basis=crypto_no_wash,
                                       option_timing=option_timing,
                                       crypto=True,
-                                      no_wash=crypto_no_wash))
+                                      no_wash=crypto_no_wash, box18=box18))
     else:
         for a in crypto_accounts:
             out[a] = recompute_year(cache, a, year, settings, basis,
                                     run_gains_cmd,
                                     no_wash=crypto_no_wash,
                                     option_timing=option_timing,
-                                    crypto=True)
+                                    crypto=True, box18=box18)
     out.update(_recompute_blended(cache, equity_accounts, year, settings,
                                   basis, run_gains_cmd,
-                                  option_timing=option_timing))
+                                  option_timing=option_timing, box18=box18))
     return out
 
 
@@ -273,7 +279,8 @@ def _recompute_blended(cache: Path, accounts: List[str], year: int,
                        per_account_basis: Optional[bool] = None,
                        option_timing: Optional[Dict[str, Any]] = None,
                        crypto: bool = False,
-                       no_wash: bool = False
+                       no_wash: bool = False,
+                       box18: Any = None
                        ) -> Dict[str, Optional[Dict[str, Any]]]:
     """ONE combined gains run over `accounts`' base books, split back
     into per-account aggregates (the pipeline's blended pass)."""
@@ -306,21 +313,7 @@ def _recompute_blended(cache: Path, accounts: List[str], year: int,
     sheltered = cache / "sheltered_base.json"
     if basis == "wash-adjusted" and sheltered.exists() and not no_wash:
         cmd += ["--sheltered", str(sheltered)]
-    cmd += _lock_timing_flags(settings, year, option_timing)
-    cmd += income_dating_flags(as_settings(settings).replace(country=country))
-    cmd += locked_year_flags(cache.parent, settings)
-    # The filing positions the books took (.tt ALLOWLOSS lines).
-    from taxjson.lib.loss_overrides import flags as _lo_flags
-    cmd += _lo_flags(cache)
-    # The missing-history .tt lines are read through the PROJECT
-    # ROOT (cache is <root>/work) — looking in work/ made
-    # close-year snapshot WITH the missing-history openings and
-    # check-filed recompute WITHOUT them: a guaranteed false DRIFT on
-    # every such project (2026-09 audit).
-    from taxjson.lib.missing_history import missing_history_arg
-    mh_file = missing_history_arg(cache.parent)
-    if mh_file is not None:
-        cmd += ["--incomplete-history", str(mh_file)]
+    cmd += _recompute_flags(cache, settings, country, year, option_timing)
     with tempfile.TemporaryDirectory() as td:
         src = Path(td) / "combined_base.json"
         src.write_text(json.dumps(combined), encoding="utf-8")
@@ -330,8 +323,28 @@ def _recompute_blended(cache: Path, accounts: List[str], year: int,
         doc = json.loads(outp.read_text(encoding="utf-8"))
     for a, _b in present:
         out[a] = aggregates_from_gains(doc, account=a, crypto=crypto,
-                                       year=int(year))
+                                       year=int(year), box18=_parts(box18, a))
     return out
+
+
+def _recompute_flags(cache: Path, settings: Any, country: str, year: int,
+                     option_timing: Optional[Dict[str, Any]]) -> List[str]:
+    """A recomputed year's engine flags: the run's (lib/engine_flags
+    `engine_flags`, the one builder), with the written-option timing the
+    year's lock recorded (`timing`: `_lock_timing_flags`) in place of the
+    project's. Its income dating, its filed years, the filing positions the
+    books took (.tt ALLOWLOSS lines) and the missing history: the .tt lines
+    are read through the PROJECT ROOT (cache is <root>/work). Looking in
+    work/ made close-year snapshot WITH the missing-history openings and
+    check-filed recompute WITHOUT them: a guaranteed false DRIFT on every
+    such project (2026-09 audit). `account=None`: the caller says the loss
+    rule (--taxable, a crypto book's --no-wash)."""
+    from taxjson.lib.engine_flags import engine_flags
+    from taxjson.lib.missing_history import missing_history_arg
+    return engine_flags(
+        as_settings(settings).replace(country=country), None,
+        root=cache.parent, cache=cache, mh=missing_history_arg(cache.parent),
+        timing=_lock_timing_flags(settings, year, option_timing))
 
 
 def recompute_year(cache: Path, account: str, year: int,
@@ -339,7 +352,8 @@ def recompute_year(cache: Path, account: str, year: int,
                    run_gains_cmd, *,
                    no_wash: bool = False,
                    option_timing: Optional[Dict[str, Any]] = None,
-                   crypto: bool = False
+                   crypto: bool = False,
+                   box18: Any = None
                    ) -> Optional[Dict[str, Any]]:
     """Aggregates for `account`/`year` recomputed from the CURRENT base
     book via the gains engine. `run_gains_cmd(cmd_argv, out_path)`
@@ -362,24 +376,20 @@ def recompute_year(cache: Path, account: str, year: int,
     sheltered = cache / "sheltered_base.json"
     if basis == "wash-adjusted" and sheltered.exists():
         cmd += ["--sheltered", str(sheltered)]
-    cmd += _lock_timing_flags(settings, year, option_timing)
-    cmd += income_dating_flags(as_settings(settings).replace(country=country))
-    cmd += locked_year_flags(cache.parent, settings)
-    # The filing positions the books took (.tt ALLOWLOSS lines).
-    from taxjson.lib.loss_overrides import flags as _lo_flags
-    cmd += _lo_flags(cache)
-    # The missing-history .tt lines are read through the PROJECT ROOT
-    # (see _recompute_blended above).
-    from taxjson.lib.missing_history import missing_history_arg
-    mh_file = missing_history_arg(cache.parent)
-    if mh_file is not None:
-        cmd += ["--incomplete-history", str(mh_file)]
+    cmd += _recompute_flags(cache, settings, country, year, option_timing)
     cmd.append(str(base))
     with tempfile.TemporaryDirectory() as td:
         out = Path(td) / "recomputed_gains.json"
         run_gains_cmd(cmd, out)
         doc = json.loads(out.read_text(encoding="utf-8"))
-    return aggregates_from_gains(doc, crypto=crypto, year=int(year))
+    return aggregates_from_gains(doc, crypto=crypto, year=int(year),
+                                 box18=_parts(box18, account))
+
+
+def _parts(split: Any, account: str) -> Any:
+    """`account`'s box 18 parts of the run's split (recompute_accounts'
+    `box18`), None without one."""
+    return None if split is None else split.of_account(account)
 
 
 # The per-account figures a lock records (any one makes the entry
@@ -452,8 +462,10 @@ def diff_snapshot(snapshot: Dict[str, Any],
                 f"accounts.{acct}.form_lines is "
                 f"{type(filed.get('form_lines')).__name__}, not a table "
                 f"of line amounts — the lock is damaged")
+        # The T5 box 18 part (CG_DIVIDENDS) beside the gross dividend, when
+        # the lock records it (filed_locks.box18_now adds it then).
         for key in ("realized", "disallowed", "income", "dividend",
-                    "pil", "proceeds", "st_gain", "lt_gain"):
+                    "pil", "proceeds", "st_gain", "lt_gain", CG_DIVIDENDS):
             if key not in filed or key not in cur:
                 continue        # pre-upgrade lock: field not recorded
             if not finite_num(filed[key]):

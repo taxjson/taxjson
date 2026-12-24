@@ -97,8 +97,8 @@ cd ~/taxes/2025
 ```
 
 `init` writes one folder per account under `~/taxes/inputs/`: `margin`,
-`tfsa`, `rrsp` and `crypto` for Canada (`margin`, `roth`, `401k`,
-`crypto` for the US) — every year's exports go there — `~/taxes/holdings/`
+`tfsa` and `rrsp` for Canada (`margin`, `roth` and `401k` for the US) —
+every year's exports go there — `~/taxes/holdings/`
 for every year's broker positions snapshots, and the year's project,
 `~/taxes/2025/`: `taxjson.toml` and a `ticker.map`; in Canada also
 `~/taxes/tobase.map` (below), one file every year reads. Each account folder's
@@ -135,10 +135,12 @@ switched off (`# province = "ON"`): delete the `# ` to switch it on.
 - `type = "taxable"` for a margin or cash account, `"sheltered"` for an
   RRSP, TFSA, IRA and so on. Include the sheltered accounts even though
   they owe no tax: a purchase there can deny a loss in a taxable account.
-- If you keep a crypto account, uncomment `local_timezone` under
-  `[settings]` and set your zone (for example `"America/Toronto"`). The
-  run stops without it, and says so. If you have no crypto, delete
-  `[accounts.crypto]` instead.
+- A crypto account (Coinbase, Kraken) is written commented out, below
+  the others: if you have one, delete the `# ` of its three lines (`tjs
+  format --write` then lays them out with the others) and save its
+  exports in `inputs/crypto/`. Then uncomment `local_timezone`
+  under `[settings]` and set your zone (for example `"America/Toronto"`):
+  the run stops without it, and says so.
 - US projects: `source_currencies` is left commented, so no foreign
   exchange rates are fetched. Uncomment it only if you hold something in
   another currency.
@@ -1226,7 +1228,8 @@ and a complete project per tax year beside them.
   another year's folder (or, for `inputs_dir`, into the year folder
   itself). A command that writes into the shared `inputs/` (`tjs
   opening`, `tjs format-map --write`, `tjs find-missing-history
-  --write-purchases`) says the file applies to every year. Keep the whole folder
+  --write-missing-history` or `--write-purchases`) says the file applies
+  to every year. Keep the whole folder
   in one git repository (`git init` in `~/taxes`): the checklist's
   "inputs committed" step looks at the shared `inputs/` too.
 

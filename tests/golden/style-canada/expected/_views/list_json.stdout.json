@@ -1,6 +1,10 @@
 {
   "as_of": "2024-12-31",
   "basis": "wash-adjusted",
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "currency": "CAD",
   "rows": [
     {

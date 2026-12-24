@@ -1,6 +1,3 @@
-Warning: these books are not the clean result of the current inputs (1 problem; the filed year's inputs changed):
-`tjs checklist --run`
-
 Warning: 1 disposition(s) with an unknown cost (no purchase in your files) were routed to manual reporting — these
 totals EXCLUDE them
 `tjs form-export` lists them in its MANUAL REPORTING section; report them by hand.

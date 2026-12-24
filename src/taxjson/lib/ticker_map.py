@@ -106,7 +106,7 @@ def underlying_of(symbol: str, aliases: dict) -> str:
 #
 # ticker.map is the project's ONE mapping file. Besides the rename rules
 # (GLOBAL, TOBASE, JOURNAL, DELETE, DISTINCT, RENAME — parsed by
-# lib/map_file._parse_map_file, which hands these lines here),
+# lib/map_file.parse_map_file, which hands these lines here),
 # it carries four lookup keywords that change no symbol in the books:
 #
 #   QUOTE       SYMBOL YAHOO_SYMBOL [QTY_RATIO]
@@ -155,6 +155,13 @@ def underlying_of(symbol: str, aliases: dict) -> str:
 #                                 session (dated the next trading day)
 #   MULT        SYMBOL N          an option's contract size (SYMBOL: the
 #                                 option, or its root for every series)
+#   WITHHOLD    SYMBOL PERCENT [since=YYYY-MM-DD]
+#                                 the payer's withholding rate on a
+#                                 dividend whose export gives only the
+#                                 net (RBC's NON-RES TAX WITHHELD rows):
+#                                 its gross is net / (1 - rate), not the
+#                                 assumed 15% (TJ-6176); SYMBOL as the
+#                                 books spell the payment (`tjs divs`)
 #   VENUE       IBCODE SUFFIX|NO  an IB "Listing Exch" code and the listing
 #                                 suffix its lines get
 #
@@ -173,11 +180,14 @@ def underlying_of(symbol: str, aliases: dict) -> str:
 TICKER_MAP_NAME = "ticker.map"
 SIDE_KEYWORDS = ("QUOTE", "CRYPTO", "EXTRACT", "T1135", "SIMILAR", "STABLE",
                  "SPLITSHARE", "INDEXOPT", "SECFUT", "EVENING", "MULT",
-                 "VENUE")
+                 "VENUE", "WITHHOLD")
 # The market-list keywords (lib/markets): each extends or overrides one
-# entry of taxjson's shipped market data (taxjson/data/markets.toml).
+# entry of taxjson's shipped market data (taxjson/data/markets.toml), or
+# gives a fact an export does not (WITHHOLD).
 MARKET_KEYWORDS = ("STABLE", "SPLITSHARE", "INDEXOPT", "SECFUT", "EVENING",
-                   "MULT", "VENUE")
+                   "MULT", "VENUE", "WITHHOLD")
+# A WITHHOLD line's form (parse_side_line; TJ-6176).
+WITHHOLD_FORM = "WITHHOLD SYMBOL PERCENT [since=YYYY-MM-DD]"
 # Keywords of removed features: lines carrying them are skipped by every
 # reader (read_side_rules lists where they are) — {keyword: what went}.
 RETIRED_KEYWORDS = {"TRADINGVIEW": "TradingView export removed"}
@@ -217,7 +227,9 @@ class SideRules:
     property} (lib/t1135_country); t1135_category: {SYMBOL: the form's
     category 1-6} of the T1135 lines that give one; similar: the SIMILAR groups as
     written, [(symbols, where, line)] (similar_groups merges the lines
-    that share a symbol); problems: the lines that cannot be
+    that share a symbol); withhold: {SYMBOL: [(since, rate, where, line)]}
+    of the WITHHOLD lines, `since` "" from the start, `rate` 0.2 for 20
+    (lib/markets `withholding_line`); problems: the lines that cannot be
     read or that contradict an earlier line, as `<file>:<lineno>:
     <message>`; t1135_problems: the ones a T1135 reader must not skip —
     a T1135 line, or a line with no keyword at all (an old t1135.map
@@ -239,6 +251,7 @@ class SideRules:
         self.evening: dict = {}
         self.mult: dict = {}
         self.venue: dict = {}
+        self.withhold: dict = {}
         self.problems: list = []
         self.t1135_problems: list = []
         self.retired: list = []
@@ -248,7 +261,7 @@ class SideRules:
                     or self.t1135 or self.similar or self.stable
                     or self.splitshare or self.indexopt or self.secfut
                     or self.evening
-                    or self.mult or self.venue)
+                    or self.mult or self.venue or self.withhold)
 
 
 def _comment_free(raw: str) -> str:
@@ -369,6 +382,8 @@ def parse_side_line(kw: str, line: str):
         # The option (or its root) as the books spell it: a future's `/`
         # or `\` prefix is `F:` (backlog TJ-5150).
         return "mult", canonical_futures_symbol(toks[0].upper()), n
+    if kw == "WITHHOLD":
+        return ("withhold",) + _withhold_line(toks)
     if kw == "VENUE":
         if len(toks) != 2:
             raise ValueError("VENUE needs `VENUE IBCODE SUFFIX` (SUFFIX a "
@@ -383,6 +398,52 @@ def parse_side_line(kw: str, line: str):
                     f"taxjson knows ({', '.join(sorted(known_suffixes()))})")
         return "venue", toks[0].upper(), (None if suf == "NO" else suf)
     raise ValueError(f"{kw} is not a ticker.map lookup keyword")
+
+
+_PERCENT_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?$")
+
+
+def _withhold_line(toks: list) -> tuple:
+    """(symbol, (since, rate)) of a WITHHOLD line's tokens (WITHHOLD_FORM;
+    backlog TJ-6176): SYMBOL a share listing as the books spell it,
+    PERCENT a plain decimal from 0 up to (not including) 100, never above
+    0 and under 1 (a fraction: 0.2 is 20%; a trailing `%` read too),
+    `since=` a date; ValueError naming what is wrong."""
+    from taxjson.model import money as M
+    if len(toks) not in (2, 3):
+        raise ValueError(f"WITHHOLD needs `{WITHHOLD_FORM}` (PERCENT the "
+                         f"payer's withholding rate: 20, 12.5)")
+    sym = book_listing(toks[0])
+    if not _share_listing_spelling(sym):
+        raise ValueError(
+            f"WITHHOLD symbol {toks[0]!r} must be a share listing with its "
+            f"suffix, as `tjs divs` shows the payment (ZZQX.US): never an "
+            f"option, a future or a bare ticker")
+    text = toks[1][:-1] if toks[1].endswith("%") else toks[1]
+    # A plain decimal only: `+20`, `1e1` or `.15` is no percent a slip
+    # gives (TJ-6176).
+    pct = M.exact_decimal(text) if _PERCENT_RE.match(text) else None
+    if pct is None or not 0 <= pct < 100:
+        raise ValueError(f"WITHHOLD percent {toks[1]!r} must be a number "
+                         f"from 0 up to (not including) 100 (20, 12.5)")
+    if 0 < pct < 1:
+        # 0.2 is 20% written as a fraction, never a payer's 0.2%.
+        raise ValueError(f"WITHHOLD percent {toks[1]!r} is under 1: write "
+                         f"the percent (20 for 20%)")
+    since = ""
+    if len(toks) == 3:
+        if not toks[2].startswith("since="):
+            raise ValueError(f"WITHHOLD takes `since=YYYY-MM-DD` after the "
+                             f"percent, not {toks[2]!r}")
+        since = toks[2][len("since="):]
+        try:
+            ok = datetime.strptime(since, "%Y-%m-%d").strftime("%Y-%m-%d") == since
+        except ValueError:
+            ok = False
+        if not ok:
+            raise ValueError(f"WITHHOLD since={since!r} is not a date "
+                             f"(YYYY-MM-DD)")
+    return sym, (since, M.from_money(pct / 100) + 0.0)
 
 
 def extract_symbol(desc: str, cur: str, sym: str) -> str:
@@ -499,6 +560,23 @@ def add_side_rule(rules: "SideRules", kind: str, key, value,
             if (d, c) == key:
                 return
         rules.extract.append((key[0], key[1], value))
+        return
+    if kind == "withhold":
+        # Lines of one symbol in force from one date (two without since=,
+        # or two with the same): one rate a day, both lines named, even
+        # when they agree (TJ-6176).
+        since, rate = value
+        lines = rules.withhold.setdefault(key, [])
+        for s0, _r0, w0, l0 in lines:
+            if s0 == since:
+                rules.problems.append(
+                    f"{where}: WITHHOLD {key} is in force from "
+                    f"{('since=' + since) if since else 'the start (no since=)'} "
+                    f"on two lines, {w0} ({l0!r}) and this one — keep "
+                    f"one: {line!r}")
+                return
+        lines.append((since, rate, where, line))
+        lines.sort(key=lambda x: x[0])
         return
     if kind == "t1135" and isinstance(value, tuple):
         # `T1135 SYMBOL COUNTRY CATEGORY`: the country as any T1135

@@ -20,7 +20,7 @@ cycle).
 
 import json
 from pathlib import Path
-from typing import Any, Dict, Iterable, Mapping, Optional
+from typing import Any, Collection, Dict, FrozenSet, Iterable, Mapping, Optional
 
 from taxjson.lib.once import said_set
 from taxjson.lib.out import fit_table
@@ -126,7 +126,16 @@ def resolve_gains_files(cache, account: Optional[str] = None, *,
     returned. Accounts with no qualifying file are omitted; the caller
     owns the empty-result policy. `warn_stale=False`: no word about a
     stale wash file (a full run snapshotting the books it is about to
-    rebuild, backlog TJ-0154). `accounts`: these accounts' only (the
+    rebuild, backlog TJ-0154); none either where the command's books' state
+    check judged these books (`books_judged`: that check says it, in its
+    warning and the command's document, TJ-6003). Of a wash file no stage
+    of the project writes (`no_stage_writes`), which no run cures, the
+    move instruction instead (TJ-6185). A wash file no stage of the project
+    writes (`no_stage_writes`) is never served: the account's plain gains
+    are, with the timeline beside them, as the run's readers read them
+    (`vouched_gains`): every view reads the run's books, and the filing
+    commands refuse the file, naming it with its cure (TJ-6219).
+    `accounts`: these accounts' only (the
     configured ones: work/ may still hold the books of an account
     taxjson.toml no longer names, which a full run sweeps after its
     checks across accounts, backlog TJ-4301).
@@ -137,33 +146,28 @@ def resolve_gains_files(cache, account: Optional[str] = None, *,
     elif accounts is not None:
         names = sorted(set(accounts))
     else:
-        found = set()
-        for pat, suf in (("*_gains.json", "_gains.json"),
-                         ("*_gains_wash.json", "_gains_wash.json")):
-            for f in cache.glob(pat):
-                if f.name.endswith(("_raw_gains.json",
-                                    "_raw_base_gains.json")):
-                    continue
-                if f.name.startswith("."):
-                    # Hidden pipeline intermediates (the blended pass's
-                    # .blend_* files) — pathlib.glob's `*` DOES match a
-                    # leading dot, so without this they'd surface as a
-                    # phantom account and double every aggregate.
-                    continue
-                found.add(f.name[: -len(suf)])
-        names = sorted(found)
+        # (`book_account`: never a raw derivative, a pass's dot-file, an
+        # empty name or a .tt file's conversion: TJ-6185)
+        names = account_names(cache, (_PLAIN, _WASHED))
     out: "dict[str, Path]" = {}
     import sys as _sys
+    judged = str(cache.resolve()) in _STATE_JUDGED
     for name in names:
         wash = cache / f"{name}_gains_wash.json"
         main = cache / f"{name}_gains.json"
+        if prefer_wash and wash.exists() and no_stage_writes(cache, name, wash.name):
+            # No run's file: the plain gains, or none (TJ-6219).
+            if main.exists():
+                out[name] = main
+            continue
         if prefer_wash and wash.exists():
             # `run --account X` rebuilds X's books but skips the
             # cross-account wash pass — the preferred wash file is then
             # STALE, and sum/form-export/t1135/reconcile-slips served it
             # silently (2026-09 audit). Loud, not fatal: partial runs
-            # are a legitimate iteration loop.
-            newer = stale_wash_inputs(wash) if warn_stale else []
+            # are a legitimate iteration loop. Said by the run-state
+            # check where it judged these books (`books_judged`, TJ-6003).
+            newer = stale_wash_inputs(wash) if warn_stale and not judged else []
             # Said once in a chain (harvest and checklist read the books
             # twice), for each project's file (`tjs -C a sum -- -C b sum`).
             said = (str(wash.resolve()), tuple(newer))
@@ -172,8 +176,9 @@ def resolve_gains_files(cache, account: Optional[str] = None, *,
             if newer:
                 _STALE_SAID.add(said)
                 from taxjson.lib.stage_msg import emit_line
-                emit_line(f"warning: {wash.name} was built before "
-                          f"{', '.join(newer)} changed — wash-adjusted "
+                why = (WASH_REPLACED if wash_replaced(wash) else
+                       f"was built before {', '.join(newer)} changed")
+                emit_line(f"warning: {wash.name} {why} — wash-adjusted "
                           f"numbers are "
                           f"stale (run a full `tjs run` before "
                           f"filing from this output).",
@@ -181,6 +186,48 @@ def resolve_gains_files(cache, account: Optional[str] = None, *,
             out[name] = wash
         elif main.exists():
             out[name] = main
+    return out
+
+
+def stray_wash(p: Path) -> bool:
+    """Whether `p` is a wash file (`<account>_gains_wash.json`) no record
+    shows taxjson wrote as it is now (lib/records `vouched`: put there by
+    hand, edited or restored since, a link): the run's readers never read
+    it (`vouched_gains`, TJ-6185)."""
+    from taxjson.lib.records import OK, vouched
+    return Path(p).name.endswith(_WASHED) and vouched(Path(p)) != OK
+
+
+def vouched_gains(cache: Path, name: str, served: Optional[Path]) -> Optional[Path]:
+    """Account `name`'s gains as the run reads them: `served` (the file
+    `resolve_gains_files` gives), but for a wash file no record vouches
+    for (`stray_wash`) the plain gains in `cache` (work/), None without
+    one: the one rule of every reader of the books a run makes (the wash
+    radar, the options reports, the closing summary, the solver's check,
+    the in-kind check, the comparison's copy), so none reads a wash file
+    no stage of the run wrote (TJ-6185). The filing commands refuse it,
+    naming it."""
+    if served is not None and stray_wash(served):
+        plain = Path(cache) / f"{name}{_PLAIN}"
+        return plain if plain.is_file() else None
+    return served
+
+
+def vouched_gains_files(cache: Path, account: Optional[str] = None,
+                    **kw: Any) -> "dict[str, Path]":
+    """`resolve_gains_files(cache, account, **kw)`, each account's file as
+    the run reads it (`vouched_gains`); the resolver's word on a stale wash
+    file said only of one it reads: of a wash file it does not, a run's
+    reader said "run a full `tjs run`" before the run had decided what it
+    writes, where the run's own word is to move it out (TJ-6220)."""
+    out: "dict[str, Path]" = {}
+    for name, p in resolve_gains_files(cache, account, **{**kw, "warn_stale": False}).items():
+        got = vouched_gains(Path(cache), name, p)
+        if got is not None:
+            out[name] = got
+    if kw.get("warn_stale", True):
+        for name in [n for n, p in out.items() if p.name.endswith(_WASHED)]:
+            resolve_gains_files(cache, name, **kw)
     return out
 
 
@@ -203,6 +250,18 @@ def _sha256(p: Path) -> str:
 
 # The stale-wash warnings already given (lib/once).
 _STALE_SAID = said_set()
+# The work/ folders whose books a command's run-state check judged (cli/
+# books_checks `_run_state_problems`): a stale wash file there is that
+# check's problem, said in its warning and the command's document alike
+# (`books_state`), never in a line of the resolver's beside a document that
+# reads clean (backlog TJ-6003).
+_STATE_JUDGED = said_set()
+
+
+def books_judged(cache: Path) -> None:
+    """The run-state check judged the books in `cache` (`_STATE_JUDGED`):
+    `resolve_gains_files` says nothing of their wash files."""
+    _STATE_JUDGED.add(str(Path(cache).resolve()))
 
 
 def _fingerprint(p: Path) -> "Optional[dict]":
@@ -241,6 +300,571 @@ def _wash_record(wash: Path) -> "Optional[dict]":
     from taxjson.lib.records import read_record
     w = (read_record(Path(wash)) or {}).get(WASH_FIELD)
     return w if isinstance(w, dict) else None
+
+
+def wash_replaced(wash: Path) -> bool:
+    """Whether the wash file `wash` is not the one the pass that wrote it
+    recorded (record_wash_inputs): its record names that pass's inputs
+    and the file the pass left (size, time, sha256), and `wash` is another
+    (copied over it, restored from a backup or another project's work/).
+    False with no record (an older taxjson's: stale_wash_inputs judges it
+    by file times) and for a file no longer there (backlog TJ-6000). By
+    the hash alone: a copy of the same size given the recorded time is
+    another file too. False for a damaged file (unreadable, not JSON, not a
+    JSON object): the readers' own errors say what it is (TJ-0641)."""
+    rec = _wash_record(wash)
+    if not (isinstance(rec, dict) and isinstance(rec.get("inputs"), dict)):
+        return False
+    wash = Path(wash)
+    fp = rec.get("wash")
+    try:
+        if isinstance(fp, dict) and _sha256(wash) == fp.get("sha256"):
+            return False
+        return isinstance(json.loads(wash.read_bytes()), dict)
+    except (OSError, ValueError):
+        return False
+
+
+# What a refusal or warning says of a wash file `wash_replaced` finds.
+WASH_REPLACED = "is not the file the last wash pass wrote (replaced or restored since)"
+
+
+def stale_wash_text(wash: Path) -> str:
+    """Why the wash file `wash` is stale, for a message: "older than X, Y"
+    (stale_wash_inputs), or that it is not the file its pass wrote
+    (`wash_replaced`: WASH_REPLACED); "" when it is current."""
+    stale = stale_wash_inputs(wash)
+    if not stale:
+        return ""
+    if wash_replaced(wash):
+        return f"{Path(wash).name} {WASH_REPLACED}"
+    return f"older than {', '.join(stale)}"
+
+
+def written_replaced(out: Path) -> bool:
+    """Whether the work/ file `out` is not the one the last run wrote: its
+    record (lib/records, pipeline/freshness) holds the sha256 of the bytes
+    that run left (`out`), and `out` is other bytes (copied over it,
+    restored from a backup or another project's work/). False with no record
+    or none of those bytes (an older taxjson's: nothing to compare), for a
+    file no longer there, and for a damaged one (unreadable, not JSON, not a
+    JSON object: its readers' own errors say what it is, TJ-0641). A plain
+    gains file an account with no wash pass files from (backlog TJ-6038), the
+    report beside it that `tjs sum` reads (cli/estimate `_account_aggregate`,
+    TJ-6051)."""
+    from taxjson.lib.records import read_record
+    rec = read_record(Path(out)) or {}
+    if not isinstance(rec.get("out"), str):
+        return False
+    try:
+        if _sha256(Path(out)) == rec["out"]:
+            return False
+        return isinstance(json.loads(Path(out).read_bytes()), dict)
+    except (OSError, ValueError):
+        return False
+
+
+# What a refusal or warning says of a gains file `written_replaced` finds.
+GAINS_REPLACED = "is not the file the last run wrote (replaced or restored since)"
+
+# The rates file the books were converted at (pipeline/stages `_rates_build`).
+RATES_FILE = "to_base.csv"
+RATES_REPLACED = ("is not the file the last `tjs run` wrote (edited, replaced or removed "
+                  "since, or its record gone): the books were converted at the rates it "
+                  "held, and the views read it again")
+
+
+# A field of the last run's list (work/.deps/run.json, lib/records
+# RUN_FIELDS): why the run that wrote it kept an earlier run's rates after
+# its refresh failed (pipeline/stages `_rates_build`, run_state
+# `rates_kept`); every run writes its list whole (pipeline/stage_table
+# `commit_run`), so a run that refreshes the rates, or finds them current,
+# leaves none. The rates' own record stays as the run that wrote them left
+# it (TJ-6184).
+RATES_KEPT_FIELD = "rates_kept"
+RATES_KEPT = ("holds an earlier run's rates: the last `tjs run` could not refresh them "
+              "(its refresh failed), so they may end before the dates the books need")
+
+
+def rates_not_refreshed(cache: Path) -> bool:
+    """Whether the last run kept an earlier run's rates file after its
+    refresh failed (RATES_KEPT_FIELD in its list, read as every reader reads
+    it: lib/records `run_doc`; a list with none, an older run's too, is a
+    run's that refreshed them): the rates may end before a date the books
+    needed, where the converter takes a rate up to five days before it. A
+    list rejected or gone lists no books: they are refused as unlisted
+    (`unlisted_books`, TJ-6184)."""
+    return isinstance(_run_doc(Path(cache)).get(RATES_KEPT_FIELD), str)
+
+
+def rates_replaced(cache: Path) -> bool:
+    """Whether work/to_base.csv is not the file the last run that completed
+    wrote and converted the books at: its bytes are not its record's `out`
+    (lib/records: edited, replaced or removed since; one with no record, or
+    a record a run that stopped left, `pending` alone, vouches for nothing),
+    nor the digest the books' own records hold for it (their inputs
+    `work/to_base.csv`: the base books, and the merge a base book's record
+    names as its input, a file restored with its own record; an obsolete
+    merge no base book read is not asked), or it is absent where the last
+    run's list names it, so the views that read the rates again (the FX cash
+    ledger, gains-cra's rates) would not read the ones the books were
+    converted at (TJ-6184). The file is read as `tjs run` and `tjs clean`
+    read it (lib/records `vouched`, completed: a link or a record that is
+    no record taxjson writes vouches for nothing, TJ-6212). False with
+    neither the file, nor such a record or list entry: no run wrote one."""
+    from taxjson.lib.records import ABSENT, OK, read_record, sha256_file, vouched
+    cache = Path(cache)
+    rates = cache / RATES_FILE
+    there = rates.exists() or rates.is_symlink()
+    out = (read_record(rates) or {}).get("out")
+    if vouched(rates, completed=True) not in (OK, ABSENT) or (
+            not there and isinstance(out, str)):
+        return True
+    if not there and f"work/{RATES_FILE}" in (last_listing(cache) or {}):
+        return True
+    now = sha256_file(rates) if there else None
+    key = f"work/{RATES_FILE}"
+
+    def inputs_of(book: Path) -> Dict[str, Any]:
+        got = (read_record(book) or {}).get("inputs") if book.is_file() else None
+        return got if isinstance(got, dict) else {}
+    for a in account_names(cache, ("_base.json",)):
+        base, merged = inputs_of(cache / f"{a}_base.json"), f".{a}_merged.json"
+        read = [base] + ([inputs_of(cache / merged)] if f"work/{merged}" in base else [])
+        if any(key in i and i[key] != now for i in read):
+            return True
+    return False
+
+
+# A field of the last run's list (work/.deps/run.json, lib/records
+# RUN_FIELDS): the rows of the books it built dated after the last rate their
+# source has published (`rates_late`), each with the tax year its figure lands
+# in, so `tjs sum`, the views and the filing commands read the run's verdict,
+# never every book again (TJ-6213). Every run writes its list whole
+# (pipeline/stage_table `commit_run`): a run with no such row leaves none.
+RATES_LATE_FIELD = "rates_late"
+
+
+def rates_late(cache: Path, settings: Any) -> Dict[str, Any]:
+    """{currency: {"to", "published", "day", "rows": [[row, account, year]]}}
+    (`day`: the day the source published the rate `published` holds, a
+    weekend's or a holiday's the day before's: lib/exchange_rates
+    `RateEnds.source`): each
+    row of a base book in `cache` (work/, `account_names`) converted from a
+    currency of work/to_base.csv (its `trade_currency`, a calendar key's too:
+    'CAD+USD') on a day (lib/exchange_rates `rate_date`, the converter's)
+    after the last day whose rate the file holds as the source's own
+    (`rate_ends`: today before the source publishes, a settlement date after
+    today), as "<day> <action> <symbol>", its book's account and the tax
+    year its figure lands in, read as the year filter of the gains reads
+    every row (lib/pipeline `in_year`): income by its income date (lib/
+    income_dating `IncomeRules.income_date`: a Canadian trust's distribution
+    by its record date, a US January RIC dividend on Dec 31), any other row
+    by the date of the project's basis (lib/country `settings_tax_date`:
+    Canada's settlement, the US's trade date); None when no year reads.
+    Such a row converted at the last published rate, a figure a later run
+    moves: the books are not clean for its year until a run's rates hold the
+    day's own (the owner's decision of 2026-12-23, TJ-6213). The rates file
+    and each book read as regular files; one that does not read gives no
+    row (other checks say it). The run's (pipeline/run
+    `_say_rates_after_published`, RATES_LATE_FIELD)."""
+    from taxjson.lib.country import settings_tax_date
+    from taxjson.lib.exchange_rates import PAID_DATE_ACTIONS, rate_date, rate_ends
+    from taxjson.lib.income_dating import IncomeRules
+    from taxjson.lib.records import OK, read_regular
+    cache = Path(cache)
+    key = "date_settle" if settings_tax_date(settings) == "settle" else "date"
+    try:
+        income_date: Any = IncomeRules.from_settings(settings).income_date
+    except ValueError:
+        income_date = None          # (no year reads: in every year's scope)
+
+    def doc_of(p: Path) -> str:
+        got = read_regular(p, keep=True)
+        try:
+            return got.data.decode("utf-8") if got.status == OK and got.data else ""
+        except ValueError:
+            return ""
+
+    def year(tx: Dict[str, Any]) -> Optional[int]:
+        d = str((income_date(tx) if income_date else "") if tx.get("action") in PAID_DATE_ACTIONS
+                else tx.get(key) or tx.get("date") or "")
+        return int(d[:4]) if d[:4].isdigit() else None
+    ends = {c: e for c, e in rate_ends(doc_of(cache / RATES_FILE)).items() if e.published}
+    found: Dict[str, Any] = {}
+    for a in account_names(cache, ("_base.json",)) if ends else []:
+        try:
+            doc = json.loads(doc_of(cache / f"{a}_base.json") or "{}")
+        except (ValueError, RecursionError):
+            doc = {}
+        txs = doc.get("transactions") if isinstance(doc, dict) else None
+        for tx in txs if isinstance(txs, list) else []:
+            if not isinstance(tx, dict):
+                continue
+            day, own = rate_date(tx)[:10], str(tx.get("currency") or "").upper()
+            for cur in {k.strip() for k in str(tx.get("trade_currency") or "").upper().split("+")}:
+                end = ends.get(cur)
+                if end is not None and cur != own and day > str(end.published):
+                    found.setdefault(cur, {"to": end.to_curr, "published": str(end.published),
+                                           "day": str(end.source or end.published),
+                                           "rows": []})["rows"].append(
+                        [f"{day} {tx.get('action')} {tx.get('symbol')}", a, year(tx)])
+    for v in found.values():
+        v["rows"].sort(key=lambda r: (r[0], r[1]))
+    return found
+
+
+def sheltered_books(accounts: Any) -> FrozenSet[str]:
+    """The books in work/ of the project's sheltered accounts (project/
+    accounts `AccountSettings.sheltered`) and of their merge (`sheltered`,
+    the registered accounts' book, unless a taxable account has that name):
+    no filed figure reads a row of theirs (TJ-6213; as lib/readiness says a
+    sheltered account's unapplied row, TJ-6125)."""
+    from taxjson.project.accounts import typed_accounts
+    accts = typed_accounts(accounts)
+    return frozenset({n for n, a in accts.items() if a.sheltered}
+                     | ({"sheltered"} - {n for n, a in accts.items() if not a.sheltered}))
+
+
+def rates_after_published(cache: Path, settings: Any, *, later: bool = False,
+                          late: Optional[Dict[str, Any]] = None,
+                          sheltered: Collection[str] = (), of_sheltered: bool = False
+                          ) -> "list[tuple[str, str, str, list[str], str]]":
+    """[(currency, the currency it converts to, its last published day, the
+    rows dated after it, the day the source published that rate)]: the
+    last run's verdict (RATES_LATE_FIELD in its
+    list, read as every reader reads it: lib/records `run_doc`; `late`: the
+    run's own, `rates_late`, before it writes it; one of another shape, the
+    books read again), each row as "<day> <action> <symbol> (<account>)",
+    those whose figures land in the project's tax year (`settings`' year)
+    or before it (an earlier year's carry into it: the cost a sale reads),
+    or with no year read; `later`: those after it. A project with no year:
+    every row. A book gone since the run (swept by its commit) gives no row;
+    one changed since is not the run's (its own refusal, `stale-gains`), and
+    a rates file changed since is `rates-changed`. Those of the project's
+    year make the books not clean for it (kind `rates-not-published`, lib/
+    checklist `gains_problems`); a later year's are said by the run alone:
+    filing an earlier year reads none of them (TJ-6213). The rows of the
+    books in `sheltered` (`sheltered_books`) are left out: no filed figure
+    reads them; `of_sheltered`: only theirs, of any year, which the run says
+    and nothing refuses (TJ-6213, as lib/readiness says a sheltered account's
+    unapplied row, TJ-6125)."""
+    from taxjson.project.settings import as_settings
+    cache, settings = Path(cache), as_settings(settings)
+    year, stored = settings.year, late is None
+    if late is None:
+        late = _run_doc(cache).get(RATES_LATE_FIELD) or {}
+        if not _late_shape(late):
+            late, stored = rates_late(cache, settings), False
+
+    def scoped(y: Optional[int]) -> bool:
+        if year is None:
+            return not later
+        return (y is not None and y > year) if later else (y is None or y <= year)
+    out = []
+    for cur, v in sorted(late.items()):
+        rows = [f"{r} ({a})" for r, a, y in v["rows"]
+                if ((a in sheltered) if of_sheltered else (a not in sheltered and scoped(y)))
+                and (not stored or (cache / f"{a}_base.json").exists())]
+        if rows:
+            out.append((cur, v["to"], v["published"], rows, v.get("day") or v["published"]))
+    return out
+
+
+def _late_shape(late: Any) -> bool:
+    """`late` is RATES_LATE_FIELD as `rates_late` makes it."""
+    return isinstance(late, dict) and all(
+        isinstance(c, str) and isinstance(v, dict) and isinstance(v.get("to"), str)
+        and isinstance(v.get("published"), str) and isinstance(v.get("rows"), list)
+        and isinstance(v.get("day", ""), str)
+        and all(isinstance(r, list) and len(r) == 3 and isinstance(r[0], str)
+                and isinstance(r[1], str) and (r[2] is None or type(r[2]) is int)
+                for r in v["rows"])
+        for c, v in late.items())
+
+
+def rates_after_published_text(cur: str, to: str, end: str, rows: "list[str]",
+                               day: Optional[str] = None, *,
+                               later_than: Optional[int] = None,
+                               sheltered: bool = False) -> str:
+    """The one line of `rates_after_published`'s finding for a currency:
+    the run's warning (pipeline/run `_say_rates_after_published`) and the
+    problem `tjs sum`, `tjs checklist` and the filing commands say
+    (lib/checklist `gains_problems`, kind `rates-not-published`). `day`,
+    the day the source published the rate in force at `end`: named when it
+    is another (`end` a weekend or a holiday, which no source publishes on);
+    `later_than`, the project's year: the run's line of the rows of later
+    years, which filing it reads none of; `sheltered`: the run's line of the
+    sheltered accounts' rows, in no filed figure."""
+    n = len(rows)
+    rate = (f"the last published {cur}->{to} rate, converted at it" if day in (None, end)
+            else f"converted at the last published {cur}->{to} rate, {day}'s")
+    return (f"{n} row{'' if n == 1 else 's'} dated after {end}, {rate}"
+            + ("" if later_than is None else f" (not {later_than}'s)")
+            + (" (sheltered: in no filed figure)" if sheltered else ""))
+
+
+def stale_gains_text(gains: Path) -> str:
+    """Why the gains file an account files from (`resolve_gains_files`) is
+    not the last full run's, for a message: its wash file's
+    (`stale_wash_text`), or that its plain gains file, an account with no wash
+    pass, is not the file the run wrote (`written_replaced`: GAINS_REPLACED,
+    backlog TJ-6038); "" when it is current."""
+    gains = Path(gains)
+    if gains.name.endswith("_gains_wash.json"):
+        return stale_wash_text(gains)
+    return f"{gains.name} {GAINS_REPLACED}" if written_replaced(gains) else ""
+
+
+def wash_written(cache: Path, account: str) -> Optional[bool]:
+    """Whether the last run wrote `account`'s wash-adjusted file
+    (`<account>_gains_wash.json`): work/.deps/run.json lists it among that
+    run's outputs (pipeline/stage_table `commit_run`; lib/records
+    `run_instances`); None, not known, with no such list (the record removed,
+    damaged, another format's) or an entry for it that does not name it as
+    the account's (TJ-6185)."""
+    got = last_listing(Path(cache))
+    if got is None:
+        return None
+    name = f"{account}{_WASHED}"
+    if f"work/{name}" not in got:
+        return False
+    return True if names_book(got, account, name) else None
+
+
+# The rows of the stage table that write an account's books in work/, by the
+# book's suffix (pipeline/stage_table ROWS; held to the table by
+# tests/test_stage_table.py): what a listing of one names (`unlisted_books`).
+# The books the filing commands and the views read (lib/clean PARTIAL_BOOKS):
+# its base book, plain gains and wash-adjusted gains.
+BOOK_ROWS: Dict[str, "tuple[str, ...]"] = {
+    "_base.json": ("base", "crypto_base"), "_gains.json": ("gains",),
+    "_gains_wash.json": ("split", "wash")}
+BOOK_SUFFIXES = tuple(BOOK_ROWS)
+# What the readers that find books by name leave out (`book_account`): the
+# native books' derivatives and the registered accounts' combined book; a
+# pass's own files start with a dot.
+_NOT_BOOKS = ("_raw_gains.json", "_raw_base_gains.json", "_raw_base.json")
+
+
+def account_books(cache: Path, account: str) -> "list[str]":
+    """The names of `account`'s books (BOOK_SUFFIXES) in `cache` (work/)."""
+    return [f"{account}{s}" for s in BOOK_SUFFIXES if (Path(cache) / f"{account}{s}").is_file()]
+
+
+def book_account(name: str, suffixes: "tuple[str, ...]",
+                 got: Optional[Mapping[str, Any]]) -> Optional[str]:
+    """The account whose book (of `suffixes`) the work/ file `name` is, as
+    every reader that finds books by name takes it (the gains resolver,
+    `resolve_gains_files`; the unlisted check, `book_names`), or None: a
+    native book's derivative, the registered accounts' combined book, a
+    pass's dot-file, a name with no account before its suffix (`_gains.json`),
+    or a file the last run's list `got` names as a .tt file's conversion
+    (lib/records `lists_conversion`: `<a>_tt_gains.json` from `gains.tt`)
+    (TJ-6185)."""
+    if name.startswith(".") or name.endswith(_NOT_BOOKS) or name == "sheltered_base.json":
+        return None
+    suf = next((x for x in suffixes if name.endswith(x)), None)
+    if suf is None or not name[:-len(suf)]:
+        return None
+    from taxjson.lib.records import lists_conversion
+    if got is not None and lists_conversion(got.get(f"work/{name}"), name):
+        return None
+    return name[:-len(suf)]
+
+
+def account_names(cache: Path, suffixes: "tuple[str, ...]" = BOOK_SUFFIXES, *,
+                  listed: Optional[Mapping[str, Any]] = None) -> "list[str]":
+    """The accounts, sorted, of the books (`suffixes`) in `cache` (work/)
+    that a reader finds by name, whether taxjson.toml names the account or
+    not (`book_account`; the list read as lib/records `run_instances` reads
+    it, or `listed`: the instances to judge by instead, a run's own before
+    it writes them, pipeline/stage_table `ran_now`)."""
+    from taxjson.lib.records import run_instances
+    try:
+        names = sorted(p.name for p in Path(cache).iterdir())
+    except OSError:
+        return []
+    got = listed if listed is not None else run_instances(Path(cache)) if any(
+        "_tt_" in n for n in names) else None     # (a conversion's name has it)
+    return sorted({a for n in names for a in [book_account(n, suffixes, got)] if a})
+
+
+def book_names(cache: Path, listed: Optional[Mapping[str, Any]] = None) -> "list[str]":
+    """The account names of the books in `cache` (work/) that a reader finds
+    by name, whether taxjson.toml names the account or not: a gains or
+    wash-adjusted file the gains resolver takes (`resolve_gains_files`, by
+    the same `book_account`) and a base book the views take (cli/common's,
+    pipeline/run's) (TJ-6185). `listed`: as `account_names`."""
+    return account_names(cache, listed=listed)
+
+
+def names_book(got: Mapping[str, Any], account: str, name: str) -> bool:
+    """`got` (lib/records `run_instances`) lists the book `name` of `account`:
+    an entry for it that names that account and a row that writes it
+    (BOOK_ROWS), as the sweep takes an instance (lib/records `lists_book`,
+    held to pipeline/stage_table `derived`)."""
+    from taxjson.lib.records import lists_book
+    rows = next((r for suf, r in BOOK_ROWS.items() if name == f"{account}{suf}"), ())
+    return lists_book(got.get(f"work/{name}"), account, rows)
+
+
+def last_listing(cache: Path) -> Optional[Dict[str, Any]]:
+    """The last run's list (lib/records `run_instances`) as the filing checks
+    take it: None, no list, when there is none or it contradicts the checks
+    of the run's own passes beside it (LOSS_CHECKS_FIELD): an account's
+    tax-year file a pass checked (LOSS_RULE_PASS, a wash-adjusted file) that
+    the list does not name as that account's book, so that a list with that
+    one entry removed never reads as "the pass wrote no wash file"
+    (TJ-6185)."""
+    from taxjson.lib.records import run_doc, run_instances
+    doc = run_doc(Path(cache))
+    got = run_instances(Path(cache), doc)
+    checks = doc.get(LOSS_CHECKS_FIELD)
+    accounts = checks.get("accounts") if isinstance(checks, dict) else None
+    if got is None or not isinstance(accounts, dict):
+        return got
+    for a, entry in accounts.items():
+        tax_year = entry.get("tax_year") if isinstance(entry, dict) else None
+        if not isinstance(tax_year, dict) or tax_year.get("check") != LOSS_RULE_PASS:
+            continue
+        f = tax_year.get("file")
+        if not (isinstance(a, str) and isinstance(f, str) and f == f"{a}{_WASHED}"
+                and names_book(got, a, f)):
+            return None
+    return got
+
+
+def skipped_accounts(cache: Path) -> "list[str]":
+    """The accounts the last run skipped for having no input (pipeline/stages
+    `_record_skipped_accounts`: work/skipped_accounts.json, read as a regular
+    file): every book of one in work/ is unlisted, whatever a list says (a
+    full run sweeps the books its list names of such an account, so none it
+    built stays: an older list put back names them still, TJ-6185)."""
+    from taxjson.lib.records import OK, read_regular
+    got = read_regular(Path(cache) / "skipped_accounts.json", keep=True)
+    try:
+        doc = json.loads(got.data.decode("utf-8")) if got.status == OK and got.data else {}
+    except (ValueError, RecursionError):
+        doc = {}
+    names = doc.get("accounts") if isinstance(doc, dict) else None
+    return [n for n in names if isinstance(n, str)] if isinstance(names, list) else []
+
+
+def unlisted_books(cache: Path, accounts: Iterable[str], *,
+                   listed: Optional[Mapping[str, Any]] = None) -> Dict[str, "list[str]"]:
+    """{account: its books' names} for each account with books in `cache`
+    (work/, `account_books`) that the last run's list (work/.deps/run.json:
+    pipeline/stage_table `commit_run`, read by lib/records `run_instances`)
+    does not name as the account's (`names_book`): that run neither built
+    them nor carried them from an earlier run (an older taxjson's books, a
+    book put back by hand), and a full run of an account with no input
+    leaves them (backlog TJ-6185). The accounts: `accounts` (taxjson.toml's),
+    then every other name a reader finds books by (`book_names`: an account
+    taxjson.toml no longer names). With no list (none there, damaged,
+    another format's) every book is unlisted until a full run writes one.
+    `listed`: the instances to judge by instead (the run's own, before it
+    writes them: pipeline/stage_table `ran_now`). An account the last run
+    skipped for having no input (`skipped_accounts`): every book of it."""
+    got = last_listing(Path(cache)) if listed is None else listed
+    skipped = set(skipped_accounts(cache))
+    names = list(dict.fromkeys(accounts))
+    names += [n for n in book_names(cache, listed) if n not in names]
+    found: Dict[str, "list[str]"] = {}
+    for a in names:
+        books = [n for n in account_books(cache, a)
+                 if got is None or a in skipped or not names_book(got, a, n)]
+        if books:
+            found[a] = books
+    return found
+
+
+def no_stage_writes(work: Path, account: str, name: str) -> bool:
+    """Whether `name`, a book of `account` in `work` that no run lists, is a
+    wash file no stage of this project writes: no record vouches for it,
+    and the last run's check of the account is its own, not the pass that
+    writes one (`_last_check`: a lone crypto account's). Its cure is to move
+    it out (`unlisted_books_do`), and it is that problem alone, never a
+    stale wash file too (lib/checklist `gains_problems`, TJ-6185)."""
+    return (_last_check(Path(work), account) not in (None, LOSS_RULE_PASS)
+            and stray_wash(Path(work) / name))
+
+
+def _last_check(work: Path, account: str) -> Optional[str]:
+    """What the last run's record says checked `account`'s tax-year gains
+    (LOSS_CHECKS_FIELD: LOSS_RULE_PASS, the pass that writes its wash file;
+    another, no pass of the project writes one), None when it says none."""
+    checks = _run_doc(work).get(LOSS_CHECKS_FIELD)
+    entry = (checks.get("accounts") or {}).get(account) if isinstance(checks, dict) \
+        and isinstance(checks.get("accounts"), dict) else None
+    return _entry_check(entry) if isinstance(entry, dict) else None
+
+
+def unlisted_books_do(root: Path, unlisted: Mapping[str, "list[str]"],
+                      configured: Optional[Iterable[str]] = None) -> str:
+    """What to do about books no run lists (`unlisted_books`: {account: its
+    books}) of the project `root`: no run removes or vouches for them, so the
+    export of an account with none put back in its inputs folder, or an
+    account taxjson.toml no longer names (not in `configured`, when given)
+    named again with its export (the run builds and lists them anew), or the
+    books moved out of work/; then a run. A wash-adjusted file of an account
+    with its export there that no record shows taxjson wrote (lib/records
+    `vouched`: one put there by hand), where the last run's record says no
+    pass checked the account's gains (`_last_check`: no pass of the project
+    writes its wash file, a crypto account alone): no run lists it, and no
+    reader of the run's books reads it (`vouched_gains`), so it is moved
+    out of work/ (TJ-6185). Any other book of an account with its export
+    there: a full run lists them. The run's warning and the refusals say it
+    alike."""
+    from taxjson.lib import project_layout as _PL
+    from taxjson.lib.rename_migration import _has_inputs
+    root = Path(root)
+    names = list(unlisted)
+    known = set(names if configured is None else configured)
+
+    def folders(of: "list[str]") -> str:
+        return ", ".join(_PL.shown(_PL.inputs_dir(root) / a, root) for a in of)
+    gone = [a for a in names if a not in known]
+    empty = [a for a in names if a in known and not _has_inputs(root, a)]
+    parts = ([f"put the account's export back in {folders(empty)}"] if empty else []) + (
+        [f"name {', '.join(gone)} in taxjson.toml again with its export in {folders(gone)}"]
+        if gone else [])
+    washes = [f"work/{n}" for a in names if a not in gone and a not in empty
+              for n in unlisted[a] if no_stage_writes(root / "work", a, n)]
+    if parts:
+        return f"{' and '.join(parts)}, or move the books out of work/, then `tjs run`"
+    if washes:
+        return (f"move {', '.join(washes)} out of work/ (no stage of this project writes "
+                f"{'it' if len(washes) == 1 else 'them'}), then `tjs run`")
+    return "a full `tjs run` (no --account) builds and lists them"
+
+
+def unlisted_books_text(root: Path, unlisted: Mapping[str, "list[str]"],
+                        configured: Optional[Iterable[str]] = None) -> str:
+    """The text of the problem `unlisted-books` (lib/checklist
+    `gains_problems`): the books `unlisted_books` found, and what to do
+    (`unlisted_books_do`). With no list of the run's at all, it says so."""
+    files = ", ".join(f"work/{n}" for a in unlisted for n in unlisted[a])
+    do = unlisted_books_do(root, unlisted, configured)
+    if last_listing(Path(root) / "work") is None:
+        return (f"books in work/ that no `tjs run` has listed: {files} (its list of the "
+                f"books it built, work/.deps/run.json, is missing or damaged) — {do}")
+    return (f"books in work/ that the last `tjs run` neither built nor listed: {files} "
+            f"(an older taxjson's, or put back by hand) — {do}")
+
+
+def wash_due(cache: Path, account: str, crypto: bool) -> bool:
+    """Whether the taxable account `account` files from its wash-adjusted
+    file, so that its plain gains served alone are not the run's books: an
+    equity account always (a full run's pass across accounts writes its
+    file), a crypto account unless the last run's record says it wrote
+    none (`wash_written`: a pass across crypto accounts, the registered
+    accounts' book or a move between the person's own accounts checks it;
+    one whose own engine pass is the whole check has none). Without a
+    record it is not known, so it is due (backlog TJ-6089: a crypto
+    account's removed wash file was never asked for, and its plain gains
+    were served as clean books, the run's record removed too)."""
+    return not crypto or wash_written(cache, account) is not False
 
 
 def wash_blend(cache: Path, account: str
@@ -336,7 +960,10 @@ def stale_wash_inputs(wash: Path) -> "list[str]":
     (`blend` is the account's own name) depends on no other account. A
     wash file with no record (an older taxjson wrote it) counts its own
     inputs and any other account's base or plain gains newer than
-    it (accounts as resolve_gains_files finds them). Empty when the wash file is current. One second of slack
+    it (accounts as resolve_gains_files finds them). A wash file its record
+    says is not the one the pass wrote (replaced, or restored from a copy:
+    `wash_replaced`) is stale itself, [its name]: no file time vouches for
+    it (backlog TJ-6000). Empty when the wash file is current. One second of slack
     absorbs filesystem timestamp granularity within one run."""
     wash = Path(wash)
     name = wash.name[: -len("_gains_wash.json")]
@@ -344,10 +971,11 @@ def stale_wash_inputs(wash: Path) -> "list[str]":
         w = wash.stat().st_mtime
     except OSError:
         return []
+    if wash_replaced(wash):
+        return [wash.name]
     rec = _wash_record(wash)
     recorded = (rec["inputs"] if isinstance(rec, dict)
-                and isinstance(rec.get("inputs"), dict)
-                and _matches(rec.get("wash"), wash) else None)
+                and isinstance(rec.get("inputs"), dict) else None)
     out = []
     for p in (wash.with_name(f"{name}_gains.json"),
               wash.with_name(f"{name}_base.json"),
@@ -512,12 +1140,10 @@ def _run_record(work: Path) -> Path:
 
 
 def _run_doc(work: Path) -> Dict[str, Any]:
-    from taxjson.lib.records import RECORD_FORMAT
-    try:
-        doc = json.loads(_run_record(work).read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError):
-        return {}
-    return doc if isinstance(doc, dict) and doc.get("format") == RECORD_FORMAT else {}
+    """The last run's list and its checks, read as every reader reads them
+    (lib/records `run_doc`: a regular file only, TJ-6185)."""
+    from taxjson.lib.records import run_doc
+    return run_doc(Path(work))
 
 
 def _config_digest(root: Path) -> "Optional[str]":
@@ -635,20 +1261,26 @@ def record_loss_checks(root: Path, decided: "Mapping[str, Optional[str]]", *,
     run did not check (None, an account a full run deferred) keeps the
     earlier check while that one's file is still the one served (a stale
     wash-adjusted file, warned: resolve_gains_files), else is not yet
-    checked. A full run records its configured accounts; a partial one
+    checked; an account a full run checked never keeps an earlier check
+    (one a partial run took from the files' names outlives no full run).
+    A full run records its configured accounts; a partial one
     (`tjs run --account`) its own, the others kept as they stand
     (_recorded_checks). The earlier checks, with no record: what the files
     served name (_named_checks), so an older taxjson's full run followed by
     one `tjs run --account` keeps the pass's word for the files that pass
-    wrote. An own check holds while the registered accounts' input folders
-    (`no_inputs_in`, relative to the project) hold no input. Through
-    lib/safe_write, when it changed."""
+    wrote, for the accounts this run did not check alone. An own check
+    holds while the registered accounts' input folders (`no_inputs_in`,
+    relative to the project) hold no input. A full run records them again
+    once its sweep moved what the run does not build (pipeline/run
+    `_record_loss_checks`): the record is of the files as the run leaves
+    them (TJ-6221, TJ-6222). Through lib/safe_write, when it changed."""
     from taxjson.lib.records import RECORD_FORMAT
     from taxjson.lib.safe_write import write_changed
     root = Path(root)
     work = root / "work"
     earlier = _recorded_checks(root, kinds)
-    if earlier is None:
+    named = earlier is None
+    if named:
         earlier = _named_checks(root, kinds)
     accounts = {} if full else dict(earlier)
     for name in (list(kinds) if full else list(decided)):
@@ -660,7 +1292,13 @@ def record_loss_checks(root: Path, decided: "Mapping[str, Optional[str]]", *,
         meant = {LOSS_RULE_PASS: f"{name}{_WASHED}", LOSS_RULE_OWN: f"{name}{_PLAIN}",
                  LOSS_RULE_NONE: served.name}.get(check or "")
         if meant != served.name:
-            if _check_of(earlier.get(name), served) != LOSS_RULE_NOT_YET:
+            # (a check the files' names suggest, or one a partial run saved,
+            # never stands in for a run's own word on an account it checked:
+            # a wash file put by hand beside a lone crypto account's gains is
+            # no pass's; a full run's word on each account is the record's,
+            # TJ-6185)
+            prior = None if check is not None and (named or full) else earlier.get(name)
+            if _check_of(prior, served) != LOSS_RULE_NOT_YET:
                 accounts[name] = earlier[name]
                 continue
             check = LOSS_RULE_NOT_YET

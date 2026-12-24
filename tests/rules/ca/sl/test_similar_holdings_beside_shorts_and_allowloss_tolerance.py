@@ -21,29 +21,13 @@ from taxjson.rules import ids as R
 
 from taxjson.lib import loss_overrides as LO
 from taxjson.lib.country import CANADA as _CA
+from _support.suite_projects import transfers_kept_project as _project
 
 
 def _ov(date, symbol, qty=None, account="margin", reason="r"):
     return {"account": account, "date": date, "symbol": symbol,
             "qty": qty, "reason": reason, "where": "inputs/margin/x.tt:1",
             "line": f"ALLOWLOSS {date} {symbol} reason=\"{reason}\""}
-
-
-def _project(root, accounts, year=2025, extra=""):
-    """A Canadian project of `accounts` ({name: type}, a sheltered one
-    a TFSA) with transfers kept, and its input folders."""
-    head = ('[settings]\nlocal_timezone = "America/Toronto"\n'
-            f'year = {year}\ncountry = "canada"\nbase_currency = "CAD"\n'
-            'source_currencies = []\n')
-    body = "".join(
-        f'[accounts.{a}]\ntype = "{t}"\n'
-        + ('plan = "tfsa"\ntransfers = true\n' if t == "sheltered" else "")
-        for a, t in accounts.items())
-    (root / "taxjson.toml").write_text(head + body + extra)
-    (root / "ticker.map").write_text("")
-    for a in accounts:
-        (root / "inputs" / a).mkdir(parents=True, exist_ok=True)
-    return root
 
 
 def _work(root, name):
@@ -55,7 +39,7 @@ def _gains(book, **req):
     from taxjson.lib.pipeline import GainsRequest, run_gains
     with contextlib.redirect_stderr(io.StringIO()):
         return run_gains(copy.deepcopy(list(book)), [], (),
-                         req=GainsRequest(country=_CA, taxable=True, **req))
+                         req=GainsRequest(country=_CA, taxable=True, **req), unconverged='caller')
 
 
 class TestAllowLossUnits(unittest.TestCase):

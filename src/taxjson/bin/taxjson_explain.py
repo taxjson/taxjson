@@ -10,6 +10,15 @@ audit history. Useful for understanding *why* a particular gain came out the
 way it did — every pool-affecting transaction that fed the disposition is
 shown, then the disposition itself with cost basis / proceeds / gain.
 
+The book is read as a taxable account's. For a registered (sheltered)
+account's book pass --registered-book: without it a book left with TRANSFER
+rows is refused, as `tjs run` refuses a taxable account's. The tool reads no
+project: for one taxable account's own book (work/<account>_base.json) of a
+project that configures more than one taxable account of its kind (equity; or
+crypto, in Canada), pass --pooled-elsewhere, as `tjs run` passes it to that
+account's own pass, so what only the books together show (a SPLIT that scales
+no units) is left to the pass across the accounts, as the run leaves it.
+
 Examples:
     # Every gain in the file
     taxjson-explain --country canada txs.json
@@ -28,6 +37,12 @@ Examples:
 
     # Only the wash-sale gains (each with its trigger lot)
     taxjson-explain --country canada --wash-sales txs.json
+
+    # A registered (sheltered) account's book
+    taxjson-explain --country canada --registered-book --list rrsp.json
+
+    # One taxable account's own book of a project with two taxable accounts
+    taxjson-explain --country canada --pooled-elsewhere --list work/a_base.json
 """
 
 from taxjson.lib.out import exit_text
@@ -35,17 +50,15 @@ from taxjson.lib.stage_msg import emit_line
 import argparse
 import os
 import sys
-from pathlib import Path
 
 from taxjson.lib import out as _out
 from taxjson.lib.cli_diag import guard_main, tax_year
-from taxjson.engine.by_country import get_tax_rules
 from taxjson.lib.json_input import is_disposition, load_transactions_or_exit
 from taxjson.lib.country import (add_country_argument, default_tax_date,
                                  refuse_foreign_flags)
-from taxjson.lib.pipeline import (GainsRequest, apply_roc_record_dates,
-                                  engine_options, load_stdin_transactions,
-                                  loss_overrides_from_args, prepare_books)
+from taxjson.lib.pipeline import (UNCONVERGED_WARN, GainsRequest, TransferValidationError,
+                                  engine_request, load_stdin_transactions, refuse_view,
+                                  walk_engine)
 from taxjson.lib.trace_format import (render_gain_block,
                                       render_report_block)
 from taxjson.model.result import GainRow
@@ -163,15 +176,33 @@ def parse_args():
         help="USA: FIFO basis pools per account on a merged book — the "
              "default for a US book, as in taxjson-gains.")
     parser.add_argument(
+        "--registered-book", action="store_true",
+        help="The main book is a registered (sheltered) account's, as in "
+             "taxjson-gains: never short, and the loss rule is not applied "
+             "to its own sales (`tjs run` walks such a book so).")
+    parser.add_argument(
+        "--pooled-elsewhere", action="store_true",
+        help="The book is one taxable account's own book of several that "
+             "another walk books together, as in taxjson-gains: pass it for "
+             "work/<account>_base.json of a project that configures more "
+             "than one taxable account of its kind (equity; or crypto, in "
+             "Canada), as "
+             "`tjs run` passes it to that account's own pass; what only the "
+             "books together show (a SPLIT that scales no units) is then left "
+             "to the pass across the accounts, where `tjs run` says it. The "
+             "tool reads no project to decide it. No figure moves.")
+    parser.add_argument(
         "--no-wash", action="store_true",
-        help="Skip superficial-loss / wash-sale detection. Use it for a "
-             "REGISTERED (sheltered) account's book: `tjs run` "
-             "computes those with the rule off, and without this flag "
-             "explain applies it as if the book were taxable.")
-    # Internal (`tjs wash-sales --explain`, one call per book):
-    # nothing matched exits with this status and no note, so the caller
-    # says "no matching gains" once, only when no book matched.
-    parser.add_argument("--no-match-status", type=int, default=None,
+        help="Skip superficial-loss / wash-sale detection, as in "
+             "taxjson-gains. Not the flag for a registered (sheltered) "
+             "account's book: pass --registered-book for one (the rule "
+             "is off for its own sales, as `tjs run` computes it).")
+    # Internal (`tjs wash-sales --explain`, one call per book): nothing
+    # matched writes taxjson-audit's "no match" status to PATH (its
+    # --matched-accounts file: bin/taxjson_audit `write_matched`) and no
+    # note, so the caller says "no matching gains" once, only when no book
+    # matched (backlog TJ-5892: a private exit code, 3, said it).
+    parser.add_argument("--matched-accounts", metavar="PATH", default=None,
                         help=argparse.SUPPRESS)
     parser.add_argument("--color", action="store_true",
                         help="Enable ANSI color output (off by default).")
@@ -330,6 +361,18 @@ def _timing_default_note(args, prog):
         args.option_premium_timing = 'close'
 
 
+def _request(args) -> GainsRequest:
+    """The trace's engine request: the run's for the flags given
+    (lib/pipeline `engine_request`), with what a trace walks its own way
+    named here. The whole history in one walk, the matches filtered after
+    it (`year=None`: no year-end inventory); a traced book is a taxable
+    account's unless --registered-book says otherwise (explain has no
+    --taxable; --no-wash still turns the rule off); --pooled-elsewhere read
+    as taxjson-gains reads it (TJ-5975); always the traces."""
+    return engine_request(args, year=None,
+                          taxable=not args.registered_book, trace=True)
+
+
 @guard_main("taxjson-explain", value_errors=True)
 def main():
     args = parse_args()
@@ -348,58 +391,37 @@ def main():
                                             args.affiliated)
                   if args.affiliated else [])
 
-    # SHARED preprocessing (lib/pipeline.prepare_books) so a trace can't
-    # contradict the .sum it explains: missing-history opening balances
-    # (--incomplete-history, same file `tjs run` auto-applies),
-    # self-cancelling TRANSFER pairs dropped, remaining main-file
-    # TRANSFERs rewritten to BUYSELL (sheltered approximation — explain
-    # never hard-errors: taxable books coming out of the pipeline carry
-    # no TRANSFERs, so the rewrite is a no-op for them), and
-    # sheltered-context TRANSFERs stripped so they can't act as wash
-    # triggers. Hint off: explain keeps its stderr to traces.
-    transactions, sheltered, affiliated, _ = prepare_books(
-        transactions, sheltered, affiliated, taxable=False,
-        incomplete_history=(Path(args.incomplete_history)
-                            if getattr(args, 'incomplete_history', None)
-                            else None),
-        phantom_hint=False, country=args.country,
-        transfers_as_acquisitions=getattr(
-            args, 'transfers_as_acquisitions', False))
-
-    # The income re-dating and engine options run_gains applies (one
-    # builder in lib/pipeline): the trust ROC record date
+    # The run's own walk (lib/pipeline `walk_engine`), as a view's, so a
+    # trace cannot contradict the .sum it explains: the missing-history
+    # opening balances (--incomplete-history, the file `tjs run` applies),
+    # self-cancelling TRANSFER pairs dropped as the run drops them (the
+    # others: a registered book's rewritten, a taxable book's refused,
+    # below), the trust ROC record date
     # (CA-INC-DATE-ROC-TRUST), the grant-timing since-year on the
-    # tax-date basis, US per-account FIFO — a trace on other inputs
-    # contradicted the books it explains (re-audit A2-0033, A2-0314,
-    # A2-0315).
+    # tax-date basis, US per-account FIFO
+    # (re-audit A2-0033, A2-0314, A2-0315) and, in the US, the filed
+    # years' comparisons, which move no figure of a row. Nothing of the
+    # walk is copied here (backlog TJ-5684); explain keeps its stderr to
+    # traces.
     try:
-        req = GainsRequest(
-            country=args.country, tax_date=args.tax_date,
-            per_account_basis=args.per_account_basis,
-            option_premium_timing=args.option_premium_timing,
-            option_grant_since=args.option_grant_since,
-            option_buyback_loss_superficial=args.option_buyback_wash,
-            corporate_distributions=tuple(
-                args.corporate_distribution or ()),
-            ric_january_dividends=tuple(args.ric_january_dividend or ()),
-            loss_overrides=loss_overrides_from_args(args))
+        req = _request(args)
     except ValueError as e:
         sys.exit(exit_text(f"taxjson-explain: error: {e}"))
-    apply_roc_record_dates(transactions, req)
-    rules = get_tax_rules(args.country)
     from taxjson.engine.rows import AmbiguousTransferDateError
+    # `tjs wash-sales --explain` is a view (cli/books_state): the walk
+    # warns on a result the solver did not converge on (TJ-5656).
+    # A taxable book the run refuses (TRANSFER rows left in it: the books
+    # of a run that stopped there) is refused here too: the run gave it no
+    # figure to explain (backlog TJ-5690). In a view's words
+    # (`view_refusal_text`): a book given by hand may be a registered
+    # account's, which --registered-book says.
     try:
-        _kw = engine_options(req)
-        results = rules.compute_gains(
-            transactions,
-            sheltered_transactions=sheltered,
-            affiliated_transactions=affiliated,
-            trace=True,
-            detect_wash_sales=not args.no_wash,
-            **_kw,
-        )
-    except AmbiguousTransferDateError as e:
-        sys.exit(exit_text(f"taxjson-explain: {e}"))
+        results = walk_engine(transactions, sheltered, affiliated, req,
+                              view=True, unconverged=UNCONVERGED_WARN,
+                              prog="taxjson-explain").results
+    except (TransferValidationError, AmbiguousTransferDateError) as e:
+        # (the view's exit for it, VIEW_REFUSED: taxjson-audit's too, TJ-5645)
+        refuse_view(e, "taxjson-explain")
 
     # Color is opt-in (--color); plain text everywhere else.
     use_color = (
@@ -413,8 +435,10 @@ def main():
     if not matches:
         # "No data" is a success (exit 0) — consistent with gains/fees/
         # list/wash-sales; the note keeps stdout clean for report content.
-        if args.no_match_status is not None:
-            raise SystemExit(args.no_match_status)
+        if args.matched_accounts:
+            from taxjson.bin.taxjson_audit import AUDIT_NO_MATCH, write_matched
+            write_matched(args.matched_accounts, AUDIT_NO_MATCH)
+            return
         emit_line("taxjson-explain: note: no matching gains found", file=sys.stderr)
         return
 

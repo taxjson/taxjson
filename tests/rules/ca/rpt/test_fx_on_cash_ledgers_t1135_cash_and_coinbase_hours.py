@@ -536,7 +536,7 @@ class TestTJ1056RepeatedHourKeepsSecondsInOrder(_Toronto):
             res = run_gains([TX(**{k: v for k, v in r.items() if k in fields})
                              for r in parsed], req=GainsRequest(
                 country="canada", year=2025, taxable=True,
-                phantom_hint=False))
+                phantom_hint=False), unconverged='caller')
         return res["summary"]["total_gain"], [r["id"] for r in parsed]
 
     @rule(R.CA_DATE_12)

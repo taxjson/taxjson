@@ -229,8 +229,11 @@ def view_label(view) -> str:
 
 def _book_env(src: Path, home: dict, logdir: Path, book: str, places: int) -> dict:
     """The goldens' environment (_golden._env) with `src`'s taxjson and the
-    shown log first on PYTHONPATH, the book's own synthetic HOME."""
+    shown log first on PYTHONPATH, the book's own synthetic HOME. `src` is a
+    planted copy of the tree, run on purpose: said to tests/_hermetic's
+    child guard (`OTHER_TREE`, TJ-5899)."""
     env = _style.env(TAXJSON_WIDTH=0)
+    env[_hermetic.OTHER_TREE] = "1"
     drop = {_style.SRC.resolve(), src, SHIM}
     rest = [p for p in env["PYTHONPATH"].split(os.pathsep) if p and Path(p).resolve() not in drop]
     env["PYTHONPATH"] = os.pathsep.join([str(src), str(SHIM), *rest])

@@ -49,6 +49,7 @@ from taxjson.lib import carryforward as CF
 from taxjson.lib import tax_estimate as TE
 from taxjson.lib.dispatch import python_module_argv
 import _paths
+from _support.suite_projects import us_tt_project as _us_project, us_toml as _us_toml
 
 REPO_ROOT = _paths.REPO
 _PYPATH = os.pathsep.join(str(REPO_ROOT / p) for p in (
@@ -87,21 +88,6 @@ def _tmp(test):
     td = tempfile.TemporaryDirectory()
     test.addCleanup(td.cleanup)
     return Path(td.name)
-
-
-def _us_toml(year, tail="", inputs_dir=None):
-    return ('[settings]\ncountry = "usa"\n'
-            f'year = {year}\nbase_currency = "USD"\n'
-            + (f'inputs_dir = "{inputs_dir}"\n' if inputs_dir else "")
-            + '\n[accounts.margin]\ntype = "taxable"\n' + tail)
-
-
-def _us_project(root, year, book, tail=""):
-    """A one-folder US project of the account `margin` (a .tt book)."""
-    (root / "inputs" / "margin").mkdir(parents=True)
-    (root / "inputs" / "margin" / "trades.tt").write_text(book)
-    (root / "taxjson.toml").write_text(_us_toml(year, tail))
-    return root
 
 
 # ------------------------------------------------------------- TJ-0509

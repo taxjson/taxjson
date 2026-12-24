@@ -141,7 +141,7 @@ def _usa_gains(rows, map_rows):
     txs = [coerce_transaction_row(t, i, "t")
            for i, t in enumerate(doc["transactions"])]
     res, err = _quiet(run_gains, txs, [], [],
-                      req=GainsRequest(country="usa", taxable=True))
+                      req=GainsRequest(country="usa", taxable=True), unconverged='caller')
     return doc, res, err
 
 
@@ -197,7 +197,7 @@ class TestMapAdjustStamp(unittest.TestCase):
                "account": ACCT}
         _r, err = _quiet(run_gains, [coerce_transaction_row(row, 0, "t")],
                          [], [], req=GainsRequest(country="usa",
-                                                  taxable=True))
+                                                  taxable=True), unconverged='caller')
         self.assertIn("basis increase", err)
         self.assertNotIn("return of capital", err)
 
@@ -439,7 +439,7 @@ class TestIncomeDating(unittest.TestCase):
             _dist("XIC.TO", "2025-01-03", "2024-12-30"), 0, "t")
         _r, err = _quiet(run_gains, [row], [], [],
                          req=GainsRequest(country="canada", taxable=True,
-                                          year=2025))
+                                          year=2025), unconverged='caller')
         self.assertIn("warning: ATTENTION: income year: XIC.TO", err)
 
     @rule(R.CA_INC_DATE_ROC_TRUST)
@@ -541,13 +541,13 @@ class TestUsStockDividendAfterSale(unittest.TestCase):
                  "type": "stock_dividend"}]
         txs = [coerce_transaction_row(t, i, "t") for i, t in enumerate(rows)]
         _r, err = _quiet(run_gains, txs, [], [],
-                         req=GainsRequest(country="usa", taxable=True))
+                         req=GainsRequest(country="usa", taxable=True), unconverged='caller')
         self.assertIn("disposed of before the pay date", err)
         self.assertNotIn("missing purchase history", err)
         never = [rows[2]]
         _r, err = _quiet(run_gains,
                          [coerce_transaction_row(never[0], 0, "t")], [], [],
-                         req=GainsRequest(country="usa", taxable=True))
+                         req=GainsRequest(country="usa", taxable=True), unconverged='caller')
         self.assertIn("missing purchase history", err)
 
 

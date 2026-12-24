@@ -1,6 +1,7 @@
-"""Shared test helpers: the Coinbase header, rows and parse, the Kraken ledger header, a crypto-only Canadian project and the CLI.
+"""Shared test helpers: the Coinbase header, rows and parse, the Kraken ledger header, a crypto-only Canadian project and the CLI; a project of one coin account (`coin_account_project`).
 
-Shared from: test_fix_crypto
+Shared from: test_fix_crypto; test_crypto_sends_id_migration_on_read_only_inputs,
+test_one_accounts_exports_ordered_in_the_repeated_hour
 """
 import contextlib
 import io
@@ -79,3 +80,21 @@ def _env(home, **extra):
     env.pop("TAXJSON_OFFLINE", None)
     env.update(extra)
     return env
+
+
+# A coin account of its own (TJ-5630: the builder two test modules had
+# kept a private, identical copy of).
+def coin_account_project(td, country="canada"):
+    """A project of 2025 at `td`/c of `country`: one taxable crypto account
+    `coin` with an empty inputs folder, an empty ticker.map."""
+    root = Path(td) / "c"
+    (root / "inputs" / "coin").mkdir(parents=True)
+    base = "CAD" if country == "canada" else "USD"
+    src = '[]' if country == "canada" else '["CAD"]'
+    (root / "taxjson.toml").write_text(
+        f'[settings]\nlocal_timezone = "America/Toronto"\nyear = 2025\n'
+        f'country = "{country}"\nbase_currency = "{base}"\n'
+        f'source_currencies = {src}\n'
+        '[accounts.coin]\ntype = "taxable"\ncrypto = true\n')
+    (root / "ticker.map").write_text("")
+    return root

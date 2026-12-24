@@ -7,7 +7,6 @@ import csv
 import io
 import tempfile
 import threading
-import time
 import unittest
 from copy import deepcopy
 from pathlib import Path
@@ -228,16 +227,30 @@ class TestSlipKeySalt(unittest.TestCase):
         resolved. The salt is made under a lock and read back from the
         file: both calls return the one salt it holds."""
         import secrets
-        real = secrets.token_hex
-        calls = []
+        from taxjson.lib import safe_write
+        real, real_lock = secrets.token_hex, safe_write.file_lock
+        calls, overlapped = [], []
+        other = threading.Event()   # the other call waits for the lock, or makes a salt
+
+        def lock(path, *, on_wait=None):
+            def waiting():
+                other.set()
+                if on_wait is not None:
+                    on_wait()
+            return real_lock(path, on_wait=waiting)
 
         def slow_first(n):
             if n != 16:     # a temp file's name (safe_write), not a salt
                 return real(n)
             calls.append(n)
             if len(calls) == 1:
-                # The other call reaches the lock while this one holds it.
-                time.sleep(0.5)
+                # This one holds on until the other call waits for the lock
+                # it holds (file_lock's on_wait) or, were there none, makes
+                # a salt of its own: on that, not on a timer (backlog
+                # TJ-5710). A run where the two never overlap fails below.
+                overlapped.append(other.wait(60))
+            else:
+                other.set()
             return real(n)
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -247,11 +260,13 @@ class TestSlipKeySalt(unittest.TestCase):
                 results[i] = sa.key_salt(root, True)
             threads = [threading.Thread(target=make, args=(i,))
                        for i in (1, 2)]
-            with patch.object(secrets, "token_hex", side_effect=slow_first):
+            with patch.object(secrets, "token_hex", side_effect=slow_first), \
+                    patch.object(safe_write, "file_lock", lock):
                 for t in threads:
                     t.start()
                 for t in threads:
-                    t.join(timeout=10)
+                    t.join(timeout=120)
+            self.assertEqual(overlapped, [True], "the two calls never overlapped")
             on_disk = (root / "work" / sa.KEY_SALT_FILE).read_text().strip()
             self.assertEqual(set(results.values()), {on_disk})
             self.assertEqual(len(calls), 1, "one salt made, the other read")

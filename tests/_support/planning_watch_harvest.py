@@ -33,25 +33,19 @@ def _watch_project(case, tmp):
 
 def _watch_harvest(root, hdoc):
     """`tjs watch --harvest --json` of ROOT, the harvest answering
-    HDOC: (its document, stderr)."""
+    HDOC (the document cli/plan `_harvest_run` hands over, TJ-5920): (its
+    document, stderr)."""
     import argparse
-    import subprocess
     from unittest import mock
-    import taxjson.pipeline.dispatch as D
     from taxjson.cli import plan as cli_plan
-    real = D.run_cmd
-
-    def fake(cmd, **kw):
-        if "harvest" in cmd:
-            return subprocess.CompletedProcess(
-                cmd, 0, json.dumps(hdoc), "")
-        return real(cmd, **kw)
+    from taxjson.pipeline.dispatch import Captured
 
     args = argparse.Namespace(dir=str(root), json=True, harvest=True,
                               no_ibkr=True, threshold=0.0, state=None,
                               exit_code=False)
     out, err = io.StringIO(), io.StringIO()
-    with mock.patch.object(D, "run_cmd", fake), \
+    with mock.patch.object(cli_plan, "_harvest_run",
+                           lambda _root, **_kw: Captured(0, "", (hdoc,))), \
             redirect_stdout(out), redirect_stderr(err):
         cli_plan.cmd_watch(args)
     return json.loads(out.getvalue()), err.getvalue()

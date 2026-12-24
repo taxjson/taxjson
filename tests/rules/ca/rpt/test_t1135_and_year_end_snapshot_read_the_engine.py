@@ -36,7 +36,7 @@ def engine(rows, country="canada", year=2025, **kw):
     with contextlib.redirect_stderr(err):
         return run_gains(list(rows), [], [], GainsRequest(
             country=country, taxable=True, year=year, cost_timeline=True,
-            **kw))
+            **kw), unconverged='caller')
 
 
 # ------------------------------------------------------------ T1135

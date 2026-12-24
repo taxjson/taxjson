@@ -4,6 +4,10 @@
   ],
   "accounts_not_checked": [],
   "basis": "wash-adjusted",
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "clean": false,
   "complete": true,
   "cost": {
@@ -244,6 +248,11 @@
     }
   ],
   "income_share_mismatches": [],
+  "incomplete": {
+    "accounts": 0,
+    "notes": 0,
+    "unread": 0
+  },
   "notes": [],
   "schema_version": 1,
   "uncovered_accounts": [

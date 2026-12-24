@@ -35,7 +35,7 @@ def run(book, year, country='canada', sheltered=(), **kw):
     err = io.StringIO()
     with contextlib.redirect_stderr(err):
         res = run_gains(copy.deepcopy(list(book)),
-                        copy.deepcopy(list(sheltered)), [], req=req)
+                        copy.deepcopy(list(sheltered)), [], req=req, unconverged='caller')
     return res
 
 

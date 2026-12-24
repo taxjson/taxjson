@@ -9,8 +9,10 @@ float held), None when absent or null; (d) `number` reads as the readers'
 `float(x or 0)` read; (e) the shapes refused, a null part, the order;
 (f) the classes are frozen and slotted; (g) taxjson-sum-gains's
 summarize_gains, reading the Result, gives what the code before it gave,
-over the same documents and a table of odd rows. The one change: a row
-with `"qty": null` and a fee stopped it with a TypeError (TJ-2858)."""
+over the same documents and a table of odd rows. Two changes: a row
+with `"qty": null` and a fee stopped it with a TypeError (TJ-2858), and a
+ticker's money is added exactly (TJ-5056), so each of those figures is the
+old float sum's within float noise, not its bits."""
 import copy
 import dataclasses
 import io
@@ -93,7 +95,7 @@ def _books():
 
 def _run(txs, shel, country):
     from taxjson.lib.pipeline import GainsRequest, run_gains
-    return run_gains(list(txs), list(shel), (), GainsRequest(country=country, taxable=True))
+    return run_gains(list(txs), list(shel), (), GainsRequest(country=country, taxable=True), unconverged='caller')
 
 
 # --- the documents --------------------------------------------------------
@@ -461,14 +463,37 @@ def _odd_docs():
     ]
 
 
+# The money summarize_gains adds per ticker and currency, exactly since
+# TJ-5056 (lib/gain_summary `_add`): the old code's float sums differ from
+# the exact ones by float noise only.
+_EXACT_MONEY = ("cap", "opt", "div", "pil", "pil_paid", "cost", "proceeds", "st_gain", "lt_gain")
+
+
+def _ticker_money_apart(out):
+    """(`out` with each ticker's _EXACT_MONEY taken out, [(where, figure)])."""
+    out = copy.deepcopy(out)
+    money = []
+    for t, by_cur in (out.get("ticker_stats") or {}).items():
+        for cur, st in by_cur.items():
+            money += [((t, cur, k), st.pop(k)) for k in _EXACT_MONEY if k in st]
+    return out, money
+
+
 class TestSumGains(unittest.TestCase):
-    """summarize_gains reads the Result: the same aggregates as before."""
+    """summarize_gains reads the Result: the same aggregates as before, a
+    ticker's money its exact sum (TJ-5056)."""
 
     def _same(self, doc, where):
         from taxjson.lib.gain_summary import summarize_gains
-        old = old_summarize_gains(copy.deepcopy(doc))
-        self.assertEqual(_typed(summarize_gains(doc)), _typed(old), where)
-        self.assertEqual(_typed(summarize_gains(Result.from_json(doc))), _typed(old), where)
+        old, old_money = _ticker_money_apart(old_summarize_gains(copy.deepcopy(doc)))
+        for got in (summarize_gains(doc), summarize_gains(Result.from_json(doc))):
+            got, money = _ticker_money_apart(got)
+            self.assertEqual(_typed(got), _typed(old), where)
+            self.assertEqual([k for k, _ in money], [k for k, _ in old_money], where)
+            for (k, a), (_, b) in zip(money, old_money):
+                self.assertEqual(type(a), type(b), (where, k))
+                self.assertTrue(a == b or math.isclose(a, b, rel_tol=1e-12, abs_tol=1e-9),
+                                (where, k, a, b))
 
     def test_the_recorded_files(self):
         for p in _gains_files():

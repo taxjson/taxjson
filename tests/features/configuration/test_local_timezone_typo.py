@@ -37,11 +37,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tax_rules.dual import settings_for
 from _style import CapturedWidth
 
 from taxjson.lib.dispatch import python_module_argv
 import _paths
+from _support.suite_projects import canada_2024_project as _project
 
 REPO_ROOT = _paths.REPO
 SRC = REPO_ROOT / "src"
@@ -66,17 +66,6 @@ def _cli(root: Path, *args: str, width: str = "0"
                            ["-C", str(root), *args]),
         capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL,
         timeout=600)
-
-
-def _project(root: Path, accounts: str, **settings) -> Path:
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "taxjson.toml").write_text(
-        settings_for("canada", **dict({"year": 2024,
-                                       "source_currencies": []},
-                                      **settings))
-        + accounts, encoding="utf-8")
-    os.chmod(root, 0o700)
-    return root
 
 
 class TestTimezoneTypo(unittest.TestCase):

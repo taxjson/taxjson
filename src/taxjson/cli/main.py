@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from taxjson.project.settings import settings_of
 from taxjson.project.toml_io import read_toml
-from taxjson.lib import command_log, once
+from taxjson.lib import command_log, json_contract, once
 from taxjson.lib import project_layout as _PL
 from taxjson.lib.account_list import (
     ACCOUNT_NAME_RE, AccountListError, artifact_suffix, is_account_list,
@@ -23,19 +23,22 @@ from taxjson.lib.versions import MANAGER_CMDS as _VERSION_CMDS
 from taxjson.cli.books import (
     _is_configured_account, _refuse_missing_history_file,
 )
+from taxjson.cli.books_state import dispatched
+from taxjson.cli.command_checks import (
+    _banner_run_state, _enforce_command_country, _refuse_no_input_books,
+    _refused_books_judged,
+)
 from taxjson.cli.common import (
-    _accounts_skipped_for_no_inputs, _frozen_years_apart, _is_period,
-    _os_path_lexists, _period_comma_hint, _refuse_cash_older_than_inputs,
-    _warn_run_state,
+    _is_period, _os_path_lexists, _period_comma_hint,
 )
 from taxjson.cli.explain import _tt_path_item
-from taxjson.cli.file import _filed_year_folders
+from taxjson.cli.file import _filed_year_folders, filed_check_stops
 from taxjson.cli.parser import _build_parser, _DETAILS_CMDS
-from taxjson.cli.setup import _no_fetcher_exit, _stale_fetcher_exit
+from taxjson.cli.fetch import _no_fetcher_exit, _stale_fetcher_exit
 from taxjson.pipeline import run_state
 from taxjson.pipeline.config import (
     load_config, load_settings,
-    _country, _no_project_message,
+    _no_project_message,
     _refuse_legacy_project_files, _refuse_newer_config,
     _refuse_outside_dir_links, _unknown_setting_warnings,
     _use_project_ticker_map,
@@ -44,10 +47,8 @@ from taxjson.pipeline.messages import (
     _cmd_prog, _details, _die, _die_input, _PROG, _say, _step,
 )
 from taxjson.pipeline.sanity import _mask_ids_in_path
-from taxjson.pipeline.stages import (
-    _SKIPPED_ACCOUNTS_FILE,
-)
 from taxjson.pipeline.tools import _stage_text_shown
+from taxjson.lib.exit_codes import EXIT_INPUT
 
 
 def _console_line_buffered() -> None:
@@ -70,7 +71,7 @@ def _refuse_newer_projects(args: argparse.Namespace) -> None:
     the commands that work on the folder holding the years, or from a
     folder with no taxjson.toml, every year folder beside it) must not
     need a newer taxjson (lib/requires)."""
-    if args.cmd in ("help", "tax-logic") + _RELEASE_CMDS:
+    if args.cmd in _PROJECTLESS_CMDS:
         return
     root = Path((getattr(args, "path", None) if args.cmd == "init"
                  else None) or args.dir)
@@ -78,12 +79,12 @@ def _refuse_newer_projects(args: argparse.Namespace) -> None:
         return
     own = root / _PL.CONFIG
     cfg = _refuse_newer_config(own) if own.is_file() else None
-    if cfg is not None and args.cmd not in ("run", "init"):
+    if cfg is not None and args.cmd not in _OWN_SETTING_WARNINGS:
         # A key this taxjson does not read is ignored: said, one line
         # each (`run` says it with its other config warnings).
         for _msg in _unknown_setting_warnings(cfg):
             _warn_config_once(_msg)
-    if own.is_file() and args.cmd not in _YEARS_ROOT_CMDS | {"align"}:
+    if own.is_file() and args.cmd not in _EVERY_YEARS_REQUIREMENT:
         return
     top = _PL.multi_root(root)
     if top is None:
@@ -112,6 +113,18 @@ def _warn_config_once(msg: str) -> None:
 # shim's table, the pinned copy's guard and this tuple are it)
 _RELEASE_CMDS: Tuple[str, ...] = ("deploy", "parser-check") + tuple(
     c for c in _VERSION_CMDS if c != "compare-versions")
+# The commands that read no tax project: a project's newer requirement and
+# the link check leave them alone (`_refuse_newer_projects`,
+# _LINK_CHECK_FREE_CMDS).
+_PROJECTLESS_CMDS = frozenset({"help", "tax-logic"}) | frozenset(_RELEASE_CMDS)
+# The commands -C may name a folder that does not exist for (`_main`): init
+# makes it; the others read none, redact its own copy.
+_NO_FOLDER_NEEDED_CMDS = frozenset({"init", "help", "redact"}) | frozenset(_RELEASE_CMDS)
+# The commands an old per-purpose file (yf_ticker.map ...) does not stop
+# (`_before_command`): init and migrate make or move the files, the
+# checklist shows them as its configure item.
+_LEGACY_FILES_FREE_CMDS = (frozenset({"init", "help", "migrate", "checklist"})
+                           | frozenset(_RELEASE_CMDS))
 
 
 def _pinned_guard(parser: argparse.ArgumentParser, argv: List[str],
@@ -281,7 +294,7 @@ def _refuse_renamed_command(parser: argparse.ArgumentParser,
     lines = _out.message("error", f"{_PROG} {old} was renamed: {_PROG} {new}",
                          prog=_PROG, stream=sys.stderr)
     _out.show(lines + [ready if shown else f"  {ready}"], sys.stderr)
-    raise SystemExit(2)
+    raise SystemExit(EXIT_INPUT)
 
 
 def _segment_starts(argv: List[str], segments: List[List[str]],
@@ -326,35 +339,53 @@ def main() -> None:
     """The `taxjson` entry point: Ctrl-C is one `interrupted` line with
     exit 130 and a closed stdout pipe a quiet exit 141, never a
     traceback (re-audit A2-0782, A2-0785); report text the terminal
-    cannot encode degrades to '?' (A2-0786)."""
+    cannot encode degrades to '?' (A2-0786). Never inside a command: one
+    called there is refused (TJ-5931)."""
+    import os
     from taxjson.lib.cli_diag import run_top_level
-    # A command that runs another in this process (`_self_cmd`: amt and
-    # instalments the estimate) gets its own name and --details back when
-    # it returns, and a Ctrl-C in the other stops it too.
-    nested = run_state.in_main
+    if run_state.in_main:
+        # No command runs another through `main` in its process: a command
+        # another builds on is a function call (cli/carry_ledger
+        # `_ledger_run`, cli/estimate `_estimate_run`, cli/plan
+        # `_harvest_run`; TJ-5920), and the path that ran one nested went
+        # with TJ-5931 (it would close the outer command's log and say its
+        # once-only warnings again).
+        raise RuntimeError("cli/main main called inside a command: a command another "
+                           "builds on is a function call (TJ-5931)")
+    # What a command hands a tool it runs out of process (lib/json_contract
+    # BOOKS_STATE_ENV) is no `tjs` process's: one inherited is dropped, so
+    # neither this command nor a tool it starts reads it as its own (each
+    # command says its own, `books_state`).
+    os.environ.pop(json_contract.BOOKS_STATE_ENV, None)
+    # The caller's name and --details back when it returns (a test's
+    # `main` in its own process).
     outer = run_state.current_cmd, run_state.current_details
-    if not nested:
-        # A command run from the top says its once-only warnings as a new
-        # process would: a second `main` in one process (a test's) printed
-        # less than the first (lib/once).
-        once.forget_all()
+    # A command run from the top says its once-only warnings as a new
+    # process would: a second `main` in one process (a test's) printed
+    # less than the first (lib/once).
+    once.forget_all()
     run_state.in_main = True
     try:
-        # (the top of the process: its commands' logs; a nested one is in
-        # the outer's: lib/command_log)
-        with (run_state.nested_command() if nested
-              else contextlib.nullcontext()), command_log.console(nested):
+        # (the top of the process: its commands' logs, lib/command_log. What
+        # a command says of its books for its documents is on its own
+        # arguments: cli/books_checks `note_books`, backlog TJ-5696.)
+        with command_log.console():
             run_top_level(lambda: (f"{_PROG} {run_state.current_cmd}"
                                    if run_state.current_cmd else _PROG),
-                          _main, interrupt_note=_interrupt_note, nested=nested)
+                          _main, interrupt_note=_interrupt_note)
     finally:
         run_state.current_cmd, run_state.current_details = outer
-        run_state.in_main = nested
+        run_state.in_main = False
 
 
 # Commands whose messages are their report and keep their lines: the
 # run (it sets the switch itself), redact's name map (shown only once,
-# never written), check-filed's DRIFTED figures.
+# never written), check-filed's DRIFTED figures. The exceptions to a
+# default: any other command that takes --details shows them one line each
+# in its default view, the third of a kind folded into a count line
+# (`_brief_messages`). Pinned by what check-filed does
+# (tests/features/cli/test_command_lists_hold_every_command.py
+# `TestTheDefaults`, TJ-5739).
 _OWN_MESSAGES = frozenset({"run", "redact", "check-filed"})
 
 
@@ -439,10 +470,16 @@ def _main() -> None:
             first = _command_of(p, seg, commands)
             if first is None or not _parses_ok(p, seg):
                 bad = " ".join(seg[pre:])       # as typed
-                _die(f"{bad!r} is not a valid command in "
-                         f"this chain — nothing was executed. (A "
-                         f"literal `--` separates chained commands; "
-                         f"the token after it must start a command.)")
+                # A usage error: exit 2, as standalone (backlog TJ-6005):
+                # no command, or one with an option it does not take, a
+                # missing value or -h.
+                _die_input(f"{bad!r} is not a valid command in "
+                           f"this chain — nothing was executed. (A "
+                           f"literal `--` separates chained commands; "
+                           f"the token after it must start a command, "
+                           f"followed by only the options that command "
+                           f"takes, each with its value; a command's "
+                           f"help, -h, is shown on its own.)")
     from taxjson.lib.corp_actions import ManifestError
     for seg in segments:
         args, _extra = p.parse_known_args(seg)
@@ -465,41 +502,16 @@ def _main() -> None:
             # (docs/output-style.md, The run's console).
             _console_line_buffered()
             _step("Checking the project")
-        if (args.cmd not in ("init", "help", "redact") + _RELEASE_CMDS
-                and not Path(args.dir).is_dir()):
+        if args.cmd not in _NO_FOLDER_NEEDED_CMDS and not Path(args.dir).is_dir():
             # `-C typo sum` said "no gains files in typo/work (run
             # `tjs run` first)" — send the user to the real problem.
             _die_input(f"no such directory: {args.dir} (-C/--dir names the "
                  f"project root — the folder holding taxjson.toml)")
-        # A project that needs a newer taxjson: before any other check.
-        _refuse_newer_projects(args)
-        _refuse_years_root(args)
-        _refuse_no_project(args)
-        if args.cmd not in ("init", "help", "migrate", "checklist") \
-                + _RELEASE_CMDS and not _reads_no_project(args):
-            # An old per-purpose file (yf_ticker.map, distributions.map
-            # ...) stops every command that reads the project (lib/
-            # migrate), naming `tjs migrate` — the checklist shows it
-            # as its configure item instead (_checklist_config). One
-            # that reads none (`fetch --list`, `check-tt FILE.tt`) runs,
-            # as the other project guards let it (backlog TJ-0217).
-            _refuse_legacy_project_files(Path(args.dir).resolve())
-        # A written folder linked outside the project: every command,
-        # whatever reads its config (audit 2026-10-25 robustness#3).
-        _refuse_outside_links(args)
-        _enforce_command_country(args)
-        _refuse_artifact_account(args)
-        _refuse_path_account(args)
-        _refuse_account_list(args)
-        _refuse_unknown_account(args)
-        _refuse_no_input_books(args)
-        # Every command of a project reads its ticker.map, the soft-reading
-        # ones too (backlog TJ-1029, TJ-1140).
-        _root = Path(args.dir).resolve()
-        if (_root / "taxjson.toml").is_file():
-            _use_project_ticker_map(_root)
-        if args.cmd in _RUN_STATE_BANNER_CMDS:
-            _banner_run_state(args)
+        # The checks before the command, each a stop: check-filed keeps
+        # one in its record, which its checklist step reads (TJ-5720).
+        with (filed_check_stops(Path(args.dir).resolve()) if args.cmd == "check-filed"
+              else contextlib.nullcontext()):
+            _before_command(args)
         try:
             # An input a command reads itself (not through a guarded
             # tool) that is missing, a directory, not UTF-8 or not JSON:
@@ -520,7 +532,7 @@ def _main() -> None:
             # exit 2, an input that cannot be read (docs/commands.md;
             # backlog TJ-0406: `elections --json` said 0, the text 1).
             _show([exit_text(f"tjs {args.cmd}: error: {e}")], sys.stderr)
-            sys.exit(2)
+            sys.exit(EXIT_INPUT)
         except subprocess.CalledProcessError as e:
             # A pipeline stage failed. The child's own stderr already
             # explained WHY (run_to_file echoes it) — re-raising the
@@ -538,6 +550,41 @@ def _main() -> None:
                    if _why else
                    f" (exit {e.returncode}) — see the error above.")))
     return
+
+
+def _before_command(args: argparse.Namespace) -> None:
+    """`_main`'s checks of a command's project before it runs, in order,
+    each a stop; then the project's ticker.map, and what the command's
+    BOOKS_STATE entry asks of the dispatcher."""
+    # A project that needs a newer taxjson: before any other check.
+    _refuse_newer_projects(args)
+    _refuse_years_root(args)
+    _refuse_no_project(args)
+    if args.cmd not in _LEGACY_FILES_FREE_CMDS and not _reads_no_project(args):
+        # An old per-purpose file (yf_ticker.map, distributions.map
+        # ...) stops every command that reads the project (lib/
+        # migrate), naming `tjs migrate` — the checklist shows it
+        # as its configure item instead (_checklist_config). One
+        # that reads none (`fetch --list`, `check-tt FILE.tt`) runs,
+        # as the other project guards let it (backlog TJ-0217).
+        _refuse_legacy_project_files(Path(args.dir).resolve())
+    # A written folder linked outside the project: every command,
+    # whatever reads its config (audit 2026-10-25 robustness#3).
+    _refuse_outside_links(args)
+    _enforce_command_country(args, _YEARS_ROOT_CMDS)
+    _refuse_artifact_account(args)
+    _refuse_path_account(args)
+    _refuse_account_list(args)
+    _refuse_unknown_account(args)
+    _refuse_no_input_books(args)
+    # Every command of a project reads its ticker.map, the soft-reading
+    # ones too (backlog TJ-1029, TJ-1140).
+    _root = Path(args.dir).resolve()
+    if (_root / "taxjson.toml").is_file():
+        _use_project_ticker_map(_root)
+    _refused_books_judged(args)
+    if args.cmd in _RUN_STATE_BANNER_CMDS:
+        _banner_run_state(args)
 
 
 # A failed stage's error line: `[<prog>: ]error: <what>` (or the last
@@ -649,7 +696,7 @@ def _guarded_func(args: argparse.Namespace) -> None:
         guard_main(prog)(args.func)(args)
     except InputFileError as e:
         error(prog, str(e))
-        raise SystemExit(2)
+        raise SystemExit(EXIT_INPUT)
 
 
 def _digit_led(tok: object) -> bool:
@@ -806,9 +853,31 @@ _YEARS_ROOT_CMDS = frozenset({
     # that is no project itself).
     "clean"}) | frozenset(_RELEASE_CMDS)
 
+# `_refuse_newer_projects`: the commands not given its warning of a
+# taxjson.toml key this taxjson does not read (run says it with its other
+# config warnings; init refuses the file, or overwrites it with --force),
+# and those that check every year folder beside the project for a newer
+# requirement though it has a taxjson.toml of its own (the years-root
+# commands work on what the years share; align compares the project with
+# another year's). Exceptions to a default, not a decision every command
+# makes: any other command that reads a project warns of each such key and,
+# in a folder with a taxjson.toml, checks only that project's requirement.
+# Each pinned by what it does (init, align:
+# tests/features/cli/test_command_lists_hold_every_command.py
+# `TestTheDefaults`, TJ-5739).
+_OWN_SETTING_WARNINGS = frozenset({"run", "init"})
+_EVERY_YEARS_REQUIREMENT = _YEARS_ROOT_CMDS | frozenset({"align"})
+
 
 # The commands (and the flags that make them write) that save a decision
-# into an account's folder: with exports shared by every year, said.
+# into an account's folder: with exports shared by every year, said. A command
+# that writes another file there says so itself (cli/common
+# `_shared_inputs_note`), and `tjs run` the note below of an election answered
+# at its prompt (pipeline/stages `_note_prompt_saved`, TJ-5951): its save is
+# the corporate-action stage's. Held for every command: each other one is named
+# with its reason, those that write nothing there by hand, so a new command
+# fails until decided (tests/features/cli/
+# test_command_lists_hold_every_command.py, TJ-5739).
 _DECISION_WRITERS: Dict[str, Tuple[str, ...]] = {
     "elections": ("set", "redo", "reset"),
     "crypto-sends": ("set", "unset", "write"),
@@ -817,19 +886,17 @@ _DECISION_WRITERS: Dict[str, Tuple[str, ...]] = {
 
 def _note_shared_decision(args: argparse.Namespace) -> None:
     """After `elections --set` / `crypto-sends --set` in a project whose
-    exports are shared (lib/project_layout): the decision is saved in
-    the shared folder, so every year reading it applies it."""
+    exports are shared (lib/project_layout `shared_decision_note`): the
+    decision is saved in the shared folder, so every year reading it
+    applies it."""
     flags = _DECISION_WRITERS.get(args.cmd)
     if not flags or not any(getattr(args, f, None) not in (None, False, [])
                             for f in flags):
         return
-    root = Path(args.dir).resolve()
-    if not _PL.shared_inputs(root):
-        return
-    _say("note", f"saved in {_PL.shown(_PL.inputs_dir(root), root)}/"
-         f"<account>/ (elections.json, sends.json): every year reading "
-         f"these exports applies it on its next run",
-         *_frozen_years_apart(root, elections=args.cmd == "elections"))
+    note = _PL.shared_decision_note(Path(args.dir).resolve(),
+                                    elections=args.cmd == "elections")
+    if note is not None:
+        _say("note", note[0], *note[1])
 
 
 # Commands that run with no project, or say themselves what is missing:
@@ -844,8 +911,7 @@ _NO_PROJECT_CMDS = _YEARS_ROOT_CMDS | frozenset({"checklist",
 # folders it creates: _init_refuse_outside_links) and redact (it writes
 # only its own inputs_redact/, refusing a link there, and follows no
 # folder link: docs/commands.md).
-_LINK_CHECK_FREE_CMDS = frozenset({"help", "tax-logic", "init", "redact"}
-                                  ) | frozenset(_RELEASE_CMDS)
+_LINK_CHECK_FREE_CMDS = _PROJECTLESS_CMDS | frozenset({"init", "redact"})
 
 
 def _refuse_outside_links(args: argparse.Namespace) -> None:
@@ -932,107 +998,14 @@ def _refuse_years_root(args: argparse.Namespace) -> None:
                f"{hint} `{_PROG} years` lists the years.")
 
 
-# Commands that read the work/ books and print figures or verdicts from
-# them: each prints the run-state banner (inputs changed since the last
-# full run, validation ERRORs, a deferred account, an account with
-# inputs but no books) before it runs, on stderr so --json stays valid.
-# Only sum/t1135/carryover/form-export/check-filed had it; every other
-# view served a failed run's books with rc 0 and no word (audit A2-0380,
-# A2-0381). Those five print it themselves and are not listed here, nor
-# are close-year, plot-tax, estimate and amt (they call
-# _warn_run_state) or slip-audit (after its --template and --import-cra
-# branches, which read no books).
-_RUN_STATE_BANNER_CMDS = frozenset({
-    "gains", "roc-sum", "divs-sum", "dil-sum", "wash-sales", "winners",
-    "losers", "trades-sum", "fx-cash", "leaps", "leaps-sum", "fees-sum",
-    "fees", "shares", "list", "ccd-sum", "trades", "divs", "dil", "roc",
-    "staking", "staking-sum",
-    "events", "wash-radar", "sell-check", "buy-check", "rebuy",
-    "div-estimate", "harvest", "watch", "edge-cases", "option-boundary", "spinoffs", "splits",
-    "check-dates", "stats", "option-yield", "win-rates", "compare",
-    "technicals", "stress",
-    # The step-5 detectors read the books too (backlog TJ-0077).
-    "find-missing-history", "sanity", "transfers",
-    # The review commands over the saved books: audit's tie-out passed
-    # and journals, renames and cash showed figures from books older
-    # than an edited input, with no word (backlog TJ-0557); the slips
-    # and the year's handoff are checked against the books too.
-    "audit", "journals", "renames", "cash", "reconcile-slips", "handoff",
-})
-
-
-def _banner_run_state(args: argparse.Namespace) -> None:
-    root = Path(args.dir).resolve()
-    if not _PL.has_config(root) or not (root / "work").is_dir():
-        return
-    try:
-        cfg = load_config(root, missing_ok=True)
-    except Exception:                                   # noqa: BLE001
-        return
-    if _reads_cash_events(args, cfg):
-        # Refused before the banner, whose "The figures below may..." would
-        # head no figures (review of commit 6).
-        _refuse_cash_older_than_inputs(root, cfg)
-    _warn_run_state(root, cfg)
-
-
-def _reads_cash_events(args: argparse.Namespace, cfg: Dict[str, Any]) -> bool:
-    """Whether the command reads the parse's cash events (lib/cash_events
-    `collect`): `tjs cash`, and `tjs fx-cash` on the ledger v2."""
-    if args.cmd == "cash":
-        return True
-    if args.cmd != "fx-cash":
-        return False
-    from taxjson.pipeline.run import _fx_cash_ledger_choice
-    try:
-        return _fx_cash_ledger_choice(settings_of(cfg),
-                                      getattr(args, "ledger", None)) == "v2"
-    except (SystemExit, ValueError, TypeError):
-        return False        # (the command says what is wrong with the choice)
-
-
-# The report commands that print the run-state banner themselves: like
-# _RUN_STATE_BANNER_CMDS, they read the books.
-_NO_INPUT_REPORT_CMDS = _RUN_STATE_BANNER_CMDS | frozenset({
-    "sum", "t1135", "carryover", "form-export", "gains-base", "gains-cra"})
-
-
-def _refuse_no_input_books(args: argparse.Namespace) -> None:
-    """Stop a report command when the last `tjs run` had no input at
-    all (every configured account skipped for an empty folder, which
-    still is, and no books in work/), naming the empty folders as the
-    project reads them (../inputs/margin with shared exports): `sum`
-    said "Run `tjs run` first" right after that run exited 0 with
-    "nothing was computed" (backlog TJ-0155). The fix is the export, not
-    another run, so the run is not named (option-boundary's contract,
-    workflow audit 2026-10-22 item 12)."""
-    if args.cmd not in _NO_INPUT_REPORT_CMDS:
-        return
-    root = Path(args.dir).resolve()
-    cache = root / "work"
-    if not _PL.has_config(root) \
-            or not (cache / _SKIPPED_ACCOUNTS_FILE).is_file():
-        return
-    try:
-        accounts = [str(n) for n, a in (load_config(root, missing_ok=True).get("accounts")
-                                        or {}).items()
-                    if isinstance(a, dict)]
-        books = any(not p.name.startswith(".")
-                    for pat in ("*_base.json", "*_gains.json",
-                                "*_gains_wash.json")
-                    for p in cache.glob(pat))
-    except Exception:                                   # noqa: BLE001
-        return
-    if not accounts or books \
-            or not set(accounts) <= _accounts_skipped_for_no_inputs(root):
-        return
-    _empty = [_PL.shown(_PL.inputs_dir(root) / n, root) for n in accounts]
-    _die(f"the last run had no input: {', '.join(_empty[:3])}"
-         + (f" +{len(_empty) - 3} more" if len(_empty) > 3 else "")
-         + f" {'is' if len(_empty) == 1 else 'are'} empty, so it made no "
-           f"books",
-         "Save each account's exports there (docs/brokers.md), or delete "
-         "the [accounts.NAME] table of an account you do not have.")
+# The commands whose stale books the dispatcher answers before they run
+# (cli/books_state `BOOKS_STATE`, the one table: TJ-5617): the banner on
+# stderr, so --json stays valid, and a refusal before it. Every view once
+# served a failed run's books with rc 0 and no word (audit A2-0380,
+# A2-0381; the review commands, TJ-0557; the step-5 detectors, TJ-0077).
+# The check is the command's own: cli/command_checks `_banner_run_state`
+# (a command run inside another makes it too, TJ-5920).
+_RUN_STATE_BANNER_CMDS = dispatched()
 
 
 # Commands whose optional `account` positional names a configured
@@ -1066,44 +1039,6 @@ def _refuse_unknown_account(args: argparse.Namespace) -> None:
     if not isinstance(accounts, dict) or not accounts or account in accounts:
         return
     _die_input(unknown_accounts_text([account], accounts))
-
-
-def _enforce_command_country(args: argparse.Namespace) -> None:
-    """Refuse a command (or command:variant) the project's country does
-    not own — lib/country.COMMAND_COUNTRY — before it runs, once, for
-    every entry point (partition audit R3: t1135, option-boundary and
-    form-export --form schedule3 ran in US projects and gave Canadian
-    advice; 8949/txf in a Canada project failed only by accident)."""
-    from taxjson.lib.country import (command_country, command_country_problem,
-                                     flag_country_problems, given_flags)
-    cmd = getattr(args, "cmd", "") or ""
-    variant = getattr(args, "form", None) if cmd == "form-export" else None
-    flags = {f: v for f, v in given_flags(args).items()
-             if v not in (None, False, "")}
-    if command_country(cmd, variant) is None and not flags:
-        return
-    settings = load_settings(Path(args.dir).resolve(), missing_ok=True)
-    if settings.empty and cmd in _YEARS_ROOT_CMDS:
-        # The folder holding the year folders: the newest year's
-        # country (a command that works on what the years share).
-        _yrs = _PL.year_dirs(Path(args.dir).resolve())
-        if _yrs:
-            settings = load_settings(_yrs[-1][1], missing_ok=True)
-    if settings.empty:
-        if not _PL.has_config(Path(args.dir)) \
-                and not _PL.year_dirs(Path(args.dir)):
-            _die(*_no_project_message(Path(args.dir).resolve(), cmd))
-        _die("no taxjson.toml here — this command needs a project "
-             "(its country decides whether it applies).")
-    country = _country(settings)
-    msg = command_country_problem(cmd, country, variant)
-    if msg:
-        _die(msg)
-    # `estimate --province XX` in a US project was silently ignored
-    # (partition COMMANDS-10 / SPEC-09): FLAG_COUNTRY, like the config.
-    problems = flag_country_problems(country, flags)
-    if problems:
-        _die("; ".join(problems))
 
 
 def _parses_ok(parser: argparse.ArgumentParser, seg: List[str]) -> bool:

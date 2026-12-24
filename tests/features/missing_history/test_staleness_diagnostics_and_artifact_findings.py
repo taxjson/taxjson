@@ -32,6 +32,7 @@ from taxjson.rules import ids as R
 from _run_patch import patch_run
 from taxjson.cli.checklist_run import default_run_sub
 import _paths
+from _support.cli_inproc import inproc
 
 REPO_ROOT = _paths.REPO
 
@@ -90,15 +91,23 @@ class TestShelteredRerunStaleness(unittest.TestCase):
                          "-800.00 0.00\n")
             r = _cli(root, "run", "--account", "tfsa", "--no-input")
             self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+            # The wash file is stale for the sheltered book that run rebuilt.
+            from taxjson.lib.report_model import stale_wash_inputs
+            self.assertIn("sheltered_base.json",
+                          stale_wash_inputs(work / "margin_gains_wash.json"))
             s = _cli(root, "sum", "--json")
-            # sum refuses such books, as the filing commands do (TJ-4347).
+            # sum refuses such books, as the filing commands do (TJ-4347):
+            # the refusal names the change and the run it asks for, and the
+            # gains files' resolver says no line of its own above it (TJ-6003).
             self.assertEqual(s.returncode, 1, s.stdout)
             self.assertEqual(s.stdout, "")
-            self.assertIn("stale", s.stderr)
-            self.assertIn("sheltered_base.json", s.stderr)
+            self.assertIn("inputs/tfsa/tfsa.tt", s.stderr)
+            self.assertIn("did not finish a full run", s.stderr)
             self.assertIn("`tjs run`", s.stderr)
+            self.assertNotIn("wash-adjusted numbers are stale", s.stderr)
             f = _cli(root, "form-export")
-            self.assertIn("stale", f.stderr)
+            self.assertEqual((f.returncode, f.stderr.replace("form-export", "sum")),
+                             (1, s.stderr))
             c = _cli(root, "close-year", "--yes")
             self.assertNotEqual(c.returncode, 0, c.stdout)
             # Either guard may fire first: the run-state check (inputs
@@ -379,8 +388,6 @@ class TestGainsNamesSkippedRawStage(unittest.TestCase):
           "BUYSELL 2025-04-03 10:00:00 XIU.TO -100 CAD 35.00 3500.00 0.00\n")
 
     def test_skip_removes_stale_native_books_and_gains_says_so(self):
-        from unittest import mock
-        from taxjson.cli import main as cli_main
         from taxjson.pipeline import inputs as pipeline_inputs
         with tempfile.TemporaryDirectory() as tmp:
             root = _project(tmp, [("margin", "taxable"),
@@ -393,16 +400,11 @@ class TestGainsNamesSkippedRawStage(unittest.TestCase):
             # (a cross-currency rollover rename) — the raw stage skips.
             real = pipeline_inputs._raw_mixed_currency_symbols
             with patch_run("_raw_mixed_currency_symbols",
-                    side_effect=lambda p: (["SSL.TO"]
-                                           if p.name == "margin_raw.json"
-                                           else real(p))), \
-                    mock.patch.object(sys, "argv",
-                                      ["taxjson", "-C", str(root), "run",
-                                       "--no-input"]):
-                try:
-                    cli_main.main()
-                except SystemExit as e:
-                    self.assertFalse(e.code)
+                           side_effect=lambda p: (["SSL.TO"]
+                                                  if p.name == "margin_raw.json"
+                                                  else real(p))):
+                code, _out, err = inproc(root, "run", "--no-input")
+            self.assertEqual(code, 0, err[-2000:])
             self.assertFalse((root / "work" / "margin_raw_gains.json").exists())
             g = _cli(root, "gains", "2025")
             self.assertEqual(g.returncode, 0, g.stderr)

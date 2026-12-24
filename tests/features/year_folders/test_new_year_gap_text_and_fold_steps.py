@@ -8,20 +8,12 @@ import os
 import subprocess
 import tempfile
 import unittest
-from pathlib import Path
 
 from taxjson.lib.dispatch import python_module_argv
 import _paths
+from _support.years_projects import shared_inputs_years as _years
 
 REPO_ROOT = _paths.REPO
-
-_TT = """\
-# synthetic
-BUYSELL 2023-02-01 10:00:00 QZQ.TO 100 CAD 20.00 2009.95 9.95
-BUYSELL 2023-06-01 10:00:00 QZQ.TO -50 CAD 25.00 1240.05 9.95
-BUYSELL 2024-03-01 10:00:00 ZZB.TO 40 CAD 10.00 409.95 9.95
-BUYSELL 2024-12-16 10:00:00 ZZB.TO -40 CAD 8.00 310.05 9.95
-"""
 
 
 def _env(width="0"):
@@ -39,31 +31,6 @@ def _cli(root, *args, width="0"):
                            ["-C", str(root), *args]),
         cwd=REPO_ROOT, capture_output=True, text=True, env=_env(width),
         stdin=subprocess.DEVNULL, timeout=600)
-
-
-def _toml(year, shared=True, extra=""):
-    return ("[settings]\n"
-            f"year = {year}\n"
-            'country = "canada"\n'
-            + ('inputs_dir = "../inputs"\n' if shared else "")
-            + 'tax_date = "settle"\n'
-            'base_currency = "CAD"\n'
-            "option_grant_timing_since = 2023\n"
-            f"{extra}\n"
-            "[accounts.margin]\n"
-            'type = "taxable"\n')
-
-
-def _years(td, years):
-    """A Canadian multi-year project: the exports in inputs/ beside the
-    year folders, each year a project reading them."""
-    top = Path(td) / "taxes"
-    (top / "inputs" / "margin").mkdir(parents=True)
-    (top / "inputs" / "margin" / "trades.tt").write_text(_TT)
-    for y in years:
-        (top / str(y)).mkdir()
-        (top / str(y) / "taxjson.toml").write_text(_toml(y))
-    return top
 
 
 class TestNewYearGap(unittest.TestCase):

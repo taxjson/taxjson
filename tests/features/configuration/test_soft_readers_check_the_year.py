@@ -24,6 +24,7 @@ import unittest
 from pathlib import Path
 
 import _paths
+from _support.tt_projects import settle_tt_project as _project
 
 
 REPO_ROOT = _paths.REPO
@@ -37,18 +38,6 @@ def _cli(root, *args, home=None):
         [sys.executable, "-m", "taxjson.bin.taxjson_run", "-C", str(root),
          *args], cwd=REPO_ROOT, capture_output=True, text=True, env=env,
         stdin=subprocess.DEVNULL)
-
-
-def _project(root, accounts, year=2025):
-    """accounts: {name: (type, .tt text)}."""
-    t = (f'[settings]\nlocal_timezone = "America/Toronto"\nyear = {year}\ncountry = "canada"\n'
-         f'province = "ON"\nbase_currency = "CAD"\nsource_currencies = []\n'
-         f'tax_date = "settle"\noption_grant_timing_since = 2025\n')
-    for name, (typ, tt) in accounts.items():
-        t += f'[accounts.{name}]\ntype = "{typ}"\n'
-        (root / "inputs" / name).mkdir(parents=True)
-        (root / "inputs" / name / "trades.tt").write_text(tt)
-    (root / "taxjson.toml").write_text(t)
 
 
 def _run(tc, root, *extra):

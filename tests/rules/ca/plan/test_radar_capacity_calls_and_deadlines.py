@@ -425,13 +425,17 @@ class TestCryptoDust(unittest.TestCase):
         row = _rows(book, "2026-09-28")["BTC"]
         self.assertEqual(row["category"], "VIOLATION", row)
 
-    def test_buy_at_the_books_zero_backs_nothing(self):
-        """A taxable coin buy of 1e-9 units, the least a parser books
-        (schema QTY_ZERO: a Kraken reward of 0.0000000010), is no recent
-        buy for a loss sale today: the engine takes a replacement only
-        above 1e-9 units (engine/ca/denial), so the row is CLEAR; 2e-9
-        units is a recent buy (EXITABLE)."""
-        for qty, cat in ((1e-9, "CLEAR"), (2e-9, "EXITABLE")):
+    def test_buy_at_the_pools_zero_backs_nothing(self):
+        """A taxable coin buy is a recent buy for a loss sale today above
+        the pool's own zero, as the engine allocates a denial (TJ-5997,
+        engine/ca/denial `_sl_sale_alloc`: pool_qty_eps, float noise
+        relative to the units sold): selling the 0.5 held, 5e-12 units.
+        A buy of 1e-9 units, the least a parser books (schema QTY_ZERO: a
+        Kraken reward of 0.0000000010), backs one (EXITABLE); under the
+        zero, none (CLEAR). The fixed 1e-9 the engine used made the
+        least booked buy back nothing while its denial counted it."""
+        for qty, cat in ((4e-12, "CLEAR"), (6e-12, "EXITABLE"),
+                         (1e-9, "EXITABLE"), (2e-9, "EXITABLE")):
             book = [_row("2026-01-05", "ZVBTC", 0.5, 50.0, rid="b1"),
                     _row("2026-09-25", "ZVBTC", qty, 0.0000001, rid="b2",
                          account="cash2")]

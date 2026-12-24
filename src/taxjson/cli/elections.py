@@ -13,10 +13,11 @@ from taxjson.pipeline.config import _country, CORP_ACTION_BROKERS, load_config
 from taxjson.pipeline.inputs import _sheltered_default_events, group_inputs
 from taxjson.pipeline.messages import _details, _die_input, _PROG
 from taxjson.pipeline.run import _load_pending_agg, _manifest_path_for
-from taxjson.pipeline.sanity import _json_out
+from taxjson.lib.json_out import SORTED, json_out
 from taxjson.pipeline.stages import _manifest_shown, _symbol_codes_suffix
 from taxjson.pipeline.tools import _cmd, run_to_file
 from taxjson.lib.out import Doc
+from taxjson.lib.exit_codes import EXIT_FAILURE, EXIT_INPUT
 
 # The print() calls (PLAN step 15): the ops of a live exact Doc,
 # `Doc(exact=True, width_=0, live=True)`, each printed when it is added
@@ -147,9 +148,9 @@ def _elections_json_out(names: List[str], inputs_dir: Path,
                 "summary": f"{ev['kind']} {ev['symbol']} on {ev['date']}",
                 "hints": {}, "notes": _default_label(ev["kind"]),
                 "saved": False})
-    _json_out({"accounts": doc}, schema="elections")
+    json_out({"accounts": doc}, schema="elections", said=None)
     if bad:
-        raise SystemExit(2)
+        raise SystemExit(EXIT_INPUT)
 
 
 def _print_elections(names: List[str], inputs_dir: Path, cache: Path,
@@ -360,18 +361,10 @@ def _print_pending(root: Path, inputs_dir: Path, cache: Path,
     if open_n and not details:
         doc.line("What each option books, and its hints: "
                  "tjs elections --pending --details")
-    if open_n:
-        # ONE short line: `tjs checklist` shows it as the step's
-        # detail.
-        doc.line(f"{open_n} election{'s' if open_n != 1 else ''} pending: "
-                 f"set each with `tjs elections ACCOUNT --set`, then "
-                 f"`tjs run`.")
-    elif events:
-        doc.line("Every pending event has an election saved: run "
-                 "`tjs run` to apply them.")
-    else:
-        doc.line("Replace each of them with `tjs elections ACCOUNT --redo "
-                 "--event ID`, then run `tjs run`.")
+    # ONE short line: `tjs checklist` shows it as the step's detail, built
+    # from the --json (lib/corp_views pending_next_line, TJ-5676).
+    from taxjson.lib.corp_views import pending_next_line
+    doc.line(pending_next_line(open_n, len(events)))
     doc.print()
 
 
@@ -455,8 +448,6 @@ def _elect_pending_view(args: argparse.Namespace, fail: Callable[..., Any],
     account checked, the saved elections of another country's rules and
     the pending document read, then its JSON or text listing
     (cmd_elections)."""
-    import json as _json
-    from taxjson.lib.json_contract import versioned
     # --pending lists; a --set beside it was never read, and the
     # command said nothing and exited 0 (backlog TJ-0539).
     _also = [f for f, on in (
@@ -509,10 +500,12 @@ def _elect_pending_view(args: argparse.Namespace, fail: Callable[..., Any],
         # consumer never has to parse prose.
         doc = {"accounts": {}}
     if getattr(args, "json", False):
-        if _wrong:
-            doc = dict(doc, wrong_country=_wrong)
-        print(_json.dumps(versioned(doc, "elections --pending"), indent=2,
-                          sort_keys=True))
+        # `wrong_country` always, [] for none: printed only with an entry,
+        # a reader could not tell none from a key it no longer knew (the
+        # checklist's elections step said "none pending" on a renamed
+        # one; the re-read of 2026-12-05, its second review).
+        doc = dict(doc, wrong_country=_wrong)
+        json_out(doc, schema="elections --pending", said=None, form=SORTED)
         return
     page = Doc(exact=True, width_=0, live=True)
     if not _wrong and not any(d.get("pending")
@@ -963,10 +956,10 @@ def _elect_redo(cache: Path, cfg: Dict[str, Any], root: Path, name: str,
                  f"except {', '.join(sorted(conflicts))}: another command "
                  f"saved an election for it after the redo cleared it, "
                  f"and that newer one was kept (`tjs elections {name}` "
-                 f"shows it).", code=1)
+                 f"shows it).", code=EXIT_FAILURE)
         fail("--redo interrupted",
              f"The previous elections for '{name}' were restored "
-             f"unchanged.", code=1)
+             f"unchanged.", code=EXIT_FAILURE)
     finally:
         if _scratch is not None:
             _scratch.cleanup()
@@ -985,7 +978,7 @@ def cmd_elections(args: argparse.Namespace) -> None:
     from taxjson.lib.corp_actions import Manifest
     from taxjson.lib import out as _out
 
-    def fail(headline: str, *details: str, code: int = 2):
+    def fail(headline: str, *details: str, code: int = EXIT_INPUT):
         # One headline naming what was refused, the why and the fix as
         # indented detail lines (docs/output-style.md). Exit 2: what
         # elections refuses is a usage error (a flag, an account, an event

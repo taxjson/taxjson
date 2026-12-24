@@ -31,7 +31,7 @@ def _gains(rows, tax_date="trade", **req):
         return run_gains(copy.deepcopy(rows), [],
                          req=GainsRequest(country="usa", year=2025,
                                           taxable=True, tax_date=tax_date,
-                                          **req))
+                                          **req), unconverged='caller')
 
 
 def _edge(books, *, tax_date="trade", **req):

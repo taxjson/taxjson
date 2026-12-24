@@ -22,22 +22,26 @@ class TestAbortedFirstRunBanner(unittest.TestCase):
     Formerly: test_fix_a2_filrep_d.TestAbortedFirstRunBanner"""
 
     def test_partial_books_without_reports_are_flagged(self):
-        from taxjson.cli import common as cli_common
+        from taxjson.cli import books_checks as cli_checks
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             (root / "work").mkdir()
             (root / "reports").mkdir()
             cfg = {"settings": {"year": 2025, "country": "canada"},
                    "accounts": {"margin": {"type": "taxable"}}}
-            self.assertEqual(cli_common._run_state_problems(root, cfg), [])
+            self.assertEqual(cli_checks._run_state_problems(root, cfg), [])
             (root / "work" / "margin_gains.json").write_text(
                 '{"transactions": [], "summary": {}}')
-            probs = cli_common._run_state_problems(root, cfg)
-            self.assertEqual(len(probs), 1, probs)
+            probs = cli_checks._run_state_problems(root, cfg)
+            # The books, then what the filing commands refuse them for:
+            # no full run recorded what they were built from (the same
+            # words, the review of TJ-5722).
+            from taxjson.lib.fingerprint_record import NO_FULL_RUN_RECORDED
+            self.assertEqual(probs, [cli_checks._RUN_UNFINISHED, NO_FULL_RUN_RECORDED])
             self.assertIn("did not finish", probs[0])
             err = io.StringIO()
             with contextlib.redirect_stderr(err):
-                cli_common._warn_run_state(root, cfg)
+                cli_checks._warn_run_state(root, cfg)
             self.assertIn("not the clean result", err.getvalue())
 
 

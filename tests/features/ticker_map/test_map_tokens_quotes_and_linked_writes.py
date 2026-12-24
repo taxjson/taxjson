@@ -20,30 +20,42 @@ Formerly: test_fix_prerelease_022
 """
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 
+from _support.cli_checked_books_projects import record_full_run
+from _support.symbols_regex_reads import LINEAR, regex_reads, whitespace_runs
 from taxjson.lib import symbol_codes as SC
+from taxjson.lib.brokerages.base import DISPLAY_NAMES
 import _paths
 
 
 class TestM4Whitespace(unittest.TestCase):
     """Formerly: test_fix_prerelease_022.TestM4Whitespace"""
     def test_long_whitespace_runs_are_fast(self):
+        # What a 2-second bound stood for, read from the texts the regexes
+        # are given (backlog TJ-5710): the 80,000 spaces are collapsed
+        # before any regex but the linear ones reads them, and every other
+        # read is a collapsed name or a broker's display name, never longer.
         name = "QZCO" + " " * 40000 + "INC" + " " * 40000 + "X"
-        t0 = time.monotonic()
-        SC.name_tokens(name)
-        SC.name_tokens(name, cut=True)
-        SC.exact_name(name)
-        SC.questrade_name(name)
-        SC.names_agree(name, "QZCO INC", "name_only", same_broker=True,
-                       a_cut=True)
-        self.assertLess(time.monotonic() - t0, 2.0)
+        with regex_reads() as reads:
+            SC.name_tokens(name)
+            SC.name_tokens(name, cut=True)
+            SC.exact_name(name)
+            SC.questrade_name(name)
+            SC.names_agree(name, "QZCO INC", "name_only", same_broker=True,
+                           a_cut=True)
+        self.assertGreater(len(reads), 20)
+        self.assertEqual(whitespace_runs(reads), [])
+        longest = max([len(re.sub(r"\s+", " ", name)), len("QZCO INC")]
+                      + [len(v) for v in DISPLAY_NAMES.values()])
+        self.assertLess(longest, 100)
+        self.assertLessEqual(max(len(t) for p, t in reads if p not in LINEAR), longest)
         self.assertEqual(SC.name_words(name)[0], ("QZCO", "INC", "X"))
 
 
@@ -123,6 +135,9 @@ class TestL2TickerMapWriteKeepsTheLink(unittest.TestCase):
         return root
 
     def _write(self, root):
+        # The books a run built, recorded as such: --write refuses books no
+        # full run recorded (backlog TJ-5854).
+        record_full_run(root)
         return subprocess.run(
             [sys.executable, "-m", "taxjson.bin.taxjson_run", "-C",
              str(root), "ticker-map", "--suggest", "--write", "--all"],

@@ -79,9 +79,10 @@ class TestScriptAndWorkflow(unittest.TestCase):
         text = SCRIPT.read_text()
         self.assertIn("SCRIPT_PATH = \"scripts/kit_checks.py\"", text)
         self.assertIn('CONFIG = "kit-checks.toml"', text)
-        r = subprocess.run([sys.executable, "-I", "-m", "py_compile", str(SCRIPT)],
-                           capture_output=True, text=True)
-        self.assertEqual(r.returncode, 0, r.stderr)
+        # Compiled here, not by `python -m py_compile`, which writes
+        # scripts/__pycache__ into the tree whatever the environment says
+        # (TJ-5961).
+        compile(text, str(SCRIPT), "exec")
         r = subprocess.run([sys.executable, "-I", str(SCRIPT), "--help"],
                            capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)

@@ -24,6 +24,7 @@ import subprocess
 import sys
 from typing import List, Optional
 
+from taxjson.lib.exit_codes import EXIT_FAILURE, EXIT_OK
 from taxjson.lib import out as _out
 from taxjson.lib.cli_diag import guard_main
 from taxjson.lib.country import add_country_argument
@@ -91,7 +92,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
         sys.stderr.write(res.stderr)
-        return res.returncode or 1
+        return res.returncode or EXIT_FAILURE
     doc = json.loads(res.stdout)
 
     usa = args.country == "usa"
@@ -137,7 +138,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if not output_rows:
         d.line("No taxable holdings found.")
-        return 0
+        return EXIT_OK
 
     widths = [len(h) for h in headers]
     for row in output_rows:
@@ -162,7 +163,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     # CA-PLAN-04 / US-PLAN-04 (audit S054-22).
     from taxjson.lib.wash_scope import scope_note
     d.line(scope_note(args.country))
-    return 0
+    return EXIT_OK
 
 
 if __name__ == "__main__":

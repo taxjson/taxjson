@@ -12,6 +12,8 @@ from pathlib import Path
 
 from taxjson.lib.dispatch import python_module_argv
 import _paths
+import functools
+from _support.kraken_projects import kraken_project
 
 REPO_ROOT = _paths.REPO
 
@@ -30,16 +32,8 @@ KR = (KR_HDR
       + "TXA3,OA3,ZZC/CAD,2025-03-15 10:00:00.1234,sell,limit,50,"
         "49.999995,0,0.9999999,,,\n")
 
-
-def _kraken_project(td):
-    root = Path(td)
-    (root / "inputs" / "kr1").mkdir(parents=True)
-    (root / "inputs" / "kr1" / "kr_trades.csv").write_text(KR)
-    (root / "taxjson.toml").write_text(
-        '[settings]\nlocal_timezone = "America/Toronto"\nyear = 2025\n'
-        'country = "canada"\nbase_currency = "CAD"\nsource_currencies = []\n'
-        '[accounts.kr1]\ntype = "taxable"\ncrypto = true\n')
-    return root
+# (the shared builder with this module's trades)
+_kraken_project = functools.partial(kraken_project, trades=KR)
 
 
 # ------------------------------------------------------------- TJ-0414

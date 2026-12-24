@@ -4,8 +4,8 @@ names, with the mypy of the dev lock.
 
 Step 10 added the engine with a ratchet: the modules strict still finds
 errors in are silenced by one overrides table, and that list only
-shrinks (T1 to T4 type them, each commit proven annotation-only by
-scripts/check_annotations_only.py). Those proofs assume nothing in src
+shrinks (T1 to T4 typed them, each commit proven annotation-only by a
+one-shot tool since retired, TJ-5628). Those proofs assumed nothing in src
 reads an annotation at runtime; a test here holds that.
 
 Nothing here runs mypy: the stage does (a missing mypy fails it).
@@ -23,6 +23,10 @@ CI_SH = REPO / "scripts" / "ci.sh"
 TESTS_YML = REPO / ".github" / "workflows" / "tests.yml"
 PYPROJECT = REPO / "pyproject.toml"
 TYPED = {"taxjson.model", "taxjson.rules", "taxjson.characterize", "taxjson.engine"}
+# The modules of the --json and exit-code contract, typed one by one (backlog
+# TJ-5898): a list that only grows.
+TYPED_MODULES = {"taxjson.lib.exit_codes", "taxjson.lib.json_contract", "taxjson.lib.json_out",
+                 "taxjson.lib.run_problems"}
 # The engine modules mypy strict found errors in when the engine joined the
 # typed packages (step 10 T0: 821 errors in 29 files). The overrides list is
 # a subset of this one; a module leaves it once typed, never to return.
@@ -70,7 +74,7 @@ ANNOTATION_READERS = frozenset({
 READERS_ALLOWED: frozenset = frozenset()
 # [tool.mypy]'s keys: one more (exclude, disable_error_code, ignore_errors...)
 # could silence a typed module the ratchet no longer lists.
-MYPY_KEYS = {"python_version", "mypy_path", "packages", "strict", "follow_imports",
+MYPY_KEYS = {"python_version", "mypy_path", "packages", "modules", "strict", "follow_imports",
              "no_site_packages", "overrides"}
 # An inline config comment, or a bare `# type: ignore` before a module's first
 # statement (mypy then skips the whole module), silences it from inside.
@@ -93,6 +97,10 @@ class TestTheTypesStage(unittest.TestCase):
             root = cfg["mypy_path"].replace("$MYPY_CONFIG_FILE_DIR", str(REPO))
             path = Path(root) / Path(*pkg.split("."))
             self.assertTrue((path / "__init__.py").is_file(), pkg)
+        self.assertLessEqual(TYPED_MODULES, set(cfg["modules"]))
+        for mod in cfg["modules"]:
+            root = cfg["mypy_path"].replace("$MYPY_CONFIG_FILE_DIR", str(REPO))
+            self.assertTrue((Path(root) / Path(*mod.split("."))).with_suffix(".py").is_file(), mod)
         # The source tree, as the floor reads it, in any venv.
         floor = re.fullmatch(r">=(\d+\.\d+)", _project()["project"]["requires-python"])
         self.assertEqual(cfg["python_version"], floor.group(1))
@@ -132,8 +140,12 @@ class TestTheTypesStage(unittest.TestCase):
         self.assertEqual(sorted(set(cfg) - MYPY_KEYS), [],
                          "a [tool.mypy] key the ratchet does not hold")
         found = []
-        for pkg in sorted(cfg["packages"]):
-            for path in sorted((REPO / "src" / Path(*pkg.split("."))).rglob("*.py")):
+        typed = [sorted((REPO / "src" / Path(*pkg.split("."))).rglob("*.py"))
+                 for pkg in sorted(cfg["packages"])]
+        typed += [[(REPO / "src" / Path(*m.split("."))).with_suffix(".py")]
+                  for m in sorted(cfg.get("modules", []))]
+        for paths in typed:
+            for path in paths:
                 text = path.read_text(encoding="utf-8")
                 rel = path.relative_to(REPO).as_posix()
                 if INLINE_CONFIG.search(text):

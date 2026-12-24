@@ -37,6 +37,7 @@ from taxjson.rules import ids as R
 from tax_rules import rule
 from tax_rules.dual import cli, settings_for
 from _style import CapturedWidth
+from _support.filing_run_record import vouch_book
 
 _WIDTH = CapturedWidth()
 
@@ -284,6 +285,9 @@ class TestTheScope(unittest.TestCase):
             (work / name).write_text(json.dumps(
                 {"inventory": [dict(symbol=s, qty=q) for s, q in inv],
                  "stock_dividends_owed": ["d1"]}))
+        # (the wash file as the run's pass wrote it: one no record vouches
+        # for is never read, TJ-6185)
+        vouch_book(work / "m_gains_wash.json")
         return owed_stock_dividends(work)
 
     def test_books_that_agree_take_the_reading(self):

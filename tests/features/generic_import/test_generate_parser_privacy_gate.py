@@ -5,14 +5,12 @@ all) and then sent the ORIGINAL sample. The provider call is mocked:
 no network. Every name and id below is synthetic.
 
 Formerly: test_fix_privacy"""
-import contextlib
-import io
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
+from _support.cli_inproc import tool_inproc
 from taxjson.bin import taxjson_generate_parser as G
 from taxjson.bin import taxjson_redact as R
 
@@ -30,21 +28,12 @@ def _main(d: Path, sample: str, *extra: str):
     def fake(system_text, user_text, model_id):
         sent.append(user_text)
         return "class SyntheticBrokerage:\n    pass\n"
-    err = io.StringIO()
-    argv = ["taxjson-generate-parser", str(csv), "-o", str(d / "draft.py"),
-            *extra]
+    argv = [str(csv), "-o", str(d / "draft.py"), *extra]
     with mock.patch("taxjson.bin.taxjson_redact.load_denylist",
                     return_value=[]), \
-            mock.patch.object(G, "_call_claude", fake), \
-            mock.patch.object(sys, "argv", argv), \
-            contextlib.redirect_stderr(err), \
-            contextlib.redirect_stdout(io.StringIO()):
-        try:
-            G.main()
-            rc = 0
-        except SystemExit as e:
-            rc = e.code
-    return rc, sent, err.getvalue()
+            mock.patch.object(G, "_call_claude", fake):
+        rc, _out, err = tool_inproc(G.main, argv, prog="taxjson-generate-parser")
+    return rc, sent, err
 
 
 class GenerateParserGate(unittest.TestCase):

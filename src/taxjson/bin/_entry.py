@@ -18,6 +18,7 @@ import sys
 from typing import Any, Callable
 
 from taxjson.lib.cli_diag import guard_main, run_top_level
+from taxjson.lib.exit_codes import EXIT_INPUT
 
 
 # Console-script names spelled out (pyproject.toml's [project.scripts]):
@@ -61,16 +62,28 @@ def _version_override(prog: str) -> None:
     try:
         vs.override(None, sys.argv[1:], prog=prog)
     except vs.VersionsError as e:
-        fail(e.text, prog=prog, details=e.details, code=2)
+        fail(e.text, prog=prog, details=e.details, code=EXIT_INPUT)
 
 
-def __getattr__(name: str) -> Callable[[], Any]:
+def __getattr__(name: str) -> Callable[..., Any]:
     if not re.fullmatch(r"[a-z][a-z0-9_]*", name):
         raise AttributeError(name)
 
-    def run() -> Any:
+    def run(said: Any = None) -> Any:
+        # `said`: what the command that runs this tool found of its books
+        # (lib/json_contract `take_books_state`), for the command's document
+        # the tool prints; None for a console script run on its own.
         private_umask()
+        # Each file the tool writes into a project's work/ or reports/ is
+        # noted as taxjson's, whatever the tool imports (lib/records
+        # `note_written`, lib/safe_write `on_publish`: TJ-6186).
+        from taxjson.lib.records import note_written
+        from taxjson.lib.safe_write import on_publish
+        on_publish(note_written)
         main = importlib.import_module(f"taxjson.bin.{name}").main
+        if said is not None:
+            import functools
+            main = functools.partial(main, said=said)
         # An unreadable input path (missing, a directory, not UTF-8,
         # not JSON) is one `<prog>: error:` line with exit 2 for every
         # console script, never a traceback (audit S070-23 / S079-10);
@@ -93,7 +106,16 @@ if __name__ == "__main__":
     # umask, one-line errors and pipe handling as its console script
     # (`python -m taxjson.bin.<module>` skipped all three — A2-0161).
     if len(sys.argv) < 2:
-        sys.exit("usage: python -m taxjson.bin._entry <module> [ARGS...]")
+        # A usage error: the table's 2 (backlog TJ-5893: it was 1, a text exit).
+        from taxjson.lib.out import put
+        put("usage: python -m taxjson.bin._entry <module> [ARGS...]", sys.stderr)
+        sys.exit(EXIT_INPUT)
+    # What the command that runs this tool said of its books, for the
+    # command's document when the tool prints it (lib/json_contract): taken
+    # from the parent process only, one inherited from further up dropped,
+    # and given to the tool's main.
+    from taxjson.lib.json_contract import take_books_state
+    _said = take_books_state(os.environ, os.getppid())
     _mod = sys.argv[1]
     sys.argv = [console_prog(_mod)] + sys.argv[2:]
-    sys.exit(__getattr__(_mod)())     # as the console script does
+    sys.exit(__getattr__(_mod)(_said))     # as the console script does

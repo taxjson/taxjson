@@ -19,6 +19,7 @@ from taxjson.lib.option_boundary import straddling
 from tax_rules import rule
 from taxjson.rules import ids as R
 import _paths
+from _support.filing_run_record import record_full_run
 
 REPO_ROOT = _paths.REPO
 OPT = "ZZZ260116C00050000.US"
@@ -48,6 +49,7 @@ def _project(td, extra_settings="", year=2025):
     (root / "work").mkdir()
     (root / "work" / "margin_base.json").write_text(json.dumps(
         {"transactions": [t.to_dict() for t in BOOK]}))
+    record_full_run(root)   # carryover refuses books no full run recorded (TJ-5617)
     return root
 
 

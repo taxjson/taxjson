@@ -48,9 +48,11 @@ from unittest import mock
 import _hermetic  # (a synthetic HOME, offline: tests/_hermetic)
 from taxjson.bin import taxjson_filed
 from taxjson.cli import file as cli_file
+from taxjson.cli import freeze as cli_freeze
 from taxjson.cli.main import main as tjs_main
 from taxjson.lib import checklist as lib_checklist
 from taxjson.lib import compare as lib_compare
+from taxjson.lib import filed_locks
 from taxjson.lib import safe_write
 from taxjson.lib import write_step
 from taxjson.lib.cli_diag import InputContentError
@@ -199,19 +201,21 @@ BEFORE = (
     ("checks", cli_file, "_close_year_checks", {}),
     ("extra", cli_file, "_close_year_extra", {}),
     ("after extra", cli_file, "_close_year_extra", {"after": True}),
+    # Each account's T5 box 18 from the run's split, read before the
+    # first write (TJ-5660).
+    ("box 18", filed_locks, "record_box18", {}),
     ("freeze", cli_file, "_frozen_with_books", {}),
     ("second copy", shutil, "copy2", {"caller": "_freeze_inputs", "nth": 2}),
-    ("toml rewrite", cli_file, "_write_atomic", {"caller": "_freeze_inputs"}),
+    ("toml rewrite", cli_freeze, "_write_atomic", {"caller": "_freeze_inputs"}),
     ("hashes after the rewrite", lib_checklist, "frozen_files",
      {"caller": "_freeze_inputs"}),
-    ("after the freeze", cli_file, "_freeze_inputs", {"after": True}),
+    ("after the freeze", cli_freeze, "_freeze_inputs", {"after": True}),
     ("book hashes", lib_checklist, "book_hashes", {"caller": "_frozen_with_books"}),
     ("after freeze and hashes", cli_file, "_frozen_with_books", {"after": True}),
     ("return row", cli_file, "_return_row_totals", {}),
-    ("box 18", cli_file, "_box18_by_year", {}),
     ("reports", cli_file, "_keep_filed_reports", {}),
     ("reports read", lib_compare, "report_files", {"caller": "_keep_filed_reports"}),
-    ("third report", cli_file, "_write_atomic", {"caller": "_keep_filed_reports", "nth": 3}),
+    ("third report", cli_freeze, "_write_atomic", {"caller": "_keep_filed_reports", "nth": 3}),
     ("reports renamed", Path, "rename", {"caller": "_keep_filed_reports"}),
     ("after the reports", cli_file, "_keep_filed_reports", {"after": True}),
     ("lock", taxjson_filed, "write_snapshot", {}),
@@ -235,7 +239,8 @@ FORCE_BEFORE = (
 WRITTEN_BEFORE = BEFORE[BEFORE.index(next(p for p in BEFORE if p[0] == "second copy")):]
 # The calls that write or remove what the close puts back.
 WRITES = ((Path, "unlink"), (Path, "rmdir"), (Path, "rename"), (Path, "mkdir"),
-          (shutil, "rmtree"), (shutil, "copy2"), (cli_file, "_write_atomic"))
+          (shutil, "rmtree"), (shutil, "copy2"), (cli_file, "_write_atomic"),
+          (cli_freeze, "_write_atomic"))
 
 
 @contextlib.contextmanager
@@ -454,7 +459,8 @@ class CloseYearAllOrNothing(unittest.TestCase):
                                        "/nowhere/x.csv"),
              "no such file: /nowhere/x.csv"))
         for make, line in cases:
-            for point in (BEFORE[4], BEFORE[-1]):       # the freeze, the lock
+            for point in (next(p for p in BEFORE if p[0] == "freeze"),
+                          BEFORE[-1]):       # the freeze, the lock
                 with self.subTest(line=line, point=point[0]):
                     top, before, (code, _o, err, escaped) = self._run(
                         self.base, point, make())
@@ -573,7 +579,7 @@ class CloseYearAllOrNothing(unittest.TestCase):
         for point, says in (
                 (("second copy", shutil, "copy2", {"caller": "_freeze_inputs", "nth": 2}),
                  "cannot copy "),
-                (("toml rewrite", cli_file, "_write_atomic", {"caller": "_freeze_inputs"}),
+                (("toml rewrite", cli_freeze, "_write_atomic", {"caller": "_freeze_inputs"}),
                  "cannot rewrite taxjson.toml: "),
                 (("lock write", safe_write, "write_atomic", {"caller": "write_snapshot"}),
                  f"cannot write filed/{YEAR}.json: "),

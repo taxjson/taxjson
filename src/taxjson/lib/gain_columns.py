@@ -44,10 +44,12 @@ one figure in every table (TJ-5341's P3-10).
 The legends' words are here too, each in forms by width (`fit_legend`):
 `IDENTITY`, `FOOTING`, `sum_legend`, `denied_forms`.
 """
+from decimal import Decimal
 from typing import Any, Callable, List, Mapping, Optional, Sequence, Tuple
 
 from taxjson.lib import out as _out
 from taxjson.lib.report_fmt import fmt_money
+from taxjson.model import money as M
 
 HEADS = ("PROCEEDS", "COST(ACB)", "OUTLAYS", "TOTAL COST", "GAIN", "DENIED (INFO)")
 # DENIED (INFO)'s key, `denied_all`: every kind of denied loss added (each
@@ -109,6 +111,35 @@ def sum_legend(width: int, denied: bool = True) -> List[str]:
     if width > _SUM_CONCISE:
         return [_SUM_SHORT, denied_forms()[1][1]]
     return [_SUM_SHORT]
+
+
+def unfooted(lines: Sequence[Mapping[str, Any]]) -> List[str]:
+    """Under a return table's legend, a line for each Schedule 3 line whose
+    cells do not foot, so that the legend's GAIN = PROCEEDS − TOTAL COST is
+    not read as holding there: a sale's GAIN, the allowed gain cut half up,
+    is above what its cells leave (lib/tax_forms `_unfooted`; TJ-5334).
+    Each names its own line's gap; the RETURN row's, the gaps added with
+    their signs, is said once after them (when not 0.00). None when every
+    line foots."""
+    out = []
+    total = Decimal(0)
+    for ln in lines:
+        gap = M.of(ln["gain"]) - (M.of(ln["proceeds"]) - M.of(ln["acb"]) - M.of(ln["outlays"]))
+        if gap:
+            total += gap
+            out.append(f"Except {label(ln)}: its GAIN is {_gap_text(gap)} PROCEEDS − TOTAL "
+                       f"COST, a sale's cells cut to the cent not footing (`tjs form-export "
+                       f"--details` says which and why).")
+    if out and total:
+        out.append(f"And so the RETURN row: its GAIN is {_gap_text(total)} PROCEEDS − TOTAL "
+                   f"COST.")
+    return out
+
+
+def _gap_text(gap: Decimal) -> str:
+    """A GAIN's gap to PROCEEDS − TOTAL COST: '0.01 above' (a gap of
+    whole cents, the cells' own)."""
+    return f"{fmt_money(M.json_money(abs(gap), 2))} {'above' if gap > 0 else 'below'}"
 
 
 def fit_legend(forms: Forms, width: int) -> Sequence[str]:

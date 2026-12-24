@@ -26,6 +26,7 @@ import sys
 from taxjson.lib import cli_diag
 from taxjson.lib import out as _out
 from taxjson.lib.install_hint import extra_hint
+from taxjson.lib.exit_codes import EXIT_FAILURE, EXIT_INPUT
 
 PROG = "taxjson-xlsx-to-csv"
 
@@ -269,7 +270,7 @@ def convert_xlsx_to_csv(input_file: str, output_file=None, sheet_name=0) -> None
     # cleanly (exit 2, environment error) even without the xlsx extras.
     if not os.path.exists(input_file):
         cli_diag.error(PROG, f"no such file: {input_file}")
-        sys.exit(2)
+        sys.exit(EXIT_INPUT)
 
     _out.put(f"Reading {input_file!r}...", sys.stderr)
     df = read_sheet(input_file, sheet_name)
@@ -291,7 +292,7 @@ def convert_xlsx_to_csv(input_file: str, output_file=None, sheet_name=0) -> None
             head, fix = cli_diag.cannot_write(output_file, e,
                                               alt=", or choose another -o")
             cli_diag.error(PROG, head, [fix] if fix else ())
-            sys.exit(2)
+            sys.exit(EXIT_INPUT)
         _out.put(f"Successfully converted to {output_file!r}.", sys.stderr)
     else:
         df.to_csv(sys.stdout, index=False, encoding='utf-8')
@@ -332,10 +333,10 @@ def main():
             f"installed (no {missing} in taxjson's environment)",
             [f"To add it: {extra_hint('xlsx')}."],
         )
-        sys.exit(2)
+        sys.exit(EXIT_INPUT)
     except Exception as e:
         cli_diag.error(PROG, str(e))
-        sys.exit(1)
+        sys.exit(EXIT_FAILURE)
 
 
 if __name__ == "__main__":

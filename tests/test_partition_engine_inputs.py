@@ -553,7 +553,7 @@ class TestManualLossWarningsByCountry(unittest.TestCase):
             ph = from_json(ph, book, until="2025-12-31")
             res = {nw: run_gains(list(book), req=GainsRequest(
                 country="usa", taxable=True, year=2025, no_wash=nw,
-                incomplete_history=ph)) for nw in (False, True)}
+                incomplete_history=ph), unconverged='caller') for nw in (False, True)}
         self.assertTrue(res[False].get("superficial_loss_warnings"))
         self.assertFalse(res[True].get("superficial_loss_warnings"))
 
@@ -923,7 +923,8 @@ class TestRulesBothCountriesState(unittest.TestCase):
     @rule(RID.US_FX_02)
     def test_rate_gap_uses_5_days_back_then_an_error(self):
         from taxjson.bin import taxjson_convert_currency as CC
-        hist = {"USD": {"2025-06-02": Decimal("1.37")}}
+        # A later rate closes the span: none is taken past the last (TJ-6213).
+        hist = {"USD": {"2025-06-02": Decimal("1.37"), "2025-06-16": Decimal("1.38")}}
         CC.reset_fallback_tally()
         near = CC.convert_transaction(
             tx("BUYSELL", "2025-06-06", "AAA.US", 1, 10), "CAD", hist,

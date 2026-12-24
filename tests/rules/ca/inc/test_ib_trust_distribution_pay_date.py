@@ -29,7 +29,7 @@ def gains_one(country, book, **req):
     with contextlib.redirect_stderr(err):
         res = run_gains(copy.deepcopy(list(book)), [], [],
                         req=GainsRequest(country=country, taxable=True,
-                                         **req))
+                                         **req), unconverged='caller')
     res["_stderr"] = err.getvalue()
     return res
 

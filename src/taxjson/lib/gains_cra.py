@@ -50,6 +50,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from taxjson.lib import gain_columns as GCOL
 from taxjson.lib import out as _out
 from taxjson.lib import tax_forms as TF
+from taxjson.lib.filing_figures import schedule3_return
 from taxjson.lib.futures import is_plain_future
 from taxjson.lib.futures_prefixes import FUTURES_PREFIXES
 from taxjson.lib.markets import strip_listing_suffix
@@ -223,21 +224,23 @@ _UNSHOWN = frozenset(("nothing_received",))
 _DENIAL_KINDS = ("denied", "denied_permanent", "denied_contribution")
 
 
-def _denial_notes(d: Dict[str, Any], base: str) -> List[Note]:
+def _denial_notes(parts: Dict[str, Decimal], base: str) -> List[Note]:
+    """A disposition's denial notes, each kind of its breakdown (lib/
+    tax_forms `denial_breakdown`, as build_schedule3 notes it; TJ-5056)."""
     notes: List[Note] = []
-    perm = M.of(d["perm_denied"])
-    defer = M.of(d["denied"]) - perm
-    if defer > M.of(TF._EPS):
-        notes.append(("denied", f"superficial loss {fmt_money(defer)} {base} denied: the "
-                     f"ACB is reduced by it, and it is added to the replacement's ACB"))
-    if perm > M.of(TF._EPS):
-        notes.append(("denied_permanent", f"superficial loss {fmt_money(perm)} {base} "
-                     f"denied for good (a registered-account or affiliated buy-back): the "
-                     f"ACB is reduced by it"))
-    if M.of(d["denied_contrib"]) > M.of(TF._EPS):
-        notes.append(("denied_contribution", f"loss {fmt_money(d['denied_contrib'])} "
-                     f"{base} on an in-kind contribution to a registered plan, denied for "
-                     f"good: the ACB is reduced by it"))
+    if "denied" in parts:
+        notes.append(("denied", f"superficial loss {TF.denial_text(parts['denied'])} {base} "
+                     f"denied: the ACB is reduced by it, and it is added to the "
+                     f"replacement's ACB"))
+    if "denied_permanent" in parts:
+        notes.append(("denied_permanent", f"superficial loss "
+                     f"{TF.denial_text(parts['denied_permanent'])} {base} denied for good (a "
+                     f"registered-account or affiliated buy-back): the ACB is reduced by it"))
+    if "denied_contribution" in parts:
+        notes.append(("denied_contribution", f"loss "
+                     f"{TF.denial_text(parts['denied_contribution'])} {base} on an in-kind "
+                     f"contribution to a registered plan, denied for good: the ACB is reduced "
+                     f"by it"))
     return notes
 
 
@@ -300,7 +303,8 @@ def _row(e: Dict[str, Any], nat: Native, base: str, year: Optional[int],
     proceeds = c["proceeds"]
     spec = TF.schedule3_line(d["line_key"], year, 2)
     cur = nat.currency or "?"
-    notes = _denial_notes(d, base)
+    parts = TF.denial_breakdown(d["denied"], d["perm_denied"], d["denied_contrib"])
+    notes = _denial_notes(parts, base)
     native: Optional[float] = None
     rate: Optional[Decimal] = None
     how = fx_why = ""
@@ -314,6 +318,9 @@ def _row(e: Dict[str, Any], nat: Native, base: str, year: Optional[int],
         notes.append(("short_sale", _SHARED["short_sale"]))
     if d["position"]:
         notes.append(("filing_position", d["position"]["note"]))
+    if c["unfooted"]:
+        # Cells that cannot foot (lib/tax_forms `_unfooted`): said, GAIN as it is.
+        notes.append(("unfooted", c["unfooted"]))
     g = GainRow(e)
     return {
         "account": str(e.get("account") or ""), "id": str(e.get("id") or ""),
@@ -339,6 +346,10 @@ def _row(e: Dict[str, Any], nat: Native, base: str, year: Optional[int],
         "denied_contribution": c["denied_contrib"],
         # DENIED (INFO): every kind added (the CSV's Denied, `denied_total`).
         "denied_all": M.json_money(M.exact_sum((c["denied"], c["denied_contrib"])), 2),
+        # Each kind of denied loss as its note states it (lib/tax_forms
+        # `denial_breakdown`): the text's sentences add these; `--json`'s
+        # notes state them (`for_json` drops this; TJ-5056).
+        "_denial_parts": {k: float(v) for k, v in parts.items()},
         "notes": [t for _k, t in notes], "note_kinds": [k for k, _t in notes],
         "_fx_why": fx_why,
     }
@@ -375,21 +386,13 @@ def _sum_cells(rows: Sequence[Dict[str, Any]], keys: Sequence[str]) -> Dict[str,
 
 def _with_total_cost(t: Dict[str, Any]) -> Dict[str, Any]:
     """`t` with `total_cost` after its `outlays`: `acb` + `outlays` as
-    shown, as `tjs sum` adds it (cli/estimate `_return_figures`)."""
+    shown, as the filing figures add it (lib/filing_figures `schedule3_return`)."""
     out: Dict[str, Any] = {}
     for k, v in t.items():
         out[k] = v
         if k == "outlays":
             out["total_cost"] = M.json_money(M.of(t["acb"]) + M.of(v), 2)
     return out
-
-
-def _line_denied_all(ln: Dict[str, Any]) -> float:
-    """A Schedule 3 line's DENIED (INFO), `denied_all`: its superficial
-    losses denied and its in-kind contributions' (build_schedule3's
-    `denied` and `denied_contribution`) added, as `tjs sum` adds them
-    (cli/estimate `_return_figures`)."""
-    return M.json_money(M.exact_sum((ln["denied"], ln.get("denied_contribution") or 0)), 2)
 
 
 def _distinct_tickers(rows: List[Dict[str, Any]]) -> None:
@@ -430,7 +433,10 @@ def report(entries: List[Dict[str, Any]], natives: List[Native], *, year: Option
     ACCOUNT`'s). Every total and line has `total_cost` (`acb` +
     `outlays`, TOTAL COST), and every row, table, line (its `rows_sum`
     too) and total `denied_all`, DENIED (INFO): every kind of denied
-    loss added (TJ-5341), beside `denied`, the superficial losses."""
+    loss added (TJ-5341), beside `denied`, the superficial losses. The
+    lines and `totals`, with their TOTAL COST and DENIED (INFO), are the
+    filing figures' (lib/filing_figures `schedule3_return`, the RETURN
+    row's one computation: TJ-5911), never a sum of the view's own."""
     rows = [_row(e, n, base, year, date_key) for e, n in zip(entries, natives)]
     rows.sort(key=lambda r: (r["date"], r["account"], r["symbol"], r["id"]))
     _note_units(rows)
@@ -453,21 +459,16 @@ def report(entries: List[Dict[str, Any]], natives: List[Native], *, year: Option
         tables.append(t)
     for r in rows:
         del r["short_close_units"], r["_fx_why"]
-    rep = TF.build_schedule3(entries, year, date_key)
+    filed, totals = schedule3_return(entries, year, date_key)
     lines = []
-    for ln in rep["lines"]:
+    for ln in filed:
         lrows = [r for r in rows if r["line_key"] == ln["key"]]
         sums = _sum_cells(lrows, _CELLS + ("denied", "denied_all"))
         units = M.units(sum(r["qty"] - r["units_counted_elsewhere"] for r in lrows), 8)
         lines.append({**{k: ln[k] for k in ("key", "line", "title", "short", "proceeds_code",
                                             "gain_code", "period", "dispositions")},
-                      **_with_total_cost({k: ln[k] for k in _CELLS + ("denied",)}),
-                      "denied_all": _line_denied_all(ln),
+                      **{k: ln[k] for k in _CELLS + ("total_cost", "denied", "denied_all")},
                       "units": units, "rows_sum": sums})
-    totals = _with_total_cost({k: M.shown(sum(ln[k] for ln in rep["lines"]), 2) + 0.0
-                               for k in _CELLS + ("denied",)})
-    # The lines' DENIED (INFO) added, as `tjs sum`'s RETURN row adds them.
-    totals["denied_all"] = M.json_money(M.exact_sum(ln["denied_all"] for ln in lines), 2)
     scope = ({"account": account,
               "account_names": [str(n) for n in (account_names or (account,))]}
              if account else None)
@@ -479,9 +480,12 @@ def report(entries: List[Dict[str, Any]], natives: List[Native], *, year: Option
 
 
 def _denied_amount(r: Dict[str, Any], kind: str) -> Decimal:
-    """A row's denied loss of one kind (`_DENIAL_KINDS`): the deferred
-    part (`denied` less `permanently_denied`), the permanent part, or the
-    in-kind contribution's."""
+    """A row's denied loss of one kind (`_DENIAL_KINDS`) as its note states
+    it (`_denial_parts`; a row without them: the deferred part, `denied`
+    less `permanently_denied`, the permanent part, or the in-kind
+    contribution's)."""
+    if isinstance(r.get("_denial_parts"), dict):
+        return M.of(r["_denial_parts"].get(kind) or 0)
     perm = M.of(r["permanently_denied"])
     if kind == "denied":
         return M.of(r["denied"]) - perm
@@ -498,7 +502,7 @@ def denied_total(r: Dict[str, Any]) -> Decimal:
 
 def _denial_sentence(kind: str, rows: List[Dict[str, Any]], base: str) -> str:
     """A table's one note for a kind of denial: its rows and total."""
-    total = fmt_money(M.exact_sum(_denied_amount(r, kind) for r in rows))
+    total = TF.denial_text(M.exact_sum(_denied_amount(r, kind) for r in rows))
     count = (f"1 row, {total} {base}" if len(rows) == 1
              else f"{len(rows)} rows, {total} {base} in all")
     if kind == "denied":
@@ -812,7 +816,7 @@ def render(doc: Dict[str, Any], *, width: int, tail: Sequence[str] = (),
             d.section(head)
         d.rows(GCOL.return_table(doc["lines"], doc["totals"], width=width,
                                  keep_denied=True, refs=refs, left_min=left_min)[0])
-        for ln in _rounding_lines(doc, base):
+        for ln in _rounding_lines(doc, base) + GCOL.unfooted(doc["lines"]):
             d.para(ln)
     if manual:
         d.blank()
@@ -831,6 +835,14 @@ _LEGEND: Tuple["GCOL.Forms", ...] = (
     tuple((f"{GCOL.IDENTITY}; FX: the Bank of Canada rate{tail}.",)
           for tail in (" that converted the proceeds", " of the proceeds", "")),
     GCOL.denied_forms())
+
+
+def for_json(doc: Dict[str, Any]) -> Dict[str, Any]:
+    """`doc` as `--json` prints it: each row without `_denial_parts`, the
+    parts its notes state (one figure each: the cells and the notes)."""
+    for r in doc["rows"]:
+        r.pop("_denial_parts", None)
+    return doc
 
 
 def csv_rows(doc: Dict[str, Any]) -> List[List[Any]]:

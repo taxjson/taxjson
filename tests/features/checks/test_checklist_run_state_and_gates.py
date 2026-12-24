@@ -18,6 +18,7 @@ from taxjson.rules import ids as R
 from _style import CapturedWidth
 from taxjson.cli.checklist_run import checklist_run_helpers
 from taxjson.lib.fingerprint_record import FINGERPRINT_FILE
+from _support.filing_checklist_docs import form_export_doc, t1135_doc
 import _hermetic  # (a synthetic HOME, offline: tests/_hermetic)
 import _paths
 
@@ -258,7 +259,9 @@ class TestRunCleanSeesWhatStrictRefuses(_Built):
         counted twice — run --strict refuses, run-clean says so. That is an
         older taxjson's books (no work/.deps/run.json lists them); the
         books the last run listed a full run removes before any report
-        reads them (TJ-4265)."""
+        reads them (TJ-4265). Books no run lists, of an account taxjson.toml
+        no longer names, are said once, as books no run lists, with the cure
+        (TJ-6185)."""
         p = self.copy()
         (p / "work" / ".deps" / "run.json").unlink()
         (p / "taxjson.toml").write_text(TOML.replace("[accounts.margin]", "[accounts.cash]"))
@@ -269,7 +272,11 @@ class TestRunCleanSeesWhatStrictRefuses(_Built):
         tj(p, "run", "--no-input")
         res = cl.d_run_clean(ctx(p))
         self.assertEqual(res.status, "attention", res.detail)
-        self.assertIn("not in taxjson.toml: margin", res.detail)
+        self.assertIn("books in work/ that the last `tjs run` neither built nor listed: "
+                      "work/margin_base.json", res.detail)
+        self.assertIn("name margin in taxjson.toml again with its export in inputs/margin, "
+                      "or move the books out of work/, then `tjs run`", res.detail)
+        self.assertNotIn("not in taxjson.toml: margin", res.detail)
 
     def test_renamed_account_the_last_run_listed_is_swept(self):
         """TJ-4265: the renamed account's books the last run built go with
@@ -347,7 +354,9 @@ class TestCryptoSendsGates(unittest.TestCase):
         r = self.cli("run", "--no-input")
         self.assertEqual(r.returncode, 0, r.stderr[-2000:])
         diag = (self.root / "work" / "crypto_crypto_sends.diag").read_text()
-        self.assertTrue(diag.startswith("warning: UNBOOKED: crypto: crypto sends: no fair value"), diag)
+        # Named by the send's export row, its facts first (TJ-5663).
+        self.assertRegex(diag, r"^warning: UNBOOKED: \[row=kr_ledgers\.csv:\d+:[0-9a-f]{16}\] "
+                               r"\S+ \S+ 50 SOL sent \(gift [^)]*\): no fair value")
         res = cl.d_run_clean(self.cl_ctx())
         self.assertEqual(res.status, "attention", res.detail)
         self.assertIn("UNBOOKED", res.detail)
@@ -618,7 +627,7 @@ US_TOML = ('[settings]\nlocal_timezone = "America/Toronto"\nyear = 2025\ncountry
 class TestStepWording(unittest.TestCase):
     def test_t1135_done_is_qualified(self):
         """A2-0682: 'below the threshold' is on these books only."""
-        rep = {"filing_required": False, "year_complete": True}
+        rep = t1135_doc(filing_required=False, year_complete=True)
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
             (p / "taxjson.toml").write_text(TOML)
@@ -667,7 +676,7 @@ class TestStepWording(unittest.TestCase):
                    + [{"term": "SHORT_TERM", "symbol": "B", "date": "2025-03-04",
                        "proceeds": 10.0, "cost": 10.0049, "gain": 0.0,
                        "disallowed_amount": 0.0049, "qty": 1} for _ in range(40)])
-        rep = build_8949(entries)
+        rep = form_export_doc(**build_8949(entries))
         self.assertAlmostEqual(rep["gain_unrounded"], 40.212, places=6)
         realized = round(rep["gain_unrounded"], 2)
         summ = {"accounts": [{"account": "ib", "realized": realized}],
@@ -685,7 +694,7 @@ class TestStepWording(unittest.TestCase):
         # A §1256 future stays off Form 8949 but is in the realized gain.
         fut = entries + [{"term": "SHORT_TERM", "symbol": "F:ESZ5", "date": "2025-03-05",
                           "proceeds": 600.0, "cost": 100.0, "gain": 500.0, "qty": 1}]
-        rep2 = build_8949(fut)
+        rep2 = form_export_doc(**build_8949(fut))
         summ2 = json.loads(json.dumps(summ))
         summ2["accounts"][0]["realized"] = round(realized + 500.0, 2)
         with tempfile.TemporaryDirectory() as td:

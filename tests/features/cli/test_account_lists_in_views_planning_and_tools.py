@@ -20,7 +20,6 @@ import json
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
 import types
 import unittest
@@ -31,8 +30,8 @@ from _style import CapturedWidth
 from _support.cb_send_projects import CB_HEADER, _proj
 from _support.cli_command_runs import _run_project
 from _support.crypto_sends import _cli
+from _support.cli_inproc import inproc
 
-from taxjson.cli import main as MAIN
 from taxjson.cli import plan as PLAN
 from taxjson.lib import account_list as AL
 from taxjson.lib import crypto_sends as CS
@@ -75,25 +74,6 @@ _EXTRA = ('[accounts.beta]\ntype = "taxable"\n'
           '[accounts."margin.old"]\ntype = "taxable"\n')
 
 
-def _inproc(root, *argv):
-    """`tjs -C ROOT ARGV` in this process: (exit code, stdout, stderr).
-    Exit 1 carries its text in SystemExit (lib/out.fail), shown here as
-    the interpreter would print it."""
-    out, err = io.StringIO(), io.StringIO()
-    code = 0
-    with mock.patch.object(sys, "argv", ["tjs", "-C", str(root), *argv]), \
-            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        try:
-            MAIN.main()
-        except SystemExit as e:
-            if isinstance(e.code, str):
-                err.write(e.code + "\n")
-                code = 1
-            else:
-                code = e.code or 0
-    return code, out.getvalue(), err.getvalue()
-
-
 class _Books(unittest.TestCase):
     """The built Canada project above, shared by the class."""
 
@@ -109,7 +89,7 @@ class _Books(unittest.TestCase):
         shutil.rmtree(cls._tmp, ignore_errors=True)
 
     def ok(self, *argv):
-        code, out, err = _inproc(self.root, *argv)
+        code, out, err = inproc(self.root, *argv)
         self.assertEqual(code, 0, err)
         self.assertNotIn("Traceback", err)
         return out
@@ -118,7 +98,7 @@ class _Books(unittest.TestCase):
         return json.loads(self.ok(*argv, "--json"))
 
     def refused(self, argv, code, *texts):
-        got, _out, err = _inproc(self.root, *argv)
+        got, _out, err = inproc(self.root, *argv)
         self.assertEqual(got, code, err)
         self.assertNotIn("Traceback", err)
         for t in texts:
@@ -250,7 +230,7 @@ class TestSlipAudit(_Books):
     """slip-audit: the listed accounts' income against the slips."""
 
     def _no_slip(self, *argv):
-        code, out, err = _inproc(self.root, "slip-audit", *argv, "--json")
+        code, out, err = inproc(self.root, "slip-audit", *argv, "--json")
         self.assertEqual(code, 1, err)              # findings: no slips
         return sorted(r["account"]
                       for r in json.loads(out)["coverage"]["no_slip"])
@@ -599,7 +579,7 @@ class TestFetch(unittest.TestCase):
             '[accounts.rrsp]\ntype = "sheltered"\n')
 
     def fetch(self, *argv):
-        return _inproc(self.root, "fetch", *argv, "--dry-run")
+        return inproc(self.root, "fetch", *argv, "--dry-run")
 
     def test_a_list_is_the_names_in_order(self):
         for argv in (["b,a"], ["b", "a"]):

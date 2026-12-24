@@ -50,7 +50,7 @@ def _run(middle, sheltered=()):
     err = io.StringIO()
     with contextlib.redirect_stderr(err):
         res = run_gains(book, list(sheltered),
-                        req=GainsRequest(country='canada', year=2025, taxable=True))
+                        req=GainsRequest(country='canada', year=2025, taxable=True), unconverged='caller')
     gains = [(g['date'], g['symbol'], round(float(g['gain']), 2))
              for g in res['transactions']]
     return gains, [ln for ln in err.getvalue().splitlines() if 'share exchange' in ln]
@@ -70,7 +70,7 @@ class TestTheRunCountsTheExchange(unittest.TestCase):
                 + [_tr('2025-01-20', NEW, -100, 60)])
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            result = run_gains(book, req=GainsRequest(country='canada', year=2025, taxable=True))
+            result = run_gains(book, req=GainsRequest(country='canada', year=2025, taxable=True), unconverged='caller')
         self.assertEqual(result['transactions'][0]['disallowed_amount'], 15)
         self.assertNotIn('share exchange:', err.getvalue())
 
@@ -82,7 +82,7 @@ class TestTheRunCountsTheExchange(unittest.TestCase):
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             result = run_gains(book, own, req=GainsRequest(country='canada', year=2025,
-                                                  taxable=True))
+                                                  taxable=True), unconverged='caller')
         self.assertEqual(result['transactions'][0]['permanently_disallowed'], 20)
         self.assertNotIn('share exchange:', err.getvalue())
 
@@ -119,13 +119,13 @@ class TestControls(unittest.TestCase):
                 _exchange('2025-01-10'), _tr('2025-01-20', NEW, -200, 120)]
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            run_gains(book, req=GainsRequest(country='canada', year=2025, taxable=True))
+            run_gains(book, req=GainsRequest(country='canada', year=2025, taxable=True), unconverged='caller')
         self.assertNotIn('share exchange', err.getvalue())
         # Sold out only after day 30: held at day 30, so it is denied.
         book[-1:] = [_tr('2025-01-20', NEW, -100, 60), _tr('2025-03-03', NEW, -100, 60)]
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            result = run_gains(book, req=GainsRequest(country='canada', year=2025, taxable=True))
+            result = run_gains(book, req=GainsRequest(country='canada', year=2025, taxable=True), unconverged='caller')
         self.assertGreater(result['transactions'][0]['disallowed_amount'], 0)
         self.assertNotIn('share exchange:', err.getvalue())
 
@@ -134,7 +134,7 @@ class TestControls(unittest.TestCase):
                 _tr('2025-01-20', NEW, -100, 130), _exchange('2025-01-25')]
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            run_gains(book, req=GainsRequest(country='canada', year=2025, taxable=True))
+            run_gains(book, req=GainsRequest(country='canada', year=2025, taxable=True), unconverged='caller')
         self.assertNotIn('share exchange', err.getvalue())
 
     def test_a_loss_on_another_symbol_says_nothing(self):
@@ -142,7 +142,7 @@ class TestControls(unittest.TestCase):
                 _tr('2025-01-20', 'ZZO.TO', -100, 80), _exchange('2025-01-25')]
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            run_gains(book, req=GainsRequest(country='canada', year=2025, taxable=True))
+            run_gains(book, req=GainsRequest(country='canada', year=2025, taxable=True), unconverged='caller')
         self.assertNotIn('share exchange', err.getvalue())
 
 

@@ -207,7 +207,7 @@ class TestLayout(unittest.TestCase):
         kws = [k for _g, ks, _d in F.GROUPS for k in ks]
         self.assertEqual(sorted(kws), sorted(
             RENAME_KEYWORDS + SIDE_KEYWORDS + tuple(RETIRED_KEYWORDS)))
-        self.assertEqual(len(kws), 19)    # SECFUT: TJ-0730
+        self.assertEqual(len(kws), 20)    # SECFUT: TJ-0730; WITHHOLD: TJ-6176
         settings = (REPO_ROOT / "docs" / "settings.md").read_text(
             encoding="utf-8")
         for k in kws:
@@ -396,8 +396,8 @@ class TestCommand(unittest.TestCase):
                 # (A Canadian project's tobase.map adds the interlisted
                 # pairs — every one of them `generated`, none the
                 # user's: lib/tobase_map.)
-                from taxjson.lib.map_file import _parse_map_file
-                tm, problems, notes = _parse_map_file(root / "ticker.map")
+                from taxjson.lib.map_file import parse_map_file
+                tm, problems, notes = parse_map_file(root / "ticker.map")
                 self.assertEqual((problems, notes), ([], []))
                 self.assertFalse(tm.glob or tm.delete)
                 self.assertFalse(set(tm.tobase) - set(tm.generated))

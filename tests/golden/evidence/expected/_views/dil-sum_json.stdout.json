@@ -1,4 +1,10 @@
 {
+  "assumed_withholding": [],
+  "assumed_withholding_sheltered": [],
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "rows": [
     {
       "currency": "USD",

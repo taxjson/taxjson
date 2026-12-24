@@ -90,13 +90,14 @@ class TestViolationRegisteredWindowOnly(unittest.TestCase):
     and rules.ca.plan.test_violation_backed_by_a_registered_buy_and_special_dividends, which reads a sidecar without the
     field)."""
 
-    def _books(self, tmp, reg_old, reg_new, sold_today=False):
+    def _books(self, tmp, reg_old, reg_new, sold=None):
+        """`sold`: the date of a second sale in margin (none when None)."""
         d = lambda n: (date.today() - timedelta(days=n)).isoformat()  # noqa: E731
         root = _project(tmp, {"margin": "taxable", "registered": "sheltered"})
         margin = (f"BUYSELL {d(150)} 10:00:00 ZZSYN.TO 20 CAD 20 400 0\n"
                   f"BUYSELL {d(10)} 10:00:00 ZZSYN.TO -10 CAD 10 100 0\n")
-        if sold_today:
-            margin += f"BUYSELL {d(0)} 10:00:00 ZZSYN.TO -10 CAD 10 100 0\n"
+        if sold:
+            margin += f"BUYSELL {sold} 10:00:00 ZZSYN.TO -10 CAD 10 100 0\n"
         reg = (f"BUYSELL {d(5)} 10:00:00 ZZSYN.TO {reg_new} CAD 10 "
                f"{10 * reg_new} 0\n")
         if reg_old:
@@ -127,12 +128,14 @@ class TestViolationRegisteredWindowOnly(unittest.TestCase):
         self.assertAlmostEqual(h["30d"], 100.0)
 
     def test_the_engine_agrees_on_the_actual_sale(self):
+        # The sale's date read from the clock once: read again after the
+        # run, it was the next day when the run crossed midnight (TJ-5712).
+        sold = date.today().isoformat()
         with tempfile.TemporaryDirectory() as tmp:
-            root = self._books(tmp, 18, 2, sold_today=True)
+            root = self._books(tmp, 18, 2, sold=sold)
             doc = json.loads((root / "work" / "margin_gains_wash.json")
                              .read_text())
-        sale = [t for t in doc["transactions"]
-                if t.get("date") == date.today().isoformat()]
+        sale = [t for t in doc["transactions"] if t.get("date") == sold]
         self.assertEqual(len(sale), 1, sale)
         self.assertAlmostEqual(sale[0]["permanently_disallowed"], 20.0)
         self.assertAlmostEqual(sale[0]["gain"], -80.0)

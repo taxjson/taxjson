@@ -19,6 +19,7 @@ from unittest import mock
 
 from _style import Project, assert_styled, env, project
 
+from taxjson.lib.run_problems import RunProblem
 from taxjson.lib import out
 from _run_patch import patch_run
 from taxjson.pipeline import run_state
@@ -163,31 +164,31 @@ class TestBookStateWarnings(_Width):
     def test_artifact_year_and_run_state_brief(self):
         # Shown to a person without --details: one line each
         # (docs/output-style.md, Essentials first).
-        from taxjson.cli import common as cli_common
+        from taxjson.cli import books_checks as cli_checks
         with mock.patch.object(run_state, "current_cmd", "sum"), \
                 patch_run("_artifact_year_mismatch",
                                   return_value={"margin": 2023}):
-            text = self._err(lambda: cli_common._warn_artifact_year({}, 2024))
+            text = self._err(lambda: cli_checks._warn_artifact_year({}, 2024))
         self.assertEqual(text.strip().splitlines(), [
             "Warning: these figures are NOT 2024's: work/ was built for "
             "another year — run `tjs run`"])
         with mock.patch.object(run_state, "current_cmd", "sum"), \
                 patch_run("_refuse_other_country_books"), \
                 patch_run("_run_state_problems",
-                                  return_value=["a stale wash pass",
-                                                "default FX " * 12]):
-            text = self._err(lambda: cli_common._warn_run_state(Path("."), {}))
+                                  return_value=[RunProblem("unchecked", "a stale wash pass"),
+                                                RunProblem("unchecked", "default FX " * 12)]):
+            text = self._err(lambda: cli_checks._warn_run_state(Path("."), {}))
         self.assertEqual(text.strip().splitlines(), [
             "Warning: these books are not the clean result of the "
             "current inputs (2 problems): `tjs checklist --run`"])
 
     @mock.patch("taxjson.pipeline.run_state.current_details", True)
     def test_artifact_year_and_run_state(self):
-        from taxjson.cli import common as cli_common
+        from taxjson.cli import books_checks as cli_checks
         with mock.patch.object(run_state, "current_cmd", "sum"), \
                 patch_run("_artifact_year_mismatch",
                                   return_value={"margin": 2023}):
-            text = self._err(lambda: cli_common._warn_artifact_year({}, 2024))
+            text = self._err(lambda: cli_checks._warn_artifact_year({}, 2024))
         self.assertTrue(_flat(text).startswith(
             "Warning: [settings].year is 2024 but the work/ "
             "books were built for another tax year: margin (2023)"), text)
@@ -195,9 +196,9 @@ class TestBookStateWarnings(_Width):
         with mock.patch.object(run_state, "current_cmd", "sum"), \
                 patch_run("_refuse_other_country_books"), \
                 patch_run("_run_state_problems",
-                                  return_value=["a stale wash pass",
-                                                "default FX " * 12]):
-            text = self._err(lambda: cli_common._warn_run_state(Path("."), {}))
+                                  return_value=[RunProblem("unchecked", "a stale wash pass"),
+                                                RunProblem("unchecked", "default FX " * 12)]):
+            text = self._err(lambda: cli_checks._warn_run_state(Path("."), {}))
         lines = text.splitlines()
         self.assertEqual(lines[0], "Warning: these books are "
                                    "not the clean result of the current "

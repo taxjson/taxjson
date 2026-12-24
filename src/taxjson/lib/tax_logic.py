@@ -94,7 +94,38 @@ _CA_EXCHANGE_ACQUISITION = (
     "date, in the units actually received. These shares can replace a loss on "
     "the received property when held at day 30. A pure ticker change or split "
     "acquires nothing; the acquired company's old shares and the acquirer's "
-    "shares remain distinct property.")
+    "shares remain distinct property. A registered or affiliated account counts, "
+    "through a merger or a ticker change, the shares its own row of the event says "
+    "it received, and that row's election says whether it exchanged them (the "
+    "event's election where the row names none). One that held the old shares of a "
+    "merger whose accounts' rows give different ratios, with no row of its own, "
+    "counts them at the event's holdings-weighted ratio (CA-CORP-13).")
+
+_CA_MERGER_HOLDINGS = (
+    " The holdings are each account's as the pool books them: every earlier "
+    "split on the date it is applied, a trade settling after a split in "
+    "post-split shares, an earlier merger at each account's own ratio. Each "
+    "account's own long position (what its broker's close marks are read "
+    "against) takes its own ratio, a marked short the event's, as its pool "
+    "does; a pool whose delivery differs from those positions' is said.")
+
+# The rows a commission refund comes on and what names its trade: facts of
+# the parsers, one wording for CA-ACB-COMMREFUND and US-BASIS-COMMREFUND
+# (backlog TJ-5689).
+_COMMREFUND_ROWS = (
+    "an IB Commission Adjustments row naming the trade; an RBC or Questrade "
+    "trade-rebate row under a cash activity, which is no income and no "
+    "deposit")
+_COMMREFUND_NO_TRADE = (
+    " An IB refund that names no single trade stays a separate fee, with a "
+    "note. An RBC or Questrade rebate row names its trade only when it names "
+    "a security that has exactly one trade in the account's exports on or "
+    "before its date, with a commission at least the refund and in its "
+    "currency. A trade, for that count, is every row of the security in "
+    "that broker account that books shares or carries a commission (an "
+    "assignment's leg, a reinvested dividend, a transfer too); only a "
+    "purchase or a sale takes a refund. Any other is left UNBOOKED for a "
+    ".tt line, never booked by its amount alone.")
 
 _US_SHORT_HOLDING = (
     " For stock shorts, the same-security taxable lots in all supplied own "
@@ -1093,32 +1124,32 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
                  "currency the Bank does not publish, or a series it "
                  "stopped.", cont=True),
             Rule(R.CA_FX_02,
-                 "The rates file carries each rate over weekends and "
-                 "holidays for up to 7 days, and a day with no row there "
-                 "uses the latest row of the 5 days before, so a rate up "
-                 "to 12 days old is used (real Bank of Canada gaps are 4 "
-                 "days or less); a row with no rate after that, or a "
-                 "currency with no rates at all, stops the run naming the "
-                 "row's date and currency pair — taxjson carries no "
-                 "built-in rate (the stand-alone converters accept your "
-                 "own rate with --default-rate). "
-                 "`tjs fx-cash` counts a cash event with no rate "
-                 "row in those 5 days as unrated (named in its report), "
-                 "and `tjs crypto-sends` leaves a send (and a "
-                 "stablecoin pool row) with none unpriced.",
-                 cont=True),
+                 "The rates file carries each rate over weekends and holidays for up to 7 days, "
+                 "and a day with no row there uses the latest row of the 5 days before, so a rate "
+                 "up to 12 days old is used (real Bank of Canada gaps are 4 days or less). A row "
+                 "dated after the Bank's last published rate (today until it publishes, a trade "
+                 "settling after today) takes that rate, the books not clean until a run's rates "
+                 "hold its day's: of the filed year or an earlier one, the filing commands refuse "
+                 "it, and `tjs sum` and `tjs estimate` answer it with a warning while the year "
+                 "runs and refuse it once the year has ended; a later year's row is only said, "
+                 "and a sheltered account's is said aside. `tjs run` asks at most once an hour "
+                 "while the file lacks the rate of the last day the books need (the year's last "
+                 "day, or today while the year runs). A row with no rate after that, or a "
+                 "currency with no rates at all, stops the run naming the row's date and currency "
+                 "pair — taxjson carries no built-in rate (the stand-alone converters accept your "
+                 "own rate with --default-rate). `tjs fx-cash` counts a cash event with no rate "
+                 "row in those 5 days as unrated, `tjs crypto-sends` leaves a send (and a "
+                 "stablecoin pool row) with none unpriced; `tjs div-estimate`, `tjs stress` and "
+                 "`tjs harvest` estimate at the newest rate.", cont=True),
             Rule(R.CA_FX_04,
-                 "A futures contract is booked on its settled P/L: nothing "
-                 "is paid to open one, so its notional is never converted. "
-                 "Each close's P/L (commissions included, average cost of "
-                 "the open contracts; a negative price keeps its sign) is "
-                 "converted at that closing leg's rate. The average is "
-                 "taken over the open contracts of the same direction in "
-                 "ALL your taxable accounts (s.47), so which of them holds "
-                 "a contract does not change the gain; a fill closes only "
-                 "its own account's position, and a long in one account "
-                 "and a short in another are two positions, each realized "
-                 "in the year its account closes it;"),
+                 "A futures contract is booked on its settled P/L: nothing is paid to open "
+                 "one, so its notional is never converted. Each close's P/L (commissions "
+                 "included, average cost of the open contracts; a negative price keeps its "
+                 "sign) is converted at that closing leg's rate. The average is taken over the "
+                 "open contracts of the same direction in ALL your taxable accounts (s.47), so "
+                 "which of them holds a contract does not change the gain; a fill closes only "
+                 "its own account's position, and a long in one account and a short in another "
+                 "are two positions, each realized in the year its account closes it;"),
             Rule(R.CA_FX_05,
                  "Schedule 3 shows a gain as proceeds and a loss as ACB.",
                  cont=True),
@@ -1198,14 +1229,14 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
                  "Purchase commissions add to the ACB; sale commissions "
                  "are outlays.", cont=True),
             Rule(R.CA_ACB_COMMREFUND,
-                 "A commission refunded later (an IB Commission "
-                 "Adjustments row naming the trade) is netted against that "
+                 "A commission refunded later ("
+                 + _COMMREFUND_ROWS + ") is netted against that "
                  "trade's commission: a lower ACB for a purchase, a "
                  "smaller outlay for a sale. The trade may be in another "
                  "statement of the account (a December trade refunded in "
                  "January); a refund naming one execution of an order "
-                 "nets against that order. A refund that names no single "
-                 "trade stays a separate fee, with a note.", cont=True),
+                 "nets against that order."
+                 + _COMMREFUND_NO_TRADE, cont=True),
             Rule(R.CA_ACB_03,
                  "The single pool needs a full `tjs run` (not "
                  "`--account`, and no elections pending).", cont=True),
@@ -1497,7 +1528,7 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
                  "its average cost with no sale, and the receiver's sales "
                  "of them have no cost there. What the pairing leaves of "
                  "a row stays a transfer in or out; a move to or from a "
-                 "registered account is an in-kind move, never this."),
+                 "registered account is an in-kind move, never this. The position each account's broker marks are read against (CA-DISP-04) is the one it holds after the move: the sender's trades made by the move's date that settle after it are read before the move (a sale's close mark finds the shares it sold), and shares it bought by then are the move's, not the sender's again; a purchase traded after the move is the sender's own, even where the move took more than the files show it held."),
             Rule(R.CA_ACB_TRANSFER_BV,
                  "A broker's transfer rows in a taxable account are kept "
                  "out of the books. Shares that arrive from outside your "
@@ -2079,12 +2110,11 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
                  "trade dates: a buy traded in late December that settled "
                  "in January shows the December year."),
             Rule(R.CA_DISP_08,
-                 "Each Schedule 3 cell is rounded half-up to the cent and "
-                 "the ACB is the row's footing residual, never below 0.00 "
-                 "(a cent of rounding goes to the outlays). A net "
-                 "commission rebate (a negative commission or fee) is not "
-                 "an outlay: it stays netted in the proceeds, so OUTLAYS "
-                 "is never negative."),
+                 "PROCEEDS and GAIN are each the figure as taxjson holds it cut half up to the cent, OUTLAYS its own "
+                 "cut, and the ACB the row's footing residual, never below 0.00 on a sale (a deemed gain's nil-reset, "
+                 "CA-ACB-07, keeps its negative ACB): below it, OUTLAYS gives what the ACB lacks, and a row whose "
+                 "OUTLAYS is 0.00 too does not foot and says so. A net commission rebate (a negative commission or "
+                 "fee) is not an outlay: it stays netted in the proceeds, so OUTLAYS is never negative."),
         ]),
         ("Superficial loss (s.54)", [
             Rule(R.CA_SL_01,
@@ -2136,20 +2166,22 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
                  "the units sold, the units acquired in the window and the units held "
                  "at the end of day 30 — the last two taken per holder (your taxable "
                  "accounts as one pool, each registered or affiliated account alone; a "
-                 "call at its contract size) and summed; a move of your own between "
-                 "two of those accounts carries its units, the ones acquired in the "
-                 "window still counted as such where they are held at day 30, older "
-                 "ones never, a sale or move taking the older first. The same held "
-                 "unit may back the denials of two sales. A sale split into fills (one "
-                 "account's same-day sales with no buy between them) is one sale: its "
-                 "fills share the denial pro rata, its denied units are drawn on the "
-                 "replacements once, for the sale as a whole, in the order of CA-SL-10 "
-                 "(each holder up to the units it holds at day 30) and each fill takes "
-                 "its units' share of every replacement's draw, whichever fill is "
-                 "listed first or priced lower; the sale's moment is its last losing "
-                 "fill, where a replacement's ACB is raised. A held call contract "
-                 "counts once however often its series was bought and sold in the "
-                 "window. The denied part is loss x (those units / units sold)."),
+                 "call at its contract size) and summed; a move of your own between two "
+                 "of those accounts carries its units, the ones acquired in the window "
+                 "still counted as such where they are held at day 30, older ones "
+                 "never, a sale or move taking the older first. The same held unit may "
+                 "back the denials of two sales. A sale split into fills (one account's "
+                 "sales of one trade day that settle on one day, with no buy between "
+                 "them) is one sale: its fills share the denial pro rata, its denied "
+                 "units are drawn on the replacements once, for the sale as a whole, in "
+                 "the order of CA-SL-10 (each holder up to the units it holds at day "
+                 "30) and each fill takes its units' share of every replacement's draw, "
+                 "whichever fill is listed first or priced lower; the sale's moment is "
+                 "its last losing fill, where a replacement's ACB is raised. Fills of "
+                 "one trade day that settle on different days are separate sales, each "
+                 "with its own window (CA-SL-01). A held call contract counts once "
+                 "however often its series was bought and sold in the window. The "
+                 "denied part is loss x (those units / units sold)."),
             Rule(R.CA_SL_09,
                  "The denied amount is added to the ACB of the replacements held at the end of day 30 (an "
                  "acquisition whose position is sold out again before day 30 is no replacement; the others take it "
@@ -2465,7 +2497,7 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
                  "the pool lands on exactly the "
                  "shares delivered in total, cost unchanged — in the "
                  "gains and in the T1135 cost amounts alike; a note "
-                 "names the ratios.", cont=True),
+                 "names the ratios." + _CA_MERGER_HOLDINGS, cont=True),
             Rule(R.CA_CORP_03,
                  "Mergers: taxable_disposition (old shares sold at FMV; "
                  "new shares cost FMV)"),
@@ -2601,20 +2633,20 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
                  "Dividends are booked gross; withholding tax is its own "
                  "TAX row."),
             Rule(R.CA_INC_06,
-                 "A capital-gains dividend (T5 box 18, line 17400: a split-"
-                 "share or mutual-fund corporation's, ITA s.130.1(4)/"
-                 "s.131(1)) is a capital gain, not a dividend. No export "
-                 "labels it, so the books carry it as a dividend; list it "
-                 "in taxjson.toml's [[capital_gains_dividends]] (symbol — "
-                 "a bare root "
-                 "covers only its Canadian listings, never a preferred "
-                 "series or a foreign listing —, the year of its tax date "
-                 "or its pay date, amount or `all`) and divs-sum shows it "
-                 "apart while "
-                 "the estimate taxes it as a capital gain (50% inclusion, "
-                 "no gross-up or credit) and `tjs carryover` adds it "
-                 "to its year's net capital gain or loss. ACB is "
-                 "unchanged."),
+                 "A capital-gains dividend (T5 box 18, line 17400: a split-share "
+                 "or mutual-fund corporation's, ITA s.130.1(4)/s.131(1)) is a "
+                 "capital gain, not a dividend. No export labels it, so the books "
+                 "carry it as a dividend; list it in taxjson.toml's "
+                 "[[capital_gains_dividends]] (symbol — a bare root covers only "
+                 "its Canadian listings, never a preferred series or a foreign "
+                 "listing —, the year of its tax date or its pay date, amount or "
+                 "`all`) and divs-sum shows it apart while the estimate taxes it "
+                 "as a capital gain (50% inclusion, no gross-up or credit) and "
+                 "`tjs carryover` adds it to its year's net capital gain or loss. "
+                 "Each account's .sum keeps the broker's gross dividend with an "
+                 "`of which T5 box 18` line under it, and `tjs sum` shows it in "
+                 "its CG-DIV column, out of DIVIDEND (the two add to the gross): "
+                 "one split, one figure in every view. ACB is unchanged."),
             Rule(R.CA_SLIP_01,
                  "`tjs slip-audit` compares each T5 and T3 slip with "
                  "the books' income of its account, box by box: T5 24/10 "
@@ -3767,56 +3799,56 @@ def _usa(s: Dict[str, Any]) -> List[RuleSection]:
             Rule(R.US_FX_01, "Amounts are in USD.",
                  keys=("base_currency",)),
             Rule(R.US_FX_02,
-                 "Other currencies are converted at the Yahoo Finance "
-                 "daily rate for its date (the settle date for trades; "
-                 "income, withholding and fees the day they are paid). "
-                 "The rates file carries "
-                 "each rate over weekends and holidays for up to 7 days, "
-                 "and a day with no row there uses the latest row of the "
-                 "5 days before, so a rate up to 12 days old is used; a "
-                 "row with no rate after that, or a currency with no "
-                 "rates at all, stops the run naming the row's date and "
-                 "currency pair — taxjson carries no built-in rate (the "
-                 "stand-alone converters accept your own rate with "
-                 "--default-rate). `tjs fx-cash` counts a cash event with no rate row in those "
-                 "5 days as unrated (named in its report), and `tjs "
-                 "crypto-sends` leaves a send (and a stablecoin pool row) "
-                 "with none unpriced.", cont=True),
+                 "Other currencies are converted at the Yahoo Finance daily rate for its date "
+                 "(the settle date for trades; income, withholding and fees the day they are "
+                 "paid). The rates file carries each rate over weekends and holidays for up to 7 "
+                 "days, and a day with no row there uses the latest row of the 5 days before, so "
+                 "a rate up to 12 days old is used. A row dated after Yahoo Finance's last closed "
+                 "day (today, a trade settling after today) takes its rate, the books not clean "
+                 "until a run's rates hold its day's (`tjs run`, `tjs sum` and `tjs checklist` "
+                 "say it): of the filed year or an earlier one, the filing commands refuse it, "
+                 "and `tjs sum` and `tjs estimate` answer it with a warning while the year runs "
+                 "and refuse it once the year has ended; a later year's row is only said, and a "
+                 "sheltered account's is said aside. `tjs run` asks at most once an hour while "
+                 "the file lacks the rate of the last day the books need (the year's last day, or "
+                 "today while the year runs). A row with no rate after that, or a currency with "
+                 "no rates at all, stops the run naming the row's date and currency pair — "
+                 "taxjson carries no built-in rate (the stand-alone converters accept your own "
+                 "rate with --default-rate). `tjs fx-cash` counts a cash event with no rate row "
+                 "in those 5 days as unrated (named in its report), `tjs crypto-sends` leaves a "
+                 "send (and a stablecoin pool row) with none unpriced; `tjs div-estimate`, `tjs "
+                 "stress` and `tjs harvest` estimate at the newest rate.", cont=True),
             Rule(R.US_FX_03,
-                 "Gains on holding foreign cash (§988) are ordinary "
-                 "income, not capital gains, and are NOT in the Form 8949 "
-                 "totals; `tjs fx-cash` applies one method: every "
-                 "spend of a foreign currency is a disposition, with one "
-                 "pooled average basis per currency across the taxable "
-                 "accounts; a conversion is at the US-dollar amount "
-                 "actually paid or received, its commission included; a "
-                 "move between two of your "
-                 "own accounts in the books is not a disposition (the "
-                 "units and their basis stay in the one pool while in "
-                 "transit); money "
+                 "Gains on holding foreign cash (§988) are ordinary income, "
+                 "not capital gains, and are NOT in the Form 8949 totals; "
+                 "`tjs fx-cash` applies one method: every spend of a foreign "
+                 "currency is a disposition, with one pooled average basis "
+                 "per currency across the taxable accounts; a conversion is "
+                 "at the US-dollar amount actually paid or received, its "
+                 "commission included; a move between two of your own "
+                 "accounts in the books is not a disposition (the units and "
+                 "their basis stay in the one pool while in transit); money "
                  "from outside the books has the basis you declare (the "
                  "day's rate only when you opt in with `spot`), and money "
                  "leaving them is declared too; a negative balance in a "
-                 "broker account is a debt in that currency, realised "
-                 "when repaid. The whole net counts: there is no $200 "
-                 "annual exemption, and the §988(e) exclusion for "
-                 "personal transactions is not modelled. The cash a "
-                 "corporate action pays (cash in lieu of a fraction, §356 "
-                 "boot) is currency received; a share-for-share exchange "
-                 "and securities moved in kind (into or out of a "
-                 "retirement plan, or arriving at the broker's book "
-                 "value) move none; a stablecoin is property "
-                 "(US-CRYPTO-02), "
-                 "never cash. The default ledger reads only the trades "
-                 "and income, so its figure is NOT RELIABLE and is never "
-                 "shown as reportable; the opt-in ledger v2 "
-                 "(fx_cash_ledger = \"v2\", under audit) reads "
-                 "conversions, deposits, withdrawals and statement "
-                 "balances and computes nothing — listing why — instead "
-                 "of guessing; an account of a broker whose export it "
-                 "does not read (Webull, the generic importer) that moves "
-                 "foreign cash is refused until its .tt cash lines are "
-                 "declared complete (`CASHBOOK <book> complete`).",
+                 "broker account is a debt in that currency, realised when "
+                 "repaid. The whole net counts: there is no $200 annual "
+                 "exemption, and the §988(e) exclusion for personal "
+                 "transactions is not modelled. The cash a corporate action "
+                 "pays (cash in lieu of a fraction, §356 boot) is currency "
+                 "received; a share-for-share exchange and securities moved "
+                 "in kind (into or out of a retirement plan, or arriving at "
+                 "the broker's book value) move none; a stablecoin is "
+                 "property (US-CRYPTO-02), never cash. The default ledger "
+                 "reads only the trades and income, so its figure is NOT "
+                 "RELIABLE and is never shown as reportable; the opt-in "
+                 "ledger v2 (fx_cash_ledger = \"v2\", under audit) reads "
+                 "conversions, deposits, withdrawals and statement balances "
+                 "and computes nothing — listing why — instead of guessing; "
+                 "an account of a broker whose export it does not read "
+                 "(Webull, the generic importer) that moves foreign cash is "
+                 "refused until its .tt cash lines are declared complete "
+                 "(`CASHBOOK <book> complete`).",
                  keys=("fx_cash_gains", "fx_cash_ledger",
                        "fx_cash_inflow_cost")),
         ]),
@@ -3829,14 +3861,14 @@ def _usa(s: Dict[str, Any]) -> List[RuleSection]:
                  "Purchase commissions add to basis; sale commissions "
                  "reduce proceeds.", cont=True),
             Rule(R.US_BASIS_COMMREFUND,
-                 "A commission refunded later (an IB Commission "
-                 "Adjustments row naming the trade) is netted against that "
+                 "A commission refunded later ("
+                 + _COMMREFUND_ROWS + ") is netted against that "
                  "trade's commission: a lower basis for a purchase, higher "
                  "proceeds for a sale. The trade may be in another "
                  "statement of the account (a December trade refunded in "
                  "January); a refund naming one execution of an order "
-                 "nets against that order. A refund that names no single "
-                 "trade stays a separate fee, with a note.", cont=True),
+                 "nets against that order."
+                 + _COMMREFUND_NO_TRADE, cont=True),
             Rule(R.US_HOLD_01,
                  "Long-term when held more than one year, otherwise "
                  "short-term." + _US_SHORT_HOLDING),

@@ -120,7 +120,7 @@ GROUPS: Tuple[Tuple[str, Tuple[str, ...], Doc], ...] = (
         ))),
     (LOOKUPS, ("QUOTE", "EXTRACT", "CRYPTO", "T1135", "SIMILAR", "STABLE",
                "SPLITSHARE", "INDEXOPT", "SECFUT", "EVENING", "MULT",
-               "VENUE"),
+               "VENUE", "WITHHOLD"),
      ("They change no symbol in the books.", (
          ("QUOTE SYMBOL YAHOO_SYMBOL [RATIO]",
           "the Yahoo spelling a price lookup uses"),
@@ -140,6 +140,8 @@ GROUPS: Tuple[Tuple[str, Tuple[str, ...], Doc], ...] = (
          ("EVENING ROOT [NO]", "an option root with a Cboe evening session"),
          ("MULT SYMBOL N", "an option's contract size"),
          ("VENUE IBCODE SUFFIX|NO", "an IB listing exchange and its suffix"),
+         ("WITHHOLD SYMBOL PERCENT [since=DATE]", "the payer's withholding "
+          "rate on a dividend an export gives net only"),
      ))),
     (RETIRED, tuple(RETIRED_KEYWORDS), ("", (
         ("TRADINGVIEW ...", "the removed TradingView export: taxjson "
@@ -670,7 +672,10 @@ def meaning(text: str) -> tuple:
             tuple(s for s, _w, _l in side.similar),
             side.stable, side.splitshare, side.indexopt, side.secfut,
             side.evening,
-            side.mult, side.venue, len(problems), len(notes),
+            side.mult, side.venue,
+            tuple(sorted((k, tuple((sn, r) for sn, r, _w, _l in v))
+                         for k, v in side.withhold.items())),
+            len(problems), len(notes),
             len(side.problems), len(side.retired),
             tuple(sorted(tmap.case_spellings.items())))
 

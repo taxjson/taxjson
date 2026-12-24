@@ -19,11 +19,8 @@ from tax_rules import rule
 from taxjson.rules import ids as R
 
 from _planted_rates import plant
-from _qa_project import gains, project, tj, toml
-
-
-def _sales(root, sym):
-    return [g for g in gains(root) if g.get("qty") and g.get("symbol") == sym]
+from _qa_project import project, tj, toml
+from _support.tt_projects import snapshot_premium_sales, _sales
 
 
 def _gain(root, sym):
@@ -45,12 +42,7 @@ class TestALaterPlainTradeTakesNoPremiumTheSnapshotHolds(unittest.TestCase):
                 f"OPENING 2025-12-31 SYNQ.US 100 {cur} 1100 2024-06-03\n"
                 + buy.format(c=cur))
 
-    def _run(self, country, book):
-        with tempfile.TemporaryDirectory() as d:
-            root = project(d, "p", {"margin/book.tt": book})
-            (root / "taxjson.toml").write_text(toml(country, year=2026))
-            tj(root, "run", "--no-input")
-            return _sales(root, "SYNQ.US")
+    _run = staticmethod(snapshot_premium_sales)
 
     @rule(R.CA_OPEN_03)
     def test_canada_the_item_s_own_book(self):

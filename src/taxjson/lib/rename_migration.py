@@ -22,19 +22,21 @@ from taxjson.lib.dated_events import (RENAMES_TT, DatedEventError,
                                       resolve_renames)
 
 
-def _has_inputs(root: Path, acct: str) -> bool:
+def _has_inputs(root: Path, acct: str, *, tt: bool = True) -> bool:
     """The account's inputs folder holds a file a run builds books from:
     a .tt or an activity .csv (not a hidden file or an Office lock file,
     a redacted copy or a positions report, as the run skips them; a
     README or a sidecar builds none, so no run would ever cure a refusal
-    keyed on it: backlog TJ-1182). A .csv that cannot be read as an
-    export counts: the run stops on it and says why."""
+    keyed on it: backlog TJ-1182, TJ-6002). A .csv that cannot be read as an
+    export counts: the run stops on it and says why. `tt` False: an
+    activity .csv only (the exports whose cash events a run records: lib/
+    cash_events)."""
     from taxjson.lib.brokerages.detect import detect
     folder = _PL.inputs_dir(Path(root)) / acct
     try:
         files = [p for p in folder.iterdir()
                  if p.is_file() and not p.name.startswith((".", "~$"))
-                 and p.suffix.lower() in (".csv", ".tt")
+                 and p.suffix.lower() in ((".csv", ".tt") if tt else (".csv",))
                  and not _PL.redacted_copy_beside_exports(p)]
     except OSError:
         return False

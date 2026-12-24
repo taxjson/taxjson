@@ -166,7 +166,7 @@ class TestFuturesLongShortTimeline(unittest.TestCase):
         with contextlib.redirect_stderr(err):
             r = run_gains(list(book), [], [], GainsRequest(
                 country='canada', taxable=True, year=2025,
-                cost_timeline=True, phantom_hint=False))
+                cost_timeline=True, phantom_hint=False), unconverged='caller')
             w = walk_costs([t.to_dict() for t in book], 2025, {},
                            timeline=r['cost_timeline'])
         self.assertAlmostEqual(r['summary']['total_disallowed'], 50.0,
@@ -379,7 +379,7 @@ class TestJanuaryOptionCloseForDecemberDelivery(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             return txs, run_gains(list(txs), [], [], GainsRequest(
                 country='canada', taxable=True, year=2025,
-                cost_timeline=True, phantom_hint=False))
+                cost_timeline=True, phantom_hint=False), unconverged='caller')
 
     def _year_end(self, close_date):
         from taxjson.bin.taxjson_t1135 import walk_costs

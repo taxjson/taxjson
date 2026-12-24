@@ -1,4 +1,4 @@
-"""A ticker.map file read from disk: _parse_map_file (a project's map
+"""A ticker.map file read from disk: parse_map_file (a project's map
 with its tobase.map overlay, lib/tobase_map; parsed once a process
 while what it reads is unchanged, _PARSED), map_file_problems (the
 lines `tjs run` refuses), load_map_file (the TickerMap, its problems
@@ -38,7 +38,7 @@ _PARSED: "OrderedDict[Tuple[Any, ...], ParsedMap]" = OrderedDict()
 _PARSED_LOCK = threading.Lock()
 
 
-def _parse_map_file(file_path: Path) -> ParsedMap:
+def parse_map_file(file_path: Path) -> ParsedMap:
     """_parse_map_text of the file at `file_path` (a non-UTF-8 map is a
     one-line error naming it, S053-06; a BOM is dropped). A project's
     ticker.map is read with its tobase.map (lib/tobase_map: the
@@ -103,7 +103,7 @@ def map_file_problems(file_path: Path) -> List[str]:
     dropped), each as `<file>:<lineno>: <message>`. `tjs run`
     refuses a map with any: a dropped TOBASE/GLOBAL/JOURNAL rule
     silently changes ACB pools and the Schedule 3 gain (S009-03)."""
-    return _parse_map_file(file_path)[1]
+    return parse_map_file(file_path)[1]
 
 
 def load_map_file(file_path: Path) -> "TickerMap":
@@ -112,7 +112,7 @@ def load_map_file(file_path: Path) -> "TickerMap":
     (`tjs run` refuses such a map up front — map_file_problems),
     said once (lib/ticker_map.say_map_message)."""
     from taxjson.lib.ticker_map import map_problem_line, say_map_message
-    tmap, problems, notes = _parse_map_file(file_path)
+    tmap, problems, notes = parse_map_file(file_path)
     for msg in problems:
         say_map_message(map_problem_line(msg))
     for msg in notes:

@@ -453,10 +453,14 @@ class TestKrakenInstantTradeAcrossExports(unittest.TestCase):
         r, _side = _brokerage({"kr_2025.csv": _KL_H2 + _SPEND,
                                "kr_2026.csv": _KL_H2 + other}, "kraken")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("warning: UNBOOKED: Kraken ledger refid R1***: orphan "
-                      "spend row", r.stderr)
-        self.assertIn("warning: UNBOOKED: Kraken ledger refid R2***: orphan "
-                      "receive row", r.stderr)
+        # Each named by its row's key first (TJ-5652), then its date,
+        # leg and amount (TJ-5663).
+        self.assertRegex(r.stderr, r"warning: UNBOOKED: \[row=kr_2025\.csv:2:[0-9a-f]{16}\] "
+                                   r"2025-12-31 orphan spend 2 SOL \(Kraken ledger refid "
+                                   r"R1\*\*\*\)")
+        self.assertRegex(r.stderr, r"warning: UNBOOKED: \[row=kr_2026\.csv:2:[0-9a-f]{16}\] "
+                                   r"2025-12-31 orphan receive 1 ETH \(Kraken ledger refid "
+                                   r"R2\*\*\*\)")
         self.assertEqual(_trades(r), [])
 
     def test_restated_leg_is_refused(self):

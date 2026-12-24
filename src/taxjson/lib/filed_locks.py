@@ -16,6 +16,7 @@ from taxjson.project.settings import as_settings
 import json
 import os
 from datetime import date, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Mapping, Any, Dict, List, Optional, Tuple
 
@@ -31,10 +32,18 @@ PROG = "taxjson-filed"
 # What aggregates_from_gains holds a row to before its views read it:
 # the dates and every figure a GainRow reads (TJ-3034).
 _VIEW_FIELDS = money_keys(GainRow) + ("date", "date_settle")
+# An account's T5 box 18 capital-gains dividends of the year, to the cent:
+# recorded by close-year when taxjson.toml names [[capital_gains_dividends]]
+# (record_box18), a key added beside `dividend`, which stays the gross.
+# income_as_summed leaves it out of the income, as `tjs sum`'s DIVIDEND
+# does; check-filed compares it (box18_now; backlog TJ-5660). A lock closed
+# before has none: its income is what it recorded, and no box 18 is
+# compared.
+CG_DIVIDENDS = "capital_gains_dividends"
 # The per-account and total figures a lock records as numbers.
 _NUMERIC_KEYS = ("realized", "disallowed", "income", "dividend", "pil",
                  "proceeds", "st_gain", "lt_gain", "dispositions",
-                 "tainted")
+                 "tainted", CG_DIVIDENDS)
 # The RETURN row's figures (close-year's _return_row_totals).
 _RETURN_ROW_KEYS = ("realized", "disallowed")
 
@@ -90,13 +99,20 @@ def aggregates_from_gains(doc: Dict[str, Any],
                           account: Optional[str] = None, *,
                           crypto: bool = False,
                           year: Optional[int] = None,
-                          rounded: bool = True) -> Dict[str, Any]:
+                          rounded: bool = True,
+                          box18: Optional[Mapping[str, float]] = None) -> Dict[str, Any]:
     """The filing-relevant aggregate set from one gains document —
     optionally restricted to one account's entries (used when the
     document is a blended combined run). `crypto`: the account's
     dispositions go on the crypto-asset line. `rounded=False` returns
     the money totals unrounded (close-year sums the accounts and rounds
-    ONCE — S031-20)."""
+    ONCE — S031-20). `box18`: the account's box 18 parts (run_parts'
+    `of_account`): a row its entry names whole counts in `dividend` and
+    `income` at its part (cg_dividends `counted_dividend`, TJ-6106). The
+    money is added exactly: each unrounded total is that Decimal, each
+    rounded one cut from it (0.1 + 0.7 + 0.005 is 0.805, `realized` 0.81;
+    floats made 0.80: TJ-5056)."""
+    from taxjson.lib.cg_dividends import counted_dividend
     if not isinstance(doc, dict):
         raise ValueError("not a gains document (expected a JSON object)")
     # The date the file was year-scoped on also places a 2024
@@ -105,9 +121,9 @@ def aggregates_from_gains(doc: Dict[str, Any],
         doc.get("summary"), dict) else {}).get("tax_date_basis") or "")
     date_key = "date" if _basis == "trade" else "date_settle"
     entries: List[Dict[str, Any]] = []
-    realized = disallowed = income = 0.0
-    dividend = pil = 0.0
-    proceeds = st_gain = lt_gain = 0.0
+    realized = disallowed = Decimal(0)
+    dividend = pil = Decimal(0)
+    proceeds = st_gain = lt_gain = Decimal(0)
     dispositions = tainted = 0
     # Every row held to the gains-row contract first: a disposition
     # without its gain or units was skipped here in silence and left out
@@ -136,16 +152,15 @@ def aggregates_from_gains(doc: Dict[str, Any],
             continue
         v = GainRow(e)
         if kind == "income":
-            dividend += float(v.dividend or 0.0)
-            pil += float(v.pil or 0.0)
+            dividend += M.of(counted_dividend(box18, e.get("id"), float(v.dividend or 0.0)))
+            pil += M.of(v.pil or 0)
             continue
         entries.append(e)
-        gain = float(v.gain or 0.0)
+        gain = M.of(v.gain or 0)
         realized += gain
-        disallowed += float(v.disallowed_amount
-                            or e.get("disallowed") or 0.0)
+        disallowed += M.of(v.disallowed_amount or e.get("disallowed") or 0)
         dispositions += 1
-        proceeds += float(v.proceeds or 0.0)
+        proceeds += M.of(v.proceeds or 0)
         term = str(e.get("term") or "")
         if term == "SHORT_TERM":
             st_gain += gain
@@ -158,31 +173,30 @@ def aggregates_from_gains(doc: Dict[str, Any],
         if account is not None and e.get("account") != account:
             continue
         tainted += 1
-    income = dividend + pil
+    x = {"realized": realized, "disallowed": disallowed, "income": dividend + pil,
+         "dividend": dividend, "pil": pil, "proceeds": proceeds,
+         "st_gain": st_gain, "lt_gain": lt_gain}
     if not rounded:
-        return {"realized": realized, "disallowed": disallowed,
-                "income": income, "dividend": dividend, "pil": pil,
-                "proceeds": proceeds, "st_gain": st_gain,
-                "lt_gain": lt_gain}
+        return x
     return {
-        "realized": M.shown(realized, 2),
-        "disallowed": M.shown(disallowed, 2),
+        "realized": M.json_money(x["realized"], 2),
+        "disallowed": M.json_money(x["disallowed"], 2),
         "dispositions": dispositions,
-        "income": M.shown(income, 2),
+        "income": M.json_money(x["income"], 2),
         # A dividend and a payment in lieu go on different lines (a PIL
         # is not a taxable dividend: no gross-up, no dividend tax
         # credit), so a reclassification between them moves the filed
         # return even when their sum does not (S032-06).
-        "dividend": M.shown(dividend, 2),
-        "pil": M.shown(pil, 2),
+        "dividend": M.json_money(x["dividend"], 2),
+        "pil": M.json_money(x["pil"], 2),
         "tainted": tainted,
         # The ENGINE's net proceeds (sell-side costs netted, a short
         # cover's negated cost) — not a return line; the return's lines
         # are in form_lines (R1-281). A US ST<->LT term flip changes tax
         # owed with realized unchanged, so ST/LT are locked too.
-        "proceeds": M.shown(proceeds, 2),
-        "st_gain": M.shown(st_gain, 2),
-        "lt_gain": M.shown(lt_gain, 2),
+        "proceeds": M.json_money(x["proceeds"], 2),
+        "st_gain": M.json_money(x["st_gain"], 2),
+        "lt_gain": M.json_money(x["lt_gain"], 2),
         "form_lines": {k: M.shown(v, 2) for k, v in
                        form_lines(entries, crypto=crypto, year=year,
                                   date_key=date_key).items()},
@@ -191,11 +205,13 @@ def aggregates_from_gains(doc: Dict[str, Any],
 
 def income_as_summed(lock: Dict[str, Any]) -> Optional[float]:
     """A lock's income as `tjs sum`'s taxable SUBTOTAL row adds it:
-    each account's DIVIDEND and PIL to the cent, summed. The lock's
-    `totals` round the accounts' unrounded sum once (what check-filed
-    compares), a cent or so apart: close-year and `tjs years` show
-    this (display only; backlog TJ-0212). None when the lock has no
-    per-account figures."""
+    each account's DIVIDEND and PIL to the cent, summed, its T5 box 18
+    capital-gains dividends (CG_DIVIDENDS, when the lock records them)
+    out of the DIVIDEND, as `tjs sum` takes them out (backlog TJ-5660).
+    The lock's `totals` round the accounts' unrounded sum once, the
+    gross (what check-filed compares), a cent or so apart: close-year
+    and `tjs years` show this (display only; backlog TJ-0212). None when
+    the lock has no per-account figures."""
     accts = lock.get("accounts") if isinstance(lock, dict) else None
     if not isinstance(accts, dict) or not accts:
         return None
@@ -205,13 +221,127 @@ def income_as_summed(lock: Dict[str, Any]) -> Optional[float]:
             return None
         parts = ([a.get("dividend"), a.get("pil")]
                  if "dividend" in a or "pil" in a else [a.get("income")])
-        for v in parts:
+        for v, sign in [(v, 1) for v in parts] + [(a.get(CG_DIVIDENDS), -1)]:
             if v is None:
                 continue
             if isinstance(v, bool) or not isinstance(v, (int, float)):
                 return None
-            total += M.shown(float(v), 2)
+            total += sign * M.shown(float(v), 2)
     return M.shown(total, 2) + 0.0
+
+
+def box18_locked(lock: Mapping[str, Any]) -> float:
+    """The T5 box 18 capital-gains dividends a lock records (each
+    account's CG_DIVIDENDS, to the cent, summed; 0.0 for none): the part
+    of its income `tjs sum`'s taxable SUBTOTAL and income_as_summed leave
+    out, which close-year --details names on a line of its own."""
+    accts = lock.get("accounts") if isinstance(lock, Mapping) else None
+    vals = [a.get(CG_DIVIDENDS) for a in (accts.values() if isinstance(accts, dict) else ())
+            if isinstance(a, dict)]
+    return M.shown(sum(M.shown(float(v), 2) for v in vals
+                       if isinstance(v, (int, float)) and not isinstance(v, bool)), 2) + 0.0
+
+
+def records_box18(lock: Mapping[str, Any]) -> bool:
+    """Whether a lock records CG_DIVIDENDS on any account (record_box18:
+    closed with [[capital_gains_dividends]] entries, since backlog TJ-5660).
+    One that does not was closed before, or without entries: its income is
+    the gross, and no box 18 is compared."""
+    accts = lock.get("accounts") if isinstance(lock, Mapping) else None
+    return isinstance(accts, dict) and any(isinstance(a, dict) and CG_DIVIDENDS in a
+                                           for a in accts.values())
+
+
+def box18_left_out(lock: Mapping[str, Any]) -> Optional[float]:
+    """The T5 box 18 capital-gains dividends income_as_summed leaves out
+    of a lock's income (box18_locked), or None when the lock records none
+    (records_box18): its income is the gross, nothing left out. `tjs years
+    --json` gives it beside each year's `income` (`capital_gains_dividends`,
+    schema_version 3), so a reader tells the two meanings apart."""
+    return box18_locked(lock) if records_box18(lock) else None
+
+
+def box18_of_run(cfg: Mapping[str, Any], work: Path,
+                 year: int) -> Optional[Dict[str, float]]:
+    """{account: its T5 box 18 capital-gains dividends of `year`}, unrounded,
+    from the split the last `tjs run` wrote in `work` (lib/cg_dividends
+    SPLIT_FILE, read_split): the figure each account's .sum took, which
+    close-year records (record_box18) and check-filed compares (box18_now)
+    (backlog TJ-5660). None when taxjson.toml names no
+    [[capital_gains_dividends]]: the run writes no split then. A split
+    that cannot be read is an InputFileError naming it (exit 2), and so is
+    the split of a run that was no full one (cg_dividends `partial`: a `tjs
+    run --account`, a run stopped at corp-action elections): a lock is
+    never closed on, nor compared with, the box 18 such a run left whole
+    or split beside another run's reports. The stale-books refusal stops
+    close-year and check-filed before this on such books; this is the
+    reader's own word (TJ-5722's second review)."""
+    split = _run_split(cfg, work)
+    return None if split is None else split.by_account(year)
+
+
+def _run_split(cfg: Mapping[str, Any], work: Path) -> Any:
+    """The split the last full `tjs run` wrote (cg_dividends Box18Split),
+    or None without entries; the refusals of box18_of_run."""
+    from taxjson.lib import cg_dividends as CGD
+    if not CGD.has_entries(cfg):
+        return None
+    path = Path(work) / CGD.SPLIT_FILE
+    split = CGD.read_split(path)
+    if split.partial:
+        from taxjson.lib.json_input import InputFileError
+        raise InputFileError(
+            f"{path}: the T5 box 18 split of a run that was no full run (a `tjs "
+            f"run --account`, or one stopped at corp-action elections) — re-run "
+            f"`tjs run`")
+    return split
+
+
+def run_parts(cfg: Mapping[str, Any], work: Path,
+              lock: Optional[Mapping[str, Any]] = None) -> Any:
+    """The split the last full `tjs run` wrote (box18_of_run's, refused
+    alike), whose `of_account` each account's aggregates count a row its
+    entry names whole at (aggregates_from_gains `box18`: cg_dividends
+    `counted_dividend`, TJ-6106), as `tjs sum` and the `.sum` count it:
+    close-year's; check-filed's for a lock that records CG_DIVIDENDS
+    (`lock`, records_box18). None without entries, or for a lock closed
+    before, whose gross is compared with the rows as they are."""
+    if lock is not None and not records_box18(lock):
+        return None
+    return _run_split(cfg, work)
+
+
+def record_box18(cfg: Mapping[str, Any], work: Path, year: int,
+                 accounts: Dict[str, Dict[str, Any]]) -> float:
+    """close-year: with [[capital_gains_dividends]] entries, each locked
+    account's box 18 of `year` (box18_of_run) recorded in its aggregates
+    (`accounts`) under CG_DIVIDENDS, to the cent, 0 for none, beside its
+    gross `dividend`; returns their unrounded total (the lock's
+    `slip_gains`). Without entries nothing is added and 0 returned: the
+    lock is the one it was."""
+    mine = box18_of_run(cfg, work, year)
+    if mine is None:
+        return 0.0
+    for acct, agg in accounts.items():
+        agg[CG_DIVIDENDS] = M.shown(mine.get(acct, 0.0), 2) + 0.0
+    return sum(mine.get(acct, 0.0) for acct in sorted(accounts))
+
+
+def box18_now(lock: Mapping[str, Any], cfg: Mapping[str, Any], work: Path,
+              year: int, recomputed: Dict[str, Optional[Dict[str, Any]]]) -> None:
+    """check-filed: a lock that records CG_DIVIDENDS (record_box18) gets
+    each recomputed account's beside it, as the last run split it
+    (box18_of_run), to the cent; 0 for none, or for every account once
+    taxjson.toml names no entry (one taken out after filing drifts). A
+    lock closed before records none and gets none: its `dividend` and
+    `income`, the gross, are compared with the gross as they were, and no
+    box 18 is (backlog TJ-5660)."""
+    if not records_box18(lock):
+        return
+    mine = box18_of_run(cfg, work, year) or {}
+    for acct, cur in recomputed.items():
+        if cur is not None:
+            cur[CG_DIVIDENDS] = M.shown(mine.get(acct, 0.0), 2) + 0.0
 
 
 def lock_country_problem(lock: Dict[str, Any], settings: Dict[str, Any],
@@ -453,8 +583,9 @@ def lock_damage(lock: Any, year: Any, label: str) -> Optional[str]:
     the file's) and its `carryforwards` block
     (block_problem — each present section with its closing
     balance, numbers, one entry per year, no negative balance), and its
-    `fx_cash_v2` close (fx_cash_v2.close_problem). `year` None: the
-    year field is not judged."""
+    `fx_cash_v2` close (fx_cash_v2.close_problem), and its
+    `assumed_withholding` record (assumed_withholding.record_problem).
+    `year` None: the year field is not judged."""
     if year is None and isinstance(lock, dict):
         year = lock.get("year")
     prob = lock_shape_problem(lock, year)
@@ -470,6 +601,13 @@ def lock_damage(lock: Any, year: Any, label: str) -> Optional[str]:
         # (backlog TJ-0068).
         from taxjson.lib.fx_cash_v2 import close_problem
         prob = close_problem(lock["fx_cash_v2"], year)
+        if prob:
+            return f"{label}: {prob}"
+    if isinstance(lock, dict) and "assumed_withholding" in lock:
+        # The year's income inferred at an assumed withholding rate: read
+        # as none, or dropped, the word would be lost (backlog TJ-6180).
+        from taxjson.lib.assumed_withholding import record_problem
+        prob = record_problem(lock["assumed_withholding"])
         if prob:
             return f"{label}: {prob}"
     return None

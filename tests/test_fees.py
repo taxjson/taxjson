@@ -224,12 +224,14 @@ def _no_token(token):
 
 class TestFeesJsonContract(unittest.TestCase):
     """`fees-sum --json` (= taxjson-fees-sum --json): the contract's
-    schema_version (lib/json_contract), and a NaN figure written as
-    null, as `_json_out` writes it: json.dumps' bare NaN is not JSON."""
+    schema_version (lib/json_contract), and a NaN figure refused, nothing
+    written, the document and the key named (the owner's decision of
+    2026-12-10, backlog TJ-5889: it was null)."""
 
-    def test_schema_version_and_a_nan_fee_as_null(self):
+    def test_schema_version_and_a_nan_fee_refused(self):
         from taxjson.bin.taxjson_fees import render_json
         from taxjson.lib.json_contract import SCHEMAS
+        from taxjson.lib.json_input import NonFiniteOutputError
         nan = float("nan")
         # A made-up bucket whose fee is not a number.
         stats = {"trades": 1, "fee": nan, "fees": [nan], "notional_fee": 0.0,
@@ -238,15 +240,17 @@ class TestFeesJsonContract(unittest.TestCase):
         bucket = {"base": stats, "cur": {"CAD": stats}}
         info = {"files_read": 1, "rows": 1, "dups": 0, "no_id": 0,
                 "skipped": [], "zero_fee": []}
-        text = render_json({"ib": bucket}, bucket, info, to_curr="CAD",
-                           by_account=False, year=2026)
-        doc = json.loads(text, parse_constant=_no_token)
+        with self.assertRaises(NonFiniteOutputError) as cm:
+            render_json({"ib": bucket}, bucket, info, to_curr="CAD",
+                        by_account=False, year=2026)
+        self.assertIn("refusing to write `tjs fees-sum --json`: a non-finite figure", str(cm.exception))
+        # A document of finite figures, and the no-data one, carry the number.
+        ok = dict(stats, fee=1.5, fees=[1.5], fee_stocks=1.5)
+        doc = json.loads(render_json({"ib": {"base": ok, "cur": {"CAD": ok}}},
+                                     {"base": ok, "cur": {"CAD": ok}}, info, to_curr="CAD",
+                                     by_account=False, year=2026), parse_constant=_no_token)
         self.assertEqual(doc["schema_version"], SCHEMAS["fees-sum"])
-        self.assertIsNone(doc["total"]["total"])
-        self.assertIsNone(doc["total"]["by_currency"]["CAD"]["per_share"])
-        self.assertIsNone(doc["brokerages"]["ib"]["mean"])
         self.assertEqual(doc["total"]["trades"], 1)
-        # The no-data document carries the number too.
         empty = json.loads(render_json({}, {"total": 0.0}, info, to_curr=None,
                                        by_account=False, year=2026))
         self.assertEqual(empty["schema_version"], SCHEMAS["fees-sum"])

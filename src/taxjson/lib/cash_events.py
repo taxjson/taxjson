@@ -165,7 +165,12 @@ def apply_declarations(events: List[Dict[str, Any]],
       takes part for the lines without one: a line alike beside it is
       `unclear` in the same run, not once the first is removed.
     `refused_lines` lists what is marked, for the ledger and `tjs cash`.
-    A move still undeclared that a line written for it would fit a
+    A line that declares no move and was written for a row that is a
+    commission refund (an event marked `refund`, cash_lines `refund`:
+    an RBC or Questrade trade rebate, read as a deposit until backlog
+    TJ-5689) is marked `refund` with the event (`_mark_refunds`): the
+    row's cash is in the books already, and the line would count it a
+    second time. A move still undeclared that a line written for it would fit a
     PARKED event alike with is marked `row_needed`: the line asked for
     is printed with its `row=` (the ledger's question, `tt_line`), so
     that it is taken as it is copied.
@@ -177,7 +182,7 @@ def apply_declarations(events: List[Dict[str, Any]],
     place; the ledger (lib/fx_cash_v2.build) and `tjs cash` read the
     same declarations."""
     moves = [e for e in events if e["kind"] == "CASHMOVE"]
-    parked = [e for e in events if e["kind"] == "PARKED"
+    parked = [e for e in events if e["kind"] == "PARKED" and not e.get("refund")
               and not (base and str(e["currency"]).upper() == base.upper())]
 
     def fits(m: Dict[str, Any], ln: Dict[str, Any]) -> bool:
@@ -217,6 +222,7 @@ def apply_declarations(events: List[Dict[str, Any]],
             declare(min(cands, key=lambda e: (e["date"], e.get("line_where", ""))), ln)
         elif still:
             ln["parked"] = still[0]
+    _mark_refunds([e for e in events if e.get("refund")], todo, fits)
     _mark_rows(moves, parked, todo, fits)
     for m in moves:
         send = m.get("send")
@@ -237,6 +243,62 @@ def _rows_of(e: Dict[str, Any]) -> List[str]:
     copies of it in overlapping exports that `dedup_across_files` read
     as the same event (`_line_also`)."""
     return [r for r in [e.get("line_where")] + list(e.get("_line_also") or ()) if r]
+
+
+def _mark_refunds(refunds: List[Dict[str, Any]], todo: List[Dict[str, Any]],
+                  fits: Any) -> None:
+    """After the lines are set against the moves (`apply_declarations`):
+    a line that declares none and was written for a commission refund's
+    row is marked `refund` with the row's event. Written for it: it fits
+    the row as a declaration fits a move (the account, the currency, the
+    amount within a cent, the row's trade or settlement date, its book
+    when it names one), and its `row=`, when it has one, names the row
+    (never `row_unknown` then). Whatever its amount: the statement
+    balance's tolerance does not hide it. A `row=` line that names the
+    refund's row and does not fit it was written for another row (another
+    account's export of one file name, a deposit a line further down): it
+    stays `row_unknown`, to be corrected, never deleted (the review of
+    TJ-5689)."""
+    for ln in todo:
+        if ln.get("matched") or ln.get("parked") or ln.get("unclear"):
+            continue
+        hit = next((e for e in refunds if fits(e, ln)
+                    and (not ln.get("row") or ln["row"] in _rows_of(e))), None)
+        if hit is not None:
+            ln["refund"] = hit
+            ln.pop("row_unknown", None)
+
+
+def refund_text(ln: Dict[str, Any]) -> str:
+    """What is said of a line `apply_declarations` marked `refund`, and
+    what to do about it: delete it. A line of money out (a rebate taken
+    back) declares a withdrawal."""
+    hit = ln["refund"]
+    how = ("netted into the trade it refunds, whose row carries its cash"
+           if hit.get("refund") == "booked" else
+           "left UNBOOKED with its own advice, its cash in the cash events already")
+    what = "withdrawal" if ln["amount"] < 0 else "deposit"
+    return (f"{ln.get('where')}: `{ln.get('line')}` declares a {what} for a row that "
+            f"is read as a commission refund now ({hit.get('desc')}, "
+            f"{hit.get('line_where')}): the refund is {how}, so the line counts "
+            f"its cash a second time — delete the line")
+
+
+def refund_declarations(root: Path, cfg: Dict[str, Any], country: str, natives: Any,
+                        base: str, work: Optional[Path] = None) -> List[str]:
+    """What is said (`refund_text`) of each .tt CASHMOVE line written for
+    a commission refund's row, of any year and any currency: what `tjs
+    run` stops on. From the last run's sidecars and the .tt files
+    (`collect`, with its errors); `natives()` gives the accounts' native
+    rows `collect` names the books with, and is called only when an
+    export holds such a row."""
+    events, _books, _problems, _stable = _export_events(root, cfg, country, {}, work)
+    if not any(e.get("refund") for e in events):
+        return []
+    cash = collect(root, cfg, country, natives(), work)
+    apply_declarations(cash["events"], cash["lines"], base)
+    return [text for kind, _lns, text in refused_lines(cash["lines"], base)
+            if kind == "refund"]
 
 
 def _mark_rows(moves: List[Dict[str, Any]], parked: List[Dict[str, Any]],
@@ -325,7 +387,8 @@ def refused_lines(lines: List[Dict[str, Any]], base: str
     account, book, day, currency and amount) that fit both a cash move
     and a Hybrid Earn row, said together with every row they fit and
     the way out (`row=`); "row", a line whose `row=` names no move it
-    fits. The ledger refuses those dated in the year it computes and
+    fits; "refund", a line written for a commission refund's row
+    (`refund_text`). The ledger refuses those dated in the year it computes and
     `tjs cash` leaves them out of its list and its totals."""
     out: List[Tuple[str, List[Dict[str, Any]], str]] = [
         ("parked", [ln], parked_text(ln)) for ln in parked_lines(lines, base)]
@@ -337,6 +400,8 @@ def refused_lines(lines: List[Dict[str, Any]], base: str
             groups.setdefault((ln.get("label"), ln.get("book"), ln["date"],
                                str(ln["currency"]).upper(), M.units(ln["amount"], 2)),
                               []).append(ln)
+        elif ln.get("refund"):
+            out.append(("refund", [ln], refund_text(ln)))
         elif ln.get("row_unknown"):
             out.append(("row", [ln], (
                 f"{ln.get('where')}: `{ln.get('line')}` names a row "
@@ -1050,6 +1115,30 @@ def sidecar_path(parsed: Path) -> Path:
     return Path(parsed).with_name(Path(parsed).stem + SIDECAR_SUFFIX)
 
 
+def unbooked_refunds(parsed: Path) -> Dict[Tuple[str, str], Tuple[float, str]]:
+    """{(the file, the hash) of the row's key: (its cash, its currency)} for
+    each commission refund the parse whose books are `parsed` left UNBOOKED
+    (its sidecar's events marked `refund`, each with its row's key, `_row`:
+    cash_lines `refund`); none where the parse wrote no sidecar (a
+    corporate-action stage). What a .tt line that books such a row is held
+    against (lib/booked_rows `misbooked_refunds`), on the key a booking
+    matches by: two exports whose shown names are one (a masked account
+    number) on one line stay two rows."""
+    from taxjson.lib.brokerages.base import row_key_parts
+    try:
+        doc = json.loads(sidecar_path(parsed).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    files = doc.get("files") if isinstance(doc, dict) else None
+    out: Dict[Tuple[str, str], Tuple[float, str]] = {}
+    for f in files or []:
+        for e in f.get("events", []):
+            parts = row_key_parts(e.get("_row")) if e.get("refund") == "unbooked" else None
+            if parts is not None:
+                out[(parts[0], parts[2])] = (e["amount"], str(e["currency"]))
+    return out
+
+
 def cash_sidecar(broker: str, account: str, paths: List[Path], country: str,
                  built: Optional[Dict[str, List[Dict[str, Any]]]] = None,
                  problems: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
@@ -1156,6 +1245,7 @@ def _export_events(root: Path, cfg: Dict[str, Any], country: str,
     basis) of the taxable accounts, from the last run's sidecars
     (`collect`'s first half, and all `id_conflicts` reads)."""
     from taxjson.lib.country import stablecoin_model
+    from taxjson.lib.rename_migration import _has_inputs
     # (A missing country refused, as everywhere past the parse.)
     stable_cash = stablecoin_model(country) == "cash"
     work = Path(work) if work is not None else Path(root) / "work"
@@ -1167,15 +1257,13 @@ def _export_events(root: Path, cfg: Dict[str, Any], country: str,
         acfg = typed_account(accounts.get(label), label)
         if not acfg.taxable:
             continue
-        folder = _PL.inputs_dir(Path(root)) / label
         for row in native_by_label.get(label, []):
             src = re.sub(r"#\d+$", "", str(row.get("source") or ""))
             sa = str(row.get("source_account") or "")
             books.file_accounts.setdefault((label, src), set()).add(sa)
-        if not folder.is_dir() or not any(
-                p.suffix.lower() == ".csv" and not p.name.startswith((".", "~$"))
-                and p.is_file() and not _PL.redacted_copy_beside_exports(p)
-                for p in folder.iterdir()):
+        # (an activity export: a positions report records no cash events,
+        # and no run would cure asking for them: TJ-6002)
+        if not _has_inputs(Path(root), label, tt=False):
             continue
         # The folder's files in its order (`tjs run`'s input_files), each
         # under the broker its detection routed it to.
@@ -1233,7 +1321,7 @@ def collect(root: Path, cfg: Dict[str, Any], country: str,
     files: ValueError naming `tjs run` when one is missing
     (`_sidecar_files`), CashIdConflict when two exports hold one
     broker's id with different content (`dedup_across_files`). Whether
-    they are as new as the inputs is the caller's to refuse (cli/common
+    they are as new as the inputs is the caller's to refuse (cli/books_checks
     `_refuse_cash_older_than_inputs`)."""
     events, books, problems, stable_cash = _export_events(root, cfg, country,
                                                           native_by_label, work)

@@ -224,7 +224,7 @@ class TestForeignCustody(unittest.TestCase):
                 [coerce_transaction_row(r, i, "t") for i, r in
                  enumerate(rows)], [], (),
                 GainsRequest(country="canada", year=2025, taxable=True,
-                             phantom_hint=False))
+                             phantom_hint=False), unconverged='caller')
         (pool,) = res["inventory_year_end"]
         self.assertEqual((pool["qty"], round(pool["total_cost"], 2)),
                          (56.0, 1026.67))

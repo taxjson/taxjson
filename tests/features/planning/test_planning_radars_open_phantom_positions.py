@@ -29,10 +29,9 @@ from pathlib import Path
 from tax_rules import rule
 from taxjson.rules import ids as R
 import _paths
+from _support.tt_projects import phantom_tt_project as _project
 
 REPO_ROOT = _paths.REPO
-
-_PHANTOM = '[{"symbol": "ZZZ.TO", "account": "margin"}]'
 
 
 def _cli(root, *args):
@@ -41,24 +40,6 @@ def _cli(root, *args):
         [sys.executable, "-m", "taxjson.bin.taxjson_run", "-C", str(root),
          *args], cwd=REPO_ROOT, capture_output=True, text=True, env=env,
         stdin=subprocess.DEVNULL)
-
-
-def _project(root, year, tt, *, settings="", phantoms=_PHANTOM):
-    (root / "taxjson.toml").write_text(
-        f'[settings]\nyear = {year}\ncountry = "canada"\n'
-        f'base_currency = "CAD"\nsource_currencies = []\n'
-        f'option_grant_timing_since = 2025\n{settings}'
-        f'[accounts.margin]\ntype = "taxable"\n')
-    (root / "inputs" / "margin").mkdir(parents=True)
-    (root / "inputs" / "margin" / "m.tt").write_text(tt)
-    if phantoms is not None:
-        # (the .tt OPENING cost=unknown lines the entries convert to)
-        from taxjson.lib.tt_format import parse_tt_line
-        from _mh import tt_lines, write_lines
-        rows = [r for r in (parse_tt_line(ln, "margin")
-                            for ln in tt.splitlines()) if r]
-        write_lines(root / "inputs", tt_lines(
-            rows, json.loads(phantoms), until=f"{year}-12-31"))
 
 
 def _today_book():

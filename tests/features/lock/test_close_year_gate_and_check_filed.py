@@ -18,7 +18,9 @@ and check-dates.
   and the first refusal does not offer a --force that cannot help;
 - TJ-0189 the replaced-lock warning prints the disposition count whole;
 - TJ-0192 close-year and `years` show realized and disallowed as the
-  RETURN row files them; the lock's totals (the drift check) unchanged.
+  RETURN row files them; the lock's totals (the drift check) unchanged;
+- TJ-5910 the lock's RETURN row is read off `tjs sum`'s FOR THE RETURN
+  block (lib/filing_figures `return_figures`), the US §1256 net added.
 
 Synthetic data only (made-up tickers, amounts under a thousand).
 
@@ -37,6 +39,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from taxjson.cli import file as cli_file
+from taxjson.cli import freeze as cli_freeze
 from taxjson.pipeline import config as pipeline_config
 from taxjson.pipeline import run as pipeline_run
 from taxjson.lib import check_dates
@@ -448,9 +451,158 @@ class TestHelpers(unittest.TestCase):
                 '[accounts.c]\ntype = "taxable"\ncrypto = true\n')
             cfg = pipeline_config.load_config(root)
             with contextlib.redirect_stdout(io.StringIO()):
-                rec = cli_file._freeze_inputs(root, cfg, cfg["settings"], 2023,
-                                         nothing="")
+                rec = cli_freeze._freeze_inputs(root, cfg, cfg["settings"], 2023,
+                                                nothing="")
             own = root / "inputs" / "c" / cs.TT_NAME
             self.assertIn("this year's", own.read_text())
             self.assertIn("inputs/c/crypto_sends.tt", rec["inputs"])
             self.assertEqual(rec["copied"], 1)
+
+
+# A US project's one taxable account `a` (an IB export, made up): two SPX
+# options, broad-based index options (§1256: Form 6781, kept off Form 8949),
+# a short-term lot of 3 sold a unit at a time (each row a fraction of a cent
+# off), a long-term sale and a wash sale (Form 8949's code W adjustment).
+_US_IB = (
+    "Account Information,Header,Field Name,Field Value\n"
+    "Account Information,Data,Account,U1234567\n"
+    "Trades,Header,DataDiscriminator,Asset Category,Currency,Symbol,Date/Time,"
+    "Quantity,T. Price,C. Price,Proceeds,Comm/Fee,Basis,Realized P/L,MTM P/L,Code\n"
+    + "".join(
+        f'Trades,Data,Order,{cat},USD,{sym},"{when}",{q},{px},{px},{pr},{fee},{basis},{pnl},0,'
+        f'{code}\n' for cat, sym, when, q, px, pr, fee, basis, pnl, code in (
+            ("Equity and Index Options", "SPX 21MAR25 5000 C", "2025-02-03, 10:00:00", 1,
+             1.0033, "-100.33", "-1.07", "101.40", 0, "O"),
+            ("Equity and Index Options", "SPX 21MAR25 5000 C", "2025-03-03, 10:00:00", -1,
+             0.5017, "50.17", "-1.03", "-101.40", "-52.26", "C"),
+            ("Equity and Index Options", "SPX 18APR25 5100 P", "2025-03-05, 10:00:00", 1,
+             2.3333, "-233.33", "-0.67", "234.00", 0, "O"),
+            ("Equity and Index Options", "SPX 18APR25 5100 P", "2025-04-01, 10:00:00", -1,
+             4.1167, "411.67", "-0.67", "-234.00", "177.00", "C"),
+            ("Stocks", "ZZM", "2025-01-06, 10:00:00", 3, 33.3333, "-100.00", "-0.01", "100.01",
+             0, "O"),
+            ("Stocks", "ZZM", "2025-05-06, 10:00:00", -1, 40.005, "40.005", "0", "-33.3367",
+             "6.6683", "C"),
+            ("Stocks", "ZZM", "2025-05-07, 10:00:00", -1, 41.005, "41.005", "0", "-33.3367",
+             "7.6683", "C"),
+            ("Stocks", "ZZM", "2025-05-08, 10:00:00", -1, 42.005, "42.005", "0", "-33.3366",
+             "8.6684", "C"),
+            ("Stocks", "ZZL", "2023-01-09, 10:00:00", 7, 14.2857, "-100.00", "-0.01", "100.01",
+             0, "O"),
+            ("Stocks", "ZZL", "2025-06-09, 10:00:00", -7, 20.0013, "140.009", "-0.01", "-100.01",
+             "39.989", "C"),
+            ("Stocks", "ZZW", "2025-02-10, 10:00:00", 3, 50.0033, "-150.01", "0", "150.01", 0,
+             "O"),
+            ("Stocks", "ZZW", "2025-07-10, 10:00:00", -3, 40.0011, "120.0033", "0", "-150.01",
+             "-30.0067", "C"),
+            ("Stocks", "ZZW", "2025-07-20, 10:00:00", 3, 41.0011, "-123.0033", "0", "123.0033",
+             0, "O"))))
+
+
+def _shift_return_figures(real):
+    """lib/filing_figures `return_figures` with its RETURN totals a cent
+    up (the gain, and Canada's DENIED or the US (g)): what reads it shows
+    the cent, what sums the lines itself does not."""
+    def shifted(*a, **kw):
+        out = list(real(*a, **kw))
+        total = dict(out[6])
+        for k in ("gain", "denied", "adjustment"):
+            if k in total:
+                total[k] = round(total[k] + 0.01, 2)
+        out[6] = total
+        return tuple(out)
+    return shifted
+
+
+class TestLockReturnRowIsTheBlocks(_Years):
+    """TJ-5910: close-year's RETURN row (and the carryover ledger's
+    --return-row) summed the filing lines a second time beside `tjs sum`'s
+    FOR THE RETURN block (lib/filing_figures `return_figures`); it is
+    read off the block now (`lock_return_row`), so a change to how the
+    block sums or rounds reaches the lock. The figures were the same:
+    each line and part total is already whole cents."""
+
+    def _row(self, root, year):
+        from taxjson.cli import carry_ledger
+        from taxjson.lib import filing_figures
+        from taxjson.lib.report_model import resolve_gains_files
+        cfg = pipeline_config.load_config(root)
+        files = resolve_gains_files(root / "work")
+        plain = carry_ledger._return_row_totals(cfg, files, year)
+        with patch.object(filing_figures, "return_figures",
+                          _shift_return_figures(filing_figures.return_figures)):
+            shifted = carry_ledger._return_row_totals(cfg, files, year)
+        return plain, shifted
+
+    def test_canada_lock_row_is_sums_return_row(self):
+        tot = json.loads(_ok(self, _cli(self.y, "sum", "--json")).stdout)["filing"]["totals"]
+        plain, shifted = self._row(self.y, 2023)
+        self.assertEqual(plain, {"realized": tot["gain"], "disallowed": tot["denied"]})
+        self.assertEqual(shifted, {"realized": round(tot["gain"] + 0.01, 2),
+                                   "disallowed": round(tot["denied"] + 0.01, 2)})
+        self.close()
+        lock = json.loads((self.y / "filed" / "2023.json").read_text())
+        self.assertEqual(lock["return_row"], plain)
+
+    def test_us_lock_row_is_sums_block_with_the_1256_net(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "p"
+            (root / "inputs" / "a").mkdir(parents=True)
+            (root / "inputs" / "a" / "a.csv").write_text(_US_IB)
+            (root / "taxjson.toml").write_text(
+                '[settings]\ncountry = "usa"\nyear = 2025\nbase_currency = "USD"\n\n'
+                '[accounts.a]\ntype = "taxable"\n')
+            _ok(self, _cli(root, "run", "--no-input"))
+            filing = json.loads(_ok(self, _cli(root, "sum", "--json")).stdout)["filing"]
+            tot = filing["totals"]
+            # The case: both parts, a §1256 net beside them, a code W adjustment.
+            self.assertEqual({p["part"] for p in filing["parts_8949"]}, {"I", "II"})
+            self.assertNotEqual(tot["section_1256_gain"], 0.0)
+            self.assertNotEqual(tot["adjustment"], 0.0)
+            want = {"realized": round(tot["gain"] + tot["section_1256_gain"], 2),
+                    "disallowed": tot["adjustment"]}
+            plain, shifted = self._row(root, 2025)
+            self.assertEqual(plain, want)
+            self.assertEqual(shifted, {"realized": round(want["realized"] + 0.01, 2),
+                                       "disallowed": round(want["disallowed"] + 0.01, 2)})
+            _ok(self, _cli(root, "close-year", "--yes"))
+            lock = json.loads((root / "filed" / "2025.json").read_text())
+            self.assertEqual(lock["return_row"], want)
+            # The rows' cents, not the engine's total rounded once.
+            self.assertNotEqual(lock["totals"]["realized"], want["realized"])
+
+
+class TestAReturnRowFormNineCannotBuild(unittest.TestCase):
+    """The review of TJ-5910 (2026-12-11): a stop of the combined Form 8949
+    build was caught and the US RETURN row summed no lines, 0.00, which the
+    lock would record. It is no row: `tjs sum` stops, the lock records None,
+    as for dispositions that cannot be read (lib/filing_figures
+    `return_figures`, cli/carry_ledger `_return_row_totals`)."""
+
+    def test_it_stops_and_the_lock_records_no_row(self):
+        from taxjson.cli import carry_ledger
+        from taxjson.lib import filing_figures
+        calls = []
+
+        def parts(ents, year=None):
+            calls.append(len(ents))
+            if len(calls) > 1:          # the combined build, after the account's
+                raise SystemExit("tjs sum: error: a made-up refusal")
+            return [{"part": "I", "proceeds": 90.0, "cost": 80.0,
+                     "adjustment": 0.0, "gain": 10.0}]
+        sale = {"symbol": "ZZQT", "date": "2025-03-03", "date_settle": "2025-03-04",
+                "proceeds": 90.0, "cost": 80.0, "gain": 10.0, "term": "short"}
+        cfg = {"settings": {"country": "usa", "year": 2025, "base_currency": "USD"},
+               "accounts": {"a": {"type": "taxable"}}}
+        files = {"a": Path("work") / "a_gains.json"}
+        with patch.object(filing_figures, "load_dispositions",
+                          return_value=([dict(sale)], None)), \
+                patch.object(filing_figures, "filing_parts_8949", parts):
+            self.assertIsNone(carry_ledger._return_row_totals(cfg, files, 2025))
+            self.assertEqual(calls, [1, 1])
+            calls.clear()
+            with self.assertRaises(SystemExit):
+                filing_figures.return_figures(
+                    files, carry_ledger.accounts_of(cfg), {"a"}, {}, False, year=2025,
+                    country="usa", tax_date="trade")
+            self.assertEqual(calls, [1, 1])

@@ -40,6 +40,8 @@ from taxjson.lib.brokerages.questrade import (QuestradeBrokerage,
 from tax_rules import rule, rule_absent
 from taxjson.rules import ids as R
 from _support.qt_gambit_rows import QH, NAME, q, buy_cad, journal_to_usd, sell_code, _run, _project
+from _support.cli_init_projects import init_single_project
+from _qa_project import console, flat, tj
 
 
 def qt_parse(*bodies):
@@ -318,6 +320,58 @@ class TestRunOverrides(unittest.TestCase):
             self.assertNotIn('joined as one security', out)
             self.assertAlmostEqual(_gain(root), -180.525, delta=0.011)
             self.assertNotIn('no purchase in your files', out)
+
+
+@rule(R.CA_XLIST_03)
+@rule(R.CA_ACB_CODES)
+class TestLegsUnderTransfersRunEndToEnd(unittest.TestCase):
+    """A currency journal of the known wording whose BRW legs sit under
+    Activity Type Transfers, one leg under an internal code (the review of
+    2026-12-11, round 2, P1-1). The transfer branch books each leg as a
+    TRANSFER; the code is the line of the leg of the same name
+    (`journal_codes`), so `tjs run` joins the two lines and the sale is in
+    the totals. When the journal plan read the journal legs alone, the code
+    stayed a security of its own: "NOT in the totals: 1 sale with no
+    purchase", 100 left open, a gain of 0. Made-up rows (99900001, SAMPLF);
+    the synthetic rate 1.35: 900 USD is 1215 CAD, less the 1300 paid."""
+
+    _HEAD = ('Transaction Date,Settlement Date,Action,Symbol,Description,Quantity,Price,'
+             'Gross Amount,Commission,Net Amount,Currency,Activity Type,Account #,'
+             'Account Type')
+    _NAME = 'SAMPLF US DOLLAR FUND'
+
+    def _line(self, day, action, sym, words, qty, price, net, cur, act):
+        return (f'{day},{day},{action},{sym},{self._NAME} {words},{qty},{price},{net},'
+                f'0.00,{net},{cur},{act},99900001,Margin')
+
+    def test_the_code_is_resolved_and_the_sale_is_in_the_totals(self):
+        out_words = 'JOURNAL POSITION TO USD'
+        in_words = 'JOURNAL POSITION FROM CAD BOOK VALUE: $1000.00 CNV@ 1.3000'
+        for coded, usd_line in (('in', 'SAMPLF.U.TO'), ('out', 'SAMPLF.US')):
+            out_sym, in_sym = ('X000001', 'SAMPLF') if coded == 'out' else ('SAMPLF', 'X000001')
+            rows = [self._line('2025-06-10', 'Buy', 'SAMPLF', 'WE ACTED AS AGENT', '100',
+                               '13.00', '-1300.00', 'CAD', 'Trades'),
+                    self._line('2025-09-02', 'BRW', out_sym, out_words, '-100', '0.00',
+                               '0.00', 'CAD', 'Transfers'),
+                    self._line('2025-09-02', 'BRW', in_sym, in_words, '100', '0.00',
+                               '0.00', 'USD', 'Transfers'),
+                    self._line('2025-10-01', 'Sell', in_sym, 'WE ACTED AS AGENT', '-100',
+                               '9.00', '900.00', 'USD', 'Trades')]
+            with self.subTest(coded=coded), tempfile.TemporaryDirectory() as d:
+                root = init_single_project(d, keep=('margin',))
+                (root / 'inputs' / 'margin' / 'questrade_2025.csv').write_text(
+                    self._HEAD + '\n' + '\n'.join(rows) + '\n')
+                r = tj(root, 'run', '--no-input', check=False)
+                said = flat(console(r))
+                self.assertEqual(r.returncode, 0, said)
+                self.assertIn('Questrade internal symbol codes resolved (1)', said)
+                self.assertIn('joined as one security by their transfer journal: '
+                              f'SAMPLF.TO ↔ {usd_line}', said)
+                self.assertNotIn('NOT in the totals', said)
+                self.assertNotIn('X000001', said)
+                h = (root / 'reports' / 'margin_holdings.toml').read_text()
+                self.assertNotIn('[[holding]]', h)
+                self.assertAlmostEqual(_gain(root, 'margin'), -85.0, places=2)
 
 
 @rule(R.US_XLIST_01)

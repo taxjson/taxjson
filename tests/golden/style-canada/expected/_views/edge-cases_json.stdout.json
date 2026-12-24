@@ -1,5 +1,9 @@
 {
   "basis": "settle",
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "calls_in_windows": [],
   "country": "canada",
   "futures_settle": "trade",

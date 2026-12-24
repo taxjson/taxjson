@@ -23,6 +23,7 @@ from pathlib import Path
 
 from taxjson.bin import taxjson_form_export as FE
 from taxjson.bin import taxjson_reconcile_slips as RS
+from taxjson.lib import filing_figures as FF
 from taxjson.lib import slip_symbols, tax_forms
 from taxjson.bin import taxjson_t1135 as T1135
 from taxjson.lib.json_input import InputFileError, gains_row_kind
@@ -124,7 +125,7 @@ class TestDamagedFiles(unittest.TestCase):
                         for read in (lambda: slip_symbols.load_computed([p], 2025, "settle", "canada"),
                                      lambda: RS.check_computed_currency([p], "CAD"),
                                      lambda: FE.load_manual_rows([p], 2025, "date_settle"),
-                                     lambda: FE.load_dispositions([p], 2025, "date_settle")):
+                                     lambda: FF.load_dispositions([p], 2025, "date_settle")):
                             with self.assertRaises(InputFileError) as cm:
                                 read()
                             self.assertIn(f'a_gains.json: "{key}" must be a list of JSON objects{why}',

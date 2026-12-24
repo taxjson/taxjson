@@ -206,9 +206,9 @@ def _head_text(path: Path, n: int = 16384) -> str:
         return ""
 
 
-def ib_statement_end(path: Path) -> Optional[date]:
-    """The end of an IB Activity Statement's Period, read from the
-    file's first lines ("Statement,Data,Period,..."), else None."""
+def ib_statement_period(path: Path) -> Optional[Tuple[date, date]]:
+    """An IB Activity Statement's Period (first, last day), read from
+    the file's first lines ("Statement,Data,Period,..."), else None."""
     from taxjson.lib.brokerages.ib_extractor import _ib_period
     text = _head_text(path)
     if not text.lstrip().startswith("Statement,Header"):
@@ -217,11 +217,16 @@ def ib_statement_end(path: Path) -> Optional[date]:
         for row in csv.reader(text.splitlines()[:40]):
             if (len(row) >= 4 and row[0] == "Statement"
                     and row[1] == "Data" and row[2] == "Period"):
-                span = _ib_period(row[3])
-                return span[1] if span else None
+                return _ib_period(row[3])
     except csv.Error:
         return None
     return None
+
+
+def ib_statement_end(path: Path) -> Optional[date]:
+    """The end of an IB Activity Statement's Period, else None."""
+    span = ib_statement_period(path)
+    return span[1] if span else None
 
 
 def ib_corporate_action_dates(path: Path) -> List[Dict[str, str]]:
@@ -272,6 +277,29 @@ def webull_export_end(path: Path) -> Tuple[Optional[date], str]:
     if m:
         return date(int(m.group(1)), 12, 31), "year"
     return None, ""
+
+
+def export_period(broker: str, path: Path) -> Optional[Tuple[date, date]]:
+    """The period an export says it covers, (first, last day): an IB
+    statement's Period, a Webull export's "Date Range" (a trading summary's
+    "Year / Année": that year); None when the export names none (any other
+    broker: its rows' own dates are no period). Whether two statements of
+    one broker account can hold one row (bin/taxjson_sort `export_pairs`,
+    backlog TJ-6004)."""
+    path = Path(path)
+    if broker == "ib":
+        return ib_statement_period(path)
+    if broker != "webull":
+        return None
+    text = "\n".join(_head_text(path, 4096).splitlines()[:12])
+    m = _WEBULL_RANGE_RE.search(text)
+    if m:
+        lo, hi = _month_day_year(m.group(1)), _month_day_year(m.group(2))
+        return (lo, hi) if lo and hi and lo <= hi else None
+    m = _WEBULL_YEAR_RE.search(text)
+    if m:
+        return date(int(m.group(1)), 1, 1), date(int(m.group(1)), 12, 31)
+    return None
 
 
 def _explicit_end(broker: str, paths: Iterable[Path]

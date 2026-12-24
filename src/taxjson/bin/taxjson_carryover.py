@@ -51,6 +51,7 @@ import itertools
 import json
 import math
 import sys
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
@@ -58,7 +59,8 @@ from taxjson.lib.cli_diag import guard_main, tax_year
 from taxjson.lib.country import add_country_argument, refuse_foreign_flags
 from taxjson.engine.rows import AmbiguousTransferDateError as _AmbiguousXferErr
 from taxjson.lib.pipeline import (GainsRequest, TransferValidationError,
-                                  loss_overrides_from_args, run_gains)
+                                  UNCONVERGED_REFUSE, engine_request, run_gains,
+                                  run_gains_or_refuse)
 from taxjson.lib.report_fmt import fmt_money
 from taxjson.model.result import GainRow
 from taxjson.model import money as M
@@ -78,6 +80,8 @@ from taxjson.lib.carryover_inputs import (
 )
 from taxjson.lib import out as _out
 from taxjson.lib import carry_back as _CB
+from taxjson.lib.exit_codes import EXIT_FAILURE, EXIT_INPUT, EXIT_OK
+from taxjson.lib.json_contract import Said, with_said
 
 
 _INCOME_ACTIONS = ('DIVIDEND', 'DIVIDEND_IN_LIEU', 'TAX', 'INTEREST', 'FEE')
@@ -96,12 +100,18 @@ def yearly_nets(results: dict, tax_date: str, s1256: bool = False,
     (US-FUT-03; backlog TJ-0466); `s1256` in the year's dict is its
     net. `filed_gap` (a Canadian ledger): each year's `filed_gap` is its
     net on Schedule 3 less this net: Schedule 3 rounds a gain to the cent
-    per row, one row per line and symbol (lib/tax_forms
-    build_schedule3; build_canada_ledger; backlog TJ-1195)."""
+    per row, one row per line and symbol, its gains added exactly as
+    Schedule 3 adds them (lib/tax_forms build_schedule3; build_canada_ledger;
+    backlog TJ-1195, TJ-5056). The nets add the gains exactly too, each a
+    float whose repr is the exact sum (0.1 + 0.7 + 0.005 is 0.805, its
+    filed gap 0.81 - 0.805 = 0.005; floats made 0.8049999999999999 and
+    0.0050000000000001155, the year's net shown 0.80: TJ-5056); with
+    `filed_gap`, `net_exact` is the net as that Decimal (a float holds
+    about 15 significant digits)."""
     from taxjson.lib.futures import section_1256_kind
     date_key = 'date_settle' if tax_date == 'settle' else 'date'
-    nets: Dict[int, Dict[str, float]] = {}
-    schedule_rows: Dict[int, Dict[Tuple[str, str], float]] = {}
+    nets: Dict[int, Dict[str, Any]] = {}     # Decimal money until the end
+    schedule_rows: Dict[int, Dict[Tuple[str, str], Decimal]] = {}
     from taxjson.lib.tax_forms import (_cents, _line_key, property_class, schedule3_line,
                                        schedule3_period)
     # The gains-row contract (issue #17): a disposition without its gain
@@ -118,10 +128,12 @@ def yearly_nets(results: dict, tax_date: str, s1256: bool = False,
         if len(date) < 4 or not date[:4].isdigit():
             continue
         year = int(date[:4])
-        rec = nets.setdefault(year, {'net': 0.0, 'st': 0.0, 'lt': 0.0,
-                                     'dispositions': 0, 'subcent': 0})
-        gain = float(GainRow(t).gain or 0.0)
-        rec['net'] += gain
+        rec = nets.setdefault(year, {'net': Decimal(0), 'st': Decimal(0),
+                                     'lt': Decimal(0), 'dispositions': 0,
+                                     'subcent': 0})
+        exact = M.of(GainRow(t).gain or 0)
+        gain = float(exact)
+        rec['net'] += exact
         rec['dispositions'] += 1
         # A gain in whole cents rounds to itself on Schedule 3: only a
         # sub-cent one can leave the filed loss apart from the ledger's
@@ -133,19 +145,27 @@ def yearly_nets(results: dict, tax_date: str, s1256: bool = False,
                                    schedule3_period(t, year, date_key))['key'],
                     str(t.get('symbol') or '?'))
             _rows = schedule_rows.setdefault(year, {})
-            _rows[_key] = _rows.get(_key, 0.0) + gain
+            _rows[_key] = _rows.get(_key, Decimal(0)) + exact
         if s1256 and section_1256_kind(str(t.get('symbol') or '')):
-            rec['s1256'] = rec.get('s1256', 0.0) + gain
+            rec['s1256'] = rec.get('s1256', Decimal(0)) + exact
             _st, _lt = section_1256_split(gain)
-            rec['st'] += _st
-            rec['lt'] += _lt
+            rec['st'] += M.of(_st)
+            rec['lt'] += M.of(_lt)
         elif t.get('term') == 'SHORT_TERM':
-            rec['st'] += gain
+            rec['st'] += exact
         elif t.get('term') == 'LONG_TERM':
-            rec['lt'] += gain
+            rec['lt'] += exact
     for year, _rows in schedule_rows.items():
-        nets[year]['filed_gap'] = (sum(_cents(v) for v in _rows.values())
-                                   - nets[year]['net'])
+        nets[year]['filed_gap'] = float(M.exact_sum(_cents(v) for v in _rows.values())
+                                        - nets[year]['net'])
+        # The net itself too, for the books' figure beside the RETURN row
+        # (`engine_net_gain`), cut from it: a float of 1099511627776.0049
+        # is 1099511627776.005, a cent above (TJ-5056).
+        nets[year]['net_exact'] = nets[year]['net']
+    for rec in nets.values():
+        for k in ('net', 'st', 'lt', 's1256'):
+            if k in rec:
+                rec[k] = float(rec[k])
     return nets
 
 
@@ -209,19 +229,18 @@ def build_canada_ledger(nets: Dict[int, Dict[str, float]],
     if left_out or reopen:      # locals(): the arguments, first thing in the function
         kw = {k: v for k, v in locals().items() if k not in ('nets', 'left_out', 'reopen')}
         return _left_out_moves(build_canada_ledger, nets, kw, set(left_out or ()), dict(reopen or {}))
-    locked_opening, back_caps = locked_opening or {}, back_caps or {}
-    given_back, stated = given_back or {}, stated or {}
-    carried, locked_back = carried or {}, locked_back or {}
-    locked_applied = locked_applied or {}
+    nets, claimed, carried, locked_back, locked_applied, locked_opening, back_caps, given_back, \
+        stated, back_to = _exact_inputs(nets, claimed, carried, locked_back, locked_applied,
+                                        locked_opening, back_caps, given_back, stated, back_to)
     # Union of book years and CLAIM years: a claim is applied on the
     # year of the RETURN it appears on, which may have no dispositions
     # in the broker book at all (T3 distributions, a no-trade year).
     # Iterating only disposition years silently ignored those claims —
     # the carryforward stayed overstated with no warning (REVIEW #23).
     years = sorted(set(nets) | set(claimed) | set(carried))
-    _ZERO = {'net': 0.0, 'dispositions': 0}
+    _ZERO = {'net': _Z, 'dispositions': 0}
     rows: List[Dict[str, Any]] = []
-    balance = 0.0          # net-capital-loss carryforward (positive)
+    balance = _Z          # net-capital-loss carryforward (positive)
     # Claims pending consumption, keyed by the year they were RECORDED
     # against (a T1A carryback is entered under its TARGET year, often
     # before the loss exists in the book). The capacity reduction must
@@ -235,7 +254,7 @@ def build_canada_ledger(nets: Dict[int, Dict[str, float]],
     # Remaining carryback capacity per gain year (advisory; reduced by
     # claims against that year and by earlier loss-years' suggestions so
     # two loss years never point at the same dollar of gain).
-    cb_capacity = {y: max(0.0, nets[y]['net']) for y in sorted(nets)}
+    cb_capacity = {y: max(_Z, nets[y]['net']) for y in sorted(nets)}
     # The return files a loss as the SUM OF PER-ROW-ROUNDED Schedule 3
     # amounts; this ledger sums unrounded gains. A claim equal to the
     # filed loss can differ from the ledger's by up to half a cent per
@@ -251,8 +270,8 @@ def build_canada_ledger(nets: Dict[int, Dict[str, float]],
     # landing within the bound lost what it left (backlog TJ-1195).
     # `filed_over`: the filed loss above the ledger's (below it, when
     # negative). `_EPS` absorbs the float residue of an exact claim.
-    slack = filed_over = 0.0
-    _EPS = 1e-6
+    slack = filed_over = _Z
+    _EPS = Decimal("1e-6")
     # The year before is a lock's record: the balance carried into this
     # one is the record's, not a rebuild (a partial history rebuilds
     # less).
@@ -271,17 +290,17 @@ def build_canada_ledger(nets: Dict[int, Dict[str, float]],
     rebuilt_backs: List[Tuple[int, float]] = []
     for y in years:
         net = nets.get(y, _ZERO)['net']
-        loss = max(0.0, -net)
-        _gap = locked_opening.get(y, 0.0) - balance
-        if rebuilt_backs and _gap > 0.005 * cents_behind + 0.005:
-            _given = 0.0
+        loss = max(_Z, -net)
+        _gap = locked_opening.get(y, _Z) - balance
+        if rebuilt_backs and _gap > _HALF * cents_behind + _HALF:
+            _given = _Z
             _caps = dict(back_caps)
             for _ry, _back in reversed(rebuilt_backs):
                 _give = min(_back, _gap - _given)
                 _caps[_ry] = _back - _give
                 _given += _give
             _gb = dict(given_back)
-            _gb[y] = _gb.get(y, 0.0) + _given
+            _gb[y] = _gb.get(y, _Z) + _given
             return build_canada_ledger(
                 nets, claimed, carried, locked_back, locked_applied, own_year,
                 through_year, locked_opening, _caps, _gb, stated, latest_first_before,
@@ -300,17 +319,17 @@ def build_canada_ledger(nets: Dict[int, Dict[str, float]],
             # A year from another source (a lock, a return row alone)
             # names no sub-cent rows: each of its dispositions counts.
             if 'filed_gap' in _rec_y:
-                filed_over -= float(_rec_y['filed_gap'])
+                filed_over -= M.of(_rec_y['filed_gap'])
             else:
-                slack += 0.005 * _rows_y
+                slack += _HALF * _rows_y
                 cents_behind += _rows_y
         if claimed.get(y):
-            pending_by_year[y] = pending_by_year.get(y, 0.0) + claimed[y]
+            pending_by_year[y] = pending_by_year.get(y, _Z) + claimed[y]
             # The claim is on that year's return, met yet or not: its gain
             # isn't offered for another carry-back, and meeting it later,
             # or twice over a lock's give-back, doesn't use it again (TJ-1580).
             if y in cb_capacity:
-                cb_capacity[y] = max(0.0, cb_capacity[y] - claimed[y])
+                cb_capacity[y] = max(_Z, cb_capacity[y] - claimed[y])
         # A claim recorded against year C can only be met by a loss
         # of a year up to C+3: a net capital loss carries BACK at most
         # three years (ITA s.111(1)(b); form T1A). Past that window a
@@ -318,11 +337,11 @@ def build_canada_ledger(nets: Dict[int, Dict[str, float]],
         # not silently absorb it (S001-03: a pre-book 2021 claim ate
         # 3,000 of a 2025 loss's carryforward).
         for _cy in [c for c in pending_by_year if y > c + 3]:
-            expired[_cy] = expired.get(_cy, 0.0) + pending_by_year.pop(_cy)
+            expired[_cy] = expired.get(_cy, _Z) + pending_by_year.pop(_cy)
         # Fold claims oldest-recorded-first: each consumed dollar
         # shelters the gains of ITS recorded year, whose carryback
         # capacity it therefore consumes.
-        applied = 0.0
+        applied = _Z
         # What a locked year's return used of the balance, whatever its
         # [carryover] claimed entry says. That entry is the same use, and
         # the rest of it waits for a later loss. The project year's own
@@ -332,19 +351,19 @@ def build_canada_ledger(nets: Dict[int, Dict[str, float]],
         # its lock's carry-back, and holding out of an earlier year would
         # lower a rebuilt balance on a partial history (TJ-1561).
         return_known = y in carried and y in locked_applied
-        return_use = (max(0.0, float(locked_applied[y]))
-                      if return_known else 0.0)
-        held_out = entry_met = 0.0
+        return_use = (max(_Z, M.of(locked_applied[y]))
+                      if return_known else _Z)
+        held_out = entry_met = _Z
         if y in pending_by_year and return_known:
             entry_met = min(pending_by_year[y], return_use)
             pending_by_year[y] -= entry_met
-            if entry_met and pending_by_year[y] <= 0.005 * (
+            if entry_met and pending_by_year[y] <= _HALF * (
                     cents_behind + (0 if loss else _rows_y)) + _EPS:
                 # The entry is what was filed; the lock's differs by its
                 # rows' cents, the gain's own included (as in the fold
                 # below; TJ-1567).
-                pending_by_year[y] = 0.0
-            later_loss[y] = 0.0
+                pending_by_year[y] = _Z
+            later_loss[y] = _Z
         if y == own_year:
             held_out = min(balance, return_use)
             balance -= held_out
@@ -352,13 +371,14 @@ def build_canada_ledger(nets: Dict[int, Dict[str, float]],
         # T1A carry-back of this year's loss (a claim pending from year
         # C found no balance until now). close-year takes it out of the
         # balance its lock carries forward.
-        carried_back = 0.0
+        carried_back = _Z
         backs: List[Tuple[int, float]] = []
         back_room = stated.get(y, back_caps.get(y))
         _reach, _order, _latest, _held = _claim_order(
             pending_by_year, y, latest_first_before, (back_to or {}).get(y))
         for _cy in _order:
-            if balance <= 0.005:
+            # An exact half cent is a cent (0.01) to claim (TJ-5056).
+            if balance < _HALF:
                 break
             take = min(balance, pending_by_year[_cy])
             if _cy in later_loss:
@@ -366,7 +386,7 @@ def build_canada_ledger(nets: Dict[int, Dict[str, float]],
             # The room, by what was taken: the cap above came first (TJ-1588).
             if back_room is not None and _cy < y:
                 take = min(take, back_room)
-            if take <= 0.0:
+            if take <= _Z:
                 continue
             if _cy in later_loss:
                 later_loss[_cy] -= take
@@ -378,17 +398,17 @@ def build_canada_ledger(nets: Dict[int, Dict[str, float]],
                 carried_back += take
                 backs.append((_cy, take))
             pending_by_year[_cy] -= take
-            if 0.0 < pending_by_year[_cy] <= (slack + max(0.0, filed_over)
+            if _Z < pending_by_year[_cy] <= (slack + max(_Z, filed_over)
                                               + _EPS):
                 # The claim is the filed (per-row-rounded) loss and the
                 # unrounded ledger came out a few cents short of it.
-                pending_by_year[_cy] = 0.0
-        if applied > 0.0 and 0.0 < balance <= (slack + max(0.0, -filed_over)
+                pending_by_year[_cy] = _Z
+        if applied > _Z and _Z < balance <= (slack + max(_Z, -filed_over)
                                                + _EPS):
             # ...or a few cents over it: the filed claim used it all.
-            balance = 0.0
-        if balance <= 0.005:
-            slack = filed_over = 0.0
+            balance = _Z
+        if balance < _HALF:
+            slack = filed_over = _Z
         balance += held_out
         if y in carried and y != own_year:
             # The lock is the record of this year's return: of the
@@ -401,14 +421,14 @@ def build_canada_ledger(nets: Dict[int, Dict[str, float]],
             # taken give back first: the fold took the oldest first.
             # The target year's carry-back capacity stays used: the
             # claim is still on its return.
-            excess = carried_back - max(0.0, float(locked_back.get(y)
-                                                   or 0.0))
+            excess = carried_back - max(_Z, M.of(locked_back.get(y)
+                                                   or _Z))
             for _i in range(len(backs) - 1, -1, -1):
                 if excess <= 0.005:
                     break
                 _cy, take = backs[_i]
                 give = min(take, excess)
-                pending_by_year[_cy] = pending_by_year.get(_cy, 0.0) + give
+                pending_by_year[_cy] = pending_by_year.get(_cy, _Z) + give
                 if _cy in later_loss:
                     later_loss[_cy] += give
                 balance += give
@@ -421,16 +441,16 @@ def build_canada_ledger(nets: Dict[int, Dict[str, float]],
             # lock still took it: the claims it met aren't left for a later
             # year's loss to meet again (TJ-1554), down to its rows' cents
             # (TJ-1577). The project year's carry-back is the claims' (TJ-1579).
-            short = float(stated.get(y, locked_back.get(y)) or 0.0) - carried_back
+            short = M.of(stated.get(y, locked_back.get(y)) or _Z) - carried_back
             for _cy in sorted((c for c in pending_by_year if c < y), reverse=_latest):
                 if short <= 0.005:
                     break
                 take = min(short, pending_by_year[_cy])
                 pending_by_year[_cy] -= take
-                if pending_by_year[_cy] <= 0.005 * cents_behind + _EPS:
-                    pending_by_year[_cy] = 0.0
+                if pending_by_year[_cy] <= _HALF * cents_behind + _EPS:
+                    pending_by_year[_cy] = _Z
                 if _cy in later_loss:
-                    later_loss[_cy] = max(0.0, later_loss[_cy] - take)
+                    later_loss[_cy] = max(_Z, later_loss[_cy] - take)
                 applied += take
                 carried_back += take
                 short -= take
@@ -441,18 +461,18 @@ def build_canada_ledger(nets: Dict[int, Dict[str, float]],
         over_balance = None
         if y in carried:
             rebuilt_balance = balance
-            balance = max(0.0, float(carried[y]))
+            balance = max(_Z, M.of(carried[y]))
             if y == own_year:
-                balance = max(0.0, balance - max(
-                    0.0, carried_back - float(locked_back.get(y) or 0.0)))
-            slack = filed_over = 0.0
+                balance = max(_Z, balance - max(
+                    _Z, carried_back - M.of(locked_back.get(y) or _Z)))
+            slack = filed_over = _Z
             # What the row shows, and what's left of the gain to offer: an
             # entry under the year wins over the lock (0 is one, CA-CARRY-04;
             # TJ-0052, TJ-1569). The fold above used the return's.
             shown_use = entry_met if y in claimed else return_use
             applied += shown_use
             if y in cb_capacity and y not in claimed:
-                cb_capacity[y] = max(0.0, cb_capacity[y] - shown_use)
+                cb_capacity[y] = max(_Z, cb_capacity[y] - shown_use)
             if (prev_from_lock and y not in claimed and return_use > carried_in
                     and M.cents_apart(return_use, carried_in) > 1):
                 # The lock applied more than the record before it
@@ -469,27 +489,27 @@ def build_canada_ledger(nets: Dict[int, Dict[str, float]],
             # for the consumed share (re-audit).
             remaining = min(loss, balance)
             for target in range(y - 3, y):
-                cap = cb_capacity.get(target, 0.0)
+                cap = cb_capacity.get(target, _Z)
                 if cap <= 0.005 or remaining <= 0.005:
                     continue
                 amt = min(cap, remaining)
-                carryback.append({'year': target, 'amount': M.shown(amt, 2)})
+                carryback.append({'year': target, 'amount': M.json_money(amt, 2)})
                 cb_capacity[target] = cap - amt
                 remaining -= amt
         row = {
             'year': y,
-            'net_gain': M.shown(net, 2),
+            'net_gain': M.json_money(net, 2),
             'dispositions': nets.get(y, _ZERO)['dispositions'],
-            'claimed_applied': M.shown(applied, 2),
-            'carried_back': M.shown(carried_back, 2),
-            'carryforward_balance': M.shown(balance, 2),
+            'claimed_applied': M.json_money(applied, 2),
+            'carried_back': M.json_money(carried_back, 2),
+            'carryforward_balance': M.json_money(balance, 2),
             # The gain the year's return already sheltered — by the
             # losses its lock applied, or by its own [carryover]
             # claimed entry (the total applied on that return, met now
             # or by a later year's carry-back) — is not offered again
             # (backlog TJ-0052, TJ-0223).
-            'available_to_apply': M.shown(min(balance, max(
-                0.0, net - (max(0.0, float(claimed[y] or 0.0))
+            'available_to_apply': M.json_money(min(balance, max(
+                _Z, net - (max(_Z, M.of(claimed[y] or _Z))
                             if y in claimed else return_use))), 2)
             if net > 0 else 0.0,
             'carryback_candidates': carryback,
@@ -498,12 +518,12 @@ def build_canada_ledger(nets: Dict[int, Dict[str, float]],
             row['balance_from_lock'] = True
             # The books' balance at the year end, the losses the lock
             # applied taken out as a claim would be.
-            row['rebuilt_balance'] = M.shown(max(
-                0.0, rebuilt_balance - return_use), 2)
+            row['rebuilt_balance'] = M.json_money(max(
+                _Z, rebuilt_balance - return_use), 2)
         if over_balance is not None:
             row['applied_over_balance'] = {
-                'applied': M.shown(over_balance[0], 2),
-                'carried_in': M.shown(over_balance[1], 2)}
+                'applied': M.json_money(over_balance[0], 2),
+                'carried_in': M.json_money(over_balance[1], 2)}
         prev_from_lock = y in carried
         if carried_back > 0.005:
             # The carry-back by the year it went to: handoff checks a
@@ -517,23 +537,23 @@ def build_canada_ledger(nets: Dict[int, Dict[str, float]],
                       + sum(expired.values()) - _expired_before)
             _said = min(given_back[y], _unmet)
             if _said > 0.005:
-                row['claims_given_back'] = M.shown(_said, 2)
+                row['claims_given_back'] = M.json_money(_said, 2)
         rows.append(row)
-        if y in carried or balance <= 0.005:
+        if y in carried or balance < _HALF:
             # The balance restarts, from the lock or from nothing: no row's
             # cents are behind it. After the lock's own snap above.
             cents_behind = 0
         if y in carried:
             rebuilt_backs = []
-        elif carried_back > 0.0 and y not in stated:
+        elif carried_back > _Z and y not in stated:
             rebuilt_backs.append((y, carried_back))
         if through_year is None or y <= through_year:
             unmet_as_of, expired_as_of = dict(pending_by_year), dict(expired)
     out = {'country': 'canada', 'rows': rows,
-           'final_carryforward': M.shown(balance, 2)}
+           'final_carryforward': M.json_money(balance, 2)}
     _unmatched = sum(unmet_as_of.values()) + sum(expired_as_of.values())
     if _unmatched > 0.005:
-        out['unmatched_claims'] = M.shown(_unmatched, 2)
+        out['unmatched_claims'] = M.json_money(_unmatched, 2)
     # Of those, a claim a later year's loss can still reach (three years, ITA
     # s.111(1)(b)): the entry may be right, or it may not (backlog TJ-1551,
     # TJ-1556). The others, unrounded, so that cents can't make a line of it
@@ -543,18 +563,38 @@ def build_canada_ledger(nets: Dict[int, Dict[str, float]],
     _waits = {c: v for c, v in sorted(unmet_as_of.items())
               if _now is not None and _now < c + 3}
     if _waits:
-        out['claims_waiting'] = {str(c): M.shown(v, 2) for c, v in _waits.items()}
+        out['claims_waiting'] = {str(c): M.json_money(v, 2) for c, v in _waits.items()}
     _beyond = sum(v for c, v in unmet_as_of.items() if c not in _waits)
     if _beyond > 0.005:
-        out['claims_beyond'] = M.shown(_beyond, 2)
-    _exp = {str(k): M.shown(v, 2) for k, v in sorted(expired_as_of.items())
+        out['claims_beyond'] = M.json_money(_beyond, 2)
+    _exp = {str(k): M.json_money(v, 2) for k, v in sorted(expired_as_of.items())
             if v > 0.005}
     if _exp:
         out['expired_claims'] = _exp
     _over = _claims_over_gain(nets, claimed)
     if _over:
         out['claims_over_gain'] = _over
-    return out
+    return M.leave(out)
+
+
+# The ledger's zero and half cent: its money is Decimal (`_exact_inputs`).
+_Z, _HALF = Decimal(0), Decimal("0.005")
+
+
+def _exact(d: Optional[Dict[Any, Any]]) -> Dict[Any, Decimal]:
+    """A ledger argument's amounts as Decimals (None as 0)."""
+    return {k: M.of(v or 0) for k, v in (d or {}).items()}
+
+
+def _exact_inputs(nets: Dict[int, Dict[str, Any]], *amounts: Any) -> Tuple[Any, ...]:
+    """build_canada_ledger's money as Decimal, each figure cut once where a
+    row shows it: a float balance held losses of 0.1, 0.7 and 0.005 as
+    0.8049999999999999, whose cut is 0.80 where 0.805's is 0.81 (TJ-5056).
+    `nets`' nets, each of `amounts` ({year: amount}), and the last
+    (`back_to`: {year: {year: amount}})."""
+    *flat, back_to = amounts
+    return ({y: dict(r, net=M.of(r.get('net') or 0)) for y, r in nets.items()},
+            *(_exact(d) for d in flat), {y: _exact(d) for y, d in (back_to or {}).items()})
 
 
 def _claims_over_gain(nets: Dict[int, Dict[str, float]],
@@ -720,9 +760,10 @@ def _claim_order(pending: Dict[int, float], y: int, latest_first_before: Optiona
     `latest_first_before` are folded the other way, the latest year first, the
     other end of that choice, for `_Readings` to compare; the year's own entry is
     met last either way (backlog TJ-4882)."""
-    held: Dict[int, float] = {}
+    held: Dict[int, Any] = {}
+    _z = Decimal(0)
     for c in [c for c in pending if c < y] if to is not None else ():
-        held[c] = max(0.0, pending[c] - max(0.0, (to or {}).get(c, 0.0)))
+        held[c] = max(_z, pending[c] - max(_z, (to or {}).get(c, _z)))
         pending[c] -= held[c]
     reach = [c for c, v in sorted(pending.items()) if c < y and v > 0.005]
     latest = latest_first_before is not None and y < latest_first_before
@@ -735,7 +776,7 @@ def _claim_order(pending: Dict[int, float], y: int, latest_first_before: Optiona
 def _unheld(pending: Dict[int, float], held: Dict[int, float]) -> Dict[int, float]:
     """`pending` with the claims `_claim_order` held out of a row's reach back."""
     for c, v in held.items():
-        pending[c] = pending.get(c, 0.0) + v
+        pending[c] = pending.get(c, Decimal(0)) + v
     return pending
 
 
@@ -746,12 +787,12 @@ def _backs_by_year(backs: List[Tuple[int, float]], reach: List[int],
     another split was open to that return and none is on record: more than one
     claimed year was in reach (`reach`, `_claim_order`) and something under
     them is left (`pending`, after the fold) (backlog TJ-4882)."""
-    to: Dict[str, float] = {}
+    to: Dict[str, Any] = {}
     for cy, take in backs:
-        to[str(cy)] = to.get(str(cy), 0.0) + take
+        to[str(cy)] = to.get(str(cy), Decimal(0)) + take
     out: Dict[str, Any] = {'carried_back_to': {
-        k: M.shown(v, 2) for k, v in sorted(to.items()) if v > 0.005}}
-    if len(reach) > 1 and sum(pending.get(c, 0.0) for c in reach) > 0.005:
+        k: M.json_money(v, 2) for k, v in sorted(to.items()) if v > 0.005}}
+    if len(reach) > 1 and sum(pending.get(c, Decimal(0)) for c in reach) > 0.005:
         out['carried_back_split'] = 'latest_first' if latest else 'oldest_first'
     return out
 
@@ -1751,10 +1792,10 @@ def _render_row_notes(rows: Any, item: Any, _W: str, ledger: Dict[str, Any], cou
 
 
 @guard_main("taxjson-carryover", value_errors=True)
-def main(argv: Optional[List[str]] = None) -> int:
+def main(argv: Optional[List[str]] = None, *, said: Optional[Said] = None) -> int:
     parser = _carryover_parser()
     _carryover_options(parser)
-    args = parser.parse_args(argv)
+    args = with_said(parser.parse_args(argv), said)
     global _DETAILS
     _DETAILS = not args.brief
     _stop, _rc = _carryover_check_args(args)
@@ -1776,7 +1817,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                  f"match the {args.country} return's currency {_home} — "
                  f"pass the {_home} books (work/<account>_base.json, or "
                  f"`tjs carryover` in the project)", file=sys.stderr)
-        return 2
+        return EXIT_INPUT
     args.base_currency = base_cur
 
     def _load_base(p: Path):
@@ -1814,7 +1855,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         crypto_loaded = [_load_base(cp) for cp in args.crypto]
     except ValueError as exc:
         emit_line(f"taxjson-carryover: error: {exc}", file=sys.stderr)
-        return 2
+        return EXIT_INPUT
     sheltered = []
     for p in args.sheltered:
         sheltered.extend(_ltx("taxjson-carryover", p))
@@ -1836,7 +1877,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         # (S027-19).
         _out.put(f"taxjson-carryover: cannot read claimed file "
                  f"{args.claimed}: {exc}", file=sys.stderr)
-        return 2
+        return EXIT_INPUT
 
     def _year_amount(item: str, flag: str):
         try:
@@ -1867,7 +1908,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             _year_amount(i, "--return-row") for i in args.return_row)
     except ValueError as exc:
         _out.put(f"taxjson-carryover: {exc}", file=sys.stderr)
-        return 2
+        return EXIT_INPUT
     args.left_out_years, args.reopen_locks = _left_out_years(manual, req, args, lock_info)
     (slip_by, seeded, engine_net, filed_net, ledger, first_tx_year) = _carryover_ledger(
         slip, lock_info, args, country, nets, return_row, claimed, transactions, crypto_txs,
@@ -1880,12 +1921,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     d = _out.Doc(exact=True, width_=0, live=True)
     if args.json:
         ledger["currency"] = args.base_currency.upper()
-        if args.missing_book:
-            ledger["missing_books"] = list(args.missing_book)
-        from taxjson.lib.json_contract import versioned
-        from taxjson.lib.json_input import dump_filing_json
-        dump_filing_json(versioned(ledger, "carryover"), sys.stdout)
-        d.blank()
+        # (No `missing_books`: `tjs carryover` stops on a missing base book,
+        # exit 2, before it runs this: TJ-5617.)
+        from taxjson.lib.json_contract import said_by
+        from taxjson.lib.json_out import SORTED, json_out
+        json_out(ledger, schema="carryover", said=said_by(args), form=SORTED)
     elif args.brief:
         d.line(render_brief(ledger, args.base_currency.upper(),
                             first_tx_year))
@@ -1893,7 +1933,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         d.line(render(ledger, args.base_currency.upper(), first_tx_year,
                       claimed_used=bool(claimed),
                       in_project=args.claims_in_project))
-    return 0
+    return EXIT_OK
 
 
 def _carryover_parser() -> argparse.ArgumentParser:
@@ -1959,12 +1999,6 @@ def _carryover_parser() -> argparse.ArgumentParser:
                              "is what the carryover balance (CRA's, or "
                              "the IRS Schedule D worksheet's) is built "
                              "on.")
-    parser.add_argument("--missing-book", action="append", default=[],
-                        metavar="ACCOUNT",
-                        help="A taxable account with no base file (the "
-                             "wrapper passes them): --json names them in "
-                             "missing_books, for a caller that needs the "
-                             "whole ledger.")
     parser.add_argument("--filed-lock", action="append", default=[],
                         metavar="YEAR=PATH",
                         help="A filed year's close-year lock (the wrapper "
@@ -2165,7 +2199,7 @@ def _carryover_ledger(slip: List[Any], lock_info: Dict[int, Dict[str, Any]],
     # cent or two apart: the carryforward balance, and the carry-back
     # close-year records, are built on the return (backlog TJ-0208). A
     # year a lock seeds keeps the lock's filed figure.
-    engine_net: Dict[int, float] = {}
+    engine_net: Dict[int, Any] = {}
     # The one answer to what the project year's net is. See `tjs tax-logic`
     # CA-CARRY-01 (backlog TJ-1493).
     filed_net = args.filed_net if args.filed_net is not None else (
@@ -2183,7 +2217,7 @@ def _carryover_ledger(slip: List[Any], lock_info: Dict[int, Dict[str, Any]],
         if y in seeded:
             continue
         rec = nets.setdefault(y, dict(_zero))
-        engine_net[y] = float(rec.get('net') or 0.0)
+        engine_net[y] = rec.get('net_exact', float(rec.get('net') or 0.0))
         rec['net'] = v
         if 'filed_gap' in rec:
             rec['filed_gap'] = 0.0      # (the filed figure itself)
@@ -2250,7 +2284,7 @@ def _stated_backs(args: argparse.Namespace
                      f"YEAR:TARGET=AMOUNT, once for each of the 3 years before "
                      f"YEAR the loss went back to, got {item!r}",
                      file=sys.stderr)
-            raise SystemExit(2) from None
+            raise SystemExit(EXIT_INPUT) from None
         out[y] = v
     return out, to
 
@@ -2282,7 +2316,7 @@ def _year_figures(ledger: Dict[str, Any], year: int,
 def _refuse_stated(text: str) -> None:
     from taxjson.lib.out import error as _error
     _error(text, prog="taxjson-carryover")
-    raise SystemExit(1)
+    raise SystemExit(EXIT_FAILURE)
 
 
 class _Readings:
@@ -3115,7 +3149,7 @@ def _carryover_rows(args: argparse.Namespace, ledger: Dict[str, Any],
             # beside it (TJ-0208).
             r['net_source'] = ('filed_return' if filed_net is not None
                                and y == args.project_year else 'return_row')
-            r['engine_net_gain'] = M.shown(engine_net[y], 2)
+            r['engine_net_gain'] = M.json_money(engine_net[y], 2)
         if y in seeded:
             sd = seeded[y]
             r.update(from_lock=True, filed_lock=sd['path'],
@@ -3163,7 +3197,7 @@ def _carryover_rows(args: argparse.Namespace, ledger: Dict[str, Any],
         if src == 'realized' and y in engine_net:
             # The lock's realized is the engine total rounded once:
             # like with like, not the RETURN row's cents (TJ-0208).
-            net = engine_net[y]
+            net = M.exact_total((engine_net[y],))
         r['filed_realized'] = M.shown(fig, 2)
         r['filed_source'] = src
         # The return's lines are rounded per row; the ledger is not.
@@ -3276,7 +3310,7 @@ def _carryover_check_args(args: argparse.Namespace) -> Tuple[bool, Union[int, An
                   + _bp.replace("[settings] base_currency is", "the books are")
                    .replace('set base_currency', 'pass books converted to')
                   , file=sys.stderr)
-        return True, 2
+        return True, EXIT_INPUT
 
     if not args.files and not args.crypto:
         # A crypto-only project gives its books as --crypto only: fed
@@ -3284,20 +3318,20 @@ def _carryover_check_args(args: argparse.Namespace) -> Tuple[bool, Union[int, An
         # A2-0146, A2-0411, A2-0412).
         emit_line("taxjson-carryover: error: give at least one base book "
                   "(FILE or --crypto FILE)", file=sys.stderr)
-        return True, 2
+        return True, EXIT_INPUT
     for p in args.files + args.crypto + args.sheltered:
         if not p.exists():
             _out.put(f"taxjson-carryover: no such file: {p}", file=sys.stderr)
-            return True, 2
+            return True, EXIT_INPUT
     if args.claimed is not None and args.claimed_year:
         _out.put("taxjson-carryover: give the claimed amounts once — "
                  "--claimed FILE or --claimed-year YEAR=AMOUNT, not both",
                  file=sys.stderr)
-        return True, 2
+        return True, EXIT_INPUT
     if args.claimed is not None and not args.claimed.exists():
         _out.put(f"taxjson-carryover: no such file: {args.claimed}",
                  file=sys.stderr)
-        return True, 2
+        return True, EXIT_INPUT
     return False, None
 
 
@@ -3326,7 +3360,7 @@ def _carryover_locks(args: argparse.Namespace, crypto_loaded: List[Any],
         except ValueError:
             _out.put(f"taxjson-carryover: --filed-lock expects YEAR=PATH, got "
                      f"{item!r}", file=sys.stderr)
-            return True, 2, None, None, None, None, None, None
+            return True, EXIT_INPUT, None, None, None, None, None, None
         from taxjson.lib.filed_locks import file_year as _file_year
         if _file_year(Path(lp)) not in (None, y):
             # filed/2024.json given as 2021: the filed return of one
@@ -3341,11 +3375,11 @@ def _carryover_locks(args: argparse.Namespace, crypto_loaded: List[Any],
             except LockUnreadable as exc:
                 from taxjson.lib.out import error as _error
                 _error(str(exc), prog="taxjson-carryover")
-                return True, 1, None, None, None, None, None, None
+                return True, EXIT_FAILURE, None, None, None, None, None, None
             _out.put(f"taxjson-carryover: --filed-lock {item}: the lock is "
                      f"for {_file_year(Path(lp))}, not {y} — give it as "
                      f"{_file_year(Path(lp))}={lp}", file=sys.stderr)
-            return True, 2, None, None, None, None, None, None
+            return True, EXIT_INPUT, None, None, None, None, None, None
         lock_years.append(y)
         try:
             info = lock_figure(Path(lp), country)
@@ -3361,7 +3395,7 @@ def _carryover_locks(args: argparse.Namespace, crypto_loaded: List[Any],
                 # what `tjs checklist` shows).
                 from taxjson.lib.out import error as _error
                 _error(str(exc), prog="taxjson-carryover")
-                return True, 1, None, None, None, None, None, None
+                return True, EXIT_FAILURE, None, None, None, None, None, None
             # The project year (or a later one) is only compared with
             # its lock: the row stands, unchecked.
             from taxjson.lib.out import warn as _warn
@@ -3381,7 +3415,7 @@ def _carryover_locks(args: argparse.Namespace, crypto_loaded: List[Any],
             _out.put(f"taxjson-carryover: --filed-lock {item}: the lock "
                      f"records year {info['year']}, not {y} — give it as "
                      f"{info['year']}={lp}", file=sys.stderr)
-            return True, 2, None, None, None, None, None, None
+            return True, EXIT_INPUT, None, None, None, None, None, None
         info['path'] = lp
         lock_info[y] = info
     # Every lock the wrapper names, readable or not: the pipeline's
@@ -3414,30 +3448,25 @@ def _carryover_gains(args: argparse.Namespace, locked_years: Tuple[int, ...],
     # ledger computed on a different basis than the return — US
     # multi-account books need per-account FIFO lots, and US crypto
     # loses §1091 entirely).
-    _opt = dict(option_premium_timing=args.option_premium_timing,
-                option_grant_since=args.option_grant_since,
-                option_buyback_loss_superficial=args.option_buyback_wash,
-                transfers_as_acquisitions=args.transfers_as_acquisitions,
-                # The project's income dating, as every filing run uses
-                # it: a listed corporation's ROC on its pay date
-                # (CA-INC-DATE-ROC; audit A2-0123, A2-0339, A2-0341).
-                corporate_distributions=tuple(
-                    args.corporate_distribution or ()),
-                ric_january_dividends=tuple(
-                    args.ric_january_dividend or ()),
-                loss_overrides=loss_overrides_from_args(args),
-                locked_years=locked_years,
-                locked_records=locked_records)
-    req = GainsRequest(country=country, year=None, taxable=True,
-                       tax_date=args.tax_date,
-                       incomplete_history=args.incomplete_history,
-                       phantom_hint=False,
-                       per_account_basis=(country == 'usa'), **_opt)
+    # The run's request for the flags given (lib/pipeline `engine_request`:
+    # the option timing, the transfer policy, the project's income dating
+    # (a listed corporation's ROC on its pay date: CA-INC-DATE-ROC; audit
+    # A2-0123, A2-0339, A2-0341), the ALLOWLOSS positions; FIFO per account
+    # on a US book by the request's own default), with what the ledger
+    # walks its own way named: every year in one walk of the taxable books
+    # (`year=None`, `taxable=True`), no missing-history hint, and the locks
+    # as --filed-lock names them.
+    _own = dict(country=country, year=None, taxable=True, phantom_hint=False,
+                locked_years=locked_years, locked_records=locked_records)
+    req = engine_request(args, **_own)
     try:
-        results = run_gains(transactions, sheltered, (), req)
+        # `tjs carryover` is a filing command (cli/books_state): a walk the
+        # solver did not converge on is refused (TJ-5656).
+        results = run_gains_or_refuse(transactions, sheltered, req,
+                                      "taxjson-carryover")
     except (TransferValidationError, _AmbiguousXferErr) as exc:
         emit_line(f"taxjson-carryover: error: {exc}", file=sys.stderr)
-        return True, 1, None, None, None, None
+        return True, EXIT_FAILURE, None, None, None, None
     nets = yearly_nets(results, req.effective_tax_date(),
                        s1256=(country == 'usa'),
                        filed_gap=(country == 'canada'))
@@ -3447,16 +3476,18 @@ def _carryover_gains(args: argparse.Namespace, locked_years: Tuple[int, ...],
     manual: List[Dict[str, Any]] = list(
         results.get('manual_reporting_required') or [])
     if crypto_txs:                       # USA crypto: no-wash pass
-        req_c = GainsRequest(country=country, year=None, taxable=True,
-                             tax_date=args.tax_date,
-                             incomplete_history=args.incomplete_history,
-                             phantom_hint=False, no_wash=True,
-                             per_account_basis=True, **_opt)
+        # (the run's --no-wash on a US crypto book: pipeline/stages
+        # `_wash_flags`)
+        req_c = engine_request(args, no_wash=True, **_own)
         try:
-            res_c = run_gains(crypto_txs, sheltered, (), req_c)
+            # (a filing command refuses; a no-wash pass has no solver
+            # today, so this says nothing)
+            res_c = run_gains(crypto_txs, sheltered, (), req_c,
+                              unconverged=UNCONVERGED_REFUSE,
+                              prog="taxjson-carryover")
         except (TransferValidationError, _AmbiguousXferErr) as exc:
             emit_line(f"taxjson-carryover: error: {exc}", file=sys.stderr)
-            return True, 1, None, None, None, None
+            return True, EXIT_FAILURE, None, None, None, None
         for yr, vals in yearly_nets(
                 res_c, req_c.effective_tax_date()).items():
             dst = nets.setdefault(yr, {})

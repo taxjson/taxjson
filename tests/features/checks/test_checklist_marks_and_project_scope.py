@@ -18,6 +18,8 @@ from unittest import mock
 
 from taxjson.lib import checklist as cl
 import _paths
+from _support.filing_checklist_docs import (form_export_doc, option_boundary_doc,
+                                            option_boundary_row)
 
 REPO_ROOT = _paths.REPO
 
@@ -55,13 +57,13 @@ class TestDetectors(unittest.TestCase):
                 1, "", "tjs option-boundary: NOT CHECKED — no taxable base files")}))
             self.assertEqual(r.status, "blocked")
             self.assertIn("NOT CHECKED", r.detail)
-            doc = {"rows": [{"action": "ATTENTION: 2025 is locked ...", "attention": True}],
-                   "timing": "grant", "since_explicit": True}
+            doc = option_boundary_doc(rows=[option_boundary_row(
+                action="ATTENTION: 2025 is locked ...", attention=True)],
+                timing="grant", since_explicit=True)
             r = cl.d_option_boundary(_ctx(root, {"option-boundary": (0, json.dumps(doc), "")}))
             self.assertEqual(r.status, "attention")
             self.assertIn("1 need attention", r.detail)
-            doc = {"rows": [], "timing": "grant", "since_explicit": False,
-                   "since_warning": True}
+            doc = option_boundary_doc(timing="grant", since_explicit=False, since_warning=True)
             r = cl.d_option_boundary(_ctx(root, {"option-boundary": (0, json.dumps(doc), "")}))
             self.assertEqual(r.status, "attention")
             self.assertIn("option_grant_timing_since", r.detail)
@@ -70,8 +72,8 @@ class TestDetectors(unittest.TestCase):
                 _ctx(root, {"option-boundary": (0, json.dumps(doc), "")})).status, "done")
 
     def test_form_export_compares_totals(self):
-        fe = {"form": "schedule3", "rows": [{}, {}],
-              "totals": {"proceeds_all": 1000.0, "gain_all": 250.0}}
+        fe = form_export_doc(form="schedule3", rows=[{}, {}],
+                             totals={"proceeds_all": 1000.0, "gain_all": 250.0})
         good = {"accounts": [{"account": "margin", "realized": 250.0},
                              {"account": "rrsp", "realized": 999.0}],
                 "filing": {"totals": {"proceeds": 1000.0, "gain": 250.0}}}
@@ -89,9 +91,9 @@ class TestDetectors(unittest.TestCase):
             self.assertEqual(r.status, "attention")
             self.assertIn("Schedule 3 gain 250.00 vs FOR THE RETURN 200.00", r.detail)
             self.assertIn("vs realized 300.00", r.detail)
-            us = {"form": "8949", "part_I": [{}], "part_II": [],
-                  "part_I_totals": {"proceeds": 1000.0, "gain": 250.0},
-                  "part_II_totals": {"proceeds": 0.0, "gain": 0.0}}
+            us = form_export_doc(form="8949", part_I=[{}], part_II=[],
+                                 part_I_totals={"proceeds": 1000.0, "gain": 250.0},
+                                 part_II_totals={"proceeds": 0.0, "gain": 0.0})
             r = cl.d_form_export(_ctx(root, {"form-export": (0, json.dumps(us), ""),
                                              "sum": (0, json.dumps(good), "")}))
             self.assertEqual(r.status, "done", r.detail)

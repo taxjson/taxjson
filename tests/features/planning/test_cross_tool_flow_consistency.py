@@ -13,6 +13,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from tax_rules import rule
 from taxjson.rules import ids as R
+from taxjson.lib.sum_lines import passed_line
 import _paths
 from _support.filing_run_record import record_full_run
 
@@ -370,21 +371,26 @@ class TestCloseYearStalenessGuard(unittest.TestCase):
             # books with no reports/ first (re-audit A2-0035).
             (root / "reports").mkdir()
             (root / "reports" / "margin.sum").write_text(
-                "validation: 0 error(s)\n")
+                passed_line("<merged>", 1) + "\n")
             work = root / "work"
             (work / "margin_gains_wash.json").write_text(
                 json.dumps(_GAINS))
             # A finished run leaves a .sum: without one, close-year now
             # stops first on "the last run did not finish" (A2-0658).
             (root / "reports").mkdir(exist_ok=True)
-            (root / "reports" / "margin.sum").write_text("TOTAL 0\n")
+            (root / "reports" / "margin.sum").write_text(passed_line("<merged>", 1) + "\n")
+            # A full run's record (run-clean calls books with none not clean:
+            # TJ-5617); the --account run's plain gains are newer than it.
+            record_full_run(root)
             time.sleep(0.02)
             # Plain gains rebuilt AFTER the wash file.
             now = time.time()
             os.utime(work / "margin_gains.json", (now + 5, now + 5))
             with self.assertRaises(SystemExit) as cm:
                 _run_cmd(cmd_close_year, root, year=None, force=False)
-        self.assertIn("STALE", str(cm.exception))
+        # In the filing commands' words, as the views list it (TJ-6003).
+        self.assertIn("the wash-adjusted gains of margin (older than margin_gains.json) "
+                      "are not the last full run's", str(cm.exception))
 
 
 class TestCombinedSidecarStaleness(unittest.TestCase):
@@ -437,7 +443,7 @@ class TestCombinedSidecarStaleness(unittest.TestCase):
             reports = root / "reports"
             reports.mkdir()
             for name in ("margin.sum", "margin_wash.sum"):
-                (reports / name).write_text("validation: 0 errors\n")
+                (reports / name).write_text(passed_line("<merged>", 1) + "\n")
             record_full_run(root)       # a full run's record (TJ-4309)
             # force=True: the project year (2026) has not ended, and
             # close-year now refuses that without --force (S045-23); the
@@ -686,7 +692,7 @@ class TestBuyCheckLastLossLine(unittest.TestCase):
                 '[settings]\nyear = %d\ncountry = "canada"\n'
                 'base_currency = "CAD"\nsource_currencies = []\n'
                 '[accounts.margin]\ntype = "taxable"\n'
-                % date.today().year)
+                % int(d(59)[:4]))   # the loss sale's settlement year (TJ-5629)
             (root / "inputs" / "margin" / "questrade.csv").write_text(
                 _QT_HEADER +
                 f"{d(90)} 09:30:00 AM,{d(89)} 12:00:00 AM,Buy,XEI.TO,"
@@ -727,7 +733,7 @@ class TestBuyCheckShelteredSide(unittest.TestCase):
                 'base_currency = "CAD"\nsource_currencies = []\n'
                 '[accounts.margin]\ntype = "taxable"\n'
                 '[accounts.rrsp]\ntype = "sheltered"\n'
-                % date.today().year)
+                % int(d(39)[:4]))   # the loss sale's settlement year (TJ-5629)
             (root / "inputs" / "margin" / "questrade.csv").write_text(
                 _QT_HEADER +
                 f"{d(90)} 09:30:00 AM,{d(89)} 12:00:00 AM,Buy,XEI.TO,"

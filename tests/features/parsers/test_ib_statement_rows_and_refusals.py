@@ -5,6 +5,7 @@ item. Every fixture is synthetic: invented tickers and ISINs, fake
 account ids marked pii-ok.
 
 Formerly: test_fix_l_ibparse"""
+import re
 import unittest
 
 from taxjson.lib import country as C
@@ -329,14 +330,23 @@ class TestIbCancelledUnhandledRowCount(unittest.TestCase):
     def test_skip_line_agrees_with_the_unbooked_tally(self):
         # R1-329: a cancelled untranslated row left the skip count high.
         desc = 'QZM(US0000000QM1) Name Change WITH US0000000QN1 1 for 1'
-        _, _, err = _parse_ib(HEAD + CA_H
-                              + _ca(desc, -10, when='2026-04-01, 20:25:00')
-                              + _ca(desc, 10, when='2026-04-01, 20:25:00',
-                                    code='Ca')
-                              + _ca(desc, -10, when='2026-04-02, 20:25:00'))
-        self.assertIn('1 unhandled Corporate Action row(s)', err)
-        self.assertIn('Corporate Actions row not translated (see UNBOOKED '
-                      'warning): 1', err)
+        parser, _, err = _parse_ib(HEAD + CA_H
+                                   + _ca(desc, -10, when='2026-04-01, 20:25:00')
+                                   + _ca(desc, 10, when='2026-04-01, 20:25:00',
+                                         code='Ca')
+                                   + _ca(desc, -10, when='2026-04-02, 20:25:00'))
+        # One UNBOOKED line, the row's (TJ-5652): the cancelled pair none.
+        self.assertEqual(len(re.findall('an unhandled Corporate Action row', err)), 1)
+        # The row's key names its line (TJ-5663: its facts follow it).
+        self.assertIn('[row=ib.csv:7:', err)
+        self.assertIn('for QZM: an unhandled Corporate Action row', err)
+        # A reported skip (its UNBOOKED line names it, TJ-5614): counted
+        # once, and not listed again by the skip summary.
+        _known, reported, rest = parser.skip_classes()
+        self.assertEqual(reported, {'Corporate Actions row not translated (see '
+                                    'UNBOOKED warning)': 1})
+        self.assertEqual(rest, {})
+        self.assertNotIn('unclassified', err)
 
 
 class TestIbCurrencyTaggedSymbol(unittest.TestCase):

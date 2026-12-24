@@ -1,4 +1,8 @@
 {
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "findings": [
     {
       "account": "tfsa",

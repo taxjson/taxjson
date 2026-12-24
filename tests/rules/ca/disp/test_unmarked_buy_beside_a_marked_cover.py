@@ -225,6 +225,17 @@ class TestAMarkedCoverThatFindsTheShortGone(unittest.TestCase):
             self.assertIn(word, line)
 
     @rule(R.CA_DISP_04)
+    def test_a_tt_line_is_named_by_its_line(self):
+        # The loader marks a row read from a .tt line with its file and line (lib/tx_load
+        # `_mark_tt_lines`): the warning names the line, the export's row its file (TJ-5971).
+        book = self._book()
+        book[1]._tt_lines = ((f'/made/up/inputs/m/{TT}', 7),)
+        _res, err = _run(book)
+        line, = _said(err, 'marked cover')
+        self.assertIn(f'the purchase of 10 on 2025-03-03 ({TT}:7) carries no cover mark', line)
+        self.assertIn(f"the broker's marked cover of 10 on 2025-04-01 ({IB})", line)
+
+    @rule(R.CA_DISP_04)
     def test_a_tt_cover_beside_a_cover_marked_in_words(self):
         res, err = _run([_tr('2025-02-03', -10, 600, desc=SHORT, marks=WORDS, src=Q1),
                          _tr('2025-03-03', 10, -500, src=TT),

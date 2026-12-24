@@ -1,0 +1,122 @@
+# The skips a test run may report (scripts/run_tests_parallel.py, HELD_SKIPS).
+# A skip this list does not hold fails the run: a test that skips tests
+# nothing, so it skips only for a reason held here.
+#
+# One per line: SCOPE :: REASON. SCOPE is the test module as a run names it
+# (dotted below tests/), or `*` for a skip a shared helper makes
+# (tests/_support/, tests/parser_conformance.py), wherever it is used.
+# REASON is the skip's text; each {...} in it stands for any text (what the
+# test formats in). tests/features/suite/test_every_skip_is_held.py checks
+# that the lines are exactly the skip sites in the tree: a new skip needs
+# its line, a skip taken out takes its line with it.
+#
+# Recorded 2026-12-04 (audit N3): the skips the tree held then. Almost all
+# are an environment's: root (permissions do not stop it), a tool or an
+# optional extra missing (pdftotext, qpdf, git, bash, openpyxl, pandas,
+# PyYAML, ruff, gitleaks), a shallow clone without release tags, a
+# platform (Linux only, /dev/full, a case-insensitive file system).
+features.checks.test_checklist_detectors_read_whole_books :: needs a non-root POSIX user
+features.checks.test_coverage_group_checks_land_waits_and_reports :: bash and git required
+features.checks.test_damaged_checklist_state_file :: root ignores permissions
+features.checks.test_holdings_cost_labels :: root reads a file whatever its mode
+features.checks.test_holdings_readers_and_input_discovery :: the optional xlsx extra (openpyxl) is not installed
+features.cli.test_one_line_errors_and_consistent_exit_codes :: root ignores permissions
+features.cli.test_t1135_map_that_is_no_file :: no named pipes here
+features.configuration.test_failed_writes_name_the_file :: needs /dev/full
+features.configuration.test_failed_writes_name_the_file :: root ignores permissions
+features.configuration.test_requires_taxjson :: no sed / awk
+features.configuration.test_run_core_readers_totals_and_listings :: examples/ not shipped
+features.configuration.test_work_file_namespaces :: case-insensitive file system
+features.corporate_actions.test_damaged_elections_manifest_refusals :: root reads a chmod-000 file
+features.corporate_actions.test_damaged_elections_manifest_refusals :: root writes a read-only folder
+features.corporate_actions.test_elections_rename_edges :: root reads a mode-000 file
+features.discovery.test_unreadable_and_unusable_input_files :: root reads any file
+features.generic_import.test_generic_rows_and_small_import_tools :: xlsx extras not installed (openpyxl)
+features.install.test_older_install_conversion :: a file's mode does not stop uid 0
+features.install.test_older_install_removal :: a file's mode does not stop uid 0
+features.install.test_older_install_removal :: a folder's mode does not stop uid 0
+features.install.test_release_channels :: no release tags in this clone
+features.install.test_shim_compare_versions_words :: no POSIX shell
+features.install.test_versions_folder_rules_agree :: localedef is not here (glibc's; the collation is built with it)
+features.lock.test_close_year_gate_and_check_filed :: needs a pseudo-terminal
+features.lock.test_close_year_gate_and_check_filed :: no git
+features.lock.test_command_exit_codes_and_messages :: root writes a read-only file
+features.lock.test_deleted_lock_dividend_on_a_short_and_blend_messages :: root ignores permissions
+features.lock.test_partial_lock_hashes_and_thaws :: root removes files from a read-only folder
+features.output.test_closed_or_full_streams_at_the_entry_points :: needs /dev/full
+features.output.test_closed_or_full_streams_at_the_entry_points :: needs a POSIX shell and /dev/full
+features.output.test_command_logs_keep_what_each_command_showed :: no /dev/full
+features.output.test_command_logs_keep_what_each_command_showed :: root writes a read-only folder
+features.output.test_permission_and_read_only_messages :: root ignores permissions
+features.planning.test_quote_and_rate_caches :: a read-only file does not stop root
+features.planning.test_quote_and_rate_caches :: a read-only folder does not stop root
+features.redact.test_redact_addresses_and_batch_runs :: root reads mode-000 files
+features.redact.test_redact_addresses_and_batch_runs :: root writes anywhere
+features.repo_checks.test_ci_scope_script :: git and bash required
+features.repo_checks.test_ci_scripts_and_workflows :: PyYAML not installed
+features.repo_checks.test_ci_scripts_and_workflows :: bash and git required
+features.repo_checks.test_ci_scripts_and_workflows :: bash and python3 required
+features.repo_checks.test_ci_scripts_and_workflows :: bash required
+features.repo_checks.test_ci_scripts_and_workflows :: bash, git and python3 required
+features.repo_checks.test_consistency_release_tags :: git and bash required
+features.repo_checks.test_docs_agree_with_the_code :: no git checkout with release tags
+features.repo_checks.test_docs_agree_with_the_code :: {tag} has no CHANGELOG.md
+features.repo_checks.test_docs_agree_with_the_code :: {tag}'s CHANGELOG has no {tag} section
+features.repo_checks.test_gate_as_strict_as_ci :: bash and git required
+features.repo_checks.test_gate_as_strict_as_ci :: bash required
+features.repo_checks.test_gate_lints_unused_imports :: ruff is not installed here
+features.repo_checks.test_mutation_parser_targets :: a child's ancestors are read from /proc
+features.repo_checks.test_mutation_parser_targets :: an environment is read from /proc
+features.repo_checks.test_mutation_parser_targets :: {len(unknown)} record(s) name a tree this shallow clone lacks: checked in a full clone
+features.repo_checks.test_release_and_ci_hardening :: no gitleaks binary (TAXJSON_GITLEAKS or PATH)
+features.repo_checks.test_release_and_ci_hardening :: not a git checkout
+features.repo_checks.test_shell_lint :: bash and git required
+features.repo_checks.test_shell_lint :: bash required
+features.repo_checks.test_shell_lint :: not a git checkout
+features.repo_checks.test_shell_lint :: shellcheck is not installed here (sudo apt install shellcheck)
+features.reports.test_fees_report_merge_lint_and_dev_scripts :: git required
+features.run.test_stale_books_banner_and_duplicated_exports :: POSIX permissions
+features.suite.test_developer_tooling_and_temp_path_messages :: openpyxl not installed (the xlsx extra)
+features.summaries.test_full_history_sees_registered_purchases :: root writes a folder whatever its mode
+features.ticker_map.test_map_file_parsed_once :: root reads a file of mode 000
+features.ticker_map.test_tobase_user_edits_and_retractions :: the shipped master retracts nothing
+features.transfers.test_crypto_sends_id_migration_on_read_only_inputs :: root writes read-only files
+features.year_folders.test_build_commands_migrate_history_opening_and_align :: no fetcher plugin installed here
+features.year_folders.test_year_folder_links :: this user writes through a read-only mode
+features.year_folders.test_year_folder_toml_edits :: root writes a read-only file
+features.year_folders.test_years_view :: git not installed
+rules.ca.crypto.test_fill_crypto_row_prices_and_swap_values :: needs POSIX permissions and a non-root user
+rules.ca.opt.test_engine_options_denials_and_opening_paths :: pandas not installed (the [fx] extra)
+rules.ca.slip.test_slip_counts_once :: pdftotext / qpdf not installed
+rules.ca.slip.test_slip_counts_once :: pdftotext is not installed
+rules.ca.slip.test_slip_counts_once :: qpdf is not installed
+rules.ca.slip.test_slip_drafts_and_keys :: pdftotext not installed
+rules.ca.slip.test_slip_import_reconcile :: pdftotext is not installed
+rules.ca.slip.test_slip_issuer_aliases :: pdftotext is not installed
+rules.ca.slip.test_slip_listing_matches :: pdftotext is not installed
+test_ci_hermetic :: Linux only
+test_ci_hermetic :: pip is not installed in site-packages
+test_compare :: no git
+test_crypto_parse_hardening :: no tz database
+test_deck :: pdftotext not installed
+test_fast_gate :: bash and git required
+test_fast_gate :: not a git checkout
+test_golden_clock :: no pandas
+test_knowledge_pack :: bash required
+test_lock_build :: no package metadata: a lock records no version
+test_model_money_switch :: run by TestTheAB.test_a_suite_that_did_not_run only
+test_redact_project :: root reads anything
+test_redact_project :: symlinks
+test_slip_audit_cra :: pdftotext is not installed
+test_style_group_b :: the style project configures [instalments]
+test_style_group_b :: the style project configures these tables
+test_versions_safeguards :: a file's mode does not stop uid 0
+test_versions_safeguards :: a folder's mode does not stop uid 0
+test_versions_side_by_side :: no release tags in this clone
+test_xlsx_to_csv :: openpyxl not installed
+test_xlsx_to_csv :: pandas not installed
+test_xlsx_to_csv :: xlsx extras not installed (openpyxl)
+* :: bash and git required
+* :: git required
+* :: not published (publish.toml exclude or values)
+* :: {self.fixture_dir}: parser does no row-level accounting

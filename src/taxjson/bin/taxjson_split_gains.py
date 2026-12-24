@@ -36,6 +36,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from taxjson.lib.exit_codes import EXIT_INPUT, EXIT_OK
 from taxjson.lib import cli_diag
 from taxjson.lib import out as _out
 from taxjson.model.result import GainRow, Holding
@@ -259,10 +260,7 @@ def split_for_account(combined: Dict[str, Any], account: str,
                       base_txs: Optional[List[dict]],
                       pool_rows: Optional[List[dict]] = None
                       ) -> Dict[str, Any]:
-    # What the pass across accounts cut at this account's snapshot is
-    # not in its walk either (backlog TJ-1168).
-    from taxjson.lib.positions_check import without_pool_cut
-    base_txs, _no_shares = _no_shares_cut(combined, base_txs if base_txs is None else without_pool_cut(base_txs, pool_rows, account))
+    base_txs, pool_rows, _no_shares = _walked_books(combined, account, base_txs, pool_rows)
     txs = [e for e in combined.get("transactions", [])
            if e.get("account") == account]
     manual = [e for e in combined.get("manual_reporting_required", [])
@@ -277,21 +275,9 @@ def split_for_account(combined: Dict[str, Any], account: str,
             if (w.get("loss_tx") or {}).get("account") == account
             or w.get("loss_tx_id") in _entry_ids]
 
-    # Missing-history openings the blended pass synthesized for THIS
-    # account (.tt OPENING cost=unknown lines): they are in the pool but not in the
-    # base book
-    # (audit R1-275 / R1-322 — a pool showed negative shares at a
-    # negative cost, another vanished).
-    openings = _missing_history_openings(combined, account)
     _basis = (combined.get("summary") or {}).get("tax_date_basis") \
         or "settle"
-    # The splits another account of the pool reports (`pool_rows`: the
-    # blended pass's merged books): the engine split this account's
-    # shares too, so its count is walked with them (backlog TJ-0696).
-    from taxjson.lib.positions_check import pool_splits
-    _pool = pool_splits(pool_rows or [], account)
-    book = _owed_as_booked((list(base_txs) + openings + _pool)
-                           if base_txs is not None else None, combined)
+    book = account_book(combined, account, base_txs, pool_rows)
     starts = _position_starts(book, _basis) if book is not None else {}
     inventory = _split_inventory(combined.get("inventory", []), account,
                                  book, starts, "9999-12-31",
@@ -309,16 +295,16 @@ def split_for_account(combined: Dict[str, Any], account: str,
                     if "inventory_year_end" in combined and _ye_year
                     else None)
 
-    realized = disallowed = 0.0
-    for e in txs:
-        if "gain" in e and "qty" in e and not e.get("tainted"):
-            g = GainRow(e)
-            realized += float(g.gain or 0.0)
-            disallowed += float(g.disallowed_amount
-                                or e.get("disallowed") or 0.0)
+    # The account's gains and denials added exactly, then cut once from
+    # the Decimal: 0.1, 0.7 and 0.005 are 0.805, total_gain 0.81 (floats
+    # made 0.80: TJ-5056).
+    _sales = [e for e in txs if "gain" in e and "qty" in e and not e.get("tainted")]
+    realized = M.exact_sum(GainRow(e).gain for e in _sales)
+    disallowed = M.exact_sum(GainRow(e).disallowed_amount or e.get("disallowed") or 0
+                             for e in _sales)
     summary = dict(combined.get("summary") or {})
-    summary["total_gain"] = M.shown(realized, 2)
-    summary["total_disallowed"] = M.shown(disallowed, 2)
+    summary["total_gain"] = M.json_money(realized, 2)
+    summary["total_disallowed"] = M.json_money(disallowed, 2)
     if "count" in summary:          # US: this file's records (S050-23)
         summary["count"] = len(txs)
     # Per-slice fee map: copying the COMBINED map into every account's
@@ -424,6 +410,45 @@ def split_for_account(combined: Dict[str, Any], account: str,
     return out
 
 
+def _walked_books(combined: Dict[str, Any], account: str, base_txs: Optional[List[dict]],
+                  pool_rows: Optional[List[dict]]
+                  ) -> Tuple[Optional[List[dict]], Optional[List[dict]], Dict[str, List[str]]]:
+    """The account's book and the pool's rows as its walk reads them, with
+    the book's `stock_dividends_after_cover` part (`_no_shares_cut`). What
+    the pass across accounts cut at this account's snapshot is not in its
+    walk either (backlog TJ-1168). A split the engine applied on another
+    copy's earlier date (the combined file's `split_dates`, CA-CORP-12 /
+    US-CORP-13) is walked on that date, in the account's copies and the
+    pool's, so its count is the pool's (backlog TJ-5991: the account kept
+    its own later date, and held 20 shares more than the pool)."""
+    from taxjson.lib.corporate_timeline import SPLIT_DATES, at_split_dates
+    from taxjson.lib.positions_check import without_pool_cut
+    base_txs, no_shares = _no_shares_cut(combined, base_txs if base_txs is None else without_pool_cut(base_txs, pool_rows, account))
+    dates = combined.get(SPLIT_DATES) or {}
+    return at_split_dates(base_txs, dates), at_split_dates(pool_rows, dates), no_shares
+
+
+def account_book(combined: Dict[str, Any], account: str, base_txs: Optional[List[dict]],
+                 pool_rows: Optional[List[dict]]) -> Optional[List[dict]]:
+    """The rows the account's share of each pool is walked from, its book
+    and the pool's rows as `_walked_books` leaves them (None without a
+    book): the missing-history openings the blended pass booked for it
+    (.tt OPENING cost=unknown lines: in the pool, not in the base book;
+    audit R1-275 / R1-322: a pool showed negative shares at a negative
+    cost, another vanished), the splits only another account of the pool
+    reports (lib/positions_check `pool_splits`: the engine split this
+    account's shares too; backlog TJ-0696), and a stock dividend owed on a
+    short counted as the engine booked it (`_owed_as_booked`). `tjs list
+    --date` walks these rows too (cli/positions `_dated_inventory`;
+    backlog TJ-6103: it counted a covered short's stock dividend as
+    shares, 60 where `tjs list` showed 50)."""
+    if base_txs is None:
+        return None
+    from taxjson.lib.positions_check import pool_splits
+    return _owed_as_booked(list(base_txs) + _missing_history_openings(combined, account)
+                           + pool_splits(pool_rows or [], account), combined)
+
+
 def _owed_as_booked(book: Optional[List[dict]], combined: Dict[str, Any]
                     ) -> Optional[List[dict]]:
     """`book` with each row the engine booked as a stock dividend owed on a
@@ -483,7 +508,7 @@ def main(argv=None) -> int:
         combined = read_work_doc(args.combined_json)
     except InputFileError as e:
         cli_diag.error(PROG, f"could not read {e}")
-        return 2
+        return EXIT_INPUT
     base_txs = None
     if args.base:
         # A named base book that is missing or unreadable is fatal, as
@@ -499,7 +524,7 @@ def main(argv=None) -> int:
             base_txs = _base_doc["transactions"]
         except (InputFileError, AttributeError) as e:
             cli_diag.error(PROG, f"could not read --base {e}")
-            return 2
+            return EXIT_INPUT
 
     pool_rows = None
     if args.pool_base:
@@ -508,12 +533,12 @@ def main(argv=None) -> int:
                              .get("transactions") or [])
         except (InputFileError, AttributeError) as e:
             cli_diag.error(PROG, f"could not read --pool-base {e}")
-            return 2
+            return EXIT_INPUT
     out = split_for_account(combined, args.account, base_txs, pool_rows)
     from taxjson.lib.json_input import dump_filing_json
     dump_filing_json(out, sys.stdout)
     _out.put("")  # the document's closing newline, as print() wrote it
-    return 0
+    return EXIT_OK
 
 
 if __name__ == "__main__":

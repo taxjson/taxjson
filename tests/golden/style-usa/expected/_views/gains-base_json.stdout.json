@@ -1,6 +1,10 @@
 {
   "account_names": null,
   "basis": "wash-adjusted",
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "columns": [
     "proceeds",
     "cost",

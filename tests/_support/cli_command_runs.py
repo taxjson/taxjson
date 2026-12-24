@@ -1,6 +1,8 @@
-"""Shared test helpers: a one-account project, the CLI and its gains file.
+"""Shared test helpers: a one-account project, the CLI and its gains file;
+the 2024 year folder of `tjs init --demo` (`init_demo_year`).
 
-Shared from: test_fix_1029_r3_commands
+Shared from: test_fix_1029_r3_commands; test_failed_writes_name_the_file,
+test_elect_in_a_years_layout
 """
 import os
 import subprocess
@@ -56,3 +58,11 @@ def _gains_file(root: Path) -> Path:
         if (root / "work" / name).exists():
             return root / "work" / name
     raise AssertionError("no gains file")
+
+
+def init_demo_year(tmp):
+    """`init --demo` (the years layout: exports shared in inputs/, a
+    saved spin-off election); the 2024 year folder."""
+    r = _tjs(None, "init", "--demo", str(Path(tmp) / "demo"))
+    assert r.returncode == 0, r.stderr
+    return Path(tmp) / "demo" / "2024"

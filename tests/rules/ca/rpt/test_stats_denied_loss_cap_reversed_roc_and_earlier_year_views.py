@@ -28,8 +28,6 @@ and amounts.
 Formerly: test_fix_1029_r7e_stats
 """
 import json
-import os
-import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -37,47 +35,7 @@ from pathlib import Path
 from tax_rules import rule
 from taxjson.rules import ids as R
 
-from taxjson.lib.dispatch import python_module_argv
-import _paths
-
-REPO_ROOT = _paths.REPO
-SRC = REPO_ROOT / "src"
-
-
-def _cli(root: Path, *args: str) -> subprocess.CompletedProcess:
-    env = dict(os.environ, PYTHONPATH=str(SRC), TAXJSON_OFFLINE="1",
-               TAXJSON_WIDTH="0")
-    return subprocess.run(
-        python_module_argv("taxjson.bin.taxjson_run",
-                           ["-C", str(root), *args]),
-        capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL,
-        timeout=300)
-
-
-def _project(td: str, country: str, trades: dict, tmap: str = "",
-             files: dict = None, year: int = 2025, extra: str = "",
-             run: bool = True) -> Path:
-    root = Path(td) / "p"
-    cur = "CAD" if country == "canada" else "USD"
-    for a in trades:
-        (root / "inputs" / a).mkdir(parents=True)
-        if trades[a]:
-            (root / "inputs" / a / "trades.tt").write_text(trades[a])
-    for rel, text in (files or {}).items():
-        (root / rel).write_text(text)
-    (root / "taxjson.toml").write_text(
-        f'[settings]\nyear = {year}\ncountry = "{country}"\n'
-        f'base_currency = "{cur}"\nsource_currencies = []\n' + extra
-        + "".join(f'[accounts.{a}]\ntype = "taxable"\n' for a in trades))
-    (root / "ticker.map").write_text(tmap)
-    if run:
-        _run(root)
-    return root
-
-
-def _run(root: Path) -> None:
-    r = _cli(root, "run", "--no-input")
-    assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
+from _support.tt_projects import trades_run_project as _project, _cli
 
 
 def _json(root: Path, *args: str) -> dict:

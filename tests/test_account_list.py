@@ -18,7 +18,6 @@ import argparse
 import contextlib
 import io
 import shutil
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -26,10 +25,13 @@ from unittest import mock
 
 from _style import CapturedWidth
 from _support.cli_command_runs import _run_project, _tjs
+from _support.cli_inproc import inproc
+from _support.view_account_lists import without_idle
 
 from taxjson.cli import common as CM
 from taxjson.cli import main as MAIN
 from taxjson.lib import account_list as AL
+from taxjson.lib import checklist
 from taxjson.lib import config_check
 
 
@@ -57,28 +59,6 @@ _PLACEHOLDERS = {"symbol": "ZZQ.TO", "file": "opening.csv"}
 # build, a file written into one account's folder, a saved choice, the
 # account a FILE.tt is read as.
 _ONE_ACCOUNT = ("run", "opening", "elections", "check-tt")
-
-
-def _inproc(root, *argv, parser=None):
-    """`tjs -C ROOT ARGV` in this process: (exit code, stdout, stderr).
-    Exit 1 carries its text in SystemExit (lib/out.fail), shown here as
-    the interpreter would print it."""
-    out, err = io.StringIO(), io.StringIO()
-    code = 0
-    patch = (mock.patch.object(MAIN, "_build_parser", parser) if parser
-             else contextlib.nullcontext())
-    with mock.patch.object(sys, "argv", ["tjs", "-C", str(root), *argv]), \
-            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
-            patch:
-        try:
-            MAIN.main()
-        except SystemExit as e:
-            if isinstance(e.code, str):
-                err.write(e.code + "\n")
-                code = 1
-            else:
-                code = e.code or 0
-    return code, out.getvalue(), err.getvalue()
 
 
 def _marking(*cmds, record=None):
@@ -347,7 +327,7 @@ class TestThroughTjs(_Project):
         whose first name starts with a digit goes after a period)."""
         r = _tjs(self.root, "divs", "1y,margin")
         self._one_line(r, 2, "invalid time period '1y,margin'")
-        self.assertNotIn("account", r.stderr)
+        self.assertNotIn("account", without_idle(r.stderr))
 
     def test_a_command_s_own_reading_of_a_digit_first_token(self):
         """stats reads its lone positional itself: the token whole, as
@@ -383,7 +363,12 @@ class TestThroughTjs(_Project):
                      ["wash-radar", "margin"]):
             with self.subTest(argv=argv):
                 r = _tjs(self.root, *argv)
-                self.assertEqual(r.returncode, 0, r.stderr)
+                # (`tjs sum` refuses the project while idle, a taxable
+                # account with nothing in inputs/, builds no books: TJ-6002)
+                refused = argv[0] == "sum" and checklist.EMPTY_TAXABLE_FOLDER_REFUSED
+                self.assertEqual(r.returncode, 1 if refused else 0, r.stderr)
+                if refused:
+                    self.assertIn("or remove [accounts.idle] from taxjson.toml", r.stderr)
                 self.assertNotIn("account list", r.stderr)
                 self.assertNotIn("takes one account", r.stderr)
         for argv, words in (
@@ -428,7 +413,7 @@ class TestEveryCommand(_Project):
                            (["winners", "a,b", "margin"], 1),
                            (["winners", "1y,2y", "margin"], 2)):
             with self.subTest(argv=argv):
-                got, _out, err = _inproc(self.root, *argv)
+                got, _out, err = inproc(self.root, *argv)
                 self.assertEqual(got, code, err)
                 self.assertNotIn("Traceback", err)
 
@@ -441,7 +426,7 @@ class TestEveryCommand(_Project):
                 continue                # (no fetcher: its install line)
             for argv in _list_argv(cmd, act, sp, "margin,beta"):
                 with self.subTest(argv=argv):
-                    code, _out, err = _inproc(self.root, *argv)
+                    code, _out, err = inproc(self.root, *argv)
                     self.assertEqual(code, 1, err)
                     self.assertIn(f"`tjs {cmd}` takes one account: "
                                   f"'margin,beta' names 2", err)
@@ -453,8 +438,9 @@ class TestMarked(_Project):
 
     def _run(self, *argv):
         seen = []
-        code, out, err = _inproc(self.root, *argv, parser=_marking(
-            "spinoffs", "winners", record=seen))
+        with mock.patch.object(MAIN, "_build_parser", _marking(
+                "spinoffs", "winners", record=seen)):
+            code, out, err = inproc(self.root, *argv)
         return code, err, (seen[0] if seen else None)
 
     def test_main_sets_nothing(self):

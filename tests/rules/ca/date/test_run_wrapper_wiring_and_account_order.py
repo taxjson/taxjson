@@ -8,7 +8,6 @@ made-up accounts and symbols.
 
 Formerly: test_fix_a2_pins3_g6a
 """
-import io
 import json
 import os
 import shutil
@@ -16,13 +15,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
 from tax_rules import rule, rule_absent
 from taxjson.rules import ids as R
 from _style import CapturedWidth
+from _support.cli_inproc import inproc
 import _paths
 
 
@@ -80,11 +79,12 @@ class _Res:
         self.returncode, self.stdout, self.stderr = rc, out, err
 
 
-def _inproc(root, *args, fake=()):
-    """Run `tjs -C root ARGS` in process, recording every tool
-    command the wrapper hands to pipeline.dispatch.run_cmd. A tool whose
-    module name is in `fake` is not run (rc 0, empty output)."""
-    from taxjson.cli import main as cli_main
+def _spied_run(root, *args, fake=()):
+    """`tjs -C root ARGS` in this process (_support.cli_inproc: through
+    main(), its exit read as the process's), recording every tool command
+    the wrapper hands to pipeline.dispatch.run_cmd: (exit code, stdout,
+    stderr, the commands). A tool whose module name is in `fake` is not
+    run (rc 0, empty output)."""
     from taxjson.pipeline import dispatch
     real = dispatch.run_cmd
     seen = []
@@ -96,18 +96,9 @@ def _inproc(root, *args, fake=()):
             return _Res()
         return real(cmd, **kw)
 
-    out, err = io.StringIO(), io.StringIO()
-    with mock.patch.object(dispatch, "run_cmd", spy), \
-            mock.patch.object(sys, "argv",
-                              ["taxjson", "-C", str(root), *args]), \
-            mock.patch.dict(os.environ, {"TAXJSON_OFFLINE": "1"}), \
-            redirect_stdout(out), redirect_stderr(err):
-        try:
-            cli_main._main()
-            code = 0
-        except SystemExit as e:
-            code = e.code
-    return code, out.getvalue(), err.getvalue(), seen
+    with mock.patch.object(dispatch, "run_cmd", spy):
+        code, out, err = inproc(root, *args, env={"TAXJSON_OFFLINE": "1"})
+    return code, out, err, seen
 
 
 def _calls(seen, module):
@@ -277,10 +268,11 @@ class TestReconcileSlipsWrapper(unittest.TestCase):
             slip = Path(td) / "slip.csv"
             slip.write_text("Symbol,Quantity,Proceeds\nZZZ,100,1500.00\n")
             got = []
+            # (the tool's main takes the command's books' state too: TJ-5696)
             with mock.patch.object(RS, "main",
-                                   lambda argv: got.append(argv) or 0):
-                code, _o, err, _s = _inproc(root, "reconcile-slips",
-                                            str(slip))
+                                   lambda argv, said=None: got.append(argv) or 0):
+                code, _o, err, _s = _spied_run(root, "reconcile-slips",
+                                               str(slip))
         self.assertEqual(code, 0, err[-2000:])
         (argv,) = got
         self.assertEqual(_flag_values(argv, "--country"), ["usa"])
@@ -352,8 +344,8 @@ class TestAuditCountryGatesAndFilled(unittest.TestCase):
     def _audit_cmds(self, country):
         with tempfile.TemporaryDirectory() as td:
             root = _audit_project(td, country)
-            code, _o, err, seen = _inproc(root, "audit",
-                                          fake=("taxjson_audit",))
+            code, _o, err, seen = _spied_run(root, "audit",
+                                             fake=("taxjson_audit",))
             self.assertEqual(code, 0, err[-2000:])
             cmds = _calls(seen, "taxjson_audit")
             # Only the account each --filled names, relative to work/.
@@ -537,8 +529,8 @@ class TestPhantomsForwarded(unittest.TestCase):
         self.assertEqual([x["taxable_qty"] for x in rows], [150.0])
 
     def test_watch_passes_phantoms(self):
-        code, _o, err, seen = _inproc(self.root, "watch", "--json",
-                                      fake=("taxjson_wash_radar",))
+        code, _o, err, seen = _spied_run(self.root, "watch", "--json",
+                                         fake=("taxjson_wash_radar",))
         (cmd,) = _calls(seen, "taxjson_wash_radar")
         self.assertEqual(_flag_values(cmd, "--incomplete-history"),
                          [str(self.root)])
@@ -551,7 +543,7 @@ class TestPhantomsForwarded(unittest.TestCase):
             # radar over the taxable books.
             for f in (root / "reports").glob("wash_radar_*.json"):
                 os.utime(f, (1_000_000_000, 1_000_000_000))
-            code, _o, err, seen = _inproc(
+            code, _o, err, seen = _spied_run(
                 root, "harvest", "--no-ibkr",
                 fake=("taxjson_wash_radar", "taxjson_harvest"))
             (radar,) = _calls(seen, "taxjson_wash_radar")

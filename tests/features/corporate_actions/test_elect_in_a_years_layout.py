@@ -6,42 +6,13 @@ made-up tickers (ZZ*), account 99900001.
 
 Formerly: test_fix_backlog_errors
 """
-import os
-import subprocess
 import tempfile
 import unittest
-from pathlib import Path
 
-from taxjson.lib.dispatch import python_module_argv
-import _paths
-
-REPO = _paths.REPO
-
-
-def _tjs(root, *args, cwd=None, env_extra=None):
-    """The CLI in a child process (stdin closed, unwrapped output)."""
-    env = dict(os.environ, TAXJSON_OFFLINE="1", TAXJSON_WIDTH="0")
-    env["PYTHONPATH"] = os.pathsep.join(
-        [str(REPO / "src"), str(REPO / "packages" / "taxjson-fetch" / "src")]
-        + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
-    env.update(env_extra or {})
-    argv = python_module_argv("taxjson.bin.taxjson_run")
-    if root is not None:
-        argv += ["-C", str(root)]
-    return subprocess.run(argv + list(args), capture_output=True,
-                          text=True, env=env, cwd=cwd,
-                          stdin=subprocess.DEVNULL, timeout=600)
+from _support.cli_command_runs import init_demo_year as _demo, _tjs
 
 
 SPIN = "20240603-parnt-spnco-3509"      # the demo's spin-off (synthetic)
-
-
-def _demo(tmp):
-    """`init --demo` (the years layout: exports shared in inputs/, a
-    saved spin-off election); the 2024 year folder."""
-    r = _tjs(None, "init", "--demo", str(Path(tmp) / "demo"))
-    assert r.returncode == 0, r.stderr
-    return Path(tmp) / "demo" / "2024"
 
 
 class TestElect(unittest.TestCase):

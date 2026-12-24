@@ -11,7 +11,6 @@ Synthetic data only: made-up tickers and accounts, amounts under a thousand.
 Formerly: test_fix_tj1422_ledger
 """
 import json
-import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -21,6 +20,7 @@ from taxjson.rules import ids as R
 
 from taxjson.project.settings import Settings
 from _support.years_carryover_ledger import _TOML, _CLAIM, _cli, _GAIN_2022
+from _support.cli_captured_runs import handed, printed
 
 
 _TRADES = """# made-up trades
@@ -30,11 +30,12 @@ BUYSELL 2023-08-01 09:30:00 ZZQB.TO -50 CAD 8.00 400.00 0.00
 
 # What fails the ledger and nothing else: the estimate stays real, and so does
 # the carryover wrapper that runs this engine. A child process, so no patch of
-# this test's own modules could reach it.
+# this test's own modules could reach it. Each takes the books' state the
+# command hands the tool's main (`said`, backlog TJ-5696).
 _BROKEN_LEDGER = """\
 import sys
 from taxjson.bin import taxjson_carryover as _c
-def _main(argv=None):
+def _main(argv=None, *, said=None):
     print("taxjson-carryover: error: the synthetic ledger failure",
           file=sys.stderr)
     return 2
@@ -42,13 +43,16 @@ _c.main = _main
 """
 
 
-# A ledger that exits 0 with this output: no real input is known to print it, so
-# these stand for an engine bug. Written raw: json.loads reads NaN, Infinity.
+# A ledger that exits 0 having handed over this document, through the writer the
+# engine hands over its own with (lib/json_out `json_out`; TJ-5921): no real
+# input is known to give it, so these stand for an engine bug. NaN and Infinity
+# (json.loads reads them) are refused by that writer, as the engine's would be.
 _FAKE_LEDGER = """\
-import sys
+import json
 from taxjson.bin import taxjson_carryover as _c
-def _main(argv=None):
-    sys.stdout.write(%r)
+from taxjson.lib.json_out import ORDERED, json_out
+def _main(argv=None, *, said=None):
+    json_out(json.loads(%r), said=None, form=ORDERED)
     return 0
 _c.main = _main
 """
@@ -56,7 +60,7 @@ _c.main = _main
 _NOISY_LEDGER = """\
 import sys
 from taxjson.bin import taxjson_carryover as _c
-def _main(argv=None):
+def _main(argv=None, *, said=None):
     sys.stderr.write(%r)
     return 2
 _c.main = _main
@@ -194,23 +198,23 @@ class TestAFiledLossTheBooksCap(unittest.TestCase):
         doc = {"estimate": self._EST, "filing": {"totals": {"gain": -100.0}},
                "totals": {"realized": -100.0}}
 
-        def fake(argv, capture_output=False, **_k):
-            if "carryover" in argv:
-                return ledger
-            return subprocess.CompletedProcess(argv, 0, json.dumps(doc), "")
+        def fake(root, **_k):
+            return handed(doc)
         return fake
 
     def _block(self, ledger):
         from unittest import mock
         from taxjson.cli import file as cli_file
-        with mock.patch("taxjson.pipeline.dispatch.run_cmd", self._fake(ledger)):
+        # The estimate and the ledger are function calls (TJ-5915, TJ-5639).
+        with mock.patch("taxjson.cli.estimate._estimate_run", self._fake(ledger)), \
+                mock.patch("taxjson.cli.carry_ledger._ledger_run", return_value=ledger):
             return cli_file._carryforwards_for_lock(
                 Path("."), self._CFG, filed_totals={"gain": -400.0})
 
     @rule(R.CA_CARRY_03)
     def test_a_ledger_that_exits_non_zero_stops_the_close(self):
         with self.assertRaises(SystemExit) as cm:
-            self._block(subprocess.CompletedProcess([], 1, "", "boom"))
+            self._block(printed(1, "", "boom"))
         self.assertIn("the carryover ledger could not be used",
                       str(cm.exception.code))
 
@@ -218,13 +222,12 @@ class TestAFiledLossTheBooksCap(unittest.TestCase):
     def test_a_ledger_that_prints_no_ledger_stops_the_close(self):
         for out in ("not json", "[]", "{}", '{"rows": 3}'):
             with self.subTest(out=out), self.assertRaises(SystemExit):
-                self._block(subprocess.CompletedProcess([], 0, out, ""))
+                self._block(printed(0, out, ""))
 
     @rule(R.CA_CARRY_03)
     def test_a_working_ledger_takes_the_whole_claim(self):
         ledger = {"rows": [{"year": 2025, "carried_back": 300.0}]}
-        ncl = self._block(subprocess.CompletedProcess(
-            [], 0, json.dumps(ledger), ""))["net_capital_loss"]
+        ncl = self._block(handed(ledger))["net_capital_loss"]
         self.assertEqual((ncl["carried_back"], ncl["closing"]), (300.0, 100.0))
 
 
@@ -235,9 +238,9 @@ class TestTheLedgersRows(unittest.TestCase):
 
     def _back(self, out, code=0, stderr="", created=0.0, balance=0.0):
         from unittest import mock
-        from taxjson.cli.common import _carry_back
-        res = subprocess.CompletedProcess([], code, out, stderr)
-        with mock.patch("taxjson.pipeline.dispatch.run_cmd", return_value=res):
+        from taxjson.cli.carry_ledger import _carry_back
+        res = printed(code, out, stderr)
+        with mock.patch("taxjson.cli.carry_ledger._ledger_run", return_value=res):
             return _carry_back(Path("."), 2023, created, balance=balance)
 
     @rule(R.CA_CARRY_03)
@@ -246,7 +249,7 @@ class TestTheLedgersRows(unittest.TestCase):
         (TJ-1454), and only the year's row says whether it did. No row read as a
         confirmed carry-back of 0.00: the whole 500.00 carried forward, the claim
         unmet."""
-        from taxjson.cli.common import LedgerUnavailable
+        from taxjson.cli.carry_ledger import LedgerUnavailable
         doc = json.dumps({"rows": [{"year": 2022, "carried_back": 0,
                                     "carryforward_balance": 500.0}]})
         with self.assertRaises(LedgerUnavailable) as cm:
@@ -258,7 +261,7 @@ class TestTheLedgersRows(unittest.TestCase):
     def test_a_carry_back_the_ledger_can_t_tell_is_unknown(self):
         """TJ-1574: the row's carry-back rests on what a rebuilt year's return
         carried back, which nothing says: no figure to carry or lock."""
-        from taxjson.cli.common import LedgerUnavailable
+        from taxjson.cli.carry_ledger import LedgerUnavailable
         fig = {"carried_back": 40.0, "carried_back_to": {"2021": 40.0}, "carryforward": 20.0}
         doc = {"rows": [{"year": 2022, "carried_back": 0.0, "carried_back_stated": 0.0},
                         {"year": 2023, "carried_back": 40.0}],
@@ -294,7 +297,7 @@ class TestTheLedgersRows(unittest.TestCase):
     def test_figures_that_are_not_numbers_are_no_ledger(self):
         """TJ-1440: `or 0.0` ran before the check, so these read as 0.00, and
         true as 1.00. TJ-1441: carried_back_to had no finite check."""
-        from taxjson.cli.common import LedgerUnavailable
+        from taxjson.cli.carry_ledger import LedgerUnavailable
         for row in ('{"year":2023,"carried_back":false}',
                     '{"year":2023,"carried_back":true}',
                     '{"year":2023,"carried_back":""}',
@@ -316,7 +319,7 @@ class TestTheLedgersRows(unittest.TestCase):
     def test_no_row_when_this_year_made_the_loss_is_no_ledger(self):
         """TJ-1442: a loss of this year's sales has nets, so a row. A loss
         carried in with no sale this year (created 0) can have none."""
-        from taxjson.cli.common import LedgerUnavailable
+        from taxjson.cli.carry_ledger import LedgerUnavailable
         doc = json.dumps({"rows": [{"year": 2022, "carried_back": 0}]})
         with self.assertRaises(LedgerUnavailable) as cm:
             self._back(doc, created=100.0)
@@ -328,7 +331,7 @@ class TestTheLedgersRows(unittest.TestCase):
 
     def test_the_reason_is_one_short_line(self):
         """TJ-1444: it goes in a sentence."""
-        from taxjson.cli.common import LedgerUnavailable
+        from taxjson.cli.carry_ledger import LedgerUnavailable
         for err, want in (("", "exited 2 with no error output"),
                           ("".join(f"line {i} of noise here\n" for i in range(40)),
                            "line 39")):
@@ -357,14 +360,14 @@ class TestTheLedgersRows(unittest.TestCase):
         self.assertIsNone(self._back(json.dumps(doc)).incomplete)
 
     def test_incomplete_years_it_cannot_read_are_no_ledger(self):
-        from taxjson.cli.common import LedgerUnavailable
+        from taxjson.cli.carry_ledger import LedgerUnavailable
         for bad in ("2021", ["2021"], [True], 2021):
             doc = {"rows": [], "incomplete_years": bad}
             with self.subTest(bad=bad), self.assertRaises(LedgerUnavailable):
                 self._back(json.dumps(doc))
 
     def test_a_row_it_cannot_read_is_no_ledger(self):
-        from taxjson.cli.common import LedgerUnavailable
+        from taxjson.cli.carry_ledger import LedgerUnavailable
         for row in (3, {"year": "2023", "carried_back": 40}, {"carried_back": 40},
                     {"year": 2023, "carried_back": "n/a"},
                     {"year": 2023, "carried_back": [1]},
@@ -372,19 +375,12 @@ class TestTheLedgersRows(unittest.TestCase):
             with self.subTest(row=row), self.assertRaises(LedgerUnavailable):
                 self._back(json.dumps({"rows": [row]}))
 
-    def test_books_left_out_are_no_ledger(self):
-        from taxjson.cli.common import LedgerUnavailable
-        doc = {"rows": [{"year": 2023, "carried_back": 40}],
-               "missing_books": ["other"]}
-        with self.assertRaises(LedgerUnavailable) as cm:
-            self._back(json.dumps(doc))
-        self.assertIn("other", str(cm.exception))
-
 
 class TestAMissingBook(_Project):
-    """TJ-1429: `tjs carryover` exits 0 with a book gone, and the claim then
-    lands on the wrong year's loss. The book's loss covers the claim: 0.00
-    carried back with it, 40.00 without."""
+    """TJ-1429: `tjs carryover` exited 0 with a book gone, and the claim then
+    landed on the wrong year's loss. The book's loss covers the claim: 0.00
+    carried back with it, 40.00 without. It exits 2 now (owner's ruling,
+    TJ-5617), as the estimate refuses."""
     TRADES = {"a": ("BUYSELL 2022-02-01 09:30:00 ZZQA.TO 10 CAD 50.00 -500.00 0.00\n"
                     "BUYSELL 2022-08-01 09:30:00 ZZQA.TO -10 CAD 60.00 600.00 0.00\n"
                     "BUYSELL 2023-02-01 09:30:00 ZZQC.TO 10 CAD 50.00 -500.00 0.00\n"
@@ -394,12 +390,14 @@ class TestAMissingBook(_Project):
     TOML = (_TOML.replace("[accounts.margin]", "[accounts.a]")
             + '[accounts.b]\ntype = "taxable"\n' + _CLAIM)
 
-    def test_the_split_is_unknown_and_the_ledger_says_which(self):
+    def test_the_ledger_and_the_estimate_refuse_naming_it(self):
         est = json.loads(_cli(self.y, "estimate", "--json").stdout)["estimate"]
         self.assertEqual(est["losses_carried_back"], 0.0)
         (self.y / "work" / "b_base.json").unlink()
-        doc = json.loads(_cli(self.y, "carryover", "--json").stdout)
-        self.assertEqual(doc["missing_books"], ["b"])
+        r = _cli(self.y, "carryover", "--json")
+        self.assertEqual((r.returncode, r.stdout), (2, ""), r.stderr[-2000:])
+        self.assertIn("no base file for taxable account(s) b in work/",
+                      " ".join(r.stderr.split()))
         # The estimate refuses books a full run did not leave (a's
         # wash-adjusted gains read b's book, now gone), as close-year does
         # (TJ-4347): no carry-back figure on the wrong year's loss. Before,
@@ -410,10 +408,10 @@ class TestAMissingBook(_Project):
         self.assertIn("b_base.json", " ".join(r.stderr.split()))
 
     def test_a_ledger_that_ran_is_not_called_failed(self):
-        """TJ-1439: `tjs carryover` exits 0 with a book gone. At a normal
-        width, so the reason has to fit the one line."""
+        """TJ-1439: `tjs carryover` exited 0 with a book gone (2 now:
+        TJ-5617). At a normal width, so the reason has to fit the one line."""
         (self.y / "work" / "b_base.json").unlink()
-        self.assertEqual(_cli(self.y, "carryover").returncode, 0)
+        self.assertEqual(_cli(self.y, "carryover").returncode, 2)
         r = _cli(self.y, "estimate", width="120")
         self.assertNotIn("failed", r.stdout + r.stderr)
         # (Refused, TJ-4347: the books a full run left are gone.)
@@ -437,14 +435,17 @@ class TestNoClaimNeedsNoFigure(unittest.TestCase):
                "totals": {"realized": -100.0}}
         seen = []
 
-        def fake(argv, capture_output=False, **_k):
-            seen.append(argv)
-            if "carryover" in argv:
-                return subprocess.CompletedProcess(argv, 2, "", "boom")
-            return subprocess.CompletedProcess(argv, 0, json.dumps(doc), "")
+        def fake(root, **_k):
+            seen.append(["estimate"])
+            return handed(doc)
+
+        def ledger(root, **_k):
+            seen.append(["carryover"])
+            return printed(2, "", "boom")
         cfg = {"settings": Settings.from_table({"year": 2025, "country": "canada",
                             "province": "ON"})}
-        with mock.patch("taxjson.pipeline.dispatch.run_cmd", fake):
+        with mock.patch("taxjson.cli.estimate._estimate_run", fake), \
+                mock.patch("taxjson.cli.carry_ledger._ledger_run", ledger):
             ncl = cli_file._carryforwards_for_lock(Path("."), cfg)["net_capital_loss"]
         self.assertEqual(ncl["closing"], 100.0)
         self.assertFalse([a for a in seen if "carryover" in a])
@@ -760,7 +761,7 @@ class TestAnIncompleteLedgerWithNoClaim(_Project):
 class TestTheCarryoverStep(unittest.TestCase):
     """TJ-1446: `d_carryover` read only `claimed_ignored`."""
 
-    def _step(self, doc, claimed=True):
+    def _step(self, doc, claimed=True, failed=None):
         from taxjson.lib import checklist as CL
 
         class Ctx:
@@ -769,14 +770,22 @@ class TestTheCarryoverStep(unittest.TestCase):
             settings = Settings.from_table({"country": "canada"})
 
             def sub(self, *_a):
-                return 0, json.dumps(doc), ""
+                return failed or (0, json.dumps(doc), "")
         return CL.d_carryover(Ctx())
 
-    def test_a_missing_book_needs_attention(self):
-        res = self._step({"rows": [], "missing_books": ["b"]})
-        self.assertEqual(res.status, "attention")
-        self.assertIn("b", res.detail)
-        self.assertIn("tjs run", res.detail)
+    def test_a_missing_book_is_blocked_naming_the_account(self):
+        """`tjs carryover` stops on a missing base book, exit 2 (TJ-5617; it
+        named the book in `missing_books` at exit 0): the step's detail is
+        the error naming the account, its Next line the fix after it (the
+        elections first, for an account the last run deferred), not the
+        fix alone."""
+        fix = ("The last `tjs run` deferred b at pending elections (`tjs elections "
+               "--pending`): make the elections, then run `tjs run`.")
+        err = ("tjs carryover: error: no base file for taxable account(s) b in work/\n"
+               "  The ledger would leave out the sales in a missing book.\n  " + fix + "\n")
+        res = self._step({}, failed=(2, "", err))
+        self.assertEqual((res.status, res.detail, res.do),
+                         ("blocked", "no base file for taxable account(s) b in work/", fix))
 
     def test_an_incomplete_year_with_a_claim_needs_attention(self):
         res = self._step({"rows": [{"year": 2023, "net_gain": -100.0}],
@@ -1270,17 +1279,6 @@ class TestLeftOutSalesThatAreNotSales(_Project):
                                   {"closing": 100.0}, None)
 
 
-class TestMissingBooksThatAreNotAList(_Project):
-    """TJ-1492: a traceback, where every other bad field is a named stop."""
-
-    @rule(R.CA_CARRY_03)
-    def test_a_named_stop(self):
-        r = _cli(self.y, "close-year", "--yes", broken=self.fake(json.dumps(
-            {"rows": [], "missing_books": 5})))
-        self.assertEqual(r.returncode, 1, r.stderr[-800:])
-        self.assertNotIn("Traceback", r.stderr)
-        self.assertIn("missing_books", r.stderr)
-
 class TestAnAcceptedSplit(_Project):
     """TJ-1460, TJ-1461, TJ-1463, TJ-1464, TJ-1465, the owner's decisions."""
     TRADES = {"margin": _GAIN_2022 + _TRADES + _UNKNOWN_SALE % "2021-03-01"}
@@ -1474,13 +1472,6 @@ class TestTheCarryoverStepAsksOnlyForASplit(unittest.TestCase):
             def sub(self, *_a):
                 return 0, json.dumps(doc or TestTheCarryoverStepAsksOnlyForASplit.DOC), ""
         return CL.d_carryover(Ctx())
-
-    def test_missing_books_that_are_not_names(self):
-        """TJ-1492: `join` raised on them."""
-        for books, named in ((5, "5"), ([1], "1"), (["margin"], "margin")):
-            res = self._step({}, {"rows": [], "missing_books": books})
-            self.assertEqual(res.status, "attention")
-            self.assertIn(f"no base file for {named}:", res.detail)
 
     def test_a_claim_in_the_window_on_a_loss_asks(self):
         res = self._step({"2022": 40.0})

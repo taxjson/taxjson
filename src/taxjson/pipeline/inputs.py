@@ -13,7 +13,6 @@ from taxjson.lib.safe_write import write_atomic as _write_atomic
 from taxjson.pipeline import run_state
 from taxjson.pipeline.config import _config_shown, _country, input_files
 from taxjson.pipeline.diagnostics import _split_msg
-from taxjson.pipeline.freshness import _read_work_stamp
 from taxjson.pipeline.messages import (
     _die, _out_wrap, _PROG, _run_concise, _say, _say_once,
 )
@@ -278,7 +277,8 @@ def _warn_partial_carryovers(name: str, corp_files: List[Path],
 def _warn_expired_open_options(name: str, gains_json: Path, cache: Path,
                                year: Any,
                                tax_date: Optional[str] = None,
-                               country: Optional[str] = None) -> None:
+                               country: Optional[str] = None,
+                               today: Optional[date_cls] = None) -> None:
     """An option still open in the books after its expiry date: the
     export dropped the expiry / assignment / exercise row. For a LONG
     contract the premium paid is a capital loss of the expiry year that
@@ -287,15 +287,16 @@ def _warn_expired_open_options(name: str, gains_json: Path, cache: Path,
     in the account's .sum. Cutoff: lib/option_boundary.expired_test,
     the one its twin `expired_open` (checklist, option-boundary) uses —
     expired by the later of the year end and the last date the books
-    cover, and before today (audit A2-1210, A2-1112)."""
+    cover, and before today (audit A2-1210, A2-1112). One `today` (default:
+    the clock's) for all three readings of it."""
     import json as _json
-    from datetime import date as _date
     from taxjson.lib.option_symbols import is_option_symbol, parse_option_expiry
     diag = cache / f"{name}_expired_options.diag"
     # An expiry ON Dec 31 is that year's (re-audit A2-0716): the year
     # end is inclusive, today exclusive (a contract expiring today may
     # still trade).
-    _today = _date.today().isoformat()
+    today = today or date_cls.today()
+    _today = today.isoformat()
 
     def _expired(exp: str) -> bool:
         return exp <= f"{year}-12-31" and exp < _today
@@ -313,7 +314,7 @@ def _warn_expired_open_options(name: str, gains_json: Path, cache: Path,
             _base = cache / f"{name}_base.json"
             if _base.exists():
                 _txs = load_transactions(_base)
-                _expired = expired_test(_txs, int(year), tax_date=tax_date)
+                _expired = expired_test(_txs, int(year), today=today, tax_date=tax_date)
         except (OSError, ValueError, TypeError):
             _txs = None
     # Positions the broker says were opened BEFORE the data (IB code C on
@@ -331,7 +332,7 @@ def _warn_expired_open_options(name: str, gains_json: Path, cache: Path,
                 unbacked_option_closes)
             if _txs is not None:
                 _closing = {x["symbol"] for x in expired_open(
-                    _txs, int(year), tax_date=tax_date, country=country)
+                    _txs, int(year), today=today, tax_date=tax_date, country=country)
                     if x.get("broker_closing")}
                 for _f in unbacked_option_closes(_txs):
                     if len(_f["partners"]) == 1:
@@ -698,8 +699,10 @@ def _say_loss_overrides(root: Path, settings: Settings, cache: Path,
                  *[f"- {p}" for p in probs],
                  f"Each line names ONE sale the rule denies: its date "
                  f"(trade or settlement), its symbol as `tjs "
-                 f"wash-sales` spells it and, when two such sales share "
-                 f"the day, the units sold (`{LON.FORM}`).")
+                 f"wash-sales` spells it and, when another such sale "
+                 f"shares that date, the units sold (`{LON.FORM}`). "
+                 f"For a line that names several, the message gives "
+                 f"the line that names each alone, or says none does.")
     if not any(it.get("status") == LO.STATUS_APPLIED for it in items):
         return
     head, details = LO.warning_message(
@@ -833,8 +836,7 @@ def _report_detection(name: str, found, cache: Path) -> None:
                   sys.stdout)
     _txt = "".join(f"{x}\n" for x in lines + notes)
     _diag = cache / f"{name}_detect.diag"
-    if _read_work_stamp(_diag) != _txt:
-        _write_work_stamp(_diag, _txt)
+    _write_work_stamp(_diag, _txt, changed_only=True)
 
 
 def _labelled_note(line: str) -> str:
@@ -1199,38 +1201,86 @@ def _raw_book_journals(raw_json: Path, sidecars: List[Path],
 
 # ---------------------------------------------------------------- stages
 
+# The run's last asks of the rates' source that answered, one line per
+# currency, "<currency> <epoch seconds>" (written by pipeline/stages
+# `_rates_build`, online only): a currency asked within RATES_ASK_AGAIN
+# seconds is not asked again for a published rate (TJ-6213).
+RATES_ASKED_STAMP = ".to_base.asked"
+RATES_ASK_AGAIN = 3600
+
+
+def _rates_asked(work: Path) -> Dict[str, float]:
+    """{currency: when the source last answered an ask of its rates} of
+    work/'s RATES_ASKED_STAMP; {} with none (or none that reads)."""
+    out: Dict[str, float] = {}
+    try:
+        text = (Path(work) / RATES_ASKED_STAMP).read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return out
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) == 2:
+            try:
+                out[parts[0].upper()] = float(parts[1])
+            except ValueError:
+                continue
+    return out
+
+
 def _rates_coverage_stale(rates_path: Path, today: Optional[date_cls] = None,
-                          currencies: Optional[List[str]] = None) -> bool:
+                          currencies: Optional[List[str]] = None,
+                          need: Optional[str] = None,
+                          asked: Optional[Dict[str, float]] = None,
+                          now: Optional[float] = None) -> bool:
     """Whether to_base.csv's DATA has aged out. Freshness is a property of
     the data, not the file's mtime: coverage ends at the generation date,
     so on a stable install (no package/config mtime bumps to invalidate
     the cache) the file would otherwise be reused forever and every trade
     after its last row would have no rate (and stop the conversion).
-    Stale when the newest rate row is more than 3 days old (tolerates
-    weekends/short holidays without refetching daily) — judged PER
-    CURRENCY when `currencies` is given: the file concatenates one block
-    per source currency, and a USD block cut short by a failed download
-    hid behind a fresh AUD last line (S046-06)."""
+    Stale until it holds the source's own rate of today (lib/exchange_rates
+    `published_end`: a weekday the file filled from an earlier day, today
+    until the source publishes, is not; a weekend is): a row of the books
+    dated after the last published rate is asked of the source by the next
+    run, whatever the file's age, where a file up to 3 days old was reused
+    and such a row took the last rate (backlog TJ-6213) — judged PER
+    CURRENCY when `currencies` is given: the file concatenates one block per
+    source currency, and a USD block cut short by a failed download hid
+    behind a fresh AUD last line (S046-06). `need`: the last day the
+    books need a rate for (lib/rates_window `need_end`: a past year's
+    project whose rates are published through its year asks nothing;
+    None: today). `asked` (`_rates_asked`): a currency whose source
+    answered within RATES_ASK_AGAIN seconds of `now` is not asked again
+    for it (TJ-6213: the run asked on every run before the source
+    published, all day on a holiday, every weekday for a Yahoo pair)."""
+    import time
+    from taxjson.lib.exchange_rates import published_end
     today = today or date_cls.today()
-    newest: Dict[str, date_cls] = {}
+    clock = time.time() if now is None else now
+    days: Dict[str, Dict[str, None]] = {}
+    filled: Dict[str, Dict[str, str]] = {}
     try:
         with rates_path.open("r", encoding="utf-8") as f:
             for line in f:
                 parts = line.split()
                 if not parts:
                     continue
-                d = datetime.strptime(parts[0], "%Y-%m-%d").date()
+                d = datetime.strptime(parts[0], "%Y-%m-%d").date().isoformat()
                 cur = parts[2].upper() if len(parts) > 2 else ""
                 for key in (cur, "*"):
-                    if key not in newest or d > newest[key]:
-                        newest[key] = d
+                    days.setdefault(key, {})[d] = None
+                    if len(parts) > 6:       # a filled row: its rate's day
+                        datetime.strptime(parts[6], "%Y-%m-%d")
+                        filled.setdefault(key, {})[d] = parts[6]
     except (OSError, ValueError, IndexError):
         return True                          # unreadable/malformed: refetch
-    if "*" not in newest:
+    if "*" not in days:
         return True                          # sources configured, no rows
     keys = [c.upper() for c in currencies] if currencies else ["*"]
-    return any(k not in newest or (today - newest[k]).days > 3
-               for k in keys)
+    end = need or today.isoformat()
+
+    def recent(k: str) -> bool:
+        return k in (asked or {}) and 0 <= clock - (asked or {})[k] < RATES_ASK_AGAIN
+    return any((published_end(days, k, filled) or "") < end and not recent(k) for k in keys)
 
 
 def _inputs_fingerprint(paths: List[Path]) -> str:

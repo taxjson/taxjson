@@ -230,7 +230,7 @@ class TestTJ0662FuturesSettlementFactsRoundTrip(unittest.TestCase):
             def g(ts):
                 return run_gains(copy.deepcopy(ts), req=GainsRequest(
                     country="canada", year=2025, taxable=True,
-                    phantom_hint=False))["summary"]["total_gain"]
+                    phantom_hint=False), unconverged='caller')["summary"]["total_gain"]
             return g(settled), g(back), lines, back, err.getvalue()
 
     @rule(R.CA_FX_04)

@@ -1,4 +1,8 @@
 {
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "covered": [],
   "map_gap_unread": [],
   "schema_version": 1,

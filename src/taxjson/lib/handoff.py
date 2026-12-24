@@ -190,8 +190,11 @@ def _check_books(path: Path) -> None:
     if not p.exists():
         return
     from taxjson.lib.tx_load import load_transactions
+    from taxjson.lib.assumed_withholding import WithholdingBasisError
     try:
         load_transactions(p)
+    except WithholdingBasisError:
+        raise           # another mark: exit 2, as at every reader (TJ-5548)
     except Exception as e:                          # noqa: BLE001
         raise BooksError(f"could not read {_label(p)} ({e}) — re-run "
                          f"`tjs run` to rebuild it")

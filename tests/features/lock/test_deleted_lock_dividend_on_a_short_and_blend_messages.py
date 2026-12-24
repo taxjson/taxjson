@@ -130,11 +130,24 @@ class TestTJ0073DividendWhileShort(unittest.TestCase):
                 "short"], r.stderr)
             self.assertIn("`tjs find-missing-history`", r.stderr)
             doc = json.loads(r.stdout)
-            # --json: the flags carry it, the schema is the same.
+            # --json: the flags carry it, the schema is the same (with
+            # `books_state`, what the command's check of its books said,
+            # TJ-5722: these hand-made books have no reports and no full
+            # run's record, which the warning on stderr says too, the
+            # record as the filing commands say it).
             self.assertEqual(sorted(doc), sorted([
                 "schema_version", "planning_only", "as_of_date", "months",
                 "window_end", "tax_year", "currency", "rows", "totals",
-                "omitted_no_history", "no_fx"]))
+                "omitted_no_history", "no_fx", "books_state"]))
+            from taxjson.cli.books_checks import _RUN_UNFINISHED
+            from taxjson.lib.fingerprint_record import NO_FULL_RUN_RECORDED
+            self.assertEqual(doc["books_state"],
+                             {"clean": False,
+                              "problems": [{"kind": "run-stopped", "text": _RUN_UNFINISHED},
+                                           {"kind": "no-full-run",
+                                            "text": NO_FULL_RUN_RECORDED}]})
+            self.assertIn(f"  - {_RUN_UNFINISHED}", r.stderr)
+            self.assertIn(f"  - {NO_FULL_RUN_RECORDED}", r.stderr)
             by = {row["symbol"]: row for row in doc["rows"]}
             self.assertEqual(len(by["ZZSA.TO"]["flags"]), 1)
             self.assertIn("short ZZSA.TO", by["ZZSA.TO"]["flags"][0])
@@ -374,6 +387,10 @@ class TestTJ0263DeletedLockStaysFrozen(unittest.TestCase):
     def test_check_filed_warns_as_for_a_damaged_lock(self):
         with tempfile.TemporaryDirectory() as td:
             y4 = _frozen_2024(Path(td))
+            # (margin's gains file: a taxable account with no books and no
+            # activity input is refused before the lock is read, TJ-6002)
+            (y4 / "work").mkdir()
+            (y4 / "work" / "margin_gains.json").write_text(json.dumps({"transactions": []}))
             record_full_run(y4)  # books a full run built (TJ-4309)
             r = _tjs("-C", str(y4), "check-filed")
             self.assertEqual(r.returncode, 1, r.stdout + r.stderr)

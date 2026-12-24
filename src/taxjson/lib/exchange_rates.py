@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 from datetime import date
 from decimal import Decimal, InvalidOperation
-from typing import Dict, NamedTuple, Optional, Tuple
+from typing import Any, Dict, Mapping, NamedTuple, Optional, Tuple
 
 from taxjson.lib.cli_diag import InputContentError, InputReadError
 
@@ -170,6 +170,87 @@ class RateHistory(dict):
     def __init__(self, *a, **k):
         super().__init__(*a, **k)
         self.published: Dict[str, Dict[str, str]] = {}
+
+
+def published_end(history: Mapping[str, Mapping[str, Any]], currency: str,
+                  published: Optional[Mapping[str, Mapping[str, str]]] = None) -> Optional[str]:
+    """The last day whose rate of `currency` the rates file `history` was
+    read from holds as the source's own (load_exchange_rates, lib/base_rates
+    `load_rates`): its last day, unless that day is a weekday the file filled
+    from an earlier one (its seventh column, `published` or the history's own:
+    today until the source publishes today's rate, or a holiday), which a
+    later fetch may answer otherwise; then the day before it the file holds.
+    A weekend's fill is the source's last rate (none publishes on a Saturday
+    or Sunday), and so is a fill before the last day (a later fetch found no
+    rate of its own for it). None with no rate of it (TJ-6213)."""
+    pub = (getattr(history, "published", None) if published is None else published) or {}
+    days = sorted(history.get(currency) or {})
+    end = days[-1] if days else None
+    if end is not None and end in (pub.get(currency) or {}) \
+            and date.fromisoformat(end[:10]).weekday() < 5:
+        end = days[-2] if len(days) > 1 else (pub.get(currency) or {})[end]
+    return end
+
+
+class RateEnds(NamedTuple):
+    """Where one currency's rates in a rates file end (`rate_ends`): the
+    currency they convert to, the last day a row holds, the last day
+    whose rate is the source's own (`published_end`), and the day the
+    source published that rate (`source`: a weekend's or a holiday's row
+    holds the day before's, its seventh column; else `published`)."""
+    to_curr: str
+    last: str
+    published: Optional[str]
+    source: Optional[str] = None
+
+
+def rate_ends(text: str) -> Dict[str, RateEnds]:
+    """{currency: RateEnds} of a rates file's text, each row with a rate
+    read as parse_rate_line reads it: the one reading of where a file's
+    rates end, for the run's refresh (pipeline/stages `_rates_shorter`) and
+    the books' state (lib/report_model `rates_late`) (TJ-6213)."""
+    days: Dict[str, Dict[str, None]] = {}
+    filled: Dict[str, Dict[str, str]] = {}
+    to: Dict[str, str] = {}
+    for line in text.splitlines():
+        row = parse_rate_line(line)[1]
+        if row is None or row.rate is None:
+            continue
+        days.setdefault(row.from_curr, {})[row.date] = None
+        to.setdefault(row.from_curr, row.to_curr)
+        if row.published:
+            filled.setdefault(row.from_curr, {})[row.date] = row.published
+    out: Dict[str, RateEnds] = {}
+    for c, d in days.items():
+        pub = published_end(days, c, filled)
+        out[c] = RateEnds(to[c], max(d), pub,
+                          None if pub is None else (filled.get(c) or {}).get(pub, pub))
+    return out
+
+
+# Actions dated the day they were PAID, settlement date or not: income,
+# withholding and fees (tax-logic CA-FX-01 / US-FX-02; the same set the
+# engines file by their pay date, pipeline in_year, and the .tt writer
+# dates by it, tt_format.PAID_DATE_ACTIONS). Moved from the converter, which
+# names it as before, with `rate_date` (TJ-6213).
+PAID_DATE_ACTIONS = ('DIVIDEND', 'DIVIDEND_IN_LIEU', 'TAX', 'INTEREST',
+                     'FEE')
+
+
+def rate_date(tx) -> str:
+    """The date whose rate converts a row (a dict or a TaxTransaction):
+    a trade's settlement date when it has one, else its date; income,
+    withholding and fees (PAID_DATE_ACTIONS) the day they were paid.
+    A dividend paid June 2 with a June 3 settlement date was converted
+    at June 3's rate (backlog TJ-0974). The converter's, and the books'
+    state reads it (lib/report_model `rates_late`, TJ-6213)."""
+    def _g(key):
+        v = tx.get(key) if isinstance(tx, dict) else getattr(tx, key, '')
+        return str(v or '')
+    day, settle = _g('date'), _g('date_settle')
+    if _g('action').upper() in PAID_DATE_ACTIONS:
+        return day or settle
+    return settle or day
 
 
 def load_exchange_rates(rates_file: Path, target_curr: str = None) -> Dict[str, Dict[str, Decimal]]:

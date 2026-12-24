@@ -49,7 +49,11 @@ taken today is that year's: its file is named for it,
 NAME_live_holdings_YYYY.toml, so it never replaces another year's;
 `holdings_compared_by`, the year folders that compare it). A
 fetcher writes downloads under `inputs`, never root/"inputs" (an older
-core sends no `inputs`: fall back to root/"inputs" then).
+core sends no `inputs`: fall back to root/"inputs" then), and hands each
+file it wrote there to `shared_write(path)`: the core says the one note
+of a file written into exports every year shares, naming the filed years
+it does not reach (cli/common `_shared_inputs_note`; silent for a
+single-folder project; TJ-5914). The fetcher says nothing of it itself.
 """
 from __future__ import annotations
 
@@ -120,6 +124,9 @@ class FetchRequest:
     # as before).
     holdings_year: Optional[int] = None
     holdings_compared_by: Optional[List[int]] = None
+    # Called with each file the fetcher wrote under `inputs`: the core's
+    # note of a file in the exports every year shares (TJ-5914).
+    shared_write: Optional[Callable[[Path], None]] = None
 
 
 @dataclass

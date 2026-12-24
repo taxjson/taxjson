@@ -25,7 +25,9 @@ from taxjson.cli import setup as cli_setup
 from taxjson.lib import checklist as cl
 from taxjson.lib.dispatch import python_module_argv
 
+from _support.filing_checklist_docs import option_boundary_doc, option_boundary_row
 from _support.filing_checklist_run_project import FakeSub, _ctx, _project
+from _support.suite_child_env import child_env
 import _paths
 
 REPO_ROOT = _paths.REPO
@@ -33,15 +35,16 @@ REPO_ROOT = _paths.REPO
 # `tjs fx-cash --json` of the default ledger (v1) that saw foreign
 # cash move: its NOT RELIABLE headline (made-up figures).
 FX_V1 = json.dumps({
-    "ledger": "v1", "active": True, "overdrafts_in_year": 3,
+    "ledger": "v1", "active": True,
+    "overdrafts_in_year": {"USD": {"count": 3, "units": 412.5}},
     "reliable": False,
     "headline": "FX on foreign cash: NOT RELIABLE for 2025 — 3 in-year "
                 "overdrafts (412.50 USD); do not file this figure"})
 # `tjs option-boundary --json`: a contract whose premium needs a
 # T1-ADJ (an amendment, no question).
-OB_AMEND = json.dumps({"rows": [{
-    "account": "margin", "symbol": "ZZQ.US 2025-01-17 C 10",
-    "written": "2024-11-04", "action": "T1-ADJ 2024"}]})
+OB_AMEND = json.dumps(option_boundary_doc(rows=[option_boundary_row(
+    account="margin", symbol="ZZQ.US 2025-01-17 C 10",
+    written="2024-11-04", action="T1-ADJ 2024")]))
 
 
 def _cli(root, *a):
@@ -50,9 +53,8 @@ def _cli(root, *a):
                              ["-C", str(root), "checklist", *a])
     return subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True,
                           text=True, stdin=subprocess.DEVNULL,
-                          env={"TAXJSON_WIDTH": "0", "NO_COLOR": "1",
-                               "PATH": "/usr/bin:/bin", "HOME": str(root),
-                               "PYTHONPATH": str(REPO_ROOT / "src")})
+                          env=child_env(TAXJSON_WIDTH="0", NO_COLOR="1",
+                                        PATH="/usr/bin:/bin", HOME=str(root)))
 
 
 def _marks(root):

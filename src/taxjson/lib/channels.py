@@ -46,8 +46,19 @@ DEFAULT_LIMIT = 20
 # A release is exactly vX.Y.Z (scripts/release.sh makes nothing else, and
 # the installer never ships another shape of tag).
 # \Z, not $: `$` also matches before a trailing newline, so "v1.2.3\n"
-# passed as a release tag (security review I1).
-TAG_RE = re.compile(r"v(\d+)\.(\d+)\.(\d+)\Z")
+# passed as a release tag (security review I1). ASCII digits only, as
+# install.sh VTAG and the shim's `expr` read them: \d alone also takes
+# other scripts' digits (TJ-5632).
+TAG_RE = re.compile(r"v(\d+)\.(\d+)\.(\d+)\Z", re.ASCII)
+# channels.json as the installer reads it (install.sh `named`; the release
+# scripts' `channels_ok`): a JSON object of "stable" / "beta" naming vX.Y.Z
+# releases, JSON's whitespace between, nothing else. A JSON reader also
+# takes an escape (`"st\u0061ble"`), which the installer refuses (TJ-5726;
+# tests/features/install/test_versions_folder_rules_agree.py CHANNEL_ROWS).
+_WS = r"[ \t\r\n]*"
+_MEMBER = rf'"(?:stable|beta)"{_WS}:{_WS}"v[0-9]+\.[0-9]+\.[0-9]+"'
+INSTALLER_FORM = re.compile(
+    rf"{_WS}\{{{_WS}(?:{_MEMBER}(?:{_WS},{_WS}{_MEMBER})*)?{_WS}\}}{_WS}\Z")
 
 
 class ChannelsError(ValueError):
@@ -59,7 +70,8 @@ def parse_channels(text: str, where: str = CHANNELS_FILE) -> Dict[str, str]:
     A channel may be absent (the installer then takes the newest
     release); anything else — not JSON, not an object, an unknown
     channel (`latest` included: it is always the newest tag), a value
-    that is not a vX.Y.Z release — is refused, naming `where`."""
+    that is not a vX.Y.Z release, an escape the installer does not read
+    (INSTALLER_FORM) — is refused, naming `where`."""
     try:
         data = json.loads(text)
     except ValueError as e:
@@ -84,7 +96,26 @@ def parse_channels(text: str, where: str = CHANNELS_FILE) -> Dict[str, str]:
             raise ChannelsError(f"{where}: {ch} must name a release like "
                                 f"\"v1.2.3\" (got {v!r})")
         out[ch] = v
+    if not INSTALLER_FORM.match(text):
+        raise ChannelsError(_not_installer_form(text, where))
     return out
+
+
+def _not_installer_form(text: str, where: str) -> str:
+    """Why `text`, which parses and names only releases, is not in the
+    installer's form (INSTALLER_FORM): a channel named twice whose earlier
+    value is no release (a JSON reader keeps the last value, the installer
+    reads every one), else an escape in a name or a release."""
+    pairs = json.loads(text, object_pairs_hook=lambda p: p)
+    for key, value in pairs:
+        if not (isinstance(value, str) and TAG_RE.match(value)):
+            return (f"{where}: {key} is named twice, and once as {value!r}, "
+                    f"which is no release like \"v1.2.3\": the installer "
+                    f"refuses the file (a JSON reader keeps the last value)")
+    return (f"{where} is not written as the installer reads it (an escape "
+            f"such as \\u0076, which a JSON reader takes and the installer "
+            f"refuses): write it plainly, like {{\"stable\": \"v1.2.3\", "
+            f"\"beta\": \"v1.2.3\"}}")
 
 
 def version_key(tag: str) -> Tuple[int, int, int]:
@@ -94,10 +125,56 @@ def version_key(tag: str) -> Tuple[int, int, int]:
     return int(m.group(1)), int(m.group(2)), int(m.group(3))
 
 
+def beta_behind_stable(chans: Mapping[str, str]) -> Optional[str]:
+    """Why these channels (parse_channels' result) break the order rule,
+    or None. Beta is never older than stable, in version order (v0.30.1 <
+    v3.3.0 < v4.0.10); a channel left out names nothing to compare (the
+    installer takes the newest release for it). scripts/check-consistency.sh
+    refuses what this names."""
+    stable, beta = chans.get("stable"), chans.get("beta")
+    if stable is None or beta is None:
+        return None
+    if version_key(beta) >= version_key(stable):
+        return None
+    return (f"beta ({beta}) is older than stable ({stable}) — beta is never "
+            f"older than stable: promote beta to {stable} or newer "
+            f"(scripts/promote.sh {stable} beta), or roll stable back")
+
+
 def release_tags(names) -> List[str]:
-    """The release tags among `names`, newest first."""
-    return sorted({n for n in names if TAG_RE.match(n)}, key=version_key,
-                  reverse=True)
+    """The release tags among `names`, newest first: by their numbers, a
+    tie (v1.2.0, v1.02.0) by their text, as install.sh `LC_ALL=C sort -V`
+    and the shim's keyed sort order them (TJ-5632)."""
+    return sorted({n for n in names if TAG_RE.match(n)},
+                  key=lambda t: (version_key(t), t), reverse=True)
+
+
+def one_line(path: Path) -> Optional[str]:
+    """The text of `path` (a regular file, never a link) when it is
+    exactly one line and its newline, with no control character and no
+    space at either end: None with no such file; "" for one in any other
+    shape, or one that cannot be read (damaged, not absent). The versions
+    folder's pointer files and a copy's marker are read by this one rule:
+    install.sh `line_at`, the shim's and the launcher's `line_of` (TJ-5632;
+    tests/features/install/test_versions_folder_rules_agree.py)."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+    except OSError:
+        return None
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return ""
+    # (bytes that are no UTF-8 are no control characters: a path's)
+    text = raw.decode("utf-8", errors="surrogateescape")
+    if not text.endswith("\n"):
+        return ""
+    body = text[:-1]
+    if (not body or body != body.strip(" ")
+            or any(ord(c) < 32 or ord(c) == 127 for c in body)):
+        return ""
+    return body
 
 
 # ------------------------------------------------------------------ git
@@ -112,10 +189,12 @@ def _git(repo: Path, *args: str, timeout: float = 60
     where = (["--git-dir", str(repo)]
              if (repo / "HEAD").is_file() and not (repo / ".git").exists()
              else ["-C", str(repo)])
+    # (a byte that does not decode is read as U+FFFD, never a crash: a
+    # damaged channels.json is then refused by parse_channels, TJ-5726)
     return subprocess.run(
         ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
          *where, *args],
-        capture_output=True, text=True, stdin=subprocess.DEVNULL,
+        capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL,
         timeout=timeout, env=env)
 
 
@@ -185,7 +264,7 @@ def read_channels(repo: Path) -> Tuple[Dict[str, str], Optional[str]]:
             return parse_channels(text, where), where
     path = repo / CHANNELS_FILE
     if path.is_file():
-        return parse_channels(path.read_text(encoding="utf-8"),
+        return parse_channels(path.read_text(encoding="utf-8", errors="replace"),
                               str(path)), str(path)
     return {}, None
 
@@ -356,13 +435,12 @@ def this_box(env: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
     on a machine with no default, an older install's checkout (the
     release tag it is at, None on a branch or absent)."""
     root = _versions_folder(env)
-    try:
-        tag = (root / "default").read_text(encoding="utf-8").strip()
-    except (OSError, UnicodeDecodeError):
-        tag = ""
+    # (the file and the copy's marker as the launcher reads them: one_line)
+    tag = one_line(root / "default") or ""
     if TAG_RE.match(tag):
         copy = root / tag
-        ok = (copy / PINNED_MARKER).is_file() and (copy / "bin" / "tjs").is_file()
+        ok = (not copy.is_symlink() and one_line(copy / PINNED_MARKER) == tag
+              and (copy / "bin" / "tjs").is_file())
         commit = (_git_out(copy, "rev-parse", "--short", "HEAD")
                   or "").strip() if ok else ""
         return {"dir": str(copy), "installed": ok, "release": tag,

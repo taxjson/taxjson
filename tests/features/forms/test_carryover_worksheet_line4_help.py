@@ -8,12 +8,14 @@ and line 4 of the US Capital Loss Carryover Worksheet.
 Formerly: test_fix_a2_pins1_03_citations"""
 import contextlib
 import io
+import json
 import tempfile
 import types
 import unittest
 from pathlib import Path
 
 from taxjson.project.settings import Settings
+from _support.filing_checklist_docs import carryover_doc
 
 
 class TestUsCarryoverWorksheetLine4(unittest.TestCase):
@@ -35,7 +37,7 @@ class TestUsCarryoverWorksheetLine4(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             ctx = types.SimpleNamespace(
                 root=Path(td), settings=Settings.from_table({"country": "usa"}),
-                sub=lambda *a: (0, "{}", ""))
+                sub=lambda *a: (0, json.dumps(carryover_doc()), ""))
             r = d_carryover(ctx)
         self.assertEqual(r.status, "manual")
         self.assertIn("(Capital Loss Carryover Worksheet line 4), not the "
@@ -43,7 +45,7 @@ class TestUsCarryoverWorksheetLine4(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             ctx = types.SimpleNamespace(
                 root=Path(td), settings=Settings.from_table({"country": "canada"}),
-                sub=lambda *a: (0, "{}", ""))
+                sub=lambda *a: (0, json.dumps(carryover_doc()), ""))
             r = d_carryover(ctx)
         self.assertNotIn("Worksheet", r.detail)
         self.assertIn("line 25300", r.detail)

@@ -1,5 +1,9 @@
 {
   "active": true,
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "currency": "CAD",
   "events": null,
   "headline": "FX on foreign cash: NOT RELIABLE for 2024 \u2014 10 in-year overdrafts (86,602.83 USD); conversions, deposits/withdrawals and margin balances are not read; do not file this figure",

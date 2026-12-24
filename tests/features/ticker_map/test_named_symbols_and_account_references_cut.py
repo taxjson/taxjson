@@ -35,7 +35,7 @@ class TestNamedSymbolsLookups(unittest.TestCase):
 
     def test_lookup_lines(self):
         from taxjson.lib.ticker_map_rules import named_symbols
-        from taxjson.lib.map_file import _parse_map_file
+        from taxjson.lib.map_file import parse_map_file
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "ticker.map"
             p.write_text("GLOBAL QZA.US QZB.US\n"
@@ -46,7 +46,7 @@ class TestNamedSymbolsLookups(unittest.TestCase):
                          "STABLE QZS USD\n"
                          "EXTRACT QZ WIDGET FUND | USD | QZE.U.TO\n"
                          "SPLITSHARE QZR\n")
-            tm, problems, _n = _parse_map_file(p)
+            tm, problems, _n = parse_map_file(p)
         self.assertEqual(problems, [])
         self.assertEqual(named_symbols(tm), {"QZA.US", "QZB.US"})
         self.assertEqual(named_symbols(tm, lookups=True),

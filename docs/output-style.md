@@ -80,7 +80,12 @@ command, the docs). Every command follows these rules.
 `--json` is unchanged by all of this, and so is the captured text other
 programs read (see "Never changed by a style pass"). Every `--json`
 output carries its top-level `schema_version`, and its keys are the
-contract (docs/settings.md, "`--json` outputs").
+contract (docs/settings.md, "`--json` outputs"). A warning that says the
+figures may be wrong is not left to stderr alone: a command that prints
+its document under the stale-books warning says so in the document too,
+under the one key `books_state` (`{"clean": bool, "problems": [...]}`,
+the warning's own problem lines; [commands.md](commands.md),
+"`books_state` in `--json`").
 
 ## Width
 
@@ -356,7 +361,8 @@ run builds every stage, so each step is said every run):
 | `==> Writing crypto sends work/crypto_sends/crypto/crypto_sends.tt` | decided sends booked (`inputs/crypto/` in a single-folder project) |
 | `==> Calculating capital gains` | the gains |
 | `==> Writing holdings reports/tfsa_holdings.toml` | every account (a securities account's native-currency holdings stages are not shown) |
-| `==> Writing summary reports/tfsa.sum` | every account |
+| `==> Applying [[capital_gains_dividends]] from taxjson.toml` | Canada, with entries: after every account's books; each account's `Writing summary` step (and a crypto account's own superficial-loss check) follows it instead of its own block |
+| `==> Writing summary reports/tfsa.sum` | every account (with `[[capital_gains_dividends]]`: after the step that applies them) |
 | `==> Combining sheltered accounts` | registered accounts, for the loss checks |
 | `==> Checking for missing purchase history` | a position goes short with no purchase in the files: after every account's books, each one that bears on the tax year as a `Warning:` (or one `Info:` per taxable account), the rest in ONE `Info:` line naming `find-missing-history` (`--write-missing-history --outside-year` in its detail, `run --details`) |
 | `==> Checking crypto for superficial losses with the sheltered accounts` | one crypto account (US: wash sales) |
@@ -432,15 +438,15 @@ figure; what a release keeps is upgrading.md's list, above):
   `(prog: )?(ok|warning|note|error|validation):` plus the indented lines
   that follow it — so a wrapped message keeps its marker on the first line
   and indents the rest;
-- the text `tjs checklist` reads from other commands: `sanity` (lines
-  starting `INCOMPLETE` / `UNCHECKED`, the `N discrepancy(ies).` line of
-  `--details` and the table rows above it, the last line), `find-missing-history`
+- the text `tjs checklist` reads from other commands: `find-missing-history`
   (the `AFFECTS` / `REMOVE from ` / `STALE in ` sections and their row
-  shape),
-  `elections --pending` (`No pending elections`, the last line), `audit`
-  (`pipeline tie-out N tied, N MISMATCHED, N not found`), `fx-cash` and
-  `check-filed` (`DRIFTED`, the last line), and the last stderr line of a
-  command that failed.
+  shape), `audit` (`pipeline tie-out N tied, N MISMATCHED, N not found`),
+  `fx-cash`, the line of `check-filed`'s output it shows when the check
+  could not be made (`could not be checked`, else the last line: shown,
+  never judged), the `error:` label and traceback of a failed command, and
+  the last stderr line of a command that failed. `sanity`, `elections
+  --pending` and check-filed's drift are read from their `--json`, their
+  record and their exit code, never their words (backlog TJ-5676).
 
 ## Tests
 

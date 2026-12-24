@@ -792,8 +792,8 @@ def _ticker_map(root: Path):
     if not p.exists():
         return None, {}
     from taxjson.lib.ticker_map_rules import merge_renames
-    from taxjson.lib.map_file import _parse_map_file
-    tmap = _parse_map_file(p)[0]
+    from taxjson.lib.map_file import parse_map_file
+    tmap = parse_map_file(p)[0]
     try:
         ren = merge_renames(tmap, to_base=True)
     except ValueError:
@@ -933,8 +933,10 @@ def _assign_costs(rows: List[Dict[str, Any]], country: str = ""
     900 (backlog TJ-0852)."""
     import contextlib
     import io
-    from taxjson.engine.assign import (
-        _assign_direction, _make_assign_underlying_resolver, _pair_assign_legs,
+    from taxjson.engine.readers import (
+        assign_direction as _assign_direction,
+        make_assign_underlying_resolver as _make_assign_underlying_resolver,
+        pair_assign_legs as _pair_assign_legs,
     )
     from taxjson.model.transaction import TaxTransaction
     from taxjson.lib.option_symbols import is_option_symbol

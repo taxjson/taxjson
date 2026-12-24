@@ -44,6 +44,7 @@ import unittest
 from decimal import Decimal
 
 from _planted_rates import plant
+from _support.engine_wash_records import rerecord_wash_files
 from _support.filing_mixed_currency_project import Project
 from taxjson.engine.ca.pool import AcbPool
 from taxjson.engine.premium_ledger import _AssignPremiumLedger
@@ -428,6 +429,7 @@ class TestMoreUnderCloseTiming(_More, unittest.TestCase):
                         if "write_outlay" in t:
                             t["write_outlay"] = bad
                     f.write_text(json.dumps(doc), encoding="utf-8")
+                rerecord_wash_files(work)       # (else a replaced file: TJ-6000)
                 for cmd in ("sum", "form-export"):
                     r = self.p.tjs(cmd)
                     with self.subTest(value=bad, command=cmd):
@@ -437,6 +439,7 @@ class TestMoreUnderCloseTiming(_More, unittest.TestCase):
         finally:
             for f, b in saved.items():
                 f.write_bytes(b)
+            rerecord_wash_files(work)
 
 
 @rule(R.CA_DISP_06)
@@ -459,6 +462,7 @@ class TestAYearClosedBeforeTheChange(unittest.TestCase):
             for t in doc.get("transactions") or []:
                 t.pop("write_outlay", None)
             f.write_text(json.dumps(doc), encoding="utf-8")
+        rerecord_wash_files(work)               # (else a replaced file: TJ-6000)
         r = cls.p.tjs("close-year", "--yes")
         assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
         cls.p.run()

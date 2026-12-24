@@ -13,12 +13,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from pathlib import Path
 
 from tax_rules import rule
 from taxjson.rules import ids as R
 import _paths
-from _support.filing_run_record import record_full_run
+from _support.suite_work_projects import estimate_books_project as _estimate_project
 
 REPO_ROOT = _paths.REPO
 
@@ -32,27 +31,6 @@ def _taxjson(root, *a, env=None):
         [sys.executable, "-m", "taxjson.bin.taxjson_run", "-C", str(root),
          *a], cwd=REPO_ROOT, capture_output=True, text=True,
         stdin=subprocess.DEVNULL, env=e)
-
-
-def _estimate_project(tmp, rows, base_rows=None, *, country="canada"):
-    """A project with a hand-written gains file (and base book) for one
-    taxable account; `tjs estimate --json` reads them."""
-    root = Path(tmp)
-    (root / "work").mkdir()
-    cur = "CAD" if country == "canada" else "USD"
-    (root / "taxjson.toml").write_text(
-        f'[settings]\nyear = 2025\ncountry = "{country}"\n'
-        f'base_currency = "{cur}"\nsource_currencies = []\n'
-        + ('province = "ON"\n' if country == "canada" else "")
-        + '[accounts.margin]\ntype = "taxable"\n')
-    (root / "work" / "margin_gains.json").write_text(json.dumps(
-        {"summary": {"year": 2025}, "transactions": rows,
-         "inventory": [], "wash_sales": []}))
-    if base_rows is not None:
-        (root / "work" / "margin_base.json").write_text(json.dumps(
-            {"transactions": base_rows}))
-    record_full_run(root)       # (the estimate reads books a full run recorded)
-    return root
 
 
 class TestUsEstimateSection1256(unittest.TestCase):

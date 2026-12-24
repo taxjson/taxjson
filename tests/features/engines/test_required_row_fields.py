@@ -107,16 +107,16 @@ class TestIssue14MissingTradeAmount(unittest.TestCase):
             with self.subTest(country=country, book="main"):
                 with self.assertRaisesRegex(ValueError, "net_amount"):
                     _quiet(run_gains, _coerce([BUY_NO_NET, SELL]), (), (),
-                           req)
+                           req, unconverged='caller')
             with self.subTest(country=country, book="sheltered"):
                 with self.assertRaisesRegex(ValueError, "net_amount"):
                     _quiet(run_gains, _coerce([BUY, SELL]),
                            _coerce([dict(BUY_NO_NET, account="R1")]), (),
-                           req)
+                           req, unconverged='caller')
             with self.subTest(country=country, book="affiliated"):
                 with self.assertRaisesRegex(ValueError, "net_amount"):
                     _quiet(run_gains, _coerce([BUY, SELL]), (),
-                           _coerce([dict(BUY_NO_NET, account="SP1")]), req)
+                           _coerce([dict(BUY_NO_NET, account="SP1")]), req, unconverged='caller')
 
     def test_engines_and_prepare_books_refuse(self):
         rows = _coerce([BUY_NO_NET, SELL])
@@ -150,7 +150,7 @@ class TestIssue14MissingTradeAmount(unittest.TestCase):
                 r = _cli(mod, "--country", "usa", *extra, str(p))
                 self.assertEqual(r.returncode, 0, r.stderr)
         res = _quiet(run_gains, _coerce(doc["transactions"]), (), (),
-                     GainsRequest(country="usa"))
+                     GainsRequest(country="usa"), unconverged='caller')
         self.assertEqual(res["transactions"][0]["gain"], 120.0)
 
     def test_a_pass_through_tool_keeps_the_amount_missing(self):
@@ -370,7 +370,7 @@ class TestIssue17GainsRowContract(unittest.TestCase):
     def test_filing_readers_refuse(self):
         from taxjson.lib import filed_locks
         from taxjson.bin.taxjson_carryover import yearly_nets
-        from taxjson.bin.taxjson_form_export import load_dispositions
+        from taxjson.lib.filing_figures import load_dispositions
         with self.assertRaisesRegex(ValueError, "without gain"):
             filed_locks.aggregates_from_gains(ISSUE17, year=2025)
         with self.assertRaisesRegex(ValueError, "without gain"):

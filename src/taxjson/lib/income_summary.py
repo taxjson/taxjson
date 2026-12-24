@@ -4,9 +4,10 @@ the US engine put into a cover's cost (capitalized_pil_shares).
 bin/taxjson_sum_income.py prints the summary; the report model reads them
 from here.
 """
-from typing import List, Dict, Any
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
-from taxjson.lib.json_input import check_row_types
+from taxjson.lib.json_input import InputFileError, check_row_types
+from taxjson.model import money as M
 from taxjson.model.result import GainRow
 from taxjson.lib.ticker_map import get_underlying, is_option_ticker
 
@@ -81,8 +82,72 @@ def capitalized_pil_shares(gains_rows: List[Dict[str, Any]], path="the gains row
     return out
 
 
+def gains_income(gains_rows: List[Dict[str, Any]], path="the gains rows",
+                 book: Optional[List[Any]] = None) -> Dict[str, Tuple[str, float]]:
+    """{row id: (currency, the income its gains file counts for it)} of a
+    gains file's dividends and payments in lieu: its `dividend` and `pil`
+    (the engine's figure, at the four places every other view of the file
+    reads: the .sum's ticker table, `tjs sum`, the estimate, the lock),
+    which `summarize_income` reads in place of the book's own where the
+    currencies agree (backlog TJ-6138, the owner's decision of 2026-12-22:
+    one figure). The rows it reads (with `book`, those of its ids) go
+    through the row checks first, the two fields it reads, as
+    `capitalized_pil_shares`: an InputFileError naming `path`, the row and
+    the field, never a traceback, and a row without its own figure
+    (missing or null) is refused the same way; nothing else is checked."""
+    ids = (None if book is None else
+           {str(t.get('id')) for t in book if isinstance(t, dict) and t.get('id') is not None})
+
+    def reads(e: Dict[str, Any]) -> bool:
+        return (e.get('id') is not None and e.get('action') in ('DIVIDEND', 'DIVIDEND_IN_LIEU')
+                and (ids is None or str(e['id']) in ids))
+    check_row_types(gains_rows, path, only=reads, fields=("dividend", "pil"))
+    out: Dict[str, Tuple[str, float]] = {}
+    for i, e in enumerate(gains_rows or []):
+        if not (isinstance(e, dict) and reads(e)):
+            continue
+        # Its own figure (a dividend's `dividend`, a payment in lieu's
+        # `pil`), never read as 0.00 when missing or null.
+        own = 'dividend' if e['action'] == 'DIVIDEND' else 'pil'
+        if e.get(own) is None:
+            raise InputFileError(
+                f'{path}: "transactions" row {i} ({e.get("symbol") or "?"}): {own} is '
+                f'missing or null — the file is damaged or hand-edited: fix it or re-run '
+                f'`tjs run`')
+        v = GainRow(e)
+        out[str(e['id'])] = (str(e.get('currency') or '?'),
+                             M.exact_total((v.dividend or 0, v.pil or 0)))
+    return out
+
+
+def _counted(tx: Dict[str, Any], action: str, currency: str,
+             gains: Optional[Mapping[str, Tuple[str, float]]]) -> Optional[float]:
+    """The figure a dividend or payment in lieu `tx` counts at from its
+    gains file (`gains_income`, its currency the row's), else None."""
+    if action not in ('DIVIDEND', 'DIVIDEND_IN_LIEU') or tx.get('id') is None:
+        return None
+    got = (gains or {}).get(str(tx['id']))
+    return got[1] if got is not None and got[0] == currency else None
+
+
+def _assumed(transactions: List[Dict[str, Any]], target_year: Optional[int], rules,
+             wh_dates: Dict[int, str]) -> List[Dict[str, Any]]:
+    """The payments of the window whose gross and tax the book inferred at
+    an assumed withholding rate (lib/assumed_withholding `payments`, by
+    the rules' dates, a reversal and its payment both of it left out), in
+    `json_entries`' shape: summarize_income's `assumed_withholding`
+    (TJ-6180)."""
+    from taxjson.lib import assumed_withholding as AW
+    return AW.json_entries(AW.payments(
+        transactions, year=target_year,
+        income_date=rules.income_date if rules is not None else None,
+        tax_date=lambda r: wh_dates.get(id(r)), net_reversals=True))
+
+
 def summarize_income(transactions: List[Dict[str, Any]], target_year: int = None,
-                     rules=None, capitalized: Dict[str, float] = None
+                     rules=None, capitalized: Dict[str, float] = None,
+                     box18: Optional[Mapping[str, float]] = None,
+                     gains: Optional[Mapping[str, Tuple[str, float]]] = None
                      ) -> Dict[str, Any]:
     """Process income data and create summary. `rules` (a
     characterize/income_dating.IncomeRules) dates each income row by its
@@ -90,7 +155,15 @@ def summarize_income(transactions: List[Dict[str, Any]], target_year: int = None
     dividend; without it every row is dated by its pay date and every
     payment in lieu is kept in its own column. `capitalized`
     (capitalized_pil_shares): the part of a payment in lieu that is in a
-    cover's cost is no income; `capitalized_263h` gives it by currency."""
+    cover's cost is no income; `capitalized_263h` gives it by currency.
+    `box18` ({row id: its T5 box 18 part}, lib/cg_dividends Box18Split
+    `of_account`): a dividend's 'div' stays the broker's gross, its
+    ticker's 'box18' says how much of it is box 18 (TJ-5651); a row its
+    entry names whole counts at its part (cg_dividends `counted_dividend`,
+    TJ-6106). `gains` (`gains_income`): a row its gains file holds counts at
+    that file's figure, its capitalized part out (TJ-6138);
+    `assumed_withholding` (`_assumed`, TJ-6180)."""
+    from taxjson.lib.cg_dividends import counted_dividend
     ticker_stats: Dict[str, Dict] = {}
     interest_totals: Dict[str, float] = {}
     # Interest charged (margin interest; IB and Questrade rows keep
@@ -133,7 +206,8 @@ def summarize_income(transactions: List[Dict[str, Any]], target_year: int = None
         # account's rows differently.
         currency = tx.get('currency') or '?'
         
-        amount = income_amount(tx)
+        counted = _counted(tx, action, currency, gains)
+        amount = income_amount(tx) if counted is None else counted
         if (action in ('DIVIDEND', 'DIVIDEND_IN_LIEU', 'TAX', 'INTEREST')
                 and all(tx.get(k) is None for k in _AMOUNT_KEYS)):
             missing_amount.append({k: tx.get(k) for k in
@@ -161,9 +235,11 @@ def summarize_income(transactions: List[Dict[str, Any]], target_year: int = None
             ticker_stats[base_ticker][currency].setdefault('pil', 0.0)
             share = (capitalized or {}).get(str(tx.get('id')))
             if share:
+                whole = income_amount(tx)
                 capitalized_totals[currency] = (
-                    capitalized_totals.get(currency, 0.0) + amount * share)
-                amount -= amount * share
+                    capitalized_totals.get(currency, 0.0) + whole * share)
+                if counted is None:
+                    amount -= whole * share
             ticker_stats[base_ticker][currency]['pil'] += amount
             continue
 
@@ -172,6 +248,11 @@ def summarize_income(transactions: List[Dict[str, Any]], target_year: int = None
                 ticker_stats[base_ticker] = {}
             if currency not in ticker_stats[base_ticker]:
                 ticker_stats[base_ticker][currency] = {'div': 0.0, 'tax': 0.0, 'pil': 0.0}
+            part = (box18 or {}).get(str(tx.get('id')))
+            if part is not None and tx.get('action') == 'DIVIDEND':
+                stats = ticker_stats[base_ticker][currency]
+                stats['box18'] = stats.get('box18', 0.0) + part
+                amount = counted_dividend(box18, tx.get('id'), amount)
             ticker_stats[base_ticker][currency]['div'] += amount
 
         elif action == 'TAX' or type_ == 'tax':
@@ -204,6 +285,7 @@ def summarize_income(transactions: List[Dict[str, Any]], target_year: int = None
     
     return {
         'ticker_stats': ticker_stats,
+        'assumed_withholding': _assumed(transactions, target_year, rules, wh_dates),
         'interest_totals': interest_totals,
         'interest_paid_totals': interest_paid_totals,
         'total_year': target_year or 'all',

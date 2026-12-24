@@ -91,10 +91,11 @@ class TestUnhandledCorporateActionWarning(unittest.TestCase):
         self.assertNotIn('unhandled', stderr)
 
     def test_warning_counts_rows(self):
-        """If multiple unhandled rows are present, the warning includes
-        the total row count and a deduplicated ticker list."""
+        """If multiple unhandled rows are present, each has its own
+        UNBOOKED line, named by the row's key (TJ-5652)."""
         _, stderr = _run_parser_capture_stderr(_IB_WITH_UNKNOWN)
-        self.assertIn('2 unhandled', stderr)
+        self.assertEqual(stderr.count('an unhandled Corporate Action row'), 2)
+        self.assertEqual(stderr.count('warning: UNBOOKED: [row='), 2)
 
 
 if __name__ == '__main__':

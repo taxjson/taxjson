@@ -34,7 +34,7 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "not a release tag: $TAG"; exit 1; }
+          [[ "$TAG" =~ ^v[0123456789]+\.[0123456789]+\.[0123456789]+$ ]] || { echo "not a release tag: $TAG"; exit 1; }
           bash scripts/release-notes.sh "$TAG" > "$RUNNER_TEMP/notes.md"
           [ -s "$RUNNER_TEMP/notes.md" ] || { echo "CHANGELOG.md has no '## $TAG' section"; exit 1; }
           bash scripts/check-pii.sh --message < "$RUNNER_TEMP/notes.md"

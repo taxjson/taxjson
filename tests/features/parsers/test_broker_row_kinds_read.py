@@ -667,10 +667,15 @@ class TestIbRowAccounting(unittest.TestCase):
             'Fees,Data,Total in CAD,,,,-15.18\n'
         )
         parser, txs, err = _parse(IbBrokerage, csv)
-        self.assertIn("skipped 1 IB Fees row(s) with no date", err,
-                      "only the genuinely dateless row, not the subtotals")
-        self.assertIn("(total: 1.00)", err,
-                      "subtotals used to be added on top -> doubled total")
+        # The dateless row is UNBOOKED, named by its key (backlog TJ-5667:
+        # it was a plain skip with one bare warning of the total); the
+        # subtotals, which used to be added on top, are not.
+        unbooked = [ln for ln in err.splitlines() if ln.startswith("warning: UNBOOKED:")]
+        self.assertEqual(len(unbooked), 1, "only the genuinely dateless row, not the subtotals")
+        self.assertIn("Fees row 'Snapshot Quote Fee' carries Amount -1 USD and has no date",
+                      unbooked[0])
+        self.assertEqual(parser._skip_counts.get(
+            "reported Fees row with no date (see UNBOOKED warning)"), 1)
         fees = [t for t in txs if t["action"] == "FEE"]
         self.assertEqual(len(fees), 1)
         self.assertAlmostEqual(fees[0]["net_amount"], 10.0,
@@ -726,16 +731,20 @@ class TestCoinbaseKnownNonEvents(unittest.TestCase):
         self.assertEqual(txs, [])
         known = {k for k in parser._skip_counts if k.startswith(NE)}
         self.assertEqual(len(known), 5)
+        # The unknown type moves coins: a reported skip, its UNBOOKED
+        # line the one that names it (the skip summary, on the console
+        # too, does not list it again: TJ-5614).
         self.assertEqual(
             {k for k in parser._skip_counts if not k.startswith(NE)},
-            {"type Mystery Thing"})
+            {"reported type Mystery Thing"})
         self.assertEqual(_unaccounted(parser), 0)
-        # The "needs a new branch" note names ONLY the unknown type.
-        unclassified_line = next(l for l in err.splitlines()
-                                 if "unclassified" in l)
-        self.assertIn("Mystery Thing", unclassified_line)
-        self.assertNotIn("Staking Transfer", unclassified_line)
-        self.assertNotIn("Deposit", unclassified_line)
+        self.assertNotIn("unclassified", err)
+        # The UNBOOKED line names ONLY the unknown type.
+        unbooked_line = next(l for l in err.splitlines()
+                             if l.startswith("warning: UNBOOKED:"))
+        self.assertIn("Mystery Thing", unbooked_line)
+        self.assertNotIn("Staking Transfer", unbooked_line)
+        self.assertNotIn("Deposit", unbooked_line)
 
 
 # ------------------------------------------------------------ hygiene (f)

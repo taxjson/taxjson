@@ -60,21 +60,33 @@ def build(points: Iterable[Dict[str, Any]], *, year: int, base: str,
           with_amt: Optional[float] = None,
           other_income: float = 0.0,
           unknown_cost_routed: int = 0,
-          unknown_cost_included: int = 0) -> Dict[str, Any]:
+          unknown_cost_included: int = 0,
+          assumed_withholding: Iterable[Dict[str, Any]] = ()) -> Dict[str, Any]:
     """The document. `points`: one per month in order, {month,
     cum_tax, cum_income} — the estimator run on the rows dated up to
     the month's end. `year_estimate` / `year_income`: `tjs
     estimate`'s own figures for the year. `unknown_cost_routed`: the
     sales with an unknown cost routed to manual reporting, NOT in the
     figures; `unknown_cost_included`: those in them (raw engine
-    output), as `tjs estimate` counts them (backlog TJ-0783)."""
+    output), as `tjs estimate` counts them (backlog TJ-0783).
+    `assumed_withholding`: (month, entry) of the income whose gross and
+    tax the books inferred at an assumed withholding rate
+    (lib/assumed_withholding `gains_entries`), the month the month table
+    counts it in (its row's date): each entry in that month's row, and in
+    `year_assumed_withholding` where the year counts it and no month does
+    (a trust's distribution of a December record date paid in January:
+    TJ-6179)."""
+    marked = list(assumed_withholding)
+    points = list(points)
+    months = {p["month"] for p in points}
     rows: List[Dict[str, Any]] = []
     prev_t = prev_i = 0.0
     for p in points:
         ct, ci = float(p["cum_tax"]), float(p["cum_income"])
         rows.append({"month": p["month"], "tax": M.shown(ct - prev_t, 2),
                      "income": M.shown(ci - prev_i, 2),
-                     "cum_tax": M.shown(ct, 2), "cum_income": M.shown(ci, 2)})
+                     "cum_tax": M.shown(ct, 2), "cum_income": M.shown(ci, 2),
+                     "assumed_withholding": [e for m, e in marked if m == p["month"]]})
         prev_t, prev_i = ct, ci
     through = M.shown(prev_t, 2)
     gap = M.shown(float(year_estimate) - through, 2)
@@ -86,6 +98,7 @@ def build(points: Iterable[Dict[str, Any]], *, year: int, base: str,
         "months_total": through,
         "year_estimate": M.shown(float(year_estimate), 2),
         "year_income": M.shown(float(year_income), 2),
+        "year_assumed_withholding": [e for m, e in marked if m not in months],
         "year_estimate_with_amt": (None if with_amt is None
                                    else M.shown(float(with_amt), 2)),
         # What is dated to the year rather than to a month.
@@ -261,6 +274,19 @@ def render(doc: Dict[str, Any], width: int = 120, cmd: str = "tjs plot-tax"):
         acts.append(out.act(
             f"these figures include {n_in} sale(s) with an unknown cost; "
             f"the filing totals leave them out", "tjs form-export"))
+    # The months whose income and tax rest on a gross and a tax inferred
+    # at an assumed withholding rate (TJ-6179).
+    # The line that holds each (a month's, else the YEAR line), two named.
+    inferred = ([(MONTH_NAMES[int(r["month"][5:7]) - 1], e) for r in rows
+                 for e in r.get("assumed_withholding") or ()]
+                + [("the YEAR line", e) for e in doc.get("year_assumed_withholding") or ()])
+    if inferred:
+        from taxjson.lib.assumed_withholding import head, noun
+        where = list(dict.fromkeys(m for m, _e in inferred))
+        acts.append(out.act(
+            f"{head(len(inferred), noun([e for _m, e in inferred]))} in "
+            f"{', '.join(where[:2])}{f' +{len(where) - 2} more' if len(where) > 2 else ''}",
+            "tjs run --details"))
     if doc.get("year_adjustment"):
         what = {True: "a §1256 reclassification",
                 False: "a T5 box 18 capital gains dividend"}.get(

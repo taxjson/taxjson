@@ -6,11 +6,20 @@ Moved from lib/core.py (PLAN step 10).
 
 from __future__ import annotations
 
+import contextlib
+import io
+from dataclasses import replace as _dc_replace
+
 from taxjson.lib.stage_msg import emit_line
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, TypeAlias
+from typing import (Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Protocol,
+                    Sequence, Set, Tuple, TypeAlias)
 
 from taxjson.lib.corporate_timeline import (
-    SplitTimeline, event_sort_key, normalize_symbol_new, split_seen, SPLIT_DATE_WINDOW_DAYS,
+    DELIVERED_ELECTIONS, DELIVERED_RATIOS, SPLIT_COPIES, SPLIT_DATES, SplitTimeline, event_sort_key,
+    lag_timed_copies, moved_copies, normalize_symbol_new, note_split_time_conflict,
+    rename_keeps_own_date, renamed_later,
+    split_events_across_books, split_in_settle_lag, split_seen, split_dates_key,
+    SPLIT_DATE_WINDOW_DAYS,
 )
 
 from taxjson.model import money as M
@@ -46,6 +55,88 @@ def _dedupe_corporate_splits(txs: List[TaxTransaction],
     identity (see lib/corporate_timeline.py).
     """
     return SplitTimeline.dedupe(txs, seen)
+
+
+def _own_elections(kept: TaxTransaction, copies: Iterable[TaxTransaction]
+                   ) -> Dict[str, str]:
+    """{account: the election its own copy of `kept`'s event names}, where
+    one names another than `kept` ({} where none does): booked once on
+    `kept`, the event keeps each account's (DELIVERED_ELECTIONS; a
+    registered account's merger acquires the shares it received, CA-SL-07,
+    beside a taxable row that names none: backlog TJ-6030)."""
+    own: Dict[str, str] = {}
+    for c in copies:
+        own.setdefault(c.account, c.corp_election or '')
+    return own if set(own.values()) - {kept.corp_election or ''} else {}
+
+
+def _at_copy(t: TaxTransaction, first: TaxTransaction,
+             copies: Optional[Dict[Any, Tuple[str, str]]] = None) -> TaxTransaction:
+    """`t` at `first`'s moment: its date (trade and settle date alike: a
+    split's moment is its date) and time, its id, ratio, account and
+    election kept, with its delivered ratios and elections
+    (DELIVERED_RATIOS, DELIVERED_ELECTIONS), the loader's marks (its file and index, its .tt line: lib/tx_load
+    TT_LINES_MARK, which a word names) and the copies it stands for
+    (SPLIT_COPIES, with `copies`: {row id: own (date, time)}). A row
+    already on `first`'s date keeps its own time."""
+    from taxjson.lib.tx_load import TT_LINES_MARK
+    moved = (_dc_replace(t, date=first.date, date_settle=first.date, time=first.time)
+             if t.date != first.date else _dc_replace(t))
+    for k in (DELIVERED_RATIOS, DELIVERED_ELECTIONS, '_row_ctx', TT_LINES_MARK):
+        if hasattr(t, k):
+            setattr(moved, k, getattr(t, k))
+    stands = {**(getattr(t, SPLIT_COPIES, None) or {}), **(copies or {})}
+    if stands:
+        setattr(moved, SPLIT_COPIES, stands)
+    return moved
+
+
+def _dedupe_corporate_splits_across(taxable: List[TaxTransaction],
+                                    sheltered: List[TaxTransaction],
+                                    affiliated: List[TaxTransaction], *,
+                                    clock: bool = False
+                                    ) -> Tuple[List[TaxTransaction], List[TaxTransaction],
+                                               List[TaxTransaction]]:
+    """The three books with each corporate split once (CA-CORP-12 /
+    US-CORP-13): the copies of one event are found as the books were
+    always deduped (taxable first; the first book's copy is kept: the
+    taxable book's own row), and the kept copy is applied on the EARLIEST
+    date of all the event's copies, whichever book reported it (backlog
+    TJ-5991: a registered account's copy dated before the taxable copy
+    was dropped, and the split applied on the taxable copy's later date),
+    unless it is a rename the taxable book still trades under the old
+    ticker in between (corporate_timeline `split_events_across_books`,
+    `rename_keeps_own_date`, `renamed_later`). The kept row records the
+    taxable copies an account's own walk would date otherwise
+    (SPLIT_COPIES, `moved_copies`: for the gains files' `split_dates`);
+    `clock` (the US engine, which takes a day by the clock): or time
+    otherwise, the kept row's moment (`_at_copy`); without it (Canada, a
+    split at the open): or time otherwise where the settle-lag test reads
+    the time (`lag_timed_copies`; backlog TJ-6061), the event said once
+    with the trades they read otherwise (`note_split_time_conflict`; which
+    copy's time is read is not decided, TJ-6082). A copy of another
+    account that names another election is kept on the row
+    (`_own_elections`; backlog TJ-6030). Order kept."""
+    books = (taxable, sheltered, affiliated)
+    drop, events = split_events_across_books(books, note=True)
+    in_taxable = {id(t) for t in taxable}
+    now: Dict[int, TaxTransaction] = {}
+    for kept, copies, at in events:
+        when = at if kept.date != at.date else kept         # (`_at_copy`)
+        mine = [c for c in copies if id(c) in in_taxable]
+        stands = moved_copies(mine, at.date, (when.time or '00:00:00') if clock else None)
+        if not clock:
+            lagged = lag_timed_copies(mine, at.date, when.time or '00:00:00', taxable)
+            stands.update(lagged)
+            note_split_time_conflict(when, [c for c in mine if c.id in lagged], taxable)
+        elections = _own_elections(kept, copies)
+        if kept.date != at.date or stands or elections:
+            now[id(kept)] = _at_copy(kept, at, stands)
+        if elections:
+            setattr(now[id(kept)], DELIVERED_ELECTIONS,
+                    {**elections, **(getattr(kept, DELIVERED_ELECTIONS, None) or {})})
+    out = [[now.get(id(t), t) for t in book if id(t) not in drop] for book in books]
+    return out[0], out[1], out[2]
 
 
 def _rename_ratio_groups(lists: Sequence[Sequence[TaxTransaction]]
@@ -91,12 +182,97 @@ def _multi_ratio_rename_groups(lists: Sequence[Sequence[TaxTransaction]]
             if len({M.units(float(r[2].quantity or 0), 9) for r in rows}) > 1}
 
 
+def _fold_base(rows: List[_RenameRow], taxable: Sequence[TaxTransaction]
+               ) -> Tuple[_RenameRow, TaxTransaction]:
+    """The row a multi-ratio merger folds into, and the row whose moment
+    it takes: the taxable book's first row when it has one (the pool's own
+    row and election: the earliest row of any book, a registered
+    account's, left the taxable book none and its pool unrenamed; backlog
+    TJ-5990), else the earliest row; at the event's earliest row
+    (CA-CORP-12), unless the taxable book still trades the old ticker
+    between that row and its own (corporate_timeline
+    `rename_keeps_own_date`): then at its own; or at a later taxable row's,
+    where an account trades the old ticker up to it, before its own row
+    (`renamed_later`; a row on or after its own is its late row)."""
+    first = rows[0][2]
+    base = next((r for r in rows if r[0] == 0), rows[0])
+    at = (base[2] if base[0] == 0 and rename_keeps_own_date(base[2], first, taxable)
+          else first)
+    return base, renamed_later(at, [r[2] for r in rows if r[0] == 0], taxable, note=True)
+
+
+def _applied_moments(lists: Sequence[Sequence[TaxTransaction]],
+                     folds: Dict[_RenameKey, Tuple[List[_RenameRow], TaxTransaction]]
+                     ) -> Dict[int, TaxTransaction]:
+    """The splits as the engine applies them, for a merger's weights: {id()
+    of a row: the row at the moment it is applied}, a split's kept copy on
+    the moment the books' dedupe gives it (`_dedupe_corporate_splits_across`:
+    corporate_timeline `split_events_across_books`; the weights' replay
+    drops its other copies as the dedupe does, `split_seen`), and a merger's
+    rows folded on their folded row's (`folds`: {event: (its rows, the row
+    whose moment it takes)}). The weights replayed the taxable rows on their
+    own dates, the engine a split on another copy's earlier date (backlog
+    TJ-6087)."""
+    def _at(t: TaxTransaction, at: TaxTransaction) -> TaxTransaction:
+        return _dc_replace(t, date=at.date, date_settle=at.date, time=at.time)
+    folded = {id(r[2]) for rows, _at_row in folds.values() for r in rows}
+    _drop, events = split_events_across_books(lists)
+    moment = {id(kept): _at(kept, at) for kept, _copies, at in events
+              if id(kept) not in folded and kept.date != at.date}
+    moment.update((id(r[2]), _at(r[2], at)) for rows, at in folds.values() for r in rows)
+    return moment
+
+
+def _settle_lag_units(rows: List[TaxTransaction]) -> List[TaxTransaction]:
+    """`rows`, a merger's weights' replay in the Canadian engine's
+    settle-first order, with each trade executed before a split of its
+    symbol and settling after it in post-split units, as the engine books
+    it (engine/ca/taxrules `_prepare`: corporate_timeline
+    `split_in_settle_lag`, CA-CORP-12): the weights counted its executed,
+    pre-split units after the split (backlog TJ-6087)."""
+    splits = SplitTimeline.dedupe([t for t in rows if t.action == 'SPLIT' and not
+                                   normalize_symbol_new(t.symbol, t.symbol_new)], set())
+
+    def _factor(t: TaxTransaction) -> float:
+        f = 1.0
+        for sp in splits:
+            if sp.symbol == t.symbol and split_in_settle_lag(
+                    t.date, t.time, t.date_settle, sp.date_settle or sp.date, sp.time):
+                f *= float(sp.quantity or 0) or 1.0
+        return f
+    return [_dc_replace(t, quantity=float(t.quantity or 0) * _factor(t))
+            if t.action in ('BUYSELL', 'ASSIGN') and _factor(t) != 1.0 else t for t in rows]
+
+
+def _folded_row(base: _RenameRow, at: TaxTransaction, rows: List[_RenameRow],
+                r_eff: float, ratio_of: Dict[str, float], clock: bool = False) -> TaxTransaction:
+    """The folded row: `base`'s, at `at`'s moment (`_fold_base`), at the
+    holdings-weighted ratio, keeping each account's delivered ratio
+    (DELIVERED_RATIOS: a registered holder receives its own units,
+    CA-SL-07; backlog TJ-5996) and election where one differs
+    (`_own_elections`, TJ-6030), and the taxable rows it stands for dated
+    otherwise (SPLIT_COPIES; `clock`, the US engine's: or timed otherwise)."""
+    t = base[2]
+    row = TaxTransaction(**{**t.to_dict(), 'quantity': r_eff, 'id': t.id,
+                            'date': at.date, 'date_settle': at.date, 'time': at.time})
+    setattr(row, DELIVERED_RATIOS, dict(ratio_of))
+    elections = _own_elections(t, [r[2] for r in rows])
+    if elections:
+        setattr(row, DELIVERED_ELECTIONS, elections)
+    stands = moved_copies([r[2] for r in rows if r[0] == 0], at.date,
+                          (at.time or '00:00:00') if clock else None)
+    if stands:
+        setattr(row, SPLIT_COPIES, stands)
+    return row
+
+
 def _fold_per_account_rename_ratios(taxable: List[TaxTransaction],
                                     sheltered: List[TaxTransaction],
                                     affiliated: List[TaxTransaction],
                                     *, profile: str = 'ca_balance',
                                     date_of: Optional[Callable[[TaxTransaction], str]] = None,
-                                    moves: Sequence[TaxTransaction] = ()
+                                    moves: Sequence[TaxTransaction] = (),
+                                    clock: bool = False
                                     ) -> Tuple[List[TaxTransaction], List[TaxTransaction],
                                                List[TaxTransaction]]:
     """One merger, per-account EMPIRICAL ratios -> one corporate event.
@@ -115,11 +291,18 @@ def _fold_per_account_rename_ratios(taxable: List[TaxTransaction],
     than one ratio are folded into ONE row whose ratio is the
     balance-weighted mean sum(q_a * r_a) / sum(q_a) over the TAXABLE
     accounts' holdings just before the event (all scopes when the
-    taxable book holds none) — the pool lands on exactly the shares the
-    broker delivered in total, cost preserved. Accounts holding the
-    symbol without a row of their own keep the first row's ratio, as
-    before. Per-account balances in the wash walks become the weighted
-    share of that total (a fraction of a share off per account).
+    taxable book holds none), each split replayed on the moment the
+    engine applies it (`_applied_moments`; backlog TJ-6087) — the pool
+    lands on exactly the shares the broker delivered in total, cost
+    preserved (the walk checks the pool's delivery against the accounts',
+    engine/ca/walk `_say_folded_delivery`). Accounts holding the
+    symbol without a row of their own weigh at the first row's ratio, as
+    before. The folded row is the taxable book's own when it has one,
+    dated to the event's earliest row (`_folded_row`). The pool takes the
+    weighted ratio; a registered or affiliated holder its own account's
+    delivered ratio, which the row keeps (DELIVERED_RATIOS; the holders'
+    walk, engine/ca/share_exchange `replacement_balances`), and one with
+    no row of its own the weighted ratio (backlog TJ-6030).
 
     `profile` / `date_of` order the balance walk: the Canada engine's
     settle-first ladder (the default); a US book whose lots are
@@ -129,7 +312,7 @@ def _fold_per_account_rename_ratios(taxable: List[TaxTransaction],
     engine books none: one ACB pool, _own_move_view): they move the
     TAXABLE balances the weights read, and are never returned (backlog
     TJ-0280: a merger after such a move weighed the holdings without
-    it)."""
+    it). `clock`: the US engine's (`_folded_row`)."""
     lists = (taxable, sheltered, affiliated)
     todo = _multi_ratio_rename_groups(lists)
     if not todo:
@@ -138,17 +321,22 @@ def _fold_per_account_rename_ratios(taxable: List[TaxTransaction],
     def _sd(t: TaxTransaction) -> str:
         return t.date_settle or t.date
 
+    settle_first = date_of is None         # (the Canadian engine's: `_settle_lag_units`)
     if date_of is None:
         date_of = _sd
-    drop = set()
+    drop: Set[Tuple[int, int]] = set()
     replace: Dict[Tuple[int, int], TaxTransaction] = {}
+    bases = {k: _fold_base(rows, taxable) for k, rows in todo.items()}
+    moment = _applied_moments(lists, {k: (rows, bases[k][1]) for k, rows in todo.items()})
     for (sym, d, new), rows in todo.items():
         first = rows[0][2]
-        split_key = event_sort_key(first, profile=profile, date_of=date_of)
+        base, at = bases[(sym, d, new)]
+        split_key = event_sort_key(at, profile=profile, date_of=date_of)
         ratio_of: Dict[str, float] = {}
         for _li, _i, t in rows:
             ratio_of.setdefault(t.account, float(t.quantity or 0))
         r0 = float(first.quantity or 0)
+        own = {id(r[2]) for r in rows}
 
         def _weights(scopes: Tuple[int, ...]) -> Dict[str, float]:
             # Every symbol's balance per account up to the event, the
@@ -157,17 +345,21 @@ def _fold_per_account_rename_ratios(taxable: List[TaxTransaction],
             # own rows found no weights after a prior rename, and the
             # first row then migrated the whole pool: 2026-10 audit
             # R01). An own-account move (TRANSFER) moves them.
+            # The event's own rows are not replayed before it: applied on
+            # a later row's moment (`_fold_base`), an earlier row of the
+            # event renamed the weights away.
             bal: Dict[str, Dict[str, float]] = {}
             seen_plain: Set[Tuple[Any, ...]] = set()
             seen_rename = set()
-            src = [t for li in scopes
-                   for t in list(lists[li]) + (list(moves) if li == 0
-                                               else [])
-                   if event_sort_key(t, profile=profile,
-                                     date_of=date_of) < split_key]
+            # Each split on the moment the engine applies it (TJ-6087).
+            src = [moment.get(id(t), t) for li in scopes
+                   for t in list(lists[li]) + (list(moves) if li == 0 else [])
+                   if id(t) not in own]
+            src = [t for t in src
+                   if event_sort_key(t, profile=profile, date_of=date_of) < split_key]
             src.sort(key=lambda t: event_sort_key(
                 t, profile=profile, date_of=date_of))
-            for t in src:
+            for t in (_settle_lag_units(src) if settle_first else src):
                 if t.action in ('BUYSELL', 'ASSIGN', 'OPENING_BALANCE',
                                 'TRANSFER'):
                     b = bal.setdefault(t.symbol, {})
@@ -208,11 +400,9 @@ def _fold_per_account_rename_ratios(taxable: List[TaxTransaction],
         if tot <= 1e-9:
             continue
         r_eff = sum(q * ratio_of.get(a, r0) for a, q in w.items()) / tot
-        replace[(rows[0][0], rows[0][1])] = TaxTransaction(
-            **{**first.to_dict(), 'quantity': r_eff, 'id': first.id})
-        for li, i, _t in rows[1:]:
-            drop.add((li, i))
-        emit_line(f"NOTE: {sym} -> {new} on {d}: per-account merger ratios "
+        replace[(base[0], base[1])] = _folded_row(base, at, rows, r_eff, ratio_of, clock)
+        drop.update((li, i) for li, i, _t in rows if (li, i) != (base[0], base[1]))
+        emit_line(f"NOTE: {sym} -> {new} on {at.date}: per-account merger ratios "
               f"{sorted(set(M.units(v, 6) for v in ratio_of.values()))} "
               f"applied to the symbol-wide pool as one event at the "
               f"holdings-weighted ratio {r_eff:.6g}.")
@@ -221,3 +411,53 @@ def _fold_per_account_rename_ratios(taxable: List[TaxTransaction],
         out.append([replace.get((li, i), t) for i, t in enumerate(lst)
                     if (li, i) not in drop])
     return out[0], out[1], out[2]
+
+
+class SplitBooks(NamedTuple):
+    """The three books as an engine's preamble leaves them for its walk
+    (`TaxRules._books_preamble`): the rows named by account, the moves
+    between your own accounts read, the ids made distinct, a merger's
+    per-account ratios folded and each corporate split once, on the date
+    the engine applies it. `moves`: the legs of a move between your own
+    accounts a book of one account keeps (Canada, CA-ACB-OWN-MOVE);
+    `acct_ratios`: a merger's ratios per account (US per-account basis,
+    US-CORP-14)."""
+    taxable: List[TaxTransaction]
+    sheltered: List[TaxTransaction]
+    affiliated: List[TaxTransaction]
+    moves: List[TaxTransaction]
+    acct_ratios: Dict[Any, Any]
+
+
+class _Preamble(Protocol):
+    """An engine (engine/taxrules `TaxRules`): its preamble over the books."""
+
+    def _books_preamble(self, transactions: List[TaxTransaction],
+                        sheltered_transactions: List[TaxTransaction],
+                        affiliated_transactions: List[TaxTransaction], *,
+                        per_account_basis: bool = False) -> SplitBooks: ...
+
+
+def applied_split_dates(rules: _Preamble, taxable: Iterable[TaxTransaction],
+                        sheltered: Optional[Iterable[TaxTransaction]],
+                        affiliated: Optional[Iterable[TaxTransaction]], *,
+                        per_account_basis: bool = False) -> Dict[str, Dict[str, str]]:
+    """{id of a taxable SPLIT copy: {"date", "time"}, the moment the engine
+    applies its event at} for each copy placed otherwise (dated otherwise,
+    or timed otherwise on that date: in the US every one, `split_clock`; in
+    Canada one whose time the settle-lag test reads, backlog TJ-6061): the
+    `split_dates` a gains run of these books writes (corporate_timeline
+    `split_dates_key`), from the
+    country's own preamble (`rules`, the engine/by_country `get_tax_rules`
+    engine: its `_books_preamble`, the one `_prepare` runs), so a reader
+    that sizes on these books before the gains run (the [[distributions]]
+    record-date count) places a split as the engine does (CA-CORP-12 /
+    US-CORP-13; backlog TJ-6029). `per_account_basis`: as the gains run is
+    given it (US). What the preamble says is the gains run's to say:
+    nothing is printed here, and nothing is marked said."""
+    from taxjson.lib import once
+    with once.nested(), contextlib.redirect_stderr(io.StringIO()):
+        books = rules._books_preamble(list(taxable), list(sheltered or []),
+                                      list(affiliated or []),
+                                      per_account_basis=per_account_basis)
+    return dict(split_dates_key(books.taxable).get(SPLIT_DATES) or {})

@@ -190,8 +190,9 @@ _ALLOWED = {
      'with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:'):
         "redact_file's new copy, os.open O_CREAT|O_EXCL|O_NOFOLLOW",
     ("lib/corp_actions.py",
-     "with os.fdopen(fd, 'w', encoding='utf-8') as f:"):
-        "Manifest.save's own mkstemp temp file, renamed into place",
+     "with os.fdopen(fd, 'wb') as f:"):
+        "Manifest.save's own mkstemp temp file, renamed into place (its bytes, "
+        "as the run's journal notes them: TJ-6035)",
     ("cli/maps.py",
      '_probe.write_text(text, encoding="utf-8")'):
         "scratch copy in a TemporaryDirectory",

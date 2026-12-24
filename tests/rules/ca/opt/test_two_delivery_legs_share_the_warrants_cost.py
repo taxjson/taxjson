@@ -59,7 +59,7 @@ class TestUnsizedWarrantExerciseInParts(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()):
             res = run_gains(list(book), [], [], req=GainsRequest(
                 country=country, taxable=True, year=2025,
-                phantom_hint=False))
+                phantom_hint=False), unconverged='caller')
         sales = [t for t in res['transactions'] if t['symbol'] == 'SYN.US']
         return sales, err.getvalue()
 

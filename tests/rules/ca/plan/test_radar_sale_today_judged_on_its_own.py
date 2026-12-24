@@ -59,5 +59,28 @@ class TestSaleTodayJudgedOnItsOwn(unittest.TestCase):
         self.assertEqual(rows[0]['registered_window_last_add'], '2024-02-25')
 
 
+
+class TestFillsSettlingApartAreTwoSales(unittest.TestCase):
+    """TJ-5995 (the owner's ruling): one trade day's fills that settle on
+    different days are separate sales, so the radar's claims keep a ledger
+    per fill, as the engine's denial does (lib/sale_groups)."""
+
+    @rule(R.CA_SL_08)
+    def test_one_rebuy_backs_each_fill_on_its_own(self):
+        """Two fills of 2025-02-06 settle 02-07 and 02-10; 50 units bought
+        02-20, in both windows and held: each sale has 50 units denied
+        (the engine's figure); one sale's ledger gave the second none."""
+        sold = [_row('2025-02-06', 'ZZQ.TO', -50, 8.0, settle='2025-02-07'),
+                dict(_row('2025-02-06', 'ZZQ.TO', -50, 7.0, settle='2025-02-10'),
+                     time='11:00:00', id='margin-ZZQ.TO-fill-2')]
+        rows = _rows([_row('2024-10-01', 'ZZQ.TO', 100, 10.0)] + sold
+                     + [_row('2025-02-20', 'ZZQ.TO', 50, 5.0)],
+                     None, '2025-02-25', 'ZZQ.TO')
+        self.assertEqual(len(rows), 1)
+        self.assertEqual([(loss['window_date'], loss['denied_qty'])
+                          for loss in rows[0]['losses']],
+                         [('2025-02-07', 50.0), ('2025-02-10', 50.0)])
+        self.assertEqual(rows[0]['denied_qty'], 100.0)
+
 if __name__ == '__main__':
     unittest.main()

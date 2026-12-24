@@ -19,6 +19,7 @@ from pathlib import Path
 
 from tax_rules import rule, rule_absent
 from taxjson.rules import ids as R
+from _support.cli_inproc import tool_inproc
 from _style import CapturedWidth
 import _paths
 
@@ -69,7 +70,10 @@ class TestCryptoSendsRateLookback(unittest.TestCase):
     def _check(self, base, cur):
         from taxjson.lib import crypto_sends as cs
         from taxjson.lib import base_rates as BR
-        rates = BR.Rates({cur: {"2025-01-02": (1.44, "boc")}}, base)
+        # A rate at the year's end closes the span: none is taken past the
+        # last rate (TJ-6213); the gaps stay inside it.
+        rates = BR.Rates({cur: {"2025-01-02": (1.44, "boc"),
+                                "2025-12-31": (1.45, "boc")}}, base)
         send = self._send("2025-06-30")
         if base == "USD":
             send["currency"] = cur
@@ -95,7 +99,8 @@ class TestCryptoSendsRateLookback(unittest.TestCase):
     @rule(R.US_FX_02)
     def test_usd_pool_rate_is_bounded_too(self):
         from taxjson.lib import base_rates as BR
-        rates = BR.Rates({"USD": {"2025-01-02": (1.44, "boc")}}, "CAD")
+        rates = BR.Rates({"USD": {"2025-01-02": (1.44, "boc"),
+                                  "2025-12-31": (1.45, "boc")}}, "CAD")
         self.assertIsNone(rates.get("USD", "2025-01-08"))
         self.assertEqual(rates.get("USD", "2025-01-07")[1], "2025-01-02")
 
@@ -191,19 +196,12 @@ def _rs_sell(symbol="QZQ.US", date="2025-05-02", settle=None, qty=-100,
 
 
 def _reconcile(td, slip_text, entries, *argv):
-    import contextlib
     from taxjson.bin.taxjson_reconcile_slips import main
     s = Path(td) / "slip.csv"
     s.write_text(slip_text, encoding="utf-8")
     g = Path(td) / "margin_gains.json"
     g.write_text(json.dumps({"transactions": entries, "summary": {}}))
-    out, err = io.StringIO(), io.StringIO()
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        try:
-            code = main([str(s), "--gains", str(g), *argv])
-        except SystemExit as e:
-            code = e.code
-    return code, out.getvalue(), err.getvalue()
+    return tool_inproc(main, [str(s), "--gains", str(g), *argv])
 
 
 _CA_ONLY = ("T5008", "Box 13", "boxes 20/21", "Bank of Canada",

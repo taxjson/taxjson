@@ -10,41 +10,10 @@ Formerly: test_fix_1029_r7c_planning"""
 import json
 import tempfile
 import unittest
-from datetime import date
 from pathlib import Path
 
 from _qa_project import tj
-
-
-def _grant_year():
-    """A year whose January 2 is past: the grant-timed writes' year."""
-    t = date.today()
-    return t.year if t >= date(t.year, 1, 3) else t.year - 1
-
-
-def _grant_project(root, accounts, rows):
-    """A Canadian project under option grant timing, each account
-    writing `rows` (a .tt text), run; its option priced in the cache at
-    0.10 a unit (10 a contract)."""
-    year = _grant_year()
-    sym = _grant_symbol()
-    text = ('[settings]\nlocal_timezone = "America/Toronto"\n'
-            f'year = {year}\ncountry = "canada"\nbase_currency = "CAD"\n'
-            f'source_currencies = []\noption_grant_timing_since = {year}\n')
-    for a in accounts:
-        text += f'[accounts.{a}]\ntype = "taxable"\n'
-        (root / "inputs" / a).mkdir(parents=True)
-        (root / "inputs" / a / "m.tt").write_text(rows)
-    (root / "taxjson.toml").write_text(text)
-    tj(root, "run", "--no-input")
-    (root / "work" / ".price_cache.json").write_text(json.dumps(
-        {sym: {"price": 0.1, "currency": "CAD", "quote_symbol": sym,
-               "asof": date.today().isoformat()}}))
-    return sym
-
-
-def _grant_symbol():
-    return f"SYN{(date.today().year + 1) % 100:02d}0115P00001000.TO"
+from _support.tt_projects import grant_timed_project as _grant_project, _grant_year, _grant_symbol
 
 
 def _inventory(root, account):

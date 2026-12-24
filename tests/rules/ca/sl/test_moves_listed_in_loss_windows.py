@@ -98,7 +98,7 @@ class TestM1NettedMovesInLossWindows(unittest.TestCase):
                     self.assertRaises(AmbiguousTransferDateError):
                 run_gains(list(main), list(shel), (), GainsRequest(
                     country=c, year=2025, taxable=True,
-                    transfers_as_acquisitions=True))
+                    transfers_as_acquisitions=True), unconverged='caller')
 
     def test_main_book_split_blocks_cross_account_netting(self):
         from taxjson.lib.pipeline import _net_cross_account_transfers

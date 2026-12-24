@@ -3,6 +3,8 @@ own -h carries the fuller text (owner request, docs refresh 2026-10).
 
 Formerly: test_fix_docs_refresh"""
 import argparse
+import contextlib
+import io
 import re
 import unittest
 
@@ -55,6 +57,48 @@ class TestOneLineHelp(unittest.TestCase):
                 if a.help and a.help is not argparse.SUPPRESS]
             with self.subTest(command=name):
                 self.assertIsNone(_STALE.search(" ".join(texts)))
+
+
+
+class TestHiddenFlags(unittest.TestCase):
+    """TJ-5639: each flag hidden from help is here, with why it is hidden; a
+    new one fails until it is. `tjs carryover`'s `--filed-net` and
+    `--on-books` were close-year's and the estimate's hand-off, a flag that
+    changed the ledger's figure; the ledger takes them as arguments now
+    (cli/carry_ledger `_ledger_doc`), and `tjs carryover` refuses them.
+    `tjs estimate --federal-only` was close-year's hand-off to its nested
+    estimate; close-year passes it as an argument (cli/estimate
+    `_estimate_doc`, TJ-5915), and `tjs estimate` refuses it."""
+
+    HIDDEN = {
+        # Old spellings refused with the one to use (exit 2), no figure.
+        ("checklist", "--skip"),
+        ("find-missing-history", "--gen-phantoms"),
+    }
+
+    def test_each_hidden_flag_is_declared(self):
+        sub, _acts = _subparsers()
+        hidden = {(name, a.option_strings[0]) for name, sp in sub.choices.items()
+                  for a in sp._actions if a.help is argparse.SUPPRESS and a.option_strings}
+        self.assertEqual(hidden, self.HIDDEN)
+
+    def test_carryover_takes_no_figure_flag(self):
+        p, _sub = _build_parser()
+        for flag in ("--on-books", "--filed-net=-30.0"):
+            with self.subTest(flag=flag):
+                _args, extra = p.parse_known_args(["carryover", "--json", flag])
+                self.assertEqual(extra, [flag])
+
+    def test_estimate_takes_no_federal_only_flag(self):
+        # An unrecognized argument: argparse's usage error, exit 2 (TJ-5915).
+        p, _sub = _build_parser()
+        _args, extra = p.parse_known_args(["estimate", "--json", "--federal-only"])
+        self.assertEqual(extra, ["--federal-only"])
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
+            p.parse_args(["estimate", "--json", "--federal-only"])
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn("unrecognized arguments: --federal-only", err.getvalue())
 
 
 if __name__ == "__main__":

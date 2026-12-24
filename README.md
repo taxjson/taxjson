@@ -151,8 +151,11 @@ what it sends: [SECURITY.md](SECURITY.md#network-access-and-data-egress).
 
 1. **`tjs checklist --run`** in your project: the next step and its
    command (`tjs checklist` alone: the last run's verdicts, in a second).
-2. **A message you don't understand:** search
-   [docs/troubleshooting.md](docs/troubleshooting.md) for its text; an
+2. **A message you don't understand:** search both
+   [docs/troubleshooting.md](docs/troubleshooting.md) and
+   [docs/troubleshooting-history.md](docs/troubleshooting-history.md) for its
+   text (`grep -n 'text' docs/troubleshooting*.md`): a bug an upgrade to the
+   stable release fixes is whole in the second, its title alone in the first. An
    entry fixed in a release newer than `tjs --version` is fixed by upgrading.
 3. **A bug:** open an issue with the
    [bug-report template](.github/ISSUE_TEMPLATE/bug_report.md). Never

@@ -4,6 +4,14 @@
     "margin",
     "qt"
   ],
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
+  "box18_split": {
+    "applied": false,
+    "why": "no_entries"
+  },
   "complete": false,
   "currency": "CAD",
   "label": "canada/BC",
@@ -12,6 +20,7 @@
   "planning_only": true,
   "rows": [
     {
+      "assumed_withholding": [],
       "cum_income": 0.0,
       "cum_tax": 0.0,
       "income": 0.0,
@@ -19,6 +28,7 @@
       "tax": 0.0
     },
     {
+      "assumed_withholding": [],
       "cum_income": 0.0,
       "cum_tax": 0.0,
       "income": 0.0,
@@ -26,6 +36,7 @@
       "tax": 0.0
     },
     {
+      "assumed_withholding": [],
       "cum_income": 100.63,
       "cum_tax": 7.5,
       "income": 100.63,
@@ -33,6 +44,7 @@
       "tax": 7.5
     },
     {
+      "assumed_withholding": [],
       "cum_income": 111.43,
       "cum_tax": 10.54,
       "income": 10.8,
@@ -40,6 +52,7 @@
       "tax": 3.04
     },
     {
+      "assumed_withholding": [],
       "cum_income": 199.31,
       "cum_tax": 22.93,
       "income": 87.88,
@@ -47,6 +60,7 @@
       "tax": 12.39
     },
     {
+      "assumed_withholding": [],
       "cum_income": 719.73,
       "cum_tax": 143.45,
       "income": 520.42,
@@ -54,6 +68,7 @@
       "tax": 120.52
     },
     {
+      "assumed_withholding": [],
       "cum_income": 732.49,
       "cum_tax": 147.04,
       "income": 12.76,
@@ -61,6 +76,7 @@
       "tax": 3.59
     },
     {
+      "assumed_withholding": [],
       "cum_income": 346.39,
       "cum_tax": 119.21,
       "income": -386.1,
@@ -68,6 +84,7 @@
       "tax": -27.83
     },
     {
+      "assumed_withholding": [],
       "cum_income": 147.9,
       "cum_tax": 126.33,
       "income": -198.49,
@@ -75,6 +92,7 @@
       "tax": 7.12
     },
     {
+      "assumed_withholding": [],
       "cum_income": 446.76,
       "cum_tax": 126.33,
       "income": 298.86,
@@ -82,6 +100,7 @@
       "tax": 0.0
     },
     {
+      "assumed_withholding": [],
       "cum_income": 812.14,
       "cum_tax": 157.57,
       "income": 365.38,
@@ -89,6 +108,7 @@
       "tax": 31.24
     },
     {
+      "assumed_withholding": [],
       "cum_income": 1284.99,
       "cum_tax": 224.24,
       "income": 472.85,
@@ -101,6 +121,7 @@
   "unknown_cost_included": 0,
   "unknown_cost_routed": 1,
   "year_adjustment": 0.0,
+  "year_assumed_withholding": [],
   "year_estimate": 224.24,
   "year_estimate_with_amt": 224.24,
   "year_income": 1284.99

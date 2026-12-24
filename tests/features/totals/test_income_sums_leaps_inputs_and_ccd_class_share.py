@@ -18,6 +18,7 @@ import unittest
 from pathlib import Path
 
 import _paths
+from _support.suite_work_projects import config_books_project as _project
 
 
 def setUpModule():
@@ -48,26 +49,6 @@ def _cli(root, *args):
         [sys.executable, "-m", "taxjson.bin.taxjson_run", "-C", str(root),
          *args], cwd=REPO_ROOT, capture_output=True, text=True, env=e,
         stdin=subprocess.DEVNULL)
-
-
-def _project(tmp, config, native=None, base=None, inputs=("margin",)):
-    """A project folder: taxjson.toml, an input file per account in
-    `inputs` (so the account 'has inputs'), and work/<acct>_raw.json /
-    work/<acct>_base.json from `native` / `base` ({acct: [rows]})."""
-    root = Path(tmp)
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "taxjson.toml").write_text(config)
-    for a in inputs:
-        d = root / "inputs" / a
-        d.mkdir(parents=True, exist_ok=True)
-        (d / "rows.tt").write_text("# synthetic\n")
-    w = root / "work"
-    w.mkdir(exist_ok=True)
-    for a, rows in (native or {}).items():
-        (w / f"{a}_raw.json").write_text(json.dumps({"transactions": rows}))
-    for a, rows in (base or {}).items():
-        (w / f"{a}_base.json").write_text(json.dumps({"transactions": rows}))
-    return root
 
 
 def _row(action, date, symbol, net, cur="CAD", **kw):

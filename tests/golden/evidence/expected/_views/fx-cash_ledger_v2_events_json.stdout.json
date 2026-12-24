@@ -1,4 +1,9 @@
 {
+  "assumed_withholding": [],
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "borrowed": [],
   "carried_in": 0,
   "close": {

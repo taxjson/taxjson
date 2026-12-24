@@ -12,6 +12,8 @@ from pathlib import Path
 from unittest import mock
 from taxjson.project.settings import Settings
 from _support.filing_checklist_ctx import _cl_project, _cl_ctx
+from _support.filing_checklist_docs import (carryover_doc, form_export_doc,
+                                            reconcile_slips_doc)
 
 
 def _write_toml(root: Path, settings: str, accounts: str) -> None:
@@ -306,12 +308,28 @@ class TestChecklistRunClean(unittest.TestCase):
         t = time.time() + 5
         for s in (root / "reports").glob("*.sum"):
             os.utime(s, (t, t))
+        # and the taxable account's gains file a full run writes beside them
+        # (with none, run-clean says so: TJ-6002), listed as that run lists
+        # the books it built (a book no run lists is not clean: TJ-6185)
+        from _support.filing_run_record import list_books
+        wash = root / "work" / "margin_gains_wash.json"
+        if not wash.exists():
+            wash.write_text('{"transactions": []}\n')
+            list_books(root)
         return cl.d_run_clean(_cl_ctx(root, cfg))
 
     def test_baseline_done(self):
+        """Done once a full run recorded what it read; with no record the
+        file times called the books clean (TJ-5617)."""
+        from taxjson.lib import checklist as cl
+        from taxjson.lib.fingerprint_record import NO_FULL_RUN_RECORDED
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             cfg = _cl_project(root)
+            r = self._clean(root, cfg)
+            self.assertEqual(r.status, "attention", r.detail)
+            self.assertIn(NO_FULL_RUN_RECORDED, r.detail)
+            cl.record_input_fingerprint(root, cfg)
             self.assertEqual(self._clean(root, cfg).status, "done")
 
     def test_distributions_map_added(self):
@@ -321,7 +339,8 @@ class TestChecklistRunClean(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             cfg = _cl_project(root)
-            self._clean(root, cfg)
+            cl.record_input_fingerprint(root, cfg)
+            self.assertEqual(self._clean(root, cfg).status, "done")
             # [[distributions]] in taxjson.toml (once distributions.map)
             # are a run input.
             m = root / "taxjson.toml"
@@ -332,6 +351,7 @@ class TestChecklistRunClean(unittest.TestCase):
             os.utime(m, (t, t))
             r = cl.d_run_clean(_cl_ctx(root, cfg))
         self.assertEqual(r.status, "attention", r.detail)
+        self.assertIn("taxjson.toml", r.detail)
 
     def test_fingerprint_sees_deletion_and_old_mtime_copy(self):
         from taxjson.lib import checklist as cl
@@ -356,9 +376,11 @@ class TestChecklistRunClean(unittest.TestCase):
             self.assertIn("margin.csv", r.detail)
 
     def test_account_without_report(self):
+        from taxjson.lib import checklist as cl
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             cfg = _cl_project(root)
+            cl.record_input_fingerprint(root, cfg)
             (root / "reports" / "rrsp.sum").unlink()
             r = self._clean(root, cfg)
         self.assertEqual(r.status, "attention", r.detail)
@@ -442,7 +464,7 @@ class TestChecklistSlips(unittest.TestCase):
             (root / "inputs" / "slips").mkdir()
             for n in ("ib_t5008.csv", "rbc_t5008.csv"):
                 (root / "inputs" / "slips" / n).write_text("x")
-            ctx = _cl_ctx(root, cfg)
+            ctx = _cl_ctx(root, cfg, {"reconcile-slips": (0, json.dumps(reconcile_slips_doc()), "")})
             r = cl.d_t5008(ctx)
             calls = [c for c in ctx.run_sub.calls
                      if c[0] == "reconcile-slips"]
@@ -461,8 +483,8 @@ class TestChecklistFormExportTolerance(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             cfg = _cl_project(root)
-            fe = {"totals": {"proceeds_all": 1000.0, "gain_all": gain},
-                  "rows": [{}] * rows}
+            fe = form_export_doc(totals={"proceeds_all": 1000.0, "gain_all": gain},
+                                 rows=[{}] * rows)
             sm = {"filing": {"totals": {"proceeds": 1000.0, "gain": gain}},
                   "accounts": [{"account": "margin", "realized": realized}]}
             ctx = _cl_ctx(root, cfg, {"form-export": (0, json.dumps(fe), ""),
@@ -496,10 +518,11 @@ class TestChecklistWording(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             cfg = _cl_project(root)
-            r = cl.d_carryover(_cl_ctx(root, cfg))
+            ledger = {"carryover": (0, json.dumps(carryover_doc()), "")}
+            r = cl.d_carryover(_cl_ctx(root, cfg, ledger))
             self.assertIn("100%", r.detail)
             us = dict(cfg, settings=cfg["settings"].replace(country="usa"))
-            r = cl.d_carryover(_cl_ctx(root, us))
+            r = cl.d_carryover(_cl_ctx(root, us, ledger))
             self.assertNotIn("25300", r.detail)
             self.assertIn("line 21", r.detail)
         title = cl.step_meta("carryover", "usa")[2]

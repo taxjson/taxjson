@@ -23,6 +23,7 @@ from taxjson.rules import ids as R
 
 from taxjson.project.settings import Settings
 from _support.years_carryover_ledger import _TOML, _cli
+from _support.cli_captured_runs import handed
 
 _UNKNOWN_2022 = ('OPENING 2020-12-31 QZRX.TO 50 cost=unknown reason="synthetic"\n'
                  "BUYSELL 2022-03-01 09:30:00 QZRX.TO -50 CAD 2.00 100.00 0.00\n")
@@ -154,16 +155,14 @@ class TestTheRule(unittest.TestCase):
                 self.assertIsNone(ledger_left_out(doc, 2024))
 
     def test_the_one_reader_of_the_child_refuses_a_damaged_mark(self):
-        import subprocess
         from unittest import mock
-        from taxjson.cli.common import LedgerUnavailable, _ledger_doc
+        from taxjson.cli.carry_ledger import LedgerUnavailable, _ledger_doc
         doc = dict(self.DOC, carry_back_left_out={"2024": {"2021": "2022"}})
-        done = subprocess.CompletedProcess([], 0, json.dumps(doc), "")
-        with mock.patch("taxjson.pipeline.dispatch.run_cmd", return_value=done):
+        with mock.patch("taxjson.cli.carry_ledger._ledger_run", return_value=handed(doc)) as run:
             with self.assertRaises(LedgerUnavailable) as e:
                 _ledger_doc(Path("."))
             self.assertIn("carry_back_left_out", str(e.exception))
-            done.stdout = json.dumps(self.DOC)
+            run.return_value = handed(self.DOC)
             self.assertEqual(_ledger_doc(Path("."))["carry_back_left_out"],
                              self.DOC["carry_back_left_out"])
 

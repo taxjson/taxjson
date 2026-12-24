@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 from taxjson.lib.tax_forms import build_schedule3
-from taxjson.bin.taxjson_form_export import filing_totals
+from taxjson.lib.filing_figures import filing_totals
 import _paths
 from _support.filing_run_record import record_full_run
 

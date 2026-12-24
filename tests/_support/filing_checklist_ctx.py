@@ -6,6 +6,8 @@ from pathlib import Path
 
 from datetime import date as _date
 
+from taxjson.lib.sum_lines import passed_line
+
 
 class _Sub:
     def __init__(self, table=None):
@@ -32,7 +34,7 @@ def _cl_project(root: Path, toml: str = _CL_TOML):
     (root / "reports").mkdir()
     for a in ("margin", "rrsp"):
         (root / "reports" / f"{a}.sum").write_text(
-            "DIAGNOSTICS\nvalidation: 0 error(s)\n")
+            "DIAGNOSTICS\n" + passed_line("<merged>", 1) + "\n")
     return pipeline_config.load_config(root)
 
 

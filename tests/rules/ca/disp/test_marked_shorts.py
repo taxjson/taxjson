@@ -419,7 +419,7 @@ class TestT1135CompensationOnAMarkedShort(unittest.TestCase):
             g.write_text(json.dumps(run_gains(
                 copy.deepcopy(rows), [], [], GainsRequest(
                     country='canada', taxable=True, year=2025,
-                    phantom_hint=False))))
+                    phantom_hint=False), unconverged='caller')))
             rep = T.build_report(base, [g], 2025, {}, 'CAD',
                                  today='2026-10-29')
         return next(r for r in rep['properties']

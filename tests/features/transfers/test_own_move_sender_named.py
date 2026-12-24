@@ -66,7 +66,7 @@ def _own_view(country, rows):
                         if desc else {})))
     with contextlib.redirect_stderr(io.StringIO()):
         return run_gains(txs, [], req=GainsRequest(
-            country=country, year=2024, taxable=True, phantom_hint=False))
+            country=country, year=2024, taxable=True, phantom_hint=False), unconverged='caller')
 
 
 _MOVE_IN = ("mv", "TRANSFER", "2024-03-01", 100, 0.0,

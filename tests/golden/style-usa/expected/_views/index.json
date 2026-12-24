@@ -655,5 +655,15 @@
   "cwd": ".",
   "exit": 0,
   "tool": "taxjson_sum_income"
+ },
+ {
+  "view": "run --no-input --account margin",
+  "cwd": ".",
+  "exit": 0
+ },
+ {
+  "view": "gains --json",
+  "cwd": ".",
+  "exit": 0
  }
 ]

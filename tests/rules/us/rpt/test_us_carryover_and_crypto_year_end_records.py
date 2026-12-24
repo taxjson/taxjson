@@ -88,7 +88,7 @@ def _quiet_gains(rows, **req):
     with contextlib.redirect_stdout(io.StringIO()), \
             contextlib.redirect_stderr(io.StringIO()):
         return run_gains(list(rows), [], [], req=GainsRequest(
-            country="usa", taxable=True, **req))
+            country="usa", taxable=True, **req), unconverged='caller')
 
 
 # ------------------------------------------------------------- TJ-0296

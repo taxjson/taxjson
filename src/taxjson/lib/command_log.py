@@ -30,8 +30,9 @@ stderr; the command and its exit code are as they would be.
   (a SystemExit message, a traceback) is added as printed.
 - `begin(cmd, folder, commands)`: cli/main._main, once per command of a
   chain, after its arguments parse; the chain's next command closes the
-  one before it (exit 0). A command another runs in this process (a nested
-  `main`: `console(nested=True)` counts it) is part of the outer one's log.
+  one before it (exit 0). What a command builds on (the ledger, the
+  estimate, the harvest: function calls, never a second `main`, which
+  cli/main refuses inside a command) is part of its log.
 - `child_streams(stdout, stderr)`: pipeline/dispatch.run_cmd's real child
   processes (an interactive election stage, TAXJSON_DISPATCH=subprocess):
   while a log is open, the standard streams the child would inherit are a
@@ -69,6 +70,9 @@ from pathlib import Path
 from typing import (Any, Callable, Dict, Iterator, List, Mapping, Optional,
                     Tuple, TypeVar)
 
+from taxjson.lib.exit_codes import EXIT_FAILURE, EXIT_OK
+from taxjson.lib.versions import MANAGER_CMDS
+
 __all__ = ["LOGS", "KEEP_DEFAULT", "HEADER", "UNLOGGED", "PARENT_ENV",
            "console", "begin", "child_streams", "log_keep", "log_names",
            "ask", "moved"]
@@ -81,11 +85,10 @@ HEADER = "# taxjson log: "
 # Commands that write no log: the help page; redact (its old -> new id map
 # is shown here only, never written: bin/taxjson_redact); the release verbs
 # (they read a git checkout, never a project) and the version commands
-# (the installs: lib/versions); compare-versions (it never writes the
-# project: lib/compare_versions).
-UNLOGGED = frozenset({"help", "redact", "channels", "deploy", "promote",
-                      "parser-check", "install", "versions", "use",
-                      "upgrade", "uninstall", "compare-versions"})
+# (the installs, compare-versions among them: it never writes the project;
+# lib/versions MANAGER_CMDS, the one list of them: a hand copy here left out
+# `default`, TJ-5675).
+UNLOGGED = frozenset({"help", "redact", "deploy", "parser-check"}) | frozenset(MANAGER_CMDS)
 # Set while a log is open to this process's id: a `tjs` it starts (the
 # checklist's `--run` commands, the subprocess dispatch) writes no log of
 # its own when its parent is the one named.
@@ -362,7 +365,6 @@ def _header(t0: float) -> str:
 class _State:
     def __init__(self) -> None:
         self.active = False         # inside console()
-        self.depth = 0              # nested `main`s inside it (console(nested=True))
         self.log: Optional[_Log] = None
         self.sigint_held = False    # a Ctrl-C held by a tee's copy (_held_sigint)
 
@@ -431,11 +433,11 @@ def begin(cmd: Optional[str], folder: Any,
           commands: Optional[Mapping[str, Any]] = None) -> None:
     """Start the log of `cmd`, run in `folder` (a chain's next command
     closes the one before, exit 0). Writes nothing outside console(), for
-    a nested command, an UNLOGGED one, a folder with no taxjson.toml, a
+    an UNLOGGED command, a folder with no taxjson.toml, a
     log_keep of 0 or a logged `tjs`'s child (whose own children are its
     parent's too: it names itself in PARENT_ENV). A log it cannot start,
     for any reason: one warning, no log, the command as it would be."""
-    if not _S.active or _S.depth:
+    if not _S.active:
         return
     _finish(0)
     name = _canonical(cmd or "", commands)
@@ -630,21 +632,12 @@ def _tee_in(stream: Any) -> Optional[_Tee]:
 
 
 @contextlib.contextmanager
-def console(nested: bool = False) -> Iterator[None]:
+def console() -> Iterator[None]:
     """The top of the process (cli/main.main): the tees on sys.stdout and
     sys.stderr while the command runs; its log closed at the end with the
     exit code and the text the interpreter prints after it. A tee left
     under a proxy that outlives the command (lib/cli_diag's guard, kept for
-    the writes at exit) stays, passing everything through. `nested`: a
-    `main` inside the command (amt's estimate): counted, so what it runs is
-    the outer command's log."""
-    if nested:
-        _S.depth += 1
-        try:
-            yield
-        finally:
-            _S.depth -= 1
-        return
+    the writes at exit) stays, passing everything through."""
     owned = []
     for name in ("stdout", "stderr"):
         s = getattr(sys, name)
@@ -653,15 +646,15 @@ def console(nested: bool = False) -> Iterator[None]:
         tee = _Tee(s)
         setattr(sys, name, tee)
         owned.append((name, s, tee))
-    _S.active, _S.depth = True, 0
-    code, tail = 0, ""
+    _S.active = True
+    code, tail = EXIT_OK, ""
     try:
         yield
     except SystemExit as e:
         code, tail = _exit_of(e.code)
         raise
     except BaseException as e:
-        code, tail = 1, "".join(traceback.format_exception(e))
+        code, tail = EXIT_FAILURE, "".join(traceback.format_exception(e))
         raise
     finally:
         _S.active = False

@@ -218,7 +218,7 @@ class TestCheckFiledErrors(_Closed):
             self.assertNotIn("restore the lock", r.stderr)
             # Books older than the inputs are refused (TJ-4305); the run
             # that would rebuild them names the setting.
-            self.assertIn("older than the inputs (changed: taxjson.toml)",
+            self.assertIn("inputs changed since the last full run (changed: taxjson.toml)",
                           r.stderr)
             r = _run_cli(q, "run", "--no-input")
             self.assertIn("corporate_distributions", r.stderr)
@@ -238,7 +238,7 @@ class TestCheckFiledErrors(_Closed):
             self.assertNotIn("Command '[", r.stderr)
             # (refused before any recompute: books older than the inputs,
             # TJ-4305)
-            self.assertIn("older than the inputs", r.stderr)
+            self.assertIn("inputs changed since the last full run", r.stderr)
             self.assertIn("missing_history.tt", r.stderr)
 
 

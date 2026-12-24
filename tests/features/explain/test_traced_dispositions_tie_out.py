@@ -51,6 +51,7 @@ from taxjson.model.transaction import TaxTransaction
 from taxjson.lib.tx_load import load_transactions
 from taxjson.lib.dispatch import python_module_argv
 import _paths
+from _support.filing_report_books import _quiet
 
 REPO_ROOT = _paths.REPO
 SRC = REPO_ROOT / "src"
@@ -93,17 +94,6 @@ def _lock(root: Path, year: int, country: str) -> None:
         "schema_version": 1, "year": year, "country": country,
         "accounts": {}, "totals": {},
         "closed_at": f"{year + 1}-03-01T12:00:00"}))
-
-
-def _quiet(fn, *a, **kw):
-    out, err = io.StringIO(), io.StringIO()
-    rc = None
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        try:
-            rc = fn(*a, **kw)
-        except SystemExit as e:
-            rc = e.code
-    return rc, out.getvalue(), err.getvalue()
 
 
 def _audit(argv):
@@ -393,6 +383,9 @@ class TestPendingElectionsEverywhere(unittest.TestCase):
                 lines.append(f"{d.isoformat()} 12:00:00 USD CAD 1.40 boc\n")
                 d += timedelta(days=1)
             (root / "work" / "to_base.csv").write_text("".join(lines))
+            # As a run wrote it: a refresh writes only over such a file (TJ-6212).
+            from _planted_rates import as_a_run_wrote
+            as_a_run_wrote(root / "work" / "to_base.csv")
             (root / "inputs" / "margin" / "questrade.csv").write_text(
                 "Transaction Date,Settlement Date,Action,Symbol,Description,"
                 "Quantity,Price,Gross Amount,Commission,Net Amount,Currency,"
@@ -456,7 +449,7 @@ class TestLockedYearRetroWash(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()):
                 res = run_gains(rows, req=GainsRequest(
                     country="usa", taxable=True, year=2026,
-                    locked_years=(2025,)))
+                    locked_years=(2025,)), unconverged='caller')
             self.assertAlmostEqual(res["summary"]["total_gain"], 0.0)
             (p / "check.json").write_text(json.dumps(res, default=str))
             argv = ["--country", "usa", "--year", "2026",

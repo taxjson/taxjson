@@ -28,14 +28,15 @@
 #     through the editable install;
 #   * a clean environment (env -i): an empty HOME, no TAXJSON_* variable,
 #     no proxy, no TAXJSON_WIDTH (the workflow sets none), stdin
-#     /dev/null;
+#     /dev/null; PYTHONDONTWRITEBYTECODE passed on when the caller set it
+#     (a test runs this stage over the tree under test: TJ-5961);
 #   * no network where the platform can take it away (Linux user
 #     namespaces; the loopback stays up), else it says so.
 #
 # The full suite needs none of this: every test process already runs in
 # a synthetic HOME, offline (tests/_hermetic).
 set -u
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 2
 LIST=0
 if [ "${1:-}" = --list ]; then LIST=1; shift; fi
 PY="${1:-${PYTHON:-$PWD/venv/bin/python3}}"
@@ -63,11 +64,11 @@ PLUGIN_RE="[\"']fetch[\"']|lib\\.fetchers|import fetchers|taxjson_fetch|no fetch
 PLUGIN_TESTS="$(cd tests && grep -rHE --include='test_*.py' "$PLUGIN_RE" . \
   | grep -vE '^[^:]*:.*\bgit\b' | cut -d: -f1 | sort -u \
   | sed 's#^\./##; s/\.py$//; s#/#.#g' | tr '\n' ' ')"
-# shellcheck disable=SC2086
+# shellcheck disable=SC2086 # (module names, split into words on purpose)
 MODULES="${*:-$(printf '%s\n' $EXTRAS_TESTS $PLUGIN_TESTS | awk '!seen[$0]++' | tr '\n' ' ')}"
 # --list: the stage's own list (tests/features/repo_checks/test_gate_as_strict_as_ci.py reads it).
 if [ "$LIST" = 1 ]; then
-  # shellcheck disable=SC2086
+  # shellcheck disable=SC2086 # (module names, split into words on purpose)
   printf '%s\n' $MODULES
   exit 0
 fi
@@ -88,6 +89,7 @@ PLUGIN=taxjson_fetch
 
 # No network: a new network namespace (only loopback, brought up), the
 # user mapped back to itself so file permissions behave as outside.
+# shellcheck disable=SC2016 # (the inner sh expands $0, $1 and "$@": the words after its script)
 NONET=(unshare --net --map-root-user sh -c
        'u=$0 g=$1; shift; ip link set lo up && exec unshare --user --map-user="$u" --map-group="$g" "$@"'
        "$(id -u)" "$(id -g)")
@@ -105,10 +107,11 @@ fi
 # every test module, so one that cannot be imported without an extra or
 # the plugin fails here as on CI). Its recorded times stay in this
 # stage's own folder.
-# shellcheck disable=SC2086
+# shellcheck disable=SC2086 # (module names, split into words on purpose)
 cd tests && ${NONET[@]+"${NONET[@]}"} env -i \
   PATH="$(dirname "$PY"):/usr/bin:/bin" LANG=C.UTF-8 CI=true \
   HOME="$ROOT/home" XDG_CACHE_HOME="$ROOT/home/.cache" TMPDIR="$ROOT/tmp" \
+  ${PYTHONDONTWRITEBYTECODE:+PYTHONDONTWRITEBYTECODE="$PYTHONDONTWRITEBYTECODE"} \
   PYTHONPATH="$ROOT/hide:$(dirname "$PWD")/src${PYTHONPATH:+:$PYTHONPATH}" \
   "$PY" ../scripts/run_tests_parallel.py --durations "$ROOT/durations.json" \
   ${TAXJSON_TEST_JOBS:+--jobs "$TAXJSON_TEST_JOBS"} $MODULES </dev/null

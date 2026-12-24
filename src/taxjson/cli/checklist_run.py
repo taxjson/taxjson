@@ -28,6 +28,7 @@ from taxjson.pipeline.config import _country, _refuse_outside_dir_links, load_co
 from taxjson.pipeline.messages import _die, _die_input
 from taxjson.pipeline.stages import _crypto_broker_files
 from taxjson.project.toml_io import read_toml
+from taxjson.lib.exit_codes import EXIT_FAILURE
 
 
 def _double_roc(root, accounts, year):
@@ -233,7 +234,7 @@ def _walk_interrupted(sid: str, ctx) -> None:
           prog="tjs checklist",
           details=[f"The marks made so far are kept in "
                    f"{ctx.root / 'checklist.json'}."])
-    sys.exit(1)
+    sys.exit(EXIT_FAILURE)
 
 
 def _checklist_walk(ctx, cl, only, quick: bool = False,
@@ -346,7 +347,7 @@ def _checklist_walk(ctx, cl, only, quick: bool = False,
         # DONE mark that did not settle the step's finding — the exit
         # follows the verdicts as kept, like `--run`'s (audit
         # 2026-10-24 A18).
-        sys.exit(1)
+        sys.exit(EXIT_FAILURE)
 
 
 def _walk_store(ctx, cl, r) -> None:

@@ -33,13 +33,14 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from taxjson.lib.cli_diag import guard_main, tax_year
+from taxjson.lib.sum_lines import zero_rows_line
 from taxjson.model.transaction import TaxTransaction
 from taxjson.lib.option_symbols import is_option_symbol
 from taxjson.characterize import characterize_rows
 from taxjson.lib.brokerages.base import (BaseBrokerage, BrokerageParseError,
-                                         decode_broker_text,
+                                         ROW_KEY_FIELD, decode_broker_text,
                                          shown_name, source_identity,
-                                         source_key)
+                                         source_key, unique_shown_names)
 from taxjson.lib.country import country_arg
 from taxjson.lib.brokerages.schema import ATTENTION_TAG as SCHEMA_ATTENTION_TAG
 from taxjson.lib.brokerages.schema import validate_transactions
@@ -49,6 +50,7 @@ from taxjson.lib.privacy import hash_broker_account, mask_id
 from taxjson.lib.futures_prefixes import FUTURES_PREFIXES
 from taxjson.model import money as M
 from taxjson.lib import out as _out
+from taxjson.lib.exit_codes import EXIT_FAILURE, EXIT_INPUT
 
 
 # Parser fields that are evidence only (not TaxTransaction fields): kept
@@ -499,10 +501,13 @@ def main():
     settings, shared_context = _brokerage_prepare(args, overrides, extractor_class, input_paths,
                                                   project_statements)
 
+    # Each file's name as its rows and its row keys show it: two exports
+    # showing one masked name are two sources, and two files to a key.
+    key_names = unique_shown_names(input_paths)
     parsed_files = []
     for input_path in input_paths:
         extractor, transactions = _brokerage_parse_file(extractor_class, settings, shared_context,
-                                                        input_path, args)
+                                                        input_path, args, key_names)
         parsed_files.append((input_path, extractor, transactions))
         if args.country is None and _spec.crypto:
             from taxjson.lib.brokerages._crypto_common import \
@@ -551,16 +556,16 @@ def main():
     # two named brokers is two accounts (backlog TJ-0975).
     source_brokers: dict = {}
     for input_path, extractor, _txs in parsed_files:
-        _nm = shown_name(input_path)
-        _base, _k = _nm, 1
-        while _nm in _source_names.values():
-            _k += 1
-            _nm = f"{_base}#{_k}"
+        _nm = key_names[str(input_path)]
         _brokerage_source_of(_source_names, extractor, _nm, _source_keys, input_path, _txs,
                              source_accounts, source_label, source_brokers)
 
     _bare_warned: set = set()
     row_instants: list = []
+    # A ticker.map WITHHOLD line's rate on the net-only dividends, across
+    # the account's exports, before their rows are hashed (TJ-6176).
+    from taxjson.parsers.toolbox.withholding import restate_withholding
+    restate_withholding([t for _p, _e, txs in parsed_files for t in txs], listing_fixes)
     for input_path, extractor, transactions in parsed_files:
         _kept_this_file, _source, _source_key, transactions = _brokerage_file_rows(
             _source_names, extractor, _source_keys, transactions, listing_fixes, overrides,
@@ -662,6 +667,14 @@ def _brokerage_file_rows(_source_names: dict[Any, Any], extractor: Any,
         _tr = [tx for tx in transactions
                if tx.get('action', '').upper() == 'TRANSFER']
         _kept_this_file = len(_tr)
+        if brokerage_id in ('kraken', 'kr', 'coinbase', 'cb'):
+            # A crypto send's export row, by its key: the run's UNBOOKED
+            # line of a send it cannot price names it, and a .tt line
+            # books it by that key (crypto_sends, backlog TJ-5663).
+            for t in _tr:
+                _rk = extractor.transfer_row_key(t)
+                if _rk:
+                    t[ROW_KEY_FIELD] = _rk
         if _tr:
             kept_aside_per_file.append(_tr)
             kept_aside_sources.append((_source, _source_key))
@@ -757,8 +770,8 @@ def _brokerage_file_report(input_path: Path, transactions: list[Any], _kept_this
                  f"after its header: an export of a period with no "
                  f"activity)", file=sys.stderr)
     elif not transactions and file_size > 0:
-        emit_line(f"warning: {shown_name(input_path)} parsed to 0 transactions "
-            f"({file_size} bytes input, brokerage={brokerage_id}): "
+        emit_line(zero_rows_line(shown_name(input_path))
+            + f" ({file_size} bytes input, brokerage={brokerage_id}): "
             f"NONE of its rows are in the books. Check the CSV "
             f"header / format — silent zero-tx output is usually a "
             f"changed export layout or a parser regression.")
@@ -839,16 +852,19 @@ def _brokerage_clean_row(extractor: Any, t: Any, valid_keys: set[str], dropped_k
 
 
 def _brokerage_parse_file(extractor_class: Any, settings: Any, shared_context: Any,
-                          input_path: Path, args: argparse.Namespace) -> tuple[Any, Any]:
+                          input_path: Path, args: argparse.Namespace,
+                          key_names: dict[str, str]) -> tuple[Any, Any]:
     """taxjson-brokerage: one of the account's files parsed by a fresh
     parser (a CSV-module limit exit 2, a refusal exit 1, one line
     each) and its rows characterized for the country: the parser
-    and the rows."""
+    and the rows. `key_names`: base `unique_shown_names` of the
+    account's files, what its row keys name each file by."""
     # Fresh extractor per file so any extractor-level state (IB's
     # `unhandled_ca_tickers` bucket) doesn't bleed across files; it finds
     # an export's siblings by the run's detection (a Kraken ledger).
     extractor = extractor_class()
     extractor.configure(settings, account_context=shared_context)
+    extractor.key_names = key_names
     extractor.sibling_finder = same_broker_siblings
     try:
         _cut = final_record_cut(input_path)
@@ -864,7 +880,7 @@ def _brokerage_parse_file(extractor_class: Any, settings: Any, shared_context: A
               f"CSV module refused the file ({e}). A single field "
               f"exceeding {csv.field_size_limit()} characters is "
               f"the usual cause — inspect/trim the offending row.")
-        sys.exit(2)
+        sys.exit(EXIT_INPUT)
     except (BrokerageParseError, ValueError, UnicodeDecodeError) as e:
         # The parser refused the file rather than guess (missing
         # required column, unparseable money, a row whose money does
@@ -877,7 +893,7 @@ def _brokerage_parse_file(extractor_class: Any, settings: Any, shared_context: A
         shown = shown_name(input_path)
         emit_line(f"taxjson-brokerage: error: "
               f"{msg if _names_its_file(msg, input_path) else f'{shown}: {msg}'}")
-        sys.exit(1)
+        sys.exit(EXIT_FAILURE)
     # The country's reading of the parse's neutral facts (taxjson.characterize;
     # s.90(1) never the default without a country, partition INPUTS-03).
     characterize_rows(transactions, country=args.country,
@@ -930,7 +946,7 @@ def _brokerage_resolve(brokerage_id: str,
         # A usage error (exit 2), one line — it was a traceback (R1-262).
         emit_line(f"taxjson-brokerage: error: {e} (known: "
               f"{', '.join(sorted(s.id for s in SPECS))})")
-        sys.exit(2)
+        sys.exit(EXIT_INPUT)
     valid_keys = set(inspect.signature(TaxTransaction).parameters.keys())
     try:
         overrides = (load_security_overrides(Path(args.security_overrides))
@@ -940,7 +956,7 @@ def _brokerage_resolve(brokerage_id: str,
         # sibling tools exit (re-audit A2-1421); a malformed line stays
         # a data error (1).
         emit_line(f"taxjson-brokerage: error: {e}")
-        sys.exit(2 if isinstance(e, OSError) else 1)
+        sys.exit(EXIT_INPUT if isinstance(e, OSError) else EXIT_FAILURE)
     return _spec, brokerage_id, extractor_class, valid_keys, overrides
 
 
@@ -967,7 +983,7 @@ def _brokerage_prepare(args: argparse.Namespace, overrides: list[Any], extractor
         if _fp:
             for _m in _fp:
                 emit_line(_m)
-            sys.exit(2)
+            sys.exit(EXIT_INPUT)
     # What every parse of this run is told about the project, once
     # (parsers.settings): built here, before the account's files are
     # prepared, so the prepare and the parse read one source.
@@ -988,10 +1004,10 @@ def _brokerage_prepare(args: argparse.Namespace, overrides: list[Any], extractor
         emit_line(f"taxjson-brokerage: error: the CSV module refused an "
               f"input file ({e}) — see the per-file error below by "
               f"parsing the files one at a time.")
-        sys.exit(2)
+        sys.exit(EXIT_INPUT)
     except (BrokerageParseError, ValueError, UnicodeDecodeError) as e:
         emit_line(f"taxjson-brokerage: error: {_refusal(e)}")
-        sys.exit(1)
+        sys.exit(EXIT_FAILURE)
     # Per-statement coverage against the tax year (RBC "as of"
     # timestamps, audit S063-22).
     if args.tax_year and shared_context is not None:
@@ -1001,7 +1017,7 @@ def _brokerage_prepare(args: argparse.Namespace, overrides: list[Any], extractor
                 year_end_posting=args.year_end_posting)
         except ValueError as e:
             emit_line(f"taxjson-brokerage: error: --year-end-posting: {e}")
-            sys.exit(2)
+            sys.exit(EXIT_INPUT)
         for _m in _cov_msgs:
             emit_line(_m)
     return settings, shared_context
@@ -1027,7 +1043,7 @@ def _brokerage_account_pass(shared_context: Any, extractor_class: Any, parsed_fi
             # statements put on two listings, backlog TJ-5011): the
             # parse's refusal, not a traceback.
             emit_line(f"taxjson-brokerage: error: {_refusal(e)}")
-            sys.exit(1)
+            sys.exit(EXIT_FAILURE)
 
     # An option trade on its expiry day is clamped to the expiry by each
     # parser — but only against the expiry rows of ITS file. The expiry
@@ -1053,7 +1069,7 @@ def _brokerage_account_pass(shared_context: Any, extractor_class: Any, parsed_fi
                   f"name different brokers ([broker].name: {_shown}) — "
                   f"parse each broker's files in a separate call "
                   f"(`tjs run` does this).")
-            sys.exit(2)
+            sys.exit(EXIT_INPUT)
         _nm = next(iter(_names), None) if _names else None
         if _nm:
             source_label = f"generic:{_nm}"
@@ -1081,7 +1097,7 @@ def _brokerage_order(parsed_files: list[Any], normalized: list[Any], row_instant
                                        kept_aside_sources))
     if _restated:
         emit_line(f"taxjson-brokerage: error: {_restated}")
-        sys.exit(1)
+        sys.exit(EXIT_FAILURE)
     return normalized, multipliers, row_lines
 
 
@@ -1134,9 +1150,9 @@ def _brokerage_findings(override_raw: dict[Any, Any], overrides: list[Any],
     # lint problems are FINDINGS in the data → exit 1. Exit 2 is reserved
     # for usage/environment errors (bad args, missing files).
     if errors and (args.strict or args.lint):
-        sys.exit(1)
+        sys.exit(EXIT_FAILURE)
     if args.lint and lint_problems:
-        sys.exit(1)
+        sys.exit(EXIT_FAILURE)
 
 
 def _brokerage_write(normalized: list[Any], source_label: str, input_paths: list[Path],
@@ -1467,7 +1483,7 @@ def _brokerage_check_args(
         # Environment error (exit 2), unlike schema/lint FINDINGS (exit 1).
         for p in missing:
             emit_line(f"taxjson-brokerage: error: no such file: {p}")
-        sys.exit(2)
+        sys.exit(EXIT_INPUT)
 
     if args.cash_out and args.country is None:
         parser.error("--cash-out needs --country (the stablecoin basis of the cash events)")
@@ -1481,7 +1497,7 @@ def _brokerage_check_args(
         if not Path(args.ticker_map).exists():
             emit_line(f"taxjson-brokerage: error: no such file: --ticker-map "
                   f"{args.ticker_map}")
-            sys.exit(2)
+            sys.exit(EXIT_INPUT)
         if not args.lint:
             # Hints the map already answers stay quiet (A2-1056).
             from taxjson.lib.brokerages.base import set_ticker_map
@@ -1489,7 +1505,7 @@ def _brokerage_check_args(
                 set_ticker_map(Path(args.ticker_map))
             except (OSError, ValueError) as e:
                 emit_line(f"taxjson-brokerage: error: {args.ticker_map}: {e}")
-                sys.exit(2)
+                sys.exit(EXIT_INPUT)
     if args.declared_renames and not args.lint:
         from taxjson.lib.brokerages.base import set_declared_renames
         try:
@@ -1497,11 +1513,11 @@ def _brokerage_check_args(
         except (OSError, UnicodeDecodeError) as e:
             emit_line(f"taxjson-brokerage: error: --declared-renames "
                       f"{args.declared_renames}: {e}")
-            sys.exit(2)
+            sys.exit(EXIT_INPUT)
     if args.symbol_codes and not Path(args.symbol_codes).exists():
         emit_line(f"taxjson-brokerage: error: no such file: --symbol-codes "
                   f"{args.symbol_codes}")
-        sys.exit(2)
+        sys.exit(EXIT_INPUT)
     project_statements = None
     if args.project_statements:
         try:
@@ -1510,32 +1526,32 @@ def _brokerage_check_args(
         except FileNotFoundError:
             emit_line(f"taxjson-brokerage: error: no such file: "
                       f"--project-statements {args.project_statements}")
-            sys.exit(2)
+            sys.exit(EXIT_INPUT)
         except (OSError, ValueError) as e:
             emit_line(f"taxjson-brokerage: error: --project-statements "
                       f"{args.project_statements}: {e}")
-            sys.exit(2)
+            sys.exit(EXIT_INPUT)
         if not isinstance(project_statements, dict):
             emit_line(f"taxjson-brokerage: error: --project-statements "
                       f"{args.project_statements}: not a JSON object")
-            sys.exit(2)
+            sys.exit(EXIT_INPUT)
     if args.listing_fixes and not Path(args.listing_fixes).exists():
         emit_line(f"taxjson-brokerage: error: no such file: --listing-fixes "
                   f"{args.listing_fixes}")
-        sys.exit(2)
+        sys.exit(EXIT_INPUT)
     from taxjson.lib.listing_suffix import fixes as _listing_fixes
     listing_fixes = _listing_fixes(args.listing_fixes)
     if args.rates:
         if not Path(args.rates).exists():
             emit_line(f"taxjson-brokerage: error: no such file: --rates "
                   f"{args.rates}")
-            sys.exit(2)
+            sys.exit(EXIT_INPUT)
         from taxjson.lib.brokerages._crypto_common import set_depeg_rates
         try:
             set_depeg_rates(Path(args.rates), None)
         except (OSError, ValueError) as e:
             emit_line(f"taxjson-brokerage: error: {args.rates}: {e}")
-            sys.exit(2)
+            sys.exit(EXIT_INPUT)
     return brokerage_id, input_paths, project_statements, listing_fixes
 
 

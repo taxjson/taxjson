@@ -52,6 +52,9 @@ from typing import Any, Dict, List, Optional
 from taxjson.model import money as M
 from taxjson.model.evidence import CorpCash, format_corp_cash, parse_corp_cash
 from taxjson.lib.cash_legs import _cash_legs
+# A spend of a tax inferred at an assumed withholding rate says so, as
+# its books row does (backlog TJ-6178).
+from taxjson.lib.assumed_withholding import event_label, event_mark
 
 
 CA_EXEMPTION = 200.0
@@ -191,7 +194,7 @@ def build_ledger(transactions: List[Dict[str, Any]], base: str,
                            "rate": rate, "gain": M.shown(gain, 2),
                            "action": tx.get("action"),
                            "symbol": tx.get("symbol"),
-                           "account": tx.get("account")})
+                           "account": tx.get("account"), **event_mark(tx)})
 
     # A reward paid in a currency (a USD stablecoin is US-dollar cash
     # in Canada, CA-CRYPTO-02) that the export prices in another: its
@@ -498,7 +501,7 @@ def render_events(events: List[Dict[str, Any]],
     return out.fit_table(
         ["DATE", "ACCOUNT", "CUR", "UNITS", "RATE", "GAIN", "SYMBOL"],
         [[e["date"], e["account"], e["currency"], f"{M.shown(e['units'], 2):,.2f}",
-          f"{e['rate']:g}", f"{M.shown(e['gain'], 2):+,.2f}", e["symbol"] or "-"]
+          f"{e['rate']:g}", f"{M.shown(e['gain'], 2):+,.2f}", event_label(e["symbol"] or "-", e)]
          for e in events],
         aligns=["<", "<", "<", ">", ">", ">", "<"], width_=width_,
         key=0)

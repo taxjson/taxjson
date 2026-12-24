@@ -23,11 +23,8 @@ BC 5.06%, BPA 12,932, DTC 12%). Synthetic books only: made-up tickers
 Formerly: test_fix_1029_estimate
 """
 import json
-import os
-import subprocess
 import tempfile
 import unittest
-from pathlib import Path
 
 from tax_rules import rule
 from taxjson.rules import ids as R
@@ -35,10 +32,7 @@ from taxjson.rules import ids as R
 from taxjson.lib import amt_report as AR
 from taxjson.lib import carryforward as CF
 from taxjson.lib import tax_estimate as TE
-from taxjson.lib.dispatch import python_module_argv
-import _paths
-
-SRC = _paths.REPO / "src"
+from _support.ca_estimate_projects import estimate_run_project as _project, _cli, _ok
 
 
 def _ca(**kw):
@@ -49,41 +43,10 @@ def _ca(**kw):
     return TE.estimate_canada(**args)
 
 
-def _cli(root: Path, *args: str) -> subprocess.CompletedProcess:
-    """`tjs -C root args...` from this tree's sources (width 0)."""
-    env = dict(os.environ, PYTHONPATH=str(SRC), TAXJSON_OFFLINE="1",
-               TAXJSON_WIDTH="0")
-    return subprocess.run(
-        python_module_argv("taxjson.bin.taxjson_run")
-        + ["-C", str(root), *args],
-        capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL,
-        timeout=600)
-
-
-def _ok(r: subprocess.CompletedProcess) -> subprocess.CompletedProcess:
-    if r.returncode != 0:
-        raise AssertionError(f"rc {r.returncode}\n{r.stdout[-2000:]}\n"
-                             f"{r.stderr[-2000:]}")
-    return r
-
-
 # A foreign dividend of 1000 with 150 withheld (15%).
 _FOREIGN = ("BUYSELL 2025-01-06 10:00:00 ZZQ.US 10 CAD 10 100 0\n"
             "DIVIDEND 2025-06-02 10:00:00 ZZQ.US 10 CAD 100 1000\n"
             "TAX 2025-06-02 10:00:00 ZZQ.US 10 CAD 15 150\n")
-
-
-def _project(tmp: str, book: str, tail: str = "") -> Path:
-    root = Path(tmp) / "p"
-    (root / "inputs" / "margin").mkdir(parents=True)
-    (root / "taxjson.toml").write_text(
-        '[settings]\nlocal_timezone = "America/Toronto"\n'
-        'year = 2025\ncountry = "canada"\nbase_currency = "CAD"\n'
-        'source_currencies = []\nprovince = "ON"\n'
-        '[accounts.margin]\ntype = "taxable"\n' + tail)
-    (root / "inputs" / "margin" / "book.tt").write_text(book)
-    _ok(_cli(root, "run", "--no-input"))
-    return root
 
 
 # --------------------------------------------------------------- TJ-0367

@@ -13,10 +13,12 @@ from taxjson.lib import out as _out
 from taxjson.lib.country import command_country_problem
 from taxjson.lib.in_kind import IN_KIND_FILE
 from taxjson.lib.out import exit_text, note as _note_out, show_blocks as _show_blocks
-from taxjson.lib.pipeline import income_dating_flags, option_timing_flags
+from taxjson.lib.engine_flags import engine_flags
 from taxjson.lib.report_fmt import fmt_qty
 from taxjson.lib.stage_msg import emit_line
 
+from taxjson.cli.books_checks import (_refuse_stale_write, _warn_years_run_state, books_state,
+                                      note_books, said_state)
 from taxjson.cli.common import (
     _accounts, _accounts_skipped_for_no_inputs, _exec_tool,
     _raise_requirements, _relay_child_stderr, _require_listed,
@@ -30,17 +32,20 @@ from taxjson.pipeline.messages import (
 from taxjson.pipeline.run import (
     _cmd_run, _project_base_files, _year_short_rows,
 )
-from taxjson.pipeline.sanity import _json_out, _mask_ids_in_path, _project_file
+from taxjson.pipeline.sanity import _mask_ids_in_path, _project_file
+from taxjson.lib.json_contract import said_by
+from taxjson.lib.json_out import json_out
 from taxjson.pipeline.stages import (
     _crypto_broker_files, _crypto_sends_problems, _crypto_sends_tt,
     _disposing_word, _dup_warning, _missing_history_arg, _send_decisions,
-    _sends_json_shown, _sends_tt_shown,
+    _sends_booked_by_hand, _sends_json_shown, _sends_tt_shown,
 )
 from taxjson.pipeline.tools import _cmd
 from taxjson.lib.cli_diag import tax_year as _tax_year_arg
 from taxjson.lib.numeric import positive_float_arg
 from taxjson.lib.futures_prefixes import FUTURES_PREFIXES
 from taxjson.model import money as M
+from taxjson.lib.exit_codes import EXIT_FAILURE, EXIT_INTERRUPTED
 
 
 def cmd_run(args: argparse.Namespace) -> None:
@@ -114,11 +119,11 @@ def cmd_crypto_sends(args: argparse.Namespace) -> None:
         except CS.MixedCustody as error:
             if args.json:
                 settings = settings_of(cfg)
-                _json_out({"country": _country(settings),
+                json_out({"country": _country(settings),
                            "base_currency": settings.base_currency,
                            "accounts": {}, "custody_problem": str(error)},
-                          schema="crypto-sends")
-                raise SystemExit(1)
+                          schema="crypto-sends", said=said_by(args))
+                raise SystemExit(EXIT_FAILURE)
             _die(str(error))
     cache = root / "work"
     if not any((cache / f"{a}_{b}_transfers.json").exists()
@@ -177,9 +182,13 @@ def cmd_crypto_sends(args: argparse.Namespace) -> None:
                          f"{acct} --write` (or just `tjs run`).")
                 return
         _price_fn = CS.yahoo_usd_price(root)
+        # {send id: its export row's key}: a send a .tt line books by it
+        # is said booked by hand, as the run says (backlog TJ-5663).
+        row_keys: Dict[str, str] = {}
         report = CS.build_report(root, cfg, files, _price_fn,
                                  want=acct if args.write else names,
-                                 exports_only=True, review_unresolved=not args.write)
+                                 exports_only=True, review_unresolved=not args.write,
+                                 row_keys=row_keys)
         for w in getattr(_price_fn, "attention", ()):
             _view_msg("warning", f"crypto id: {w}")
         if args.write:
@@ -193,9 +202,9 @@ def cmd_crypto_sends(args: argparse.Namespace) -> None:
     except ValueError as e:
         _die(str(e))
     if args.json:
-        _json_out(report, schema="crypto-sends")
+        json_out(report, schema="crypto-sends", said=said_by(args))
         return
-    _print_crypto_sends(root, report, _details(args))
+    _print_crypto_sends(root, report, _details(args), row_keys)
 
 
 def _refuse_not_crypto(names: Optional[Tuple[str, ...]],
@@ -372,11 +381,14 @@ def _crypto_sends_intro(doc: Any, report: Dict[str, Any], usa: bool,
 
 
 def _print_crypto_sends(root: Path, report: Dict[str, Any],
-                        details: bool = False) -> None:
+                        details: bool = False,
+                        row_keys: Optional[Dict[str, str]] = None) -> None:
     """The crypto-sends listing in the house layout (docs/output-style.md):
     a title, one section per crypto account, each send's id and decision
     with its facts aligned under it (the ready .tt line never wrapped),
-    and a last line saying what to do."""
+    and a last line saying what to do. `row_keys` (build_report's): an
+    unpriced send a .tt line books by its export row's key is booked by
+    hand, not NOT BOOKED (backlog TJ-5663)."""
     settings = load_settings(root, missing_ok=True)
     from taxjson.lib import crypto_sends as CS
     from taxjson.lib.out import Doc, Verbatim
@@ -426,6 +438,15 @@ def _print_crypto_sends(root: Path, report: Dict[str, Any],
         want = CS.render_tt(acct, entries, report["country"])
         have = CS.read_tt(tt)              # a BOM re-save (A2-1405)
         doc.blank()
+        by_hand = _sends_booked_by_hand(root, acct, {
+            e["id"]: (row_keys or {})[e["id"]] for e in unpriced
+            if (row_keys or {}).get(e["id"])})
+        from taxjson.lib.brokerages.base import row_token
+        for sid, (key, where) in by_hand.items():
+            doc.message("note", f"booked by hand — {sid} ({row_token(key)} "
+                        f"at {where}): no fair value, so no sale line; the "
+                        f".tt line books it")
+        unpriced = [e for e in unpriced if e["id"] not in by_hand]
         if unpriced:
             doc.message("warning", f"NOT BOOKED — no fair value for "
                         f"{', '.join(e['id'] for e in unpriced)}",
@@ -714,11 +735,13 @@ def cmd_compare(args: argparse.Namespace) -> None:
     _json = getattr(args, "json", False)
     try:
         if args.save:
-            doc = _cmp.save(root, cfg, args.save)
+            # The books' state the dispatcher's check found, recorded with it
+            # (backlog TJ-5876; `tjs snapshot` records its own check's).
+            doc = _cmp.save(root, cfg, args.save, books_state=said_state(args))
             if _json:
-                _json_out({"saved": args.save, "taken": doc["taken"],
+                json_out({"saved": args.save, "taken": doc["taken"],
                            "reports": len(doc["reports"])},
-                          schema="compare --save")
+                          schema="compare --save", said=said_by(args))
             else:
                 _out.put(f"Saved {len(doc['reports'])} report file(s) as "
                          f"{args.save} (work/compare/{args.save}/); "
@@ -727,14 +750,14 @@ def cmd_compare(args: argparse.Namespace) -> None:
         if args.delete:
             _cmp.delete(root, args.delete)
             if _json:
-                _json_out({"deleted": args.delete}, schema="compare --delete")
+                json_out({"deleted": args.delete}, schema="compare --delete", said=said_by(args))
             else:
                 _out.put(f"Deleted snapshot {args.delete}.")
             return
         if args.list:
             items = _cmp.list_snapshots(root, cfg)
             if _json:
-                _json_out({"snapshots": items}, schema="compare --list")
+                json_out({"snapshots": items}, schema="compare --list", said=said_by(args))
             else:
                 # A live exact Doc prints each line as print() did, the moment
                 # it is added.
@@ -751,8 +774,11 @@ def cmd_compare(args: argparse.Namespace) -> None:
         # A refusal (nothing to compare with) is exit 2; exit 1 is the
         # finding, a report that differs (cli_diag's convention).
         _die_input(str(e), *([hint] if hint else []))
+    said = _cmp.books_before_warning(doc)
+    if said is not None:
+        _out.emit("warning", said[0], details=said[1], whole=True)
     if _json:
-        _json_out(doc, schema="compare")
+        json_out(doc, schema="compare", said=said_by(args))
     else:
         # A live exact Doc prints each line as print() did, the moment
         # it is added.
@@ -760,19 +786,24 @@ def cmd_compare(args: argparse.Namespace) -> None:
         for ln in _cmp.render(doc, details=_details(args)):
             d.line(ln)
     if doc["different"]:
-        raise SystemExit(1)
+        raise SystemExit(EXIT_FAILURE)
 
 
 def cmd_snapshot(args: argparse.Namespace) -> None:
     """`tjs snapshot`: the whole project copied to
     snapshot/<year>.<timestamp>/, laid out as it is, for `diff -r` and
-    `tjs compare` (lib/compare.take_full)."""
+    `tjs compare` (lib/compare.take_full). A backup, never refused: the
+    books are checked before the copy reads them, their state said as the
+    views say it (the warning, `books_state` in the document; the other
+    country's books one more problem) and recorded in the copy's
+    snapshot.json (the owner's decision of 2026-12-09, backlog TJ-5822)."""
     from taxjson.lib import compare as _cmp
     from taxjson.lib import out as _out
     root = Path(args.dir).resolve()
     cfg = load_config(root)
+    probs = note_books(args, _warn_years_run_state([root], root))
     try:
-        doc = _cmp.take_full(root, cfg)
+        doc = _cmp.take_full(root, cfg, books_state=books_state(probs))
     except _cmp.CompareError as e:
         _die_input(str(e))
     if doc["partial_accounts"]:
@@ -783,7 +814,7 @@ def cmd_snapshot(args: argparse.Namespace) -> None:
         _out.emit("warning", "kept as links, what they lead to is not in "
                   "the snapshot: " + ", ".join(doc["links_leaving"]))
     if getattr(args, "json", False):
-        _json_out(doc, schema="snapshot")
+        json_out(doc, schema="snapshot", said=said_by(args))
         return
     _mb = doc["bytes"] / (1024 * 1024)
     _out.put(f"Saved snapshot {doc['name']}: {doc['files']} file(s), "
@@ -800,7 +831,9 @@ def cmd_clean(args: argparse.Namespace) -> None:
     export it wrote into exports_dir), what the inputs cannot rebuild kept
     (lib/clean); in the folder holding the year folders, every year's.
     Each run lock is held throughout: refused, nothing removed, while a
-    run or close-year holds one."""
+    run or close-year holds one; refused, nothing removed, when a file of
+    the run's cannot be shown to be as the run wrote it (lib/clean
+    `Refused`: each named with why, and what to do; TJ-4973)."""
     from taxjson.lib import clean as _cl
     from taxjson.pipeline.config import _no_project_message
     base = Path(args.dir).resolve()
@@ -831,7 +864,10 @@ def cmd_clean(args: argparse.Namespace) -> None:
                               "run's record of what it read went first, so the "
                               "filing commands refuse what is left and the views "
                               "warn", prog=f"{_PROG} clean",
-                              details=("Run `tjs clean` again to finish.",), code=130)
+                              details=("Run `tjs clean` again to finish.",), code=EXIT_INTERRUPTED)
+    except _cl.Refused as e:
+        _die_input(str(e), *_refused_lines(e.problems, _out.width(sys.stderr)),
+                   _CLEAN_REFUSED_FIX)
     except _cl.Busy as e:
         where = _PL.shown(Path(str(e)), base)
         _die("another `tjs run` (or `tjs close-year`) is in progress in "
@@ -845,6 +881,34 @@ def cmd_clean(args: argparse.Namespace) -> None:
 
 # The items taxjson did not write that `tjs clean` names without --details.
 _FOREIGN_SHOWN = 8
+# What to do when `tjs clean` refuses the files it cannot show are the run's,
+# one line for the kinds it names: a file a stopped run left, or one an
+# older taxjson wrote, which noted nothing (a completed run notes what it
+# writes; a command's own file, its verdicts, is noted when that command
+# runs again, and its line names that command: lib/clean `_WRITTEN_BY`,
+# TJ-6186), and any other (yours, an edit, an export's copy or
+# the comparison's edited since, a name too long for its record), wherever
+# it is (docs/troubleshooting.md; TJ-4973).
+_CLEAN_REFUSED_FIX = ("Left by a stopped run or an older taxjson: run the command its "
+                      "line names, then `tjs clean`. Others: move them out.")
+
+
+def _refused_lines(problems: Sequence[Tuple[str, str]], width: int) -> List[str]:
+    """Each file `tjs clean` cannot show is the run's, and why, as data: a
+    `path:  why` line (docs/output-style.md: a key/value block; TJ-4973),
+    the paths padded as far as every padded line still fits `width` (0:
+    no limit); an entry too long for one line is its path, then its why,
+    so the other lines stay one each."""
+    def fits(p: str, why: str) -> bool:
+        return width <= 0 or len(p) + 3 + len(why) <= width
+    short = [(p, why) for p, why in problems if fits(p, why)]
+    pad = max((len(p) + 1 for p, _why in short), default=0)
+    if width > 0 and short:
+        pad = min(pad, width - 2 - max(len(why) for _p, why in short))
+    lines: List[str] = []
+    for p, why in problems:
+        lines += [f"{p + ':':<{pad}}  {why}"] if fits(p, why) else [p + ":", why]
+    return lines
 
 
 def _clean_report(args: argparse.Namespace, pl: Any, dry: bool) -> None:
@@ -855,7 +919,7 @@ def _clean_report(args: argparse.Namespace, pl: Any, dry: bool) -> None:
     for shown, why in pl.skipped:
         _out.warn(f"{shown} not cleaned: {why}")
     if getattr(args, "json", False):
-        _json_out(pl.to_json(dry), schema="clean")
+        json_out(pl.to_json(dry), schema="clean", said=said_by(args))
         return
     gone = pl.removed
     if not gone:
@@ -895,6 +959,14 @@ def _clean_report(args: argparse.Namespace, pl: Any, dry: bool) -> None:
         _out.note(f"{year} is filed: run `tjs run` before `tjs check-filed`; "
                   f"filed/ stays, the last drift verdict "
                   f"{'would go' if dry else 'went'} with work/")
+    if pl.unrecorded:
+        # Removed by their names before (TJ-6186): said, never left silently.
+        _out.note(f"left {len(pl.unrecorded)} file(s) no record says taxjson wrote"
+                  + ("" if details else " (`tjs clean --details` says why)")
+                  + ": " + ", ".join(p for p, _w in pl.unrecorded[:3])
+                  + (f" +{len(pl.unrecorded) - 3} more" if len(pl.unrecorded) > 3 else "")
+                  + "; delete them yourself if they are not yours",
+                  details=[f"{p}: {w}" for p, w in pl.unrecorded])
     if pl.stray:
         _out.note("left alone, as no command writes them now (remove them "
                   "yourself if you do not need them): "
@@ -1159,10 +1231,13 @@ def cmd_opening(args: argparse.Namespace) -> None:
     text = "\n".join(header + lines) + "\n"
     # Each line read back as the run reads it, before anything is
     # written: a file the next run refuses is never published (TJ-0317).
-    from taxjson.lib.tt_format import parse_tt_line
+    from taxjson.lib.tt_format import _check_dust_trade, parse_tt_line
     for _i, _ln in enumerate(lines, len(header) + 1):
         try:
-            parse_tt_line(_ln, name, source=f"{out.name}:{_i}")
+            # (a position under 1e-9 shares too, as tt_to_json refuses
+            # it: backlog TJ-6007)
+            _check_dust_trade(parse_tt_line(_ln, name, source=f"{out.name}:{_i}") or {},
+                              _ln, f"{out.name}:{_i}")
         except ValueError as e:
             _die(f"an OPENING line would not read back: {e}",
                  "Nothing written: fix that position's row in the "
@@ -1529,10 +1604,7 @@ def _write_missing_history_tt(root: Path, cache: Path,
     _notes = [f"Wrote {len(plan.add[p.parent.name])} OPENING cost=unknown "
               f"line(s) to {_PL.shown(p, root)} (sales with no purchase in "
               f"your files)" for p in written]
-    _notes.append(("These inputs are shared by every year's project: the "
-                   "lines apply to every year. "
-                   if _PL.shared_inputs(root) else "")
-                  + "Review each line: remove any that is a real short "
+    _notes.append("Review each line: remove any that is a real short "
                   "position, and give the units held before your data and "
                   "the date (before the first sale they cover). `tjs "
                   "run` reads them.")
@@ -1542,6 +1614,9 @@ def _write_missing_history_tt(root: Path, cache: Path,
                       "then goes to manual reporting.")
     _show_blocks((_out_wrap(_note, file=sys.stderr) for _note in _notes),
                  sys.stderr)
+    # Shared exports: the one note, naming the frozen filed years (TJ-5739).
+    for p in written:
+        _shared_inputs_note(root, p, prog)
 
 
 def _relay_gains_stderr(text: Optional[str], tmp_path: str, name: str) -> None:
@@ -1552,7 +1627,7 @@ def _relay_gains_stderr(text: Optional[str], tmp_path: str, name: str) -> None:
         ln if ln[:1].isspace() or tmp_path in ln else f"{ln} [{name}]"
         for ln in (text or "").splitlines()
         if not (ln[:1].isspace() and tmp_path in ln)),
-        handled=(tmp_path,), nested=False)
+        handled=(tmp_path,))
 
 
 def _gains_suggestions(args, root: Path, f: Path, year, outside,
@@ -1583,8 +1658,11 @@ def _gains_suggestions(args, root: Path, f: Path, year, outside,
         # The project's written-option timing and income dating,
         # as the gains stage runs (re-audit A2-1361: the standalone
         # close-timing default and its note leaked in here).
-        cmd += option_timing_flags(settings)
-        cmd += income_dating_flags(settings)
+        # (lib/engine_flags `engine_flags`, the one builder. The helper
+        # suggests openings from each book as it stands: `account=None`, no
+        # loss rule; `root=None`, `cache=None`: so no filed year and no
+        # filing position; `mh=None`: the history it is asked to suggest.)
+        cmd += engine_flags(settings, None, root=None, cache=None, mh=None)
         if year:
             cmd += ["--year", str(year)]
         if args.include_options:
@@ -1615,37 +1693,24 @@ def _gains_suggestions(args, root: Path, f: Path, year, outside,
 
 
 def _refuse_stale_books_write(root: Path, flag: str) -> None:
-    """Exit 1 before find-missing-history writes lines from books older
-    than the inputs (the last full run's record of what it read, as
-    run-clean compares it): a purchase just added to a .tt file is not
-    in them, so the line written for its sale opened a phantom position
-    (backlog TJ-0077). The files the write flags change themselves do
-    not count: missing_history.tt (merged by the write, which reads it)
-    and taxjson.toml (the write pins requires_taxjson there), so a
-    second write before a run still merges. The banner says the rest,
-    and every run-state problem."""
-    try:
-        from taxjson.lib.checklist import (FINGERPRINT_VERSION, fingerprint_changes,
-                                           input_fingerprint)
-        from taxjson.lib.fingerprint_record import _load_fingerprint_doc
-        cfg = load_config(root, missing_ok=True)
-        doc = _load_fingerprint_doc(root)
-        if not doc or doc.get("version") != FINGERPRINT_VERSION:
-            return
-        changed = fingerprint_changes(doc["files"],
-                                      input_fingerprint(root, cfg))
-    except Exception:                                   # noqa: BLE001
-        return
-    stale = [k for k in changed
-             if k.rsplit("/", 1)[-1] not in ("missing_history.tt",
-                                             "taxjson.toml")]
-    if stale:
-        _die(f"{flag}: the books in work/ are older than the inputs "
-             f"(changed since the last full run: {', '.join(stale[:3])}"
-             f"{' ...' if len(stale) > 3 else ''})",
-             "Lines written from them could open a position the inputs "
-             "already fix (a purchase just added to a .tt file). Run "
-             "`tjs run` first; nothing was written.")
+    """Exit 1 before find-missing-history writes lines from books that
+    are older than the inputs (a full `tjs run` did not build them from the
+    inputs as they are now), by the filing commands' rule (cli/books_checks
+    `_refuse_stale_write`): a purchase just added to a .tt file is not in
+    them, so the line written for its sale opened a phantom position
+    (backlog TJ-0077). With no full run's record
+    they wrote (TJ-5617); a run that set the record aside and did not finish
+    a full one is said as run-clean says it, with what changed since the
+    last full run, by the one text every refusal gives (TJ-5664). The files
+    the write flags change themselves do not count: missing_history.tt
+    (merged by the write, which reads it) and taxjson.toml (the write pins
+    requires_taxjson there), so a second write before a run still merges.
+    The banner says the rest, and every run-state problem. Those files are
+    its BOOKS_STATE entry's `write_keeps` (cli/books_state, TJ-5877)."""
+    _refuse_stale_write("find-missing-history", flag.lstrip("-").replace("-", "_"), root,
+                        load_config(root, missing_ok=True),
+                        "Lines written from them could open a position the inputs "
+                        "already fix (a purchase just added to a .tt file)")
 
 
 def _is_configured_account(root: Path, name: str) -> bool:
@@ -1705,6 +1770,11 @@ def cmd_find_missing_history(args: argparse.Namespace) -> None:
             and args.write_missing_history is not None):
         _die_input("--write-purchases and --write-missing-history write "
                    "different files: run them one at a time.")
+    if getattr(args, "json", False) and (
+            getattr(args, "write_purchases", None) is not None
+            or args.write_missing_history is not None):
+        _die_input("--json prints the report's findings; --write-purchases and "
+                   "--write-missing-history write files instead: give one.")
     # One account, or several (a comma list); --write-purchases FILE
     # writes one account's lines (without FILE: each account's own).
     names = _accounts(args, root, one="--write-purchases FILE" if getattr(
@@ -1725,6 +1795,11 @@ def cmd_find_missing_history(args: argparse.Namespace) -> None:
     year = args.year
     if year is None:
         year = load_settings(root, missing_ok=True).year
+    if getattr(args, "json", False) and not year:
+        # Its lists are what affects one tax year: without one the report
+        # is the history's, which the document has no lists for.
+        _die_input("--json lists what affects one tax year: give --year YYYY "
+                   "(or `year` in taxjson.toml's [settings]).")
     if (args.write_missing_history is not None
             or getattr(args, "write_purchases", None) is not None):
         _refuse_stale_books_write(
@@ -1755,8 +1830,10 @@ def cmd_find_missing_history(args: argparse.Namespace) -> None:
     read = all_files + [f for f in files if f not in all_files] if pooled \
         else files
     cmd = _cmd("taxjson-missing-history") + [str(f) for f in read]
-    if (pooled and len(read) > len(files)
+    if ((pooled and len(read) > len(files) or getattr(args, "json", False))
             and getattr(args, "write_purchases", None) is None):
+        # (--json: the document names the accounts it was narrowed to, the
+        # only book's too; the text's heading is as it was)
         for n in names or ():
             cmd += ["--account", n]
     if getattr(args, "write_purchases", None) is not None:
@@ -1796,6 +1873,10 @@ def cmd_find_missing_history(args: argparse.Namespace) -> None:
         cmd += ["--ticker-map", str(_PL.ticker_map_path(root))]
     if _details(args) and getattr(args, "write_purchases", None) is None:
         cmd += ["--details"]
+    if getattr(args, "json", False):
+        # The findings as one document (docs/settings.md); the checklist's
+        # step reads it, never the text (backlog TJ-5694).
+        cmd += ["--json"]
     if getattr(args, "write_purchases", None) is None:
         for (_s, _a), (_d, _n) in sorted(_late_rename_trades(root).items()):
             # A short a late trade in a renamed ticker makes is that
@@ -1806,7 +1887,7 @@ def cmd_find_missing_history(args: argparse.Namespace) -> None:
         # A short an in-kind withdrawal NOT booked explains is that
         # move's INKIND line to add, not a purchase (backlog TJ-0439).
         cmd += ["--in-kind", str(cache / IN_KIND_FILE)]
-    _exec_tool(cmd)
+    _exec_tool(cmd, said=said_by(args))
 
 
 def _missing_history_files(cache: Path, names: Optional[Tuple[str, ...]],
@@ -2114,6 +2195,10 @@ def _register_find_missing_history(sub: argparse._SubParsersAction) -> None:
                             "(a reviewed file is otherwise refused; the "
                             "old file is kept as FILE.bak, or the next "
                             "free .bakN)")
+    p_fmh.add_argument("--json", action="store_true",
+                       help="Emit the findings as JSON instead of the "
+                            "report: each row to fix by its section (a "
+                            "stable schema: docs/settings.md)")
     p_fmh.set_defaults(func=cmd_find_missing_history, account_list=True)
 
 

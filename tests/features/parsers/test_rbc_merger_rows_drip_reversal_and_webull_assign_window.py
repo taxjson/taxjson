@@ -89,6 +89,19 @@ class TestRbcReinvestReversalDate(unittest.TestCase):
                               for t in txs],
                              [('2022-06-15', 'BUYSELL', 3.0)], err)
 
+    def test_a_reinvestment_without_its_cash_or_its_units_is_refused(self):
+        # TJ-5844: a DRIP row of units and no cash, or of cash and no
+        # units, is refused by name; the units of one at no cost were a
+        # purchase at $0 with the refusal's test weakened.
+        from taxjson.lib.brokerages.base import BrokerageParseError
+        for q, v in (("3", "0"), ("3", "0.00"), ("0", "-81.45")):
+            with self.subTest(quantity=q, value=v):
+                body = rrow("April 13, 2022", "Dividends", "QRT.UN", "QUARTZ REIT", q, "",
+                            v, "CAD", "REI - QUARTZ REIT REINV@C$27.15")
+                with self.assertRaisesRegex(BrokerageParseError,
+                                            "reinvestment row without units or cash"):
+                    rbc_parse(body)
+
 
 # --------------------------------------------------------------- Webull
 class TestWebullAssignmentWindow(unittest.TestCase):

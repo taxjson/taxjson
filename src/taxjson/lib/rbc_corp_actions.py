@@ -13,7 +13,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from taxjson.lib.corp_actions import (
     CorporateAction, _RBC_MERGER_TO_RE, _RBC_OLDCO_RE, _num_text,
@@ -89,21 +89,61 @@ def _rbc_row_homes(file_rows) -> Dict[int, set]:
     return {rid: where[k] for rid, k in keyed}
 
 
-def _cil_fields(cils: List[Any], *, sized: bool) -> Dict[str, Any]:
+def _cil_fields(cils: List[Any], *, sized: bool,
+                path_of: Optional[Dict[int, Tuple[str, Any]]] = None
+                ) -> Dict[str, Any]:
     """An RBC event's cash-in-lieu fields from its CIL rows. The cash is
     SIGNED: a reversal CIL row cancels its posting (audit S063-19).
     `sized`: a spin-off's rows state the fraction paid in cash (a
     merger's is the ratio's). The day the cash was paid, and its parts
-    when it was paid on more than one: `rbc_cil_dated` (TJ-5057)."""
+    when it was paid on more than one: `rbc_cil_dated` (TJ-5057).
+    `path_of` (`_rbc_rows_of`): the rows' keys too (`_cil_row_keys`)."""
     amount = max(0.0, sum(c.value for c in cils))
     day, parts = rbc_cil_dated(cils, sized=sized)
     return dict(
+        **({} if path_of is None else dict(zip(
+            ('cil_row_key', 'cil_row_copies'),
+            _cil_row_keys(cils, path_of)))),
         cash_in_lieu=amount,
         cash_in_lieu_currency=(cils[0].currency or '') if cils else '',
         fraction_in_lieu=(rbc_spinoff_cil_fraction(cils)
                           if sized and amount > 0 else 0.0),
         cash_in_lieu_date=day,
         cash_in_lieu_parts=parts if amount > 0 else [])
+
+
+def _cil_row_keys(cils: List[Any], path_of: Dict[int, Tuple[str, Any]]
+                  ) -> Tuple[str, Tuple[str, ...]]:
+    """The keys of a spin-off's cash-in-lieu rows (CorporateAction
+    `cil_row_key`, `cil_row_copies`): the first row's export and line, the
+    hash of every row's cells (base `row_key`, `rows_cells`); and the same
+    hash at each place an export read (`path_of`) holds a row like the
+    first (an overlapping download), that key among them. ('', ()) with
+    none. The hash is over the event's own rows, which no other event
+    holds, so it needs no repeat number (a parser numbers two identical
+    rows of one export, each its own UNBOOKED line: base `row_key`)."""
+    from taxjson.lib.brokerages.base import row_cells, row_key, rows_cells
+    first = next((c for c in cils if id(c) in path_of), None)
+    if first is None:
+        return '', ()
+    cells = rows_cells([c.cells for c in cils])
+    key = row_key(path_of[id(first)][0], first.line, cells)
+    like = row_cells(first.cells)
+    return key, tuple(sorted({key} | {
+        row_key(path, row.line, cells) for path, row in path_of.values()
+        if row_cells(row.cells) == like}))
+
+
+def _rbc_rows_of(path: Path, path_of: Dict[int, Tuple[str, Any]]
+                 ) -> List[Any]:
+    """The rows of the RBC export `path` (the parser's `read_rbc_rows`),
+    each noted in `path_of` by its id, with its export: a spin-off's
+    cash-in-lieu rows name their UNBOOKED line by their key
+    (`_cil_row_keys`, backlog TJ-5663)."""
+    from taxjson.lib.brokerages.rbc_direct import read_rbc_rows
+    rows = read_rbc_rows(Path(path)).rows
+    path_of.update((id(x), (str(path), x)) for x in rows)
+    return rows
 
 
 def parse_rbc_corporate_actions(
@@ -125,8 +165,8 @@ def parse_rbc_corporate_actions(
     them): a spin-off booked under a temporary code that the map already
     renames needs no "map it" warning."""
     from taxjson.lib.brokerages.base import income_facts_from_description
-    from taxjson.lib.brokerages.rbc_direct import read_rbc_rows
-    rows = read_rbc_rows(Path(csv_path)).rows
+    path_of: Dict[int, Tuple[str, Any]] = {}        # (`_rbc_rows_of`)
+    rows = _rbc_rows_of(csv_path, path_of)
 
     # Company name → the real ticker it trades under (a merger removal is
     # booked under a temporary code; the same security's dividend / trade
@@ -139,7 +179,7 @@ def parse_rbc_corporate_actions(
         if Path(other).resolve() == Path(csv_path).resolve():
             continue
         try:
-            other_files.append(read_rbc_rows(Path(other)).rows)
+            other_files.append(_rbc_rows_of(other, path_of))
         except Exception:
             continue
         lookup_rows.extend(other_files[-1])
@@ -467,7 +507,7 @@ def parse_rbc_corporate_actions(
             fmv=0.0, currency=r.currency or 'USD',
             target_currency=r.currency or 'USD',
             account=account,
-            **_cil_fields(cils, sized=True),
+            **_cil_fields(cils, sized=True, path_of=path_of),
             # Who is entitled, as Questrade's (a US §355 allocation,
             # TJ-0951, TJ-1193).
             record_date=income_facts_from_description(r.desc).get(

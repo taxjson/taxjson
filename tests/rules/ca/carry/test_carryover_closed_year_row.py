@@ -15,7 +15,7 @@ from pathlib import Path
 
 from tax_rules import rule
 from taxjson.rules import ids as R
-from _support.years_carryover_ledger import _cli
+from _support.years_carryover_ledger import _cli, _ledger_on_books
 from _support.years_carryover_folders import _nets, _row, _trades, _ok, _build_years, _SALES
 
 from taxjson.bin.taxjson_carryover import build_canada_ledger
@@ -530,11 +530,23 @@ class TestEveryReader(unittest.TestCase):
             (y / "taxjson.toml").write_text((y / "taxjson.toml").read_text().replace(
                 "2021 = 40.00", "2021 = 40.00, 2023 = 20.00"))
             _ok(_cli(y, "close-year", "--yes"))
-            doc = json.loads(_ok(_cli(y, "carryover", "--on-books", "--json")).stdout)
+            doc = _ledger_on_books(y)
             r = _row(doc, 2023)
             self.assertNotIn("balance_from_lock", r)
             # The whole balance: the close caps it (TJ-1473). As before a close.
             self.assertEqual((r["carried_back"], r["carryforward_balance"]), (40.0, 0.0))
+
+    def test_reading_the_ledger_leaves_the_commands_counted_messages(self):
+        """TJ-5639: the ledger a command reads is a function call. It was a nested
+        `tjs carryover`, whose end printed the command's counted messages (the
+        `Info: N more like ...` line of a default view, lib/out `fold_summary`)
+        into the stderr it captured, and forgot them."""
+        from unittest import mock
+        from taxjson.lib import out
+        counted = {"k": (5, "Warning: Income year: ZZQA.TO: a made-up note")}
+        with mock.patch.dict(out._FOLD, counted, clear=True):
+            self.assertTrue(_ledger_on_books(self.built / "2023")["rows"])
+            self.assertEqual(out._FOLD, counted)
 
 
 class TestTheNextClose(unittest.TestCase):

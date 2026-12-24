@@ -15,7 +15,7 @@ import json
 import re
 from collections import namedtuple
 from types import MappingProxyType
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from taxjson.lib.cli_diag import InputContentError
 from taxjson.lib.futures_prefixes import FUTURES_PREFIX_GROUP, FUTURES_PREFIXES
@@ -475,21 +475,51 @@ def _parse_map_text(text: str, name: str = "ticker.map",
                 if not any(msg in p for p in problems):
                     problems.append(f"{name}: {msg}")
     if not any("rename cycle" in p for p in problems):
-        for to_base, view in ((False, "GLOBAL"), (True, "base-currency")):
-            ren = merge_renames(tmap, to_base)
-            for pair in sorted(distinct, key=sorted):
-                a, b = sorted(pair)
-                if map_symbol(a, ren) == map_symbol(b, ren):
-                    w, ln = distinct_where[pair]
-                    via = ", ".join(first_rule[s][1] for s in (a, b)
-                                    if s in first_rule)
-                    msg = (f"{w}: DISTINCT {a} {b} ({ln!r}) contradicts "
-                           f"the rename rule(s) at {via}, which pool "
-                           f"both into {map_symbol(a, ren)} ({view} "
-                           f"view) — delete one of the two statements")
-                    if msg not in problems:
-                        problems.append(msg)
+        _rename_contradictions(tmap, distinct, distinct_where, first_rule, problems)
+        problems += _withhold_renamed(side, merge_renames(tmap, False), first_rule)
     return tmap, problems, notes
+
+
+def _rename_contradictions(tmap: "TickerMap", distinct: set,
+                           distinct_where: Dict[frozenset, tuple],
+                           first_rule: Dict[str, tuple], problems: List[str]) -> None:
+    """_parse_map_text: a DISTINCT pair the renames pool into one symbol,
+    in the GLOBAL or the base-currency view, appended to `problems` once
+    each (the map's renames have no cycle)."""
+    for to_base, view in ((False, "GLOBAL"), (True, "base-currency")):
+        ren = merge_renames(tmap, to_base)
+        for pair in sorted(distinct, key=sorted):
+            a, b = sorted(pair)
+            if map_symbol(a, ren) == map_symbol(b, ren):
+                w, ln = distinct_where[pair]
+                via = ", ".join(first_rule[s][1] for s in (a, b)
+                                if s in first_rule)
+                msg = (f"{w}: DISTINCT {a} {b} ({ln!r}) contradicts "
+                       f"the rename rule(s) at {via}, which pool "
+                       f"both into {map_symbol(a, ren)} ({view} "
+                       f"view) — delete one of the two statements")
+                if msg not in problems:
+                    problems.append(msg)
+
+
+def _withhold_renamed(side: Any, ren: Dict[str, str],
+                      first_rule: Dict[str, tuple]) -> List[str]:
+    """A WITHHOLD line on a symbol a GLOBAL (or undated RENAME) line
+    renames: the books, and `tjs divs`, show its payments under the
+    other name, so the line would match none of them (backlog TJ-6176).
+    One problem per such line, naming the rename and the symbol to
+    write."""
+    out = []
+    for sym, lines in sorted(side.withhold.items()):
+        if sym not in ren:
+            continue
+        hop = first_rule.get(sym)
+        via = f" at {hop[1]} ({hop[2]!r})" if hop else ""
+        for _since, _rate, where, line in lines:
+            out.append(f"{where}: WITHHOLD {sym}: the rename{via} books {sym}'s "
+                       f"payments as {ren[sym]}, which `tjs divs` shows: write "
+                       f"the line for {ren[sym]}: {line!r}")
+    return out
 
 
 def _line_syms(kw: str, parts, where: str, line: str,
@@ -589,7 +619,8 @@ def _lookup_named(side) -> frozenset:
     symbol of a QUOTE, CRYPTO, T1135, STABLE or MULT line, every symbol
     of a SIMILAR line and an EXTRACT line's target. A root-wide market
     line (SPLITSHARE, INDEXOPT, SECFUT, EVENING) and a VENUE code name no
-    symbol."""
+    symbol, and a WITHHOLD line states a payer's rate and nothing else: it
+    switches no rule these symbols switch (the listing fix, TJ-6176)."""
     out = set()
     for table in (side.quote, side.crypto, side.t1135, side.stable,
                   side.mult):

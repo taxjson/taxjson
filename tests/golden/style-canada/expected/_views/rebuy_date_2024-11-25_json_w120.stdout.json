@@ -1,6 +1,10 @@
 {
   "any_account": "A buy in ANY of your accounts counts, RRSP and TFSA included; there the loss is denied for good.",
   "as_of_date": "<stamp>",
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "cleared": [],
   "cleared_days": 7,
   "country": "canada",

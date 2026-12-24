@@ -286,7 +286,7 @@ class TestSignaturesAndLayouts(_Layouts):
         self.assertEqual([n for n, _d in mapping_documents(csv)], ["activity.csv.toml", "ws.toml"])
 
     def test_a_frozen_year_hashes_the_layouts_its_books_are_read_with(self):
-        from taxjson.cli.file import _user_layout_copies
+        from taxjson.cli.freeze import _user_layout_copies
         from taxjson.lib.checklist import _fp_key, input_files
         proj = self.root / "proj"
         csv = _project(proj)
@@ -402,7 +402,7 @@ class TestShippedLayouts(_Layouts):
         self.assertNotIn("taxjson ships", buf.getvalue())
 
     def test_a_frozen_year_copies_the_shipped_layout_its_books_are_read_with(self):
-        from taxjson.cli.file import _user_layout_copies
+        from taxjson.cli.freeze import _user_layout_copies
         from taxjson.lib.checklist import _fp_key, input_files
         proj = self.root / "proj"
         _project(proj)
@@ -547,8 +547,12 @@ class TestWealthsimpleLayout(_Layouts):
         kind = "2025-02-03,2025-02-03,99900001,Non-registered,MoneyMovement,EFT,,ZZQ,ZZQ Sample Fund,CAD,25,,,\n"
         txs, out = self._parse(self._rows() + kind)
         self.assertEqual([t["action"] for t in txs], ["BUYSELL"])
-        self.assertIn("1 row(s) mapped to cash carry units and are NOT in the books: "
-                      "activity.csv line 4: action 'MONEYMOVEMENT' carries a quantity", out)
+        # One line a row, named by its key (TJ-5652), its date, symbol and
+        # quantity first (TJ-5663).
+        self.assertRegex(out, r"warning: UNBOOKED: \[row=activity\.csv:4:[0-9a-f]{16}\] "
+                              r"2025-02-03 ZZQ quantity 25 action 'MONEYMOVEMENT' "
+                              r"carries a quantity[^\n]*, mapped to cash: a cash move carries "
+                              r"no shares — NOT in the books")
         self.assertIn(".tt TRANSFER line", out)
         self.assertNotIn("unmapped action", out)
         self.assertNotIn("unclassified", out)

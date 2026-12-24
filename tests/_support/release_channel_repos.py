@@ -4,6 +4,7 @@ Shared from: test_fix_release_channels
 """
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -12,6 +13,7 @@ import unittest
 from pathlib import Path
 import _hermetic
 import _paths
+from _support.release_repo import _GH_STUB, LIVE_WORKFLOW, live_api, public_remote
 
 
 
@@ -54,7 +56,11 @@ class _Repos(unittest.TestCase):
     """A bare `origin` (the dev repo) with three annotated releases on
     main and channels.json (stable v0.2.0, beta v0.3.0), a clone of it,
     and a bare `public` repo holding the same (what the publisher
-    published), read only from the clone."""
+    published), read only from the clone. With `live_workflow` set, the
+    releases carry a live-install.yml that runs their own installer (what
+    promote.sh's live_gate counts)."""
+
+    live_workflow = False
 
     def setUp(self):
         if not shutil.which("git"):
@@ -64,12 +70,26 @@ class _Repos(unittest.TestCase):
         self.origin = self.d / "origin.git"
         self.git(self.d, "init", "-q", "--bare", "-b", "main",
                  str(self.origin))
-        # A gh that answers nothing: promote's GitHub checks never reach
-        # the network from a test (tests/features/install/test_release_promote_and_secret_safeguards.py
-        # drives them with a recording stub).
+        # A gh that answers two questions, offline: the dev repo's tests.yml
+        # run and the public repo's live-install.yml run of every release
+        # passed (promote.sh's ci_gate and live_gate: a forward move asks
+        # them, and so does a fast-lane tag that moves a public channel
+        # forward; no switch skips the second). Every other request fails,
+        # and `gh auth status` too, so the scan of what GitHub serves is
+        # skipped and nothing reaches the network from a test
+        # (tests/features/install/test_release_promote_and_secret_safeguards.py
+        # drives the checks with a recording stub).
         nogh = self.d / "nogh"
         nogh.mkdir()
-        (nogh / "gh").write_text("#!/bin/sh\necho 'gh: offline test stub' >&2\nexit 1\n")
+        passed = {"actions/workflows/tests.yml/runs": {"workflow_runs": [
+            {"id": 4242, "status": "completed", "conclusion": "success"}]}}
+        (self.d / "gh-api.json").write_text(json.dumps(dict(passed, **live_api())))
+        (self.d / "gh-stub.py").write_text(_GH_STUB)
+        q = shlex.quote
+        (nogh / "gh").write_text(
+            "#!/bin/sh\n"
+            f"GH_STUB_LOG={q(str(self.d / 'gh.log'))} GH_STUB_API={q(str(self.d / 'gh-api.json'))} "
+            f"GH_STUB_AUTH=fail exec {q(sys.executable)} -I {q(str(self.d / 'gh-stub.py'))} \"$@\"\n")
         (nogh / "gh").chmod(0o755)
         self.path = f"{nogh}{os.pathsep}{os.environ['PATH']}"
         self.dev = self.d / "dev"
@@ -84,9 +104,13 @@ class _Repos(unittest.TestCase):
                     self.dev / "scripts" / "check-pii.sh")
         shutil.copy(REPO / "scripts" / "hooks" / "pre-push",
                     self.dev / "scripts" / "hooks" / "pre-push")
-        for f in ("land.sh", "github-ci.sh"):
+        for f in ("land.sh", "github-ci.sh", "release-versions.sh"):
             shutil.copy(REPO / "scripts" / f, self.dev / "scripts" / f)
         shutil.copy(REPO / "install.sh", self.dev / "install.sh")
+        if self.live_workflow:
+            wf = self.dev / ".github" / "workflows" / "live-install.yml"
+            wf.parent.mkdir(parents=True)
+            wf.write_text(LIVE_WORKFLOW)
         for i, tag in enumerate(("v0.1.0", "v0.2.0", "v0.3.0")):
             (self.dev / "f.txt").write_text(f"{i}\n")
             (self.dev / "CHANGELOG.md").write_text(
@@ -103,9 +127,7 @@ class _Repos(unittest.TestCase):
         self.git(self.d, "init", "-q", "--bare", "-b", "main",
                  str(self.public))
         self.git(self.dev, "push", "-q", str(self.public), "main", "--tags")
-        self.git(self.dev, "remote", "add", "public", str(self.public))
-        self.git(self.dev, "remote", "set-url", "--push", "public",
-                 "DISABLED")
+        public_remote(self.git, self.dev, self.public)
 
     def publish(self, *refs):
         """What the publisher does: the public repo gets these refs."""

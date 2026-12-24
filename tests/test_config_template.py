@@ -157,15 +157,15 @@ class TestTemplateCompleteness(unittest.TestCase):
 class TestInitScaffold(unittest.TestCase):
     def test_scaffold_effective_config(self):
         for country, accounts in (
-                ("canada", ["margin", "tfsa", "rrsp", "crypto"]),
-                ("usa", ["margin", "roth", "401k", "crypto"])):
+                ("canada", ["margin", "tfsa", "rrsp"]),
+                ("usa", ["margin", "roth", "401k"])):
             text, names = CT.render_init(country, 2025, tz="Europe/Paris")
             doc = tomllib.loads(text)
             self.assertEqual(list(doc), ["settings", "accounts"])
             self.assertEqual(list(doc["accounts"]), accounts)
             self.assertEqual(names, tuple(accounts))
-            self.assertEqual(doc["accounts"]["crypto"],
-                             {"type": "taxable", "crypto": True})
+            # (written commented out: TJ-6230)
+            self.assertNotIn("crypto", doc["accounts"])
             s = doc["settings"]
             self.assertEqual(s["local_timezone"], "Europe/Paris")
             want = {"year": 2025, "country": country,
@@ -203,13 +203,14 @@ class TestInitScaffold(unittest.TestCase):
         self.assertTrue(TZ.valid_timezone("UTC"))
 
     def test_only_the_scaffold_accounts_no_example_account(self):
-        # The owner: init shows margin/tfsa/rrsp/crypto (US: margin/roth/
-        # 401k/crypto) and nothing else — no commented example account,
-        # just a note on adding one.
+        # The owner: init shows margin/tfsa/rrsp (US: margin/roth/401k)
+        # and nothing else — no commented example account but the crypto
+        # account, written commented out (the owner's decision of
+        # 2026-12-22, TJ-6230), just a note on adding one.
         for country, names in CT.SCAFFOLD_ACCOUNTS.items():
             text, accts = CT.render_init(country, 2025)
             self.assertEqual(tuple(accts), names)
-            self.assertNotRegex(text, r"(?m)^#\s*\[accounts\.(?!NAME\])")
+            self.assertNotRegex(text, r"(?m)^#\s*\[accounts\.(?!NAME\]|crypto\]$)")
             self.assertIn("More accounts: add an [accounts.NAME] table", text)
 
     def test_a_previous_example_account_is_regenerated_not_kept(self):
@@ -506,7 +507,8 @@ def _renders():
 
 
 def _is_account(table):
-    return table == "# [accounts.NAME]" or table.startswith("[accounts.")
+    # (the crypto account the scaffold writes commented out too: TJ-6230)
+    return table == "# [accounts.NAME]" or table.startswith(("[accounts.", "# [accounts."))
 
 
 def _expected_order(table, keys):
@@ -583,7 +585,8 @@ class TestLayout(unittest.TestCase):
                 for g in groups:
                     cols = set()
                     for i, key, _c, _col in g:
-                        if table.startswith(("[accounts.", "[[")):
+                        if table.startswith(("[accounts.", "[[")) or (
+                                _is_account(table) and table != "# [accounts.NAME]"):
                             continue     # compact: no comments
                         if key not in inl or len(lines[i]) > 100:
                             continue

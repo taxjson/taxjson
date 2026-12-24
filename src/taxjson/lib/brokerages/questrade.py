@@ -4,7 +4,7 @@ import csv
 import io
 import math
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple, NamedTuple
@@ -14,6 +14,7 @@ from taxjson.lib.cross_listings import _BRW_JOURNAL_RE
 from taxjson.lib.symbol_codes import _get_desc_key
 from taxjson.parsers.protocol import Outcome, Row, builds
 from taxjson.lib.brokerages.base import (BaseBrokerage, BrokerageParseError,
+                                         carried_text,
                                          is_taxable_account_type, plan_shelter_of,
                                          check_account_plans,
                                          check_account_plans_across,
@@ -35,10 +36,13 @@ from taxjson.lib.brokerages.base import (BaseBrokerage, BrokerageParseError,
                                          shown_name, zero_units_refusal)
 from taxjson.lib.markets_data import known_suffixes
 from taxjson.parsers.toolbox.assets import QTY_ZERO
-from taxjson.parsers.toolbox.money import money_close
+from taxjson.parsers.toolbox.money import (RefundPlanRow, fold_commission_refund,
+                                           money_close, plan_refunds,
+                                           refund_advice)
 from taxjson.parsers.toolbox.expiry import (non_option_expiry_booking_date,
                                             option_expiry_booking_date)
 from taxjson.model import money as M
+from taxjson.model.transaction import TaxTransaction
 from taxjson.parsers.toolbox.descriptions import (PIL_DESC_RE, REINV_CUR,
                                                   _parse_div_qty_rate,
                                                   REINV_CUR_RE,
@@ -46,6 +50,10 @@ from taxjson.parsers.toolbox.descriptions import (PIL_DESC_RE, REINV_CUR,
                                                   reinvest_identity_error,
                                                   reinvest_row_price)
 
+
+# The fields of a booked row (model/transaction `TaxTransaction`): a trade's
+# copies are keyed by the id of the row it books (`_planned_copy`, TJ-6097).
+_TX_FIELDS = frozenset(f.name for f in fields(TaxTransaction))
 
 _DATE_FMT = "%Y-%m-%d %I:%M:%S %p"
 # Every date shape a Questrade export reaches the parser in: the web
@@ -115,9 +123,24 @@ _FEE_SHARES_TICKER_RE = re.compile(
     r'(?:#|\b\d[\d,]*(?:\.\d+)?)\s*SHARES\s+([A-Z][A-Z0-9.\-]*)',
     re.IGNORECASE)
 # A quantity-bearing zero-cash DIS row of a spinoff / rights chain — a
-# corporate-action leg taxjson-corp-actions books (same marker it uses).
+# corporate-action leg taxjson-corp-actions books (`qt_ca_leg`, the one
+# rule both read). Questrade encodes a spin-off in 2-3 DIS rows: "...
+# SPINOFF ON 100 SHS FROM SEC# X000003 ..." (the warrant received), "...
+# SPINOFF ... RELEASING AS RIGHTS DIST" (taken back), "... PENDING RTS DIST
+# ON 1000 SHS REC ..." (the rights credited, no SPINOFF word): either word.
 _QT_CA_LEG_RE = re.compile(r'\b(SPINOFF|RTS\s+DIST|RIGHTS\s+DIST)\b',
                            re.IGNORECASE)
+# A chain's identity, the same in every leg (`qt_chain_key`): its parent's
+# SEC# code and name, its share count (thousands commas part of the
+# number: '[\d.]+' stopped at the comma, missed 'ON 1,500 SHS' and showed a
+# 150-for-1 ratio, audit S073-02) and its record and pay dates.
+_QT_PARENT_RE = re.compile(
+    r'FROM\s+SEC#\s+(\S+)\s+(.+?)\s+REC\s', re.IGNORECASE,
+)
+_QT_ON_SHS_RE = re.compile(
+    r'\bON\s+(\d{1,3}(?:,\d{3})+(?:\.\d+)?|[\d.]+)\s+SHS\b', re.IGNORECASE)
+_QT_REC_PAY_RE = re.compile(
+    r'\bREC\s+(\S+)\s+PAY\s+(\S+)', re.IGNORECASE)
 # A BRW listing journal's book value: "... JOURNAL POSITION FROM CAD BOOK
 # VALUE: $2468.13 CNV@ 1.3579" (carried as evidence, like RBC's).
 _BRW_BOOK_VALUE_RE = re.compile(
@@ -158,15 +181,231 @@ _QT_CASH_MOVE_TYPES = ('Deposits', 'Withdrawals', 'Contributions')
 _QT_KNOWN_CODES = frozenset(('Buy', 'Sell', 'DIV', 'DIS', 'TF6', 'FCH', 'INT',
                              'LFJ', 'CIL', 'REI', 'BRW', 'FXT', 'EXP', 'ASN',
                              'EX') + _QT_CASH_MOVE_CODES)
+# A commission refunded on a trade, posted under a cash Activity Type (the
+# owner's ruling of 2026-12-05, backlog TJ-5689; RBC's twin is its "ADJ -
+# ACCOUNT ADJUSTMENT CAF - TRADE REBATES" row): an adjustment's action code
+# under Deposits, Withdrawals or Contributions whose Description starts
+# with the words of a trade or commission rebate, on a row of no Quantity
+# whose cash is its Net Amount alone (`_qt_refund_amount`). It is no income
+# and no deposit: it lowers the commission of the trade it refunds. Another
+# code with those words, the code with other words or with the words inside
+# other ones ("NON-TRADE REBATE": the review of TJ-5689), and either under
+# another Activity Type (a row under Fees and rebates stays a FEE row) stay
+# what they were.
+_QT_REFUND_CODES = ('ADJ',)
+_QT_REFUND_RE = re.compile(r'^\s*(?:TRADE|COMMISSION)\s+REBATES?\b', re.I)
 # The cells a row's money is in, in the order a message names them: a row no
 # branch books with any of them not 0 moved cash, and is never a plain skip
 # (TJ-5614; RBC tests its Value, the generic importer its amount and fee).
 _QT_MONEY_COLUMNS = ('Net Amount', 'Gross Amount', 'Commission')
+# Why a non-event of this parser may carry money or a quantity
+# (parsers.protocol `Outcome.money_ok`, the template's money rule: backlog
+# TJ-5668).
+_QT_FX_OK = ("the account's own cash between currencies: the file's cash "
+             "events hold both legs, the position books none (docs/limits.md)")
+_QT_CASH_MOVE_OK = ("a deposit, a withdrawal or a contribution of cash (no "
+                    "symbol, no quantity): a cash move the file's cash events "
+                    "hold, no income")
+_QT_CA_LEG_OK = ("a leg of a spin-off or rights chain with units and no cash "
+                 "in any money cell: the corporate-action stage of `tjs run` "
+                 "reads the chain from the export and books it after the "
+                 "election, or names it in its own UNBOOKED line when it "
+                 "cannot tell which security the units are "
+                 "(lib/corp_actions; the parse's note says so when run "
+                 "without it)")
+_QT_JOURNAL_OK = ("a transfer journal of cash alone (no shares moved): a cash "
+                  "move the file's cash events hold, no income")
+_QT_FEE_COUNT_OK = ("a fee row with every money cell 0: a Quantity on it is "
+                    "what the fee was charged on, not shares moved (TJ-5657)")
 
 
 def _canon_action(raw: Optional[str]) -> str:
     a = (raw or '').strip()
     return _QT_ACTION_CANON.get(a.upper(), a.upper())
+
+
+def _qt_split_words(desc: str) -> bool:
+    """A description that says a stock split (`_is_stock_split`)."""
+    du = (desc or '').upper()
+    return 'STK SPLIT' in du or 'STOCK SPLIT' in du
+
+
+def qt_ca_leg(row: Dict[str, Any]) -> bool:
+    """Whether a row is a leg of a spin-off or rights chain that
+    taxjson-corp-actions books (`parse_questrade_corporate_actions`):
+    Action DIS as the parser reads it (`_canon_action`: ` dis ` too), a
+    description naming the chain (`_QT_CA_LEG_RE`), and no stock split's or
+    stock dividend's words (the parser books those rows itself, its split and
+    stock-dividend branches first: a row the stage read as a leg too was booked
+    twice). The one rule for the stage that books the legs and the parser that
+    leaves them to it, and says so (`_build_dividend`; whatever the row's
+    Activity Type when it moves shares, `classify`): a leg under Action DIV
+    was announced as booked by the stage, which read Action `DIS` as written
+    alone, and its shares were booked by no one (backlog TJ-5901)."""
+    desc = row.get('Description') or ''
+    return (_canon_action(row.get('Action')) == 'DIS'
+            and bool(_QT_CA_LEG_RE.search(desc))
+            and not _qt_split_words(desc) and not _STK_DIV_RE.search(desc))
+
+
+def qt_journal_leg(row: Dict[str, Any], q: float) -> bool:
+    """Whether a row of Quantity `q` is a BRW journal leg: Action BRW as the
+    parser reads it (`_canon_action`), a description naming JOURNAL, units
+    moved. The one rule for the branch that books it (`classify`,
+    `_build_journal`), the position plan's route (`_qt_route`) and, through
+    that route, the journal plan (`_plan_qt_journals`), which pairs the legs worded
+    "JOURNAL POSITION TO|FROM <CUR>" and says each other one: a leg worded
+    otherwise was booked with no word, the plan reading that wording alone
+    (backlog TJ-5904)."""
+    return (_canon_action(row.get('Action')) == 'BRW'
+            and 'JOURNAL' in (row.get('Description') or '').upper() and abs(q) > 1e-9)
+
+
+def qt_cil_row(row: Dict[str, Any]) -> bool:
+    """Whether a row is a cash in lieu of a fraction (Action CIL as the
+    parser reads it, `_CIL_RE`'s words): the parser's branch (`classify`) and
+    the stage's reading of a spin-off's fraction take the same rows."""
+    return (_canon_action(row.get('Action')) == 'CIL'
+            and bool(_CIL_RE.search(row.get('Description') or '')))
+
+
+def qt_chain_key(description: str, symbol: str) -> tuple:
+    """A leg's chain: its record and pay dates, its share count and its
+    parent's SEC# code, which every leg names (a placeholder leg carries no
+    Symbol, its reversal and repost the real one: the dates and the count
+    are the chain's identity, the symbol only the fallback; two parents'
+    spin-offs on the same dates and count were one chain, TJ-0751)."""
+    m_rp = _QT_REC_PAY_RE.search(description)
+    if not m_rp:
+        return ('symbol', symbol)
+    m_shs = _QT_ON_SHS_RE.search(description)
+    m_par = _QT_PARENT_RE.search(description)
+    return ('chain', m_rp.group(1), m_rp.group(2),
+            m_shs.group(1).replace(',', '') if m_shs else '',
+            m_par.group(1).strip().upper() if m_par else '')
+
+
+def qt_chain_groups(legs: List[Dict[str, Any]]) -> Dict[tuple, List[Dict[str, Any]]]:
+    """The legs (dicts with their `description` and `symbol`) by chain
+    (`qt_chain_key`), in their order; a leg that names no parent joins the
+    chain of its dates and share count when exactly one parent's chain has
+    them. The stage books each chain (`parse_questrade_corporate_actions`)
+    and the position plan counts it (`_plan_qt_chains`) from these groups."""
+    groups: Dict[tuple, List[Dict[str, Any]]] = {}
+    for leg in legs:
+        groups.setdefault(qt_chain_key(leg['description'], leg['symbol']),
+                          []).append(leg)
+    for key in [k for k in groups if k[0] == 'chain' and not k[4]]:
+        sib = [k for k in groups
+               if k[0] == 'chain' and k[1:4] == key[1:4] and k[4]]
+        if len(sib) == 1:
+            groups[sib[0]].extend(groups.pop(key))
+    return groups
+
+
+def qt_listing_currency(row: Dict[str, Any]) -> str:
+    """A row's listing currency as the stage reads it: the Currency cell
+    (USD when blank), a CAD row that says EXCHANGE RATE a US security
+    bought from the CAD side."""
+    cur = (row.get('Currency') or 'USD').strip().upper()
+    if cur == 'CAD' and _FX_SETTLED_RE.search(row.get('Description') or ''):
+        cur = 'USD'
+    return cur
+
+
+def qt_traded_listings(rows) -> Dict[str, set]:
+    """{bare symbol: listing currencies} from the Trades and Transfers rows
+    of an account's exports that are no chain leg (`qt_ca_leg`: a leg under
+    Trades or Transfers is the child's row, named by the parent's company,
+    TJ-5901), under a ticker, not a code: where a chain's units are booked
+    (`qt_chain_target`)."""
+    out: Dict[str, set] = {}
+    for row in rows:
+        if ((row.get('Activity Type') or '').strip() not in ('Trades', 'Transfers')
+                or qt_ca_leg(row)):
+            continue
+        sym = re.sub(r'\.TO$', '', (row.get('Symbol') or '').strip().lstrip('.'),
+                     flags=re.IGNORECASE)
+        if not sym or _INTERNAL_CODE_RE.match(sym):
+            continue
+        out.setdefault(sym.upper(), set()).add(qt_listing_currency(row))
+    return out
+
+
+def qt_chain_target(symbol: str, currency: str, traded: Dict[str, set],
+                    parent_listing: str = '') -> Tuple[str, str, bool]:
+    """(bare symbol, listing currency, whether the parent decided it) of a
+    chain booked under `symbol`, its first leg's `currency`: the listing
+    its own trades have when they have one (`traded`, `qt_traded_listings`);
+    else a CAD leg under a US-listed parent is the US listing too; else the
+    leg's currency; a `.TO` symbol with no one traded listing the CAD one."""
+    bare = re.sub(r'\.TO$', '', symbol.lstrip('.'), flags=re.IGNORECASE)
+    cur = (currency or 'USD').upper()
+    listings = traded.get(bare.upper()) or set()
+    by_parent = False
+    if len(listings) == 1:
+        listing = next(iter(listings))
+    else:
+        by_parent = cur == 'CAD'
+        listing = 'USD' if by_parent and parent_listing == 'USD' else cur
+    if symbol.upper().endswith('.TO') and len(listings) != 1:
+        listing, by_parent = 'CAD', False
+    return bare, listing, by_parent
+
+
+def qt_parents(rows) -> Tuple[Dict[str, set], Dict[tuple, list]]:
+    """The tables a chain's parent is looked up in (`qt_chain_parent`), from
+    the Trades and Transfers rows of an account's exports (every one: the
+    parent is usually bought in an earlier export than the DIS row's, the
+    2026-09 audit) that are no chain leg (`qt_ca_leg`: such a leg names the
+    child by the parent's company, TJ-5901), under a ticker, not a code:
+    company-name key -> {(ticker, listing currency)}, and (ticker, listing
+    currency) -> [(ISO day, quantity)]. A Quantity is the parser's strict
+    number: a decimal comma is refused, never read 100x too large (the
+    S072-17 sibling)."""
+    names: Dict[str, set] = {}
+    moves: Dict[tuple, list] = {}
+    for row in rows:
+        if ((row.get('Activity Type') or '').strip() not in ('Trades', 'Transfers')
+                or qt_ca_leg(row)):
+            continue
+        sym = re.sub(r'\.TO$', '', (row.get('Symbol') or '').strip().lstrip('.'),
+                     flags=re.IGNORECASE)
+        if not sym or _INTERNAL_CODE_RE.match(sym):
+            continue
+        lst = qt_listing_currency(row)
+        key = _get_desc_key(row.get('Description') or '')
+        if key:
+            names.setdefault(key, set()).add((sym, lst))
+        q = parse_strict_number(row.get('Quantity'), field='Quantity',
+                                where=f"Questrade {row.get('Symbol') or ''} "
+                                      f"row of {row.get('Transaction Date')}",
+                                allow_blank=True, blank=0.0)
+        moves.setdefault((sym, lst), []).append(
+            ((row.get('Transaction Date') or '').strip()[:10], q))
+    return names, moves
+
+
+def qt_chain_parent(rows: List[Dict[str, Any]], parents) -> Tuple[str, str, list]:
+    """(SEC# code, company name, listings) of a chain's parent, as the
+    corporate-action stage books it and the position plan places the chain
+    (`qt_chain_target`'s `parent_listing`: one listing is the parent's): the
+    first leg whose words name it (`_QT_PARENT_RE`), and the [(ticker,
+    listing currency)] its name trades under in `parents` (`qt_parents`).
+    Several (an interlisted company) are narrowed to the one held on the
+    chain's first day when one is, never taken by file order (audits
+    S073-05, S074-08)."""
+    names, moves = parents
+    code = name = ''
+    for r in rows:
+        m = _QT_PARENT_RE.search(r['description'])
+        if m:
+            code, name = m.group(1).strip(), m.group(2).strip()
+            break
+    day = min(r['date'] for r in rows)[:10]    # the stage's raw cell, the plan's ISO day
+    cands = sorted(names.get(_get_desc_key(name)) or ()) if name else []
+    held = [c for c in cands if sum(q for d, q in moves.get(c, ()) if d <= day) > 1e-9]
+    return code, name, (held if len(cands) > 1 and len(held) == 1 else cands)
 
 
 def _qt_cash_kind(action: str, atype: str) -> bool:
@@ -179,6 +418,29 @@ def _qt_cash_kind(action: str, atype: str) -> bool:
     return (action == 'FXT' or atype == 'FX conversion'
             or action in _QT_CASH_MOVE_CODES or atype in _QT_CASH_MOVE_TYPES
             or action in ('TF6', 'LFJ') or atype == 'Transfers')
+
+
+def _qt_refund_amount(row: Dict[str, Any]) -> Optional[float]:
+    """The cash of a commission refund row (its Net Amount, signed), or
+    None for a row the rule does not take (`_QT_REFUND_CODES`,
+    `_QT_REFUND_RE`, a cash Activity Type; no Quantity, no Gross Amount, no
+    Commission, each cell read): the one test classify, the account's plan
+    (`_plan_qt_refunds`) and the cash events share. A row with a cell that
+    is no number is not one: the reading that names the cell stays the one
+    it had."""
+    if not ((row.get('Activity Type') or '').strip() in _QT_CASH_MOVE_TYPES
+            and _canon_action(row.get('Action')) in _QT_REFUND_CODES
+            and _QT_REFUND_RE.match(row.get('Description') or '')):
+        return None
+    try:
+        qty, gross, comm, net = (
+            parse_strict_number(row.get(c), field=c, allow_blank=True, blank=0.0)
+            for c in ('Quantity', 'Gross Amount', 'Commission', 'Net Amount'))
+    except (ValueError, BrokerageParseError):
+        return None
+    if abs(qty) > 1e-9 or abs(gross) >= 0.005 or abs(comm) >= 0.005:
+        return None
+    return net
 
 
 def _is_qt_header(row: Dict[str, Any]) -> bool:
@@ -405,6 +667,38 @@ class QtAccountContext:
     rows_planned: bool = False
     positions: Dict[Tuple[str, str], List[Tuple[str, float]]] = field(
         default_factory=dict)
+    # The spin-off or rights chains whose booking the plan cannot place
+    # (`_plan_qt_chains`): a split whose side they could change is refused
+    # (`chain_doubt`), never read on a guess (TJ-5900).
+    unsure_chains: List["QtUnsureChain"] = field(default_factory=list)
+    # Commission refunds (`_qt_refund_amount`, backlog TJ-5689), planned
+    # with them (`_plan_qt_refunds`), by (file, line) of every copy of a
+    # row: the refunds booked against a trade (-> that trade's file as
+    # messages name it, its line and what it is), the ones no trade took
+    # (-> why), and each trade's refunds [(day, cash)].
+    refund_trade: Dict[Tuple[str, int], Tuple[str, int, str]] = field(
+        default_factory=dict)
+    refund_unmatched: Dict[Tuple[str, int], str] = field(default_factory=dict)
+    trade_refunds: Dict[Tuple[str, int], List[Tuple[str, float]]] = field(
+        default_factory=dict)
+
+    def chain_doubt(self, listing: str, date: str, account: str,
+                    pos: float) -> Optional["QtUnsureChain"]:
+        """The first chain the plan could not place (`unsure_chains`),
+        dated before `date`, that could be booked on `listing` in broker
+        account `account` and whose units, its own or with the earlier
+        such chains' (each one's most), could turn the position `pos` from
+        long to short or back, else None: two chains each too small to turn
+        it were read one at a time, and the split booked on the guess."""
+        short, most = pos < -1e-9, 0.0
+        for ch in self.unsure_chains:
+            if (ch.date >= date or listing not in ch.listings
+                    or (account and ch.accounts and account not in ch.accounts)):
+                continue
+            most += max(ch.units, default=0.0)
+            if any((pos + c < -1e-9) != short for c in (*ch.units, most)):
+                return ch
+        return None
 
     def add_codes_note(self) -> None:
         """ONE note per account for every internal code booked under a
@@ -457,6 +751,7 @@ class QtAccountContext:
         self.rows_planned = True
         _plan_qt_reversals(self, helper)
         _plan_qt_positions(self, helper)
+        _plan_qt_refunds(self, helper)
 
     def position_on(self, listing: str, date: str, *,
                     before: bool = False, account: str = '') -> float:
@@ -474,7 +769,8 @@ def build_qt_account_context(paths, *, helper=None) -> QtAccountContext:
     by_name: Dict[tuple, set] = {}
     where: Dict[str, str] = {}
     trade_keys: set = set()
-    # {(listing, date, quantity, the row's content): {file: copies}}.
+    # {(listing, date, quantity, a trade's booked row's id: `_planned_copy`,
+    # else the row's content): {file: copies}}.
     copies: Dict[tuple, Dict[str, int]] = {}
     for k in files:
         for lineno, row in _read_qt_rows(Path(k)):
@@ -484,7 +780,10 @@ def build_qt_account_context(paths, *, helper=None) -> QtAccountContext:
                     (row.get('Account Type') or '').strip())
                 ctx.plan_files.setdefault(acct, set()).add(k)
             act = (row.get('Activity Type') or '').strip()
-            if act not in ('Trades', 'Transfers'):
+            if act not in ('Trades', 'Transfers') or qt_ca_leg(row):
+                # (a chain's leg is no trade of its listing: under Trades or
+                # Transfers it named the child by the parent's company and
+                # bound the parent's dotted dividends to it, TJ-5901)
                 continue
             sym = (row.get('Symbol') or '').strip().lstrip('.').upper()
             cur = (row.get('Currency') or '').strip().upper()
@@ -521,7 +820,11 @@ def build_qt_account_context(paths, *, helper=None) -> QtAccountContext:
                 net = _qt_cell_value(row, 'Net Amount')
             except BrokerageParseError:
                 net = (row.get('Net Amount') or '').strip()  # parse_file names it
+            # A trade by the id of the row it books, as the book keeps its
+            # copies (`_planned_copy`, TJ-6097); a transfer by its cells.
+            booked = helper._planned_copy(row, lineno)
             per = copies.setdefault(
+                (listing, dt.strftime('%Y-%m-%d'), q, acct, *booked) if booked else
                 (listing, dt.strftime('%Y-%m-%d'), q, acct, action,
                  (row.get('Symbol') or '').strip().upper(),
                  ' '.join(desc.split()).upper(), net, cur), {})
@@ -624,16 +927,21 @@ def _plan_qt_journals(ctx: QtAccountContext, helper) -> None:
     lines as a ticker.map JOURNAL line would). An internal code whose
     rows have a journal leg's description in the same account and
     currency is that leg's listing (journal_codes). A leg with no
-    partner is said as ATTENTION, naming both shapes."""
+    partner is said as ATTENTION, naming both shapes. The plan reads the
+    rows the parse books as journal legs, and a leg of that wording under
+    Transfers, which the transfer branch books as a TRANSFER (its code
+    resolved through it, its lone leg said), and no others (`_qt_route`,
+    in classify's order: a leg of either wording under Dividends, an FX
+    conversion or a fee is that branch's, and was said "booked as a
+    transfer leg" though it was not); one whose words are not that shape
+    has no partner the plan can find, and is said too, booked on its own
+    Symbol cell as before (TJ-5904)."""
     legs: List[Dict[str, Any]] = []
     for k in ctx.files:
         for lineno, row in _read_qt_rows(Path(k)):
             if _canon_action(row.get('Action')) != 'BRW':
                 continue
             desc = row.get('Description') or ''
-            m = _BRW_JOURNAL_RE.search(desc)
-            if not m:
-                continue
             try:
                 q = parse_strict_number(row.get('Quantity'),
                                         field='Quantity', allow_blank=True,
@@ -642,7 +950,20 @@ def _plan_qt_journals(ctx: QtAccountContext, helper) -> None:
                 continue                 # parse_file names the row
             dt = helper.parse_date(
                 (row.get('Transaction Date') or '').strip(), *_DATE_FMTS)
-            if dt is None or abs(q) < 1e-9:
+            route, m = _qt_route(row, helper, q), _BRW_JOURNAL_RE.search(desc)
+            if dt is None or not (route == 'journal' or (
+                    route == 'transfer' and m and qt_journal_leg(row, q))):
+                continue                 # another branch's row, or none's
+            if not m:
+                # Booked as a journal leg, with no partner the plan can
+                # find: said. A blank Symbol `_build_journal` refuses.
+                cell = (row.get('Symbol') or '').strip()
+                if cell:
+                    ctx.messages.append(_journal_attention(
+                        k, lineno, desc, q,
+                        helper.apply_currency_suffix(
+                            cell.upper(), (row.get('Currency') or '').strip().upper()),
+                        None))
                 continue
             legs.append({
                 'file': k, 'line': lineno, 'q': q, 'desc': desc,
@@ -720,17 +1041,32 @@ def _plan_qt_journals(ctx: QtAccountContext, helper) -> None:
         # The journal's source and target currencies, from this leg.
         src, dst = ((g['cur'], g['to']) if g['q'] < 0
                     else (g['to'], g['cur']))
-        nm = (g['key'] or g['desc'][:60]).strip()
-        ctx.messages.append(
-            f"warning: ATTENTION: {shown_name(Path(g['file']))} line "
-            f"{g['line']}: a BRW journal row ({g['desc'][:90]!r}, "
-            f"{g['q']:+g}) has no partner — a currency journal is TWO "
+        ctx.messages.append(_journal_attention(
+            g['file'], g['line'], g['desc'], g['q'], moved,
+            ((g['key'] or g['desc'][:60]).strip(), src, dst)))
+
+
+def _journal_attention(file, line: int, desc: str, q: float, moved: str,
+                       shape: Optional[Tuple[str, str, str]]) -> str:
+    """The ATTENTION of a BRW journal leg the plan pairs with no other row
+    (`_plan_qt_journals`): `shape`, (name, source, target currency) when its
+    words say them, else None (worded otherwise: TJ-5904)."""
+    nm, src, dst = shape or ('<NAME>', 'CAD', 'USD')
+    why = ("has no partner" if shape else
+           "is not worded '<NAME> JOURNAL POSITION TO|FROM <CUR>', so it has no "
+           "partner the parser can pair")
+    other = "" if shape else ", or the other way"
+    join = ("so its units do not move to the other line" if shape else
+            "so its units move to the other line only if `tjs run` joins the "
+            "two lines by their transfer journal (it says each pair it joins)")
+    return (f"warning: ATTENTION: {shown_name(Path(file))} line "
+            f"{line}: a BRW journal row ({desc[:90]!r}, "
+            f"{q:+g}) {why} — a currency journal is TWO "
             f"rows of one account on one day with the same quantity: "
             f"'{nm} JOURNAL POSITION TO {dst}' (-units, in {src}) and "
             f"'{nm} JOURNAL POSITION FROM {src} BOOK VALUE: $X CNV@ r' "
-            f"(+units, in {dst}). Booked as a transfer leg of "
-            f"{moved} on its own, so its units do not move to the "
-            f"other line: check that the export holds both rows "
+            f"(+units, in {dst}){other}. Booked as a transfer leg of "
+            f"{moved} on its own, {join}: check that the export holds both rows "
             f"(re-export the day), or book the move in a .tt file.")
 
 
@@ -791,7 +1127,7 @@ def scan_code_uses(paths, *, helper=None) -> list:
             act = (row.get('Activity Type') or '').strip()
             action = _canon_action(row.get('Action'))
             transfer = act == 'Transfers' or action == 'TF6'
-            leg = bool(_QT_CA_LEG_RE.search(desc))
+            leg = qt_ca_leg(row)
             d1 = ' '.join(desc.split())
             if d1 and d1 not in descs.setdefault(sym, []):
                 descs[sym].append(d1)
@@ -883,7 +1219,7 @@ def _qt_reversal_kind(row, helper) -> Optional[Tuple[tuple, bool, str]]:
         if sym is None:
             return None
         return ('STK DIV', sym, M.units(abs(qty), 6), 0.0), qty < 0, date
-    if action == 'CIL' and _CIL_RE.search(desc):
+    if qt_cil_row(row):
         try:
             frac = desc_number(_CIL_RE.search(desc).group(1))
         except BrokerageParseError:
@@ -972,19 +1308,65 @@ def _plan_qt_reversals(ctx: QtAccountContext, helper) -> None:
                     bucket.setdefault(f, set()).add(lines[oi])
 
 
-def _qt_position_event(row, h, journal: Optional[Dict[str, Any]] = None
-                       ) -> Optional[Tuple[str, str, str, float]]:
-    """(broker account, listing, date, signed change in shares) of a row
-    that moves a listed position, else None: a Buy or Sell, a transfer,
-    an assignment's or exercise's stock leg (its cash says the side), a
-    BRW journal leg (`journal`: its planned leg, _plan_qt_journals), and
-    a split, stock dividend or reinvestment (whose signed Quantity is the
-    change, on a long or a short position) on the listing parse_file
-    books it on. Unparseable cells: None (parse_file names the row). A
-    stock leg or a journal leg that carried the holding across zero made
-    a later split read the wrong side (TJ-4546)."""
+def _qt_route(row, h, q: float) -> str:
+    """The branch of `QuestradeBrokerage.classify` that takes a row of
+    Quantity `q` (a blank read as 0, as classify reads it), in classify's
+    order: 'dividend' (a chain's leg of shares, `qt_ca_leg`, whatever its
+    Activity Type, an FX conversion's too; or a DIV row), 'split',
+    'stock_dividend', 'transfer', 'fee', 'cil', 'reinvestment', 'trade' (a
+    Buy or Sell, an expiry, an assignment or exercise), 'journal' (a BRW
+    journal), or '' (an FX conversion's leg, the UNBOOKED row of units
+    under a conversion's code or type, a row no branch books). The
+    position plan reads a row as the branch that books it does
+    (`_qt_position_event`, TJ-5900); a test holds the two to one answer."""
     act = (row.get('Activity Type') or '').strip()
     action = _canon_action(row.get('Action'))
+    desc = row.get('Description') or ''
+    du = desc.upper()
+    if abs(q) > 1e-9 and qt_ca_leg(row):
+        return 'dividend'
+    if action == 'FXT' or act == 'FX conversion':
+        # The non-event, or with units UNBOOKED (TJ-5902): no builder, and
+        # the books hold nothing of it, so the plan counts nothing.
+        return ''
+    if h._is_stock_split(action, act, desc) and not h._is_cash_only(row):
+        return 'split'
+    if action == 'DIS' and _STK_DIV_RE.search(desc) and abs(q) > 1e-9:
+        return 'stock_dividend'
+    for route, code, kind in (('dividend', 'DIV', 'Dividends'),
+                              ('transfer', 'TF6', 'Transfers'),
+                              ('fee', 'FCH', 'Fees and rebates')):
+        if action == code or act == kind:
+            return route
+    if qt_cil_row(row):
+        return 'cil'
+    if action == 'REI' or act == 'Dividend reinvestment':
+        return 'reinvestment'
+    if (action in ('Buy', 'Sell', 'EXP', 'ASN', 'EX') or ' - EXPIRED' in du
+            or 'ASSIGNMENT' in du or 'EXERCISE' in du):
+        return 'trade'
+    return 'journal' if qt_journal_leg(row, q) else ''
+
+
+def _qt_position_event(row, h, journal: Optional[Dict[str, Any]] = None,
+                       lineno: int = 0) -> Optional[Tuple[str, str, str, float]]:
+    """(broker account, listing, date, signed change in shares) of a row
+    the parse books shares from, else None, each row read as the branch of
+    classify that books it (`_qt_route`): a trade as `_build_trade` books
+    it (`_planned_shares`: a Buy or Sell, an assignment's or exercise's
+    stock leg, a right's expiry, a row an assignment's words send there
+    that carries cash; an option's row no listing's), a transfer, a BRW
+    journal leg (`journal`: its planned leg, _plan_qt_journals), a split,
+    stock dividend or reinvestment (whose signed Quantity is the change, on
+    a long or a short position), on the listing the parse books it on. A
+    chain's leg is the corporate-action stage's, counted by the chain on
+    the listing the stage books it on (`_plan_qt_chains`), never here.
+    Unparseable cells: None (parse_file names the row). A stock leg or a
+    journal leg that carried the holding across zero made a later split
+    read the wrong side (TJ-4546); so did rows the plan left out though the
+    parse books them: a Buy or Sell under an Activity Type other than
+    Trades, a TF6 under one other than Transfers, a spin-off's units
+    (TJ-5900)."""
     desc = row.get('Description') or ''
     try:
         q = parse_strict_number(row.get('Quantity'), field='Quantity',
@@ -995,44 +1377,28 @@ def _qt_position_event(row, h, journal: Optional[Dict[str, Any]] = None
                       *_DATE_FMTS)
     if dt is None or abs(q) < 1e-12:
         return None
-    sym = (row.get('Symbol') or '').strip().lstrip('.').upper()
     cur = (row.get('Currency') or '').strip().upper()
+    route = _qt_route(row, h, q)
     listing = None
-    # An assignment's or exercise's leg, whatever its Activity Type (a
-    # stock leg under Trades read as no event: review round 1).
-    leg = action in ('ASN', 'EX')
-    if act in ('Trades', 'Transfers') and not leg:
+    if route == 'trade':
+        shares = h._planned_shares(row, lineno)
+        if shares is None:
+            return None
+        listing, q = shares
+    elif route == 'transfer':
         try:
             if h.parse_option_from_description(desc):
                 return None         # a contract, not a listing
         except BrokerageParseError:
             return None
-    if leg:
-        stock_leg = _qt_stock_leg(row, h, desc, sym)
-        if stock_leg is None:
-            return None
-        listing, q = stock_leg[0], math.copysign(q or 0.0, stock_leg[1])
-    elif act in ('Trades', 'Transfers') and sym and cur \
-            and not _INTERNAL_CODE_RE.match(sym):
-        # As the timelines read them (build_qt_account_context).
-        if act == 'Trades':
-            if action not in ('Buy', 'Sell'):
-                return None
-            q = -abs(q) if action == 'Sell' else abs(q)
-        if cur == 'CAD' and _FX_SETTLED_RE.search(desc):
-            cur = 'USD'
-        listing = h.apply_currency_suffix(sym, cur)
-    elif act == 'Transfers':
-        listing = _qt_booked_listing(row, h)    # an internal code
-    elif action == 'BRW' and 'JOURNAL' in desc.upper():
+        listing = _qt_booked_listing(row, h)    # as _parse_transfer books it
+    elif route == 'journal':
         listing = ((journal or {}).get('symbol')
                    or h.apply_currency_suffix(
                        (row.get('Symbol') or '').strip().upper(), cur))
-    elif h._is_stock_split(action, act, desc) and not h._is_cash_only(row):
+    elif route in ('split', 'stock_dividend'):
         listing = _qt_booked_listing(row, h)
-    elif action == 'DIS' and _STK_DIV_RE.search(desc):
-        listing = _qt_booked_listing(row, h)
-    elif action == 'REI' or act == 'Dividend reinvestment':
+    elif route == 'reinvestment':
         listing = _qt_booked_listing(row, h, rei=True)
     if not listing:
         return None
@@ -1040,29 +1406,77 @@ def _qt_position_event(row, h, journal: Optional[Dict[str, Any]] = None
             dt.strftime('%Y-%m-%d'), q)
 
 
-def _qt_stock_leg(row: Dict[str, Any], h: Any, desc: str,
-                  sym: str) -> Optional[Tuple[str, float]]:
-    """(listing, side) of an ASN / EX row that is an assignment's or an
-    exercise's stock leg, as parse_file books it: a row carrying cash
-    whose description names no contract, or names one whose underlying
-    the Symbol column is; shares bought (Net < 0, side +1) or delivered.
-    Else None (an option leg, a row with no cash, an internal code, as a
-    trade under one is, or unreadable cells)."""
+def _qt_leg(row: Dict[str, Any], h) -> Optional[Dict[str, Any]]:
+    """A chain's leg as the stage reads it (`parse_questrade_corporate_actions`):
+    its day, Symbol, signed Quantity (a blank 0), Currency, words and broker
+    account; None for unreadable cells (parse_file names the row)."""
     try:
-        cash = [parse_strict_number(row.get(c), allow_blank=True, blank=0.0)
-                or 0.0 for c in ('Gross Amount', 'Net Amount')]
-        opt = h.parse_option_from_description(desc)
+        q = parse_strict_number(row.get('Quantity'), field='Quantity',
+                                allow_blank=True, blank=0.0)
     except BrokerageParseError:
         return None
-    if not any(abs(c) > 0.005 for c in cash) or (
-            opt and not (sym and names_underlying(opt['base'], sym))):
+    dt = h.parse_date((row.get('Transaction Date') or '').strip(), *_DATE_FMTS)
+    if dt is None:
         return None
-    cur = (row.get('Currency') or '').strip().upper()
-    if not (sym and cur) or _INTERNAL_CODE_RE.match(sym):
-        return None             # as for a trade under an internal code
-    if cur == 'CAD' and _FX_SETTLED_RE.search(desc):
-        cur = 'USD'
-    return h.apply_currency_suffix(sym, cur), (1.0 if cash[1] < 0 else -1.0)
+    return {'date': dt.strftime('%Y-%m-%d'),
+            'symbol': (row.get('Symbol') or '').strip(), 'qty': q,
+            'currency': (row.get('Currency') or 'USD').strip(),
+            'description': row.get('Description') or '',
+            'account': (row.get('Account #') or '').strip()}
+
+
+def _plan_qt_chains(ctx: QtAccountContext, h, legs: List[Dict[str, Any]],
+                    traded: Dict[str, set], parents=None) -> None:
+    """Each spin-off or rights chain's units in the position plan, as the
+    corporate-action stage books them (backlog TJ-5900): its legs grouped
+    as the stage groups them (`qt_chain_groups`), the chain's net once, on
+    its first day, on the listing the stage books it on (`qt_chain_target`,
+    a listing its parent decides read as the stage reads the parent:
+    `qt_chain_parent` over `parents`, `qt_parents`; an internal code on
+    the listing `tjs run` resolved it to, else itself). Counted when that
+    is certain: one symbol among the legs (a placeholder with none joins
+    it, as the stage's does), one broker account, units left (and, with no
+    `parents` to read, a listing its parent does not decide). A chain of
+    no units left, or of no symbol at all, the stage books nothing of (it
+    says so). Any other is the stage's to split or refuse
+    (`_qt_split_chain`): recorded with every listing it could be booked on
+    (`unsure_chains`), so a split it could turn is refused, never read on
+    a guess."""
+    for rows in qt_chain_groups(legs).values():
+        rows.sort(key=lambda r: (r['date'], -r['qty']))
+        syms = list(dict.fromkeys(r['symbol'] for r in rows if r['symbol']))
+        accts = {r['account'] for r in rows}
+        net = sum(r['qty'] for r in rows)
+        if not syms or (len(syms) == 1 and net <= 1e-9):
+            continue
+        place = None
+        if len(syms) == 1 and len(accts) == 1:
+            cands = qt_chain_parent(rows, parents)[2] if parents else []
+            bare, cur, by_parent = qt_chain_target(
+                syms[0], rows[0]['currency'], traded,
+                cands[0][1].upper() if len(cands) == 1 else '')
+            if parents or not by_parent:
+                hit = (h._inferred_code(bare)
+                       if _INTERNAL_CODE_RE.match(syms[0].upper()) else None)
+                place = h.apply_currency_suffix(*(hit or (bare, cur)))
+        if place:
+            ctx.positions.setdefault((next(iter(accts)), place), []).append(
+                (rows[0]['date'], net))
+            continue
+        listings: set = set()
+        units = [net] if net > 1e-9 else []
+        for sym in syms:
+            bare = re.sub(r'\.TO$', '', sym.lstrip('.'), flags=re.IGNORECASE)
+            listings |= {h.apply_currency_suffix(bare, c) for c in ('USD', 'CAD')}
+            hit = h._inferred_code(bare) if _INTERNAL_CODE_RE.match(bare.upper()) else None
+            if hit:
+                listings.add(h.apply_currency_suffix(*hit))
+            own = sum(r['qty'] for r in rows if r['symbol'] == sym)
+            units += [u for u in (own, own + sum(r['qty'] for r in rows
+                                                if not r['symbol'])) if u > 1e-9]
+        ctx.unsure_chains.append(QtUnsureChain(
+            date=rows[0]['date'], accounts=accts - {''}, listings=listings,
+            units=units, desc=' '.join(rows[0]['description'].split())))
 
 
 def _plan_qt_positions(ctx: QtAccountContext, helper) -> None:
@@ -1072,27 +1486,52 @@ def _plan_qt_positions(ctx: QtAccountContext, helper) -> None:
     row in two overlapping downloads is ONE broker row (its copies are
     counted per file, as _plan_qt_reversals does): a sale counted twice
     made a long holding read short and a 6-for-5 split 0.8 (backlog
-    TJ-0664). An earlier split, stock dividend or reinvestment moves the
-    position too: a 2-for-1 on a short of 100 left it -200, not -100
-    (TJ-0665). Each broker account is its own position: with
+    TJ-0664). A trade's copy is the same row as the book's id holds it
+    (`_planned_copy`): two alike fills of one day in two downloads are two
+    (TJ-5998), a copy spelled with another listing is one and two rows
+    whose words differ by a space are two (TJ-6097). An earlier split, stock
+    dividend or reinvestment moves the position too: a 2-for-1 on a short
+    of 100 left it -200, not -100 (TJ-0665). Each broker account is its own position: with
     combined_broker_accounts one account's long made another's short
-    split read as a reverse split (TJ-0672)."""
+    split read as a reverse split (TJ-0672). A spin-off's or rights
+    distribution's units are counted by the chain, as the corporate-action
+    stage books them (`_plan_qt_chains`, TJ-5900)."""
     h = _quiet_resolver(ctx, helper)
     copies: Dict[tuple, Dict[str, int]] = {}
+    # A chain's legs, a row two downloads hold once (`_qt_union`'s rule).
+    leg_copies: Dict[tuple, Dict[str, int]] = {}
+    leg_of: Dict[tuple, Dict[str, Any]] = {}
+    traded: Dict[str, set] = {}
+    every: List[Dict[str, Any]] = []
     for k in ctx.files:
-        for _lineno, row in _read_qt_rows(Path(k)):
-            if _is_qt_header(row):
+        rows = [(n, r) for n, r in _read_qt_rows(Path(k)) if not _is_qt_header(r)]
+        every += [r for _n, r in rows]
+        for sym, curs in qt_traded_listings(r for _n, r in rows).items():
+            traded.setdefault(sym, set()).update(curs)
+        for _lineno, row in rows:
+            if qt_ca_leg(row):
+                leg = _qt_leg(row, h)
+                if leg is not None:
+                    ident = tuple(sorted((c, str(v or '').strip())
+                                         for c, v in row.items() if c))
+                    leg_of.setdefault(ident, leg)
+                    per = leg_copies.setdefault(ident, {})
+                    per[k] = per.get(k, 0) + 1
                 continue
-            ev = _qt_position_event(row, h, ctx.journal_legs.get((k, _lineno)))
+            ev = _qt_position_event(row, h, ctx.journal_legs.get((k, _lineno)),
+                                    _lineno)
             if ev is None:
                 continue
+            # A trade by the id of the row it books (`_planned_copy`), as the
+            # book keeps its copies (TJ-6097); another row by its cells.
+            booked = h._planned_copy(row, _lineno)
             try:
-                ck = (ev, _canon_action(row.get('Action')),
-                      (row.get('Symbol') or '').strip().upper(),
-                      ' '.join((row.get('Description') or '').split())
-                      .upper(),
-                      _qt_cell_value(row, 'Net Amount'),
-                      (row.get('Currency') or '').strip().upper())
+                ck = (ev, *booked) if booked else (
+                    ev, _canon_action(row.get('Action')),
+                    (row.get('Symbol') or '').strip().upper(),
+                    ' '.join((row.get('Description') or '').split()).upper(),
+                    _qt_cell_value(row, 'Net Amount'),
+                    (row.get('Currency') or '').strip().upper())
             except BrokerageParseError:
                 continue
             per = copies.setdefault(ck, {})
@@ -1101,8 +1540,94 @@ def _plan_qt_positions(ctx: QtAccountContext, helper) -> None:
         acct, listing, date, q = ck[0]
         ctx.positions.setdefault((acct, listing), []).extend(
             [(date, q)] * max(per.values()))
+    try:
+        parents = qt_parents(every)
+    except BrokerageParseError:
+        parents = None                  # parse_file names the row
+    _plan_qt_chains(ctx, h, [dict(leg_of[i]) for i, per in leg_copies.items()
+                             for _ in range(max(per.values()))], traded, parents)
     for tl in ctx.positions.values():
         tl.sort(key=lambda e: (e[0], -e[1]))
+
+def _plan_qt_refunds(ctx: QtAccountContext, helper) -> None:
+    """Book each commission refund row (`_qt_refund_amount`) of the
+    account's exports against the one trade it names, or say why none (the
+    toolbox's `plan_refunds`; backlog TJ-5689). A refund is netted into a
+    Buy or Sell row, whose commission is the one its builder books
+    (`_planned_trade`); every other row that moves a listed position
+    (`_qt_position_event`: an assignment's or an exercise's stock leg, a
+    reinvested dividend, a transfer, a split) or has a Quantity or a
+    Commission counts as a trade of its listing and takes none (the second
+    review), a Buy or Sell row no trade is built from (one under Activity
+    Type Transfers) too, named by its Activity Type. A trade booked from a
+    row under a cash Activity Type (Deposits, Withdrawals, Contributions:
+    no Questrade shape known) counts as a trade and takes none, said so
+    (`RefundPlanRow.doubt`, TJ-5944): such a row files no trade, and
+    nothing says the refund is of it. A row's currency is its Currency cell, the one its commission
+    or its refund is paid in. Each row goes in as the books key it: the listing
+    it is booked on (`_planned_trade`; a refund's, `_qt_booked_listing`:
+    SYN and SYN.TO on a CAD row are one, TJ-0761), its `Account #`, its day
+    and its content (its time, its text and money cells, as the booked
+    row's id holds them; a refund row is no booked row, and its text cells
+    go in squashed and in capitals, so two downloads that space or case its
+    Description two ways hold one refund: the review of TJ-5689). The broker
+    accounts the exports name are those of every row, a deposit's too. An
+    account with no refund row plans nothing: no trade's cell is read
+    here."""
+    rows = [(k, lineno, row) for k in ctx.files
+            for lineno, row in _read_qt_rows(Path(k)) if not _is_qt_header(row)]
+    if not any(_qt_refund_amount(row) is not None for _k, _line, row in rows):
+        return
+    h = _quiet_resolver(ctx, helper)
+    plan: Dict[bool, List[RefundPlanRow]] = {True: [], False: []}
+    # (file, line) of a trade -> the commission it books, what it is
+    trade_of: Dict[Tuple[str, int], Tuple[float, str]] = {}
+    for k, lineno, row in rows:
+        action = _canon_action(row.get('Action'))
+        amount = _qt_refund_amount(row)
+        dt = h.parse_date((row.get('Transaction Date') or '').strip(),
+                          *_DATE_FMTS)
+        if dt is None:
+            continue
+        text = [row.get('Description') or '', row.get('Settlement Date') or '']
+        if amount is not None:          # a refund's copies: squashed, case-blind
+            text = [' '.join(t.split()).upper() for t in text]
+        try:
+            ident = (dt.strftime("%H:%M:%S"), action, *text,
+                     (row.get('Currency') or '').strip().upper(),
+                     *(_qt_cell_value(row, c) for c in (
+                         'Quantity', 'Price', 'Gross Amount', 'Commission',
+                         'Net Amount')))
+        except BrokerageParseError:
+            continue                     # parse_file names the cell
+        plain = amount is None and action in ('Buy', 'Sell')
+        if not (plain or amount is not None
+                or abs(ident[5]) > 1e-9 or abs(ident[8]) >= 0.005):
+            continue                     # neither shares nor a commission
+        named, day = _qt_booked_listing(row, h) or '', dt.strftime("%Y-%m-%d")
+        moved = None if plain or amount is not None else _qt_position_event(row, h)
+        traded = h._planned_trade(row, lineno) if plain else None
+        comm, listing = traded or (0.0, moved[1] if moved else named)
+        trade_of[(k, lineno)] = (comm or 0.0, f"{day} {action} {ident[5]:g} "
+                                 f"{(row.get('Symbol') or '').strip().upper()}")
+        atype = (row.get('Activity Type') or '').strip()
+        plan[amount is not None].append(RefundPlanRow(
+            (k, lineno), k, (row.get('Account #') or '').strip(), named, day,
+            ident, listing, (), amount or 0.0, ident[4],
+            f"{shown_name(Path(k))} line {lineno}",
+            '' if traded or amount is not None
+            else f"action {(row.get('Action') or '').strip() or '?'}"
+            + (f" under Activity Type {atype}" if plain and atype else ''),
+            f"a {action} under the cash Activity Type {atype}"
+            if traded and atype in _QT_CASH_MOVE_TYPES else ''))
+    folds, booked, unmatched = plan_refunds(
+        plan[True], plan[False], lambda key: trade_of[key][0],
+        {(row.get('Account #') or '').strip() for _k, _line, row in rows})
+    ctx.trade_refunds.update(folds)
+    ctx.refund_unmatched.update(unmatched)
+    for key, (f, line) in booked.items():
+        ctx.refund_trade[key] = (shown_name(Path(f)), line, trade_of[(f, line)][1])
+
 
 def _detect_qt_ticker_changes(ctx: QtAccountContext, by_name, where) -> None:
     """A ticker change with no corporate-action row (audit S062-06 /
@@ -1304,6 +1829,19 @@ class _QtRow(Row):
 
 
 @dataclass
+class QtUnsureChain:
+    """A spin-off or rights chain whose booking the position plan cannot
+    place (`_plan_qt_chains`): its first day, the broker accounts of its
+    legs, every listing the stage could book it on, the units it could add
+    there (the whole chain's, each symbol's), and its first leg's words."""
+    date: str
+    accounts: set
+    listings: set
+    units: List[float]
+    desc: str
+
+
+@dataclass
 class _QtParse:
     """What `read` hands the loop and the finish of one export: the file,
     and what the rows accumulate for the finish (the quantity-bearing DIS
@@ -1332,6 +1870,11 @@ class _QtParse:
     orig_line: Dict[int, int] = field(default_factory=dict)
     # id(row) of each reinvestment's purchase (`_credits_before_reinvestments`).
     reinvestments: set = field(default_factory=set)
+
+
+# What to do with a row the parser could not book, said once per export
+# (base `say_unbooked_advice`, TJ-5663).
+_QT_BOOK_IT = "book each such row by hand in a .tt file."
 
 
 class QuestradeBrokerage(BaseBrokerage):
@@ -1452,14 +1995,25 @@ class QuestradeBrokerage(BaseBrokerage):
     # Set by taxjson-brokerage (see `prepare_files`); None = this file alone.
     account_context: Optional[QtAccountContext] = None
 
-    def _unbooked(self, lineno: int, msg: str, label: str) -> Outcome:
+    def _unbooked(self, row: Dict[str, Any], lineno: int, msg: str,
+                  label: str, advice: str = _QT_BOOK_IT) -> Outcome:
         """A real row the parser could not book: `tjs run` echoes
         the UNBOOKED prefix to the console and `run --strict` refuses
         to publish (the old skip note reached only the .sum banner).
-        The row's answer, the reported class under `label`: counted, and
-        not listed again in the skip summary, which the warning would
-        repeat (TJ-2377, TJ-2401)."""
-        emit_line(f"warning: UNBOOKED: {self._where(lineno)}: {msg}")
+        The line names the row by its key (`row` its cells as read:
+        base `unbooked`), which a .tt line that books it by hand carries
+        (TJ-5652); `msg` says its facts (what it moves, its symbol) and
+        why it is not booked, after the row's date, and `advice` what to
+        do, once per file (TJ-5663). The row's answer, the reported class
+        under `label`: counted, and not listed again in the skip summary,
+        which the warning would repeat (TJ-2377, TJ-2401)."""
+        if self._qt is None:
+            # A plan's quiet resolver (`_quiet_resolver`: `_planned_shares`
+            # reads a row as its builder would): the parse says it, once.
+            return Outcome.reported(label)
+        day = (row.get('Transaction Date') or '').strip().split(' ')[0]
+        self.unbooked(self._qt.path, lineno, row,
+                      f"{day or '?'} {msg}", advice=advice)
         return Outcome.reported(label)
 
     @staticmethod
@@ -1479,20 +2033,54 @@ class QuestradeBrokerage(BaseBrokerage):
                 return col, v, str(raw or '').strip()
         return None
 
-    def _not_booked(self, r, why: str, label: str) -> Outcome:
+    @staticmethod
+    def _net_alone(row: Dict[str, Any], reason: str) -> str:
+        """`reason` (why a non-event may carry money) when the row's Gross
+        Amount and Commission are 0 or blank, else '': the reasons speak
+        of the Net Amount (a deposit's cash) or of units (a chain's leg),
+        and a commission or a gross beside them is cash nothing accounts
+        for, so the template takes the row as UNBOOKED (the review of
+        TJ-5668)."""
+        other = carried_text((col, row.get(col), False)
+                             for col in ('Gross Amount', 'Commission'))
+        return "" if other else reason
+
+    def money_of(self, r) -> str:
+        """What the row carries (the template's money rule, TJ-5668): its
+        Quantity and each money cell that is not 0 (`_QT_MONEY_COLUMNS`,
+        the cells `_money_cell` reads), after its day, action and symbol;
+        '' for the header repeated."""
+        if r.header:
+            return ""
+        row = r.cells
+        # Each cell that is not 0, so the line names the one no reason
+        # covers (a deposit's Commission beside its Net Amount).
+        carried = ", ".join(x for x in [carried_text((("Quantity", row.get('Quantity'), True),))] + [
+            carried_text(((col, row.get(col), False),)) for col in _QT_MONEY_COLUMNS] if x)
+        if not carried:
+            return ""
+        facts = " ".join(x for x in (
+            (row.get('Transaction Date') or '').strip().split(' ')[0],
+            f"action {_canon_action(row.get('Action')) or '?'!r}",
+            (row.get('Symbol') or '').strip()) if x)
+        return f"{facts} {carried}"
+
+    def _not_booked(self, r, why: str, label: str,
+                    left: str = "NOT booked") -> Outcome:
         """A row no branch books (`why` says what it is): UNBOOKED when it
         moves a quantity or carries money in any money cell (`_money_cell`),
         so `tjs run` shows it and `run --strict` refuses it; a skip only
         when it moves nothing. A row of cash and no quantity was a plain
         skip, said in work/*.diag and the .sum alone, whatever it paid
-        (TJ-5614)."""
+        (TJ-5614). `left`: what of a row that moves a quantity is not
+        booked (an FX conversion's cash is still read)."""
         row, lineno, desc = r.cells, r.line, r.desc
         sym = (row.get('Symbol') or '').strip()
         act = f"action {r.action_raw or '?'!r}"
         if abs(r.q or 0.0) > 1e-9:
             return self._unbooked(
-                lineno, f"{act} moves {r.q:g} {sym or '?'} ({desc[:60]!r}) — "
-                f"{why}; NOT booked. Book it in a .tt file.", label)
+                row, lineno, f"{act} moves {r.q:g} {sym or '?'} ({desc[:60]!r}): "
+                f"{why} — {left}.", label)
         money = self._money_cell(row)
         if money is None:
             return Outcome.skip(label)
@@ -1500,9 +2088,22 @@ class QuestradeBrokerage(BaseBrokerage):
         what = (f"has {col} {raw!r} (not a number)" if v is None
                 else f"carries {M.shown(v, 2):,.2f} {r.currency} ({col})")
         return self._unbooked(
-            lineno, f"{act}{' for ' + sym if sym else ''} {what} and no "
-            f"quantity ({desc[:60]!r}) — {why}; NOT booked. Book it in a .tt "
-            f"file.", label)
+            row, lineno, f"{act}{' for ' + sym if sym else ''} {what} and no "
+            f"quantity ({desc[:60]!r}): {why} — NOT booked.", label)
+
+    def _zero_net_with_money(self, r, kind: str) -> Optional[Outcome]:
+        """A dividend, fee, interest or reinvestment row (`kind`) whose Net
+        Amount, the cell its branch books, is 0 (a reinvestment's units 0
+        too): UNBOOKED (`_not_booked`) when another
+        money cell is not (a Gross Amount, a Commission: `_money_cell`),
+        None when the row carries no money (the branch's quiet non-event).
+        Those branches tested the Net Amount alone, so such a row was a
+        non-event whatever its other cells said (TJ-5614)."""
+        if self._money_cell(r.cells) is None:
+            return None
+        return self._not_booked(
+            r, f"the {kind} branch books the Net Amount, which is 0",
+            f"{kind} row with money and a Net Amount of 0")
 
     def _in_real_order(self, path: Path, rows) -> List[tuple]:
         """Rows in the order they happened: `_qt_real_order`."""
@@ -1767,11 +2368,14 @@ class QuestradeBrokerage(BaseBrokerage):
 
     def classify(self, r) -> Outcome:
         """The row's action and activity type read; the header repeated
-        mid-file and an FX conversion non-events; its currency; then the
+        mid-file and an FX conversion non-events (a conversion row that
+        moves units and is no chain's leg UNBOOKED, `_not_booked`:
+        TJ-5902); its currency; then the
         chain by action code (the builder kept on the row for `build`):
         the stock split, the stock dividend, the dividend, the transfer,
-        the fee, the cash-only rows (a deposit or withdrawal a non-event,
-        the interest), stock-lending income (unbooked), the cash in lieu,
+        the fee, a commission refund (`_classify_refund`), the cash-only
+        rows (a deposit or withdrawal a non-event, the interest),
+        stock-lending income (unbooked), the cash in lieu,
         the reinvestment, the BRW journal, an action the parser does not
         know or a shape of a known one no branch takes (`_not_booked`:
         unbooked when it moves shares or money, else a skip), else the
@@ -1787,7 +2391,29 @@ class QuestradeBrokerage(BaseBrokerage):
             return Outcome.nonevent("repeated header row")
         if _qt_cash_kind(action_raw, activity_type):
             self.note_cash(r)           # its event the finish's (cash_events)
-        if action_raw == 'FXT' or activity_type == 'FX conversion':
+        # A chain's leg of shares is the corporate-action stage's whatever
+        # its Activity Type (`qt_ca_leg`, TJ-5901): read before the FX
+        # conversion's non-event, its Quantity a blank 0 as `_qt_route`
+        # reads it (a leg of no units moves nothing). An FX conversion's
+        # Quantity is read too: one that moves units is no conversion.
+        is_fx = action_raw == 'FXT' or activity_type == 'FX conversion'
+        leg = qt_ca_leg(row)
+        moved = (parse_strict_number(
+            row.get('Quantity'), field='Quantity', where=self._where(lineno),
+            allow_blank=True, blank=0.0) or 0.0) if is_fx or leg else 0.0
+        leg_of_shares = leg and abs(moved) > 1e-9
+        if is_fx and not leg_of_shares:
+            if abs(moved) > 1e-9:
+                # Units under a conversion's code or Activity Type, and no
+                # chain's leg: booked by no one, the row was the quiet
+                # non-event below, `run --strict` passed (TJ-5902).
+                r.q = moved
+                return self._not_booked(
+                    r, "an FX conversion row, and an FX conversion moves "
+                    "cash, not units",
+                    f"FX conversion ({action_raw or activity_type}) with units",
+                    left="its units NOT booked (its cash is still read as "
+                         "the conversion's, for `tjs fx-cash`)")
             # "CONVERSION - USD/CAD": the account's own cash moving
             # between denominations. Not a disposition of property
             # in this model — FX cash gains are reconstructed by
@@ -1795,7 +2421,8 @@ class QuestradeBrokerage(BaseBrokerage):
             # (KNOWN_ISSUES) — so a recognized non-event, not an
             # unclassified action.
             return Outcome.nonevent(f"FX conversion "
-                                    f"({action_raw or activity_type})")
+                                    f"({action_raw or activity_type})",
+                                    money_ok=_QT_FX_OK)
         currency = r.currency = self._currency(row, lineno)
         # A stock split arrives as a DIS row tagged 'Dividends' with
         # 'STK SPLIT' in the description — checked BEFORE the dividend
@@ -1806,7 +2433,7 @@ class QuestradeBrokerage(BaseBrokerage):
         if (action_raw == 'DIS' and _STK_DIV_RE.search(desc)
                 and abs(self._num(row, 'Quantity', lineno)) > 1e-9):
             return r.build(self._build_stock_dividend)
-        if action_raw == 'DIV' or activity_type == 'Dividends':
+        if action_raw == 'DIV' or activity_type == 'Dividends' or leg_of_shares:
             return r.build(self._build_dividend)
         if action_raw == 'TF6' or activity_type == 'Transfers':
             return r.build(self._build_transfer)
@@ -1817,11 +2444,17 @@ class QuestradeBrokerage(BaseBrokerage):
         _cash_q = r.q = parse_strict_number(
             row.get('Quantity'), field='Quantity',
             where=self._where(lineno), allow_blank=True, blank=0.0)
+        _refund = _qt_refund_amount(row)
+        if _refund is not None:
+            # A commission refunded on a trade (TJ-5689), with a Symbol or
+            # without: never the deposit its Activity Type says.
+            return self._classify_refund(r, _refund)
         if abs(_cash_q) < 1e-9 and not (row.get('Symbol') or '').strip():
             if (activity_type in _QT_CASH_MOVE_TYPES
                     or action_raw in _QT_CASH_MOVE_CODES):
                 return Outcome.nonevent(f"cash deposit/withdrawal "
-                                        f"({action_raw or activity_type})")
+                                        f"({action_raw or activity_type})",
+                                        money_ok=self._net_alone(row, _QT_CASH_MOVE_OK))
             if action_raw == 'INT' or activity_type == 'Interest':
                 return r.build(self._build_interest)
         if action_raw == 'LFJ' and abs(_cash_q) < 1e-9:
@@ -1840,11 +2473,13 @@ class QuestradeBrokerage(BaseBrokerage):
                 what = (f"{M.shown(_net, 2):,.2f} {currency}" if _net is not None
                         else f"with Net Amount {row.get('Net Amount')!r} (not a number)")
                 return self._unbooked(
-                    lineno, f"stock-lending income {what} "
-                    f"({desc[:50]!r}) — NOT booked; "
-                    f"take it from the slip (a T5 / 1099-MISC).",
-                    "stock-lending income (LFJ)")
-        if action_raw == 'CIL' and _CIL_RE.search(desc):
+                    row, lineno, f"LFJ stock-lending income {what} "
+                    f"({desc[:50]!r}): NOT booked.",
+                    "stock-lending income (LFJ)",
+                    advice="stock-lending income is not booked from the "
+                           "export: take it from the slip (a T5 / "
+                           "1099-MISC) and book it in a .tt file.")
+        if qt_cil_row(row):
             return r.build(self._build_cil)
         if action_raw == 'REI' or activity_type == 'Dividend reinvestment':
             return r.build(self._build_reinvestment)
@@ -1858,7 +2493,7 @@ class QuestradeBrokerage(BaseBrokerage):
         r.is_assigned = r.code_assigned or r.word_assigned
         if not (r.is_trade or r.is_expired or r.is_assigned):
             _q = r.q
-            if action_raw == 'BRW' and 'JOURNAL' in _du and abs(_q) > 1e-9:
+            if qt_journal_leg(row, _q):
                 return r.build(self._build_journal)
             # Its quantity or its money makes it UNBOOKED (TJ-5614).
             return self._not_booked(
@@ -1876,7 +2511,125 @@ class QuestradeBrokerage(BaseBrokerage):
         if acct and not isinstance(out, Outcome):
             for tx in out:
                 tx.setdefault('broker_account', acct)
+        for day, cash in self._ctx.trade_refunds.get((self._qt.key, r.line), ()):
+            # A commission refund booked against this trade (TJ-5689): the
+            # one booking every parser makes of one (a trade that built no
+            # row, or was answered instead, has no commission: refused
+            # there, never dropped).
+            built = out if out and not isinstance(out, Outcome) else [{}]
+            fold_commission_refund(built[0], cash, day, field='commission',
+                                   where=self._where(r.line))
         return out
+
+    def _classify_refund(self, r, amount: float) -> Outcome:
+        """A commission refund row (`_qt_refund_amount`, the owner's ruling
+        of 2026-12-05, backlog TJ-5689): one of no amount is a non-event;
+        one the account's plan booked against its trade (`_plan_qt_refunds`)
+        is consumed, with a note naming that trade, whose row carries it
+        (`build`); any other is UNBOOKED with its key and why no trade took
+        it, never income and never a silent cash move, and the file's cash
+        events hold its cash as a FLOW. Either way the row's cash event is
+        marked `refund` (`_cash_events_of_rows`)."""
+        row, lineno = r.cells, r.line
+        if abs(amount) < 0.005:
+            return Outcome.nonevent("commission refund of no amount")
+        hit = self._ctx.refund_trade.get((self._qt.key, lineno))
+        day = (row.get('Transaction Date') or '').strip().split(' ')[0]
+        if hit is not None:
+            where, line, what = hit
+            emit_line(
+                f"note: {self._qt.shown}: line {lineno}: a commission refund "
+                f"of {M.shown(amount, 2):,.2f} {r.currency} dated {day} is "
+                f"booked against the trade its row names, {where} line "
+                f"{line} ({what}): that trade's commission is lower by it "
+                f"(a purchase costs less, a sale brings in more).")
+            return Outcome.consumed()
+        why = (self._ctx.refund_unmatched.get((self._qt.key, lineno))
+               or "no one trade takes it")
+        sym = (row.get('Symbol') or '').strip()
+        return self._unbooked(
+            row, lineno, f"action {r.action_raw!r} "
+            f"{M.shown(amount, 2):,.2f} {r.currency}{' ' + sym if sym else ''} "
+            f"({r.desc[:60]!r}): a commission refund (a trade rebate) tied to "
+            f"no one trade: {why} — NOT booked.",
+            "commission refund tied to no one trade (see warning)",
+            advice=refund_advice(self.country))
+
+    def _planned_trade(self, row: Dict[str, Any], lineno: int
+                       ) -> Optional[Tuple[Optional[float], str]]:
+        """(the commission, the listing) `_build_trade` books a Buy or Sell
+        row with (its `commission` and `symbol`: `classify`, `_trade_shape`,
+        `_trade_money`, `_trade_listing`), with none of the parse's state;
+        None for a row no trade is built from (a Buy under Activity Type
+        Transfers is a transfer), or that the parse refuses (it names the
+        row). What a commission refund is held against, and the security
+        its trade is keyed on, before any row is built (`_plan_qt_refunds`:
+        a trade under a cash Activity Type is built, and takes none)."""
+        r = _QtRow(row, lineno)
+        try:
+            self.classify(r)
+            if r.builder != self._build_trade:
+                return None
+            sh = self._trade_shape(r)
+            if isinstance(sh, Outcome):
+                return None
+            m = self._trade_money(r, sh)
+            return m.comm, self._trade_listing(r, sh.opt, m.listing_currency)[0]
+        except BrokerageParseError:
+            return None
+
+    def _planned_shares(self, row: Dict[str, Any], lineno: int
+                        ) -> Optional[Tuple[str, float]]:
+        """(the listing, the signed units) of shares `_build_trade` books
+        from a row (`classify`, `_trade_shape`, `_trade_money`,
+        `_trade_listing`), with none of the parse's state: a Buy or Sell,
+        an assignment's or exercise's stock leg (its cash says the side), a
+        right's expiry, a row an assignment's or exercise's words send there
+        that carries cash. None for an option's row (a contract, not a
+        listing), a row the builder books nothing from, or one the parse
+        refuses (it names the row). The position plan reads a trade so
+        (`_qt_position_event`): a row of shares it read on its own was left
+        out (TJ-5900)."""
+        r = _QtRow(row, lineno)
+        try:
+            self.classify(r)
+            if r.builder != self._build_trade:
+                return None
+            sh = self._trade_shape(r)
+            if isinstance(sh, Outcome) or sh.opt or abs(sh.qty) < 1e-12:
+                return None
+            m = self._trade_money(r, sh)
+            return self._trade_listing(r, sh.opt, m.listing_currency)[0], sh.qty
+        except BrokerageParseError:
+            return None
+
+    def _planned_copy(self, row: Dict[str, Any], lineno: int) -> tuple:
+        """What tells a row's copy in another download from a second row
+        alike, as `_build_trade` books it, with none of the parse's state:
+        the id of the row it books (`_trade_tx`; model/transaction
+        `compute_id`), which the book keeps one of per copy (its date, clock
+        and settlement day, its listing, price, net and gross, its words as
+        written). () for a row no trade is built from (a transfer or a split
+        books none of these cells as written) or one the parse refuses (it
+        names the row): its copies keep the plans' cells. The position plan
+        (`_plan_qt_positions`) and the rename hint's timelines
+        (`build_qt_account_context`) key copies so: two alike fills of one
+        day, one in each of two downloads, were one row to them while the
+        books kept both (backlog TJ-5998); a copy spelled with another
+        listing was another row, and two rows whose words differ by a space
+        one (TJ-6097)."""
+        r = _QtRow(row, lineno)
+        try:
+            self.classify(r)
+            if r.builder != self._build_trade:
+                return ()
+            sh = self._trade_shape(r)
+            if isinstance(sh, Outcome):
+                return ()
+            tx = self._trade_tx(r, sh)
+        except BrokerageParseError:
+            return ()
+        return (TaxTransaction(**{k: v for k, v in tx.items() if k in _TX_FIELDS}).id,)
 
     @builds("split")
     def _build_split(self, r) -> "List[Dict[str, Any]] | Outcome":
@@ -1899,14 +2652,24 @@ class QuestradeBrokerage(BaseBrokerage):
                 f"0.00 and a cash row of what the cash is (a DIV row for a "
                 f"dividend), or book it in a .tt file.")
         tx = self._parse_split(row, currency, desc, lineno)
+        if isinstance(tx, str):
+            return self._unbooked(row, lineno, tx,
+                                  "stock split whose side the exports do not tell "
+                                  "(see warning)",
+                                  advice="book the split by hand as a .tt SPLIT, "
+                                         "at the ratio of the holding's side "
+                                         "(the warning names both).")
         if tx:
             return [tx]
         else:
-            return self._unbooked(lineno, f"stock-split row not "
-                                  f"understood ({desc[:60]!r}) — NOT "
-                                  f"booked; the position's share count "
-                                  f"is wrong until it is (a .tt SPLIT).",
-                                  "stock-split row not understood (see warning)")
+            return self._unbooked(row, lineno, f"{r.action_raw or '?'} "
+                                  f"{(row.get('Symbol') or '').strip() or '?'}"
+                                  f" stock-split row not understood "
+                                  f"({desc[:60]!r}): NOT booked.",
+                                  "stock-split row not understood (see warning)",
+                                  advice="a stock split not booked leaves the "
+                                         "position's share count wrong: book "
+                                         "it as a .tt SPLIT.")
 
     @builds("stock_dividend")
     def _build_stock_dividend(self, r) -> "List[Dict[str, Any]] | Outcome":
@@ -1971,7 +2734,9 @@ class QuestradeBrokerage(BaseBrokerage):
         """A DIV row: a quantity-bearing DIS leg is corp-actions' (a non-event)
         or unbooked (a skip); else the dividend (`_parse_dividend`), a
         net-of-tax one noted, a book-cost adjustment a skip noted as
-        unbooked, a zero-net row a non-event."""
+        unbooked, a zero-net row with money in another cell (a Gross Amount,
+        a Commission) unbooked (`_zero_net_with_money`), a zero-net row of
+        no money a non-event."""
         st = self._qt
         row, lineno, desc = r.cells, r.line, r.desc
         currency, action_raw = r.currency, r.action_raw
@@ -1997,21 +2762,36 @@ class QuestradeBrokerage(BaseBrokerage):
             # books the spinoff chains (run by `tjs run`);
             # anything else is unclassified — loud.
             _sym = (row.get('Symbol') or '').strip() or '?'
-            if _QT_CA_LEG_RE.search(desc):
+            if qt_ca_leg(row):
                 ca_legs.append(f"{_sym} {qty_col:+g}")
                 if _INTERNAL_CODE_RE.match(_sym.upper()):
                     # Say it when nothing resolves the code
                     # (audit R1-3): the chain would book on it.
                     self._resolve_symbol(row, currency, lineno)
+                # (a leg with money in another cell gets no reason: the
+                # chain books its units, nothing books that cash)
                 return Outcome.nonevent("DIS corporate-action leg (quantity-bearing; "
-                            "booked by taxjson-corp-actions)")
+                            "booked by taxjson-corp-actions)",
+                            money_ok=self._net_alone(row, _QT_CA_LEG_OK))
+            elif _QT_CA_LEG_RE.search(desc):
+                # A chain's words under another Action: the stage books
+                # the DIS legs alone (`qt_ca_leg`), so nothing would book
+                # these shares (TJ-5901).
+                return self._unbooked(
+                    row, lineno, f"{action_raw or '?'} moves {qty_col:g} "
+                    f"{_sym} with no cash ({desc[:60]!r}): a spin-off or "
+                    f"rights leg under Action {action_raw or '?'}, not DIS: "
+                    f"the corporate-action stage books the DIS legs of a "
+                    f"chain alone — NOT booked.",
+                    f"spin-off or rights leg under Action "
+                    f"{action_raw or '?'} — not booked")
             else:
                 return self._unbooked(
-                    lineno, f"DIS row moves {qty_col:g} {_sym} "
-                    f"with no cash ({desc[:60]!r}) — not a "
+                    row, lineno, f"{action_raw or 'DIS'} moves {qty_col:g} {_sym} "
+                    f"with no cash ({desc[:60]!r}): not a "
                     f"dividend, split, stock dividend or spinoff "
-                    f"leg the parser knows; NOT booked. Book it "
-                    f"in a .tt file.", f"DIS row with a quantity and no cash "
+                    f"leg the parser knows — NOT booked.",
+                    f"DIS row with a quantity and no cash "
                     f"({_sym}) — not a dividend, not booked")
         tx = self._parse_dividend(row, currency, desc, lineno)
         if tx:
@@ -2029,19 +2809,22 @@ class QuestradeBrokerage(BaseBrokerage):
             # re-audit A2-1062): the ACB moves and nothing here
             # books it — not an informational row.
             return self._unbooked(
-                lineno, f"{(row.get('Symbol') or '').strip() or '?'}"
-                f": the description states a book-cost adjustment "
-                f"({desc[:80]!r}) on a row with no cash — NOT "
-                f"booked; the ACB is wrong until it is. Book it as "
-                f"a .tt ADJUST (a return of capital lowers the "
-                f"ACB, a notional distribution raises it).",
-                "book-cost adjustment row (see warning)")
-        else:
-            # Zero-net informational row: was marked consumed
-            # with nothing emitted, which the lint reconciled
-            # but the skip summary never showed.
-            return Outcome.nonevent("zero-net dividend row "
-                                        "(informational)")
+                row, lineno, f"{r.action_raw or '?'} "
+                f"{(row.get('Symbol') or '').strip() or '?'}"
+                f" book-cost adjustment with no cash "
+                f"({desc[:80]!r}): NOT booked.",
+                "book-cost adjustment row (see warning)",
+                advice="a book-cost adjustment not booked leaves the ACB "
+                       "wrong: book it as a .tt ADJUST (a return of capital "
+                       "lowers the ACB, a notional distribution raises it).")
+        money = self._zero_net_with_money(r, "dividend")
+        if money is not None:
+            return money
+        # Zero-net informational row: was marked consumed
+        # with nothing emitted, which the lint reconciled
+        # but the skip summary never showed.
+        return Outcome.nonevent("zero-net dividend row "
+                                "(informational)")
 
     @builds("transfer")
     def _build_transfer(self, r) -> "List[Dict[str, Any]] | Outcome":
@@ -2059,27 +2842,34 @@ class QuestradeBrokerage(BaseBrokerage):
             tx.pop('_book_value', None)
             return [tx]
         else:
-            return Outcome.nonevent("cash-only transfer journal")
+            return Outcome.nonevent("cash-only transfer journal",
+                                    money_ok=_QT_JOURNAL_OK)
 
     @builds("fee")
     def _build_fee(self, r) -> "List[Dict[str, Any]] | Outcome":
-        """An FCH row (`_parse_fee`); a zero-amount one a non-event."""
+        """An FCH row (`_parse_fee`); a zero-net one with money in another
+        cell unbooked (`_zero_net_with_money`), one of no money a
+        non-event."""
         row, lineno, desc = r.cells, r.line, r.desc
         currency = r.currency
         tx = self._parse_fee(row, currency, desc, lineno)
         if tx:
             return [tx]
-        else:
-            return Outcome.nonevent("zero-amount fee row")
+        return (self._zero_net_with_money(r, "fee")
+                or Outcome.nonevent("zero-amount fee row",
+                                    money_ok=_QT_FEE_COUNT_OK))
 
     @builds("interest")
     def _build_interest(self, r) -> "List[Dict[str, Any]] | Outcome":
-        """A cash-only INT row: the interest (a zero one a non-event)."""
+        """A cash-only INT row: the interest; a zero-net one with money in
+        another cell unbooked (`_zero_net_with_money`), one of no money a
+        non-event."""
         row, lineno, desc = r.cells, r.line, r.desc
         currency = r.currency
         _net = self._num(row, 'Net Amount', lineno)
         if abs(_net) < 0.005:
-            return Outcome.nonevent("zero interest row")
+            return (self._zero_net_with_money(r, "interest")
+                    or Outcome.nonevent("zero interest row"))
         _day, _clock = _row_clock(self._date(row, 'Transaction Date', lineno))
         return [{
             'action': 'INTEREST',
@@ -2176,12 +2966,15 @@ class QuestradeBrokerage(BaseBrokerage):
     @builds("trade")
     def _build_reinvestment(self, r) -> "List[Dict[str, Any]] | Outcome":
         """An REI row (`_parse_reinvestment`): the reinvestment, or the Outcome
-        the builder found (no shares and no cash: a non-event; a reversal
+        the builder found (no shares and no Net Amount: a non-event, unbooked
+        when another money cell is not 0, `_zero_net_with_money`; a reversal
         read into the pairing: consumed, nothing booked)."""
         st = self._qt
         tx = self._parse_reinvestment(r.cells, r.currency, r.desc, r.line,
                                       st.rev_originals, st.reversals)
         if isinstance(tx, Outcome):
+            if tx.kind == "nonevent":
+                return self._zero_net_with_money(r, "reinvestment") or tx
             return tx
         st.reinvestments.add(id(tx))
         return [tx]
@@ -2411,26 +3204,12 @@ class QuestradeBrokerage(BaseBrokerage):
                                else (_gross_cad - net), 2)
         return _QtMoney(comm=comm, listing_currency=listing_currency, mult=mult, net=net, price=price, size_basis=size_basis)
 
-    @builds("trade", "expiry", "assign")
-    def _build_trade(self, r) -> "List[Dict[str, Any]] | Outcome":
-        """A Buy / Sell, an expiry or an assignment (the flags classify set):
-        its shape (`_trade_shape`; the skip it may find), its money
-        (`_trade_money`), then the symbol (an option's OCC form, an internal
-        code resolved), the settle the market gives when the export does
-        not, an expiry dated its booking day, the dates checked, the row
-        (an expiry kept for the template's clamp)."""
-        sh = self._trade_shape(r)
-        if isinstance(sh, Outcome):
-            return sh
-        m = self._trade_money(r, sh)
-        row, lineno, desc = r.cells, r.line, r.desc
-        currency = r.currency
-        code_assigned, word_assigned = r.code_assigned, r.word_assigned
-        date, date_settle = sh.date, sh.date_settle
-        is_assigned, is_expired = sh.is_assigned, sh.is_expired
-        opt, qty, time = sh.opt, sh.qty, sh.time
-        comm, listing_currency, mult, net = m.comm, m.listing_currency, m.mult, m.net
-        price, size_basis = m.price, m.size_basis
+    def _trade_listing(self, r, opt, listing_currency: str) -> Tuple[str, str]:
+        """(the listing a trade row is booked on, its listing currency): an
+        option's OCC form, else the Symbol cell, upper-cased, an internal
+        code resolved, under the listing currency's suffix
+        (`_build_trade`; the refund plan's key, `_planned_trade`)."""
+        row, lineno = r.cells, r.line
         if opt:
             symbol = self.format_occ_symbol(
                 opt['right'], opt['base'], opt['expiry'], opt['strike'],
@@ -2457,7 +3236,19 @@ class QuestradeBrokerage(BaseBrokerage):
                     else None)
             if _inf is not None:
                 symbol, listing_currency = _inf
-        symbol = self.apply_currency_suffix(symbol, listing_currency)
+        return self.apply_currency_suffix(symbol, listing_currency), listing_currency
+
+    def _trade_dates(self, r, sh, symbol: str, listing_currency: str
+                     ) -> Tuple[str, str, str]:
+        """(date, clock, settlement day) `_build_trade` books a trade row at
+        (`sh` its shape, `symbol` and `listing_currency` its listing): the
+        export's own settle, else the cycle of the listing's market (an
+        option's T+1); an expiry on the contract's own day, settled that
+        day. The plans key a row's copies by the same days (`_planned_copy`):
+        a copy whose Settlement Date is blank is the copy of one that states
+        its cycle (backlog TJ-5998)."""
+        date, time, date_settle = sh.date, sh.time, sh.date_settle
+        opt, is_assigned, is_expired = sh.opt, sh.is_assigned, sh.is_expired
         if date_settle is None:
             # The LISTING's market decides the cycle and calendar,
             # not the row currency (A2-1052 / A2-1054): SAMPLF.U.TO in
@@ -2467,7 +3258,7 @@ class QuestradeBrokerage(BaseBrokerage):
             # every parser shares).
             from taxjson.lib.dates import settlement_calendar
             _mkt = settlement_calendar(symbol, listing_currency)
-            if opt and not (code_assigned or word_assigned):
+            if opt and not (r.code_assigned or r.word_assigned):
                 # Options settle T+1 in every era; the equity
                 # fallback (T+2 before the 2024 cutover) moved a
                 # Dec-28 option sale into the next tax year (audit
@@ -2496,23 +3287,53 @@ class QuestradeBrokerage(BaseBrokerage):
             else:
                 # A right / warrant: its expiry date from the
                 # description too (audit S065-04).
-                date = non_option_expiry_booking_date(date, desc)
+                date = non_option_expiry_booking_date(date, r.desc)
             date_settle = date
-        self.check_settle_order(date, date_settle,
-                                where=self._where(lineno),
-                                what=repr(desc[:50]))
+        return date, time, date_settle
 
+    @builds("trade", "expiry", "assign")
+    def _build_trade(self, r) -> "List[Dict[str, Any]] | Outcome":
+        """A Buy / Sell, an expiry or an assignment (the flags classify set):
+        its shape (`_trade_shape`; the skip it may find), the row it books
+        (`_trade_tx`), the dates checked, the row (an expiry kept for the
+        template's clamp)."""
+        sh = self._trade_shape(r)
+        if isinstance(sh, Outcome):
+            return sh
+        _tx = self._trade_tx(r, sh)
+        self.check_settle_order(_tx['date'], _tx['date_settle'],
+                                where=self._where(r.line),
+                                what=repr(r.desc[:50]))
+        if not sh.opt and not sh.is_expired and not sh.is_assigned:
+            self.warn_zero_cost_buy(self._where(r.line), _tx['symbol'], sh.qty,
+                                    _tx['price'], _tx['net_amount'])
+        if sh.is_expired and not sh.is_assigned:
+            self._expiries.append(_tx)
+        return [_tx]
+
+    def _trade_tx(self, r, sh) -> Dict[str, Any]:
+        """The row `_build_trade` books from a trade row of shape `sh`, with
+        none of the parse's state: its money (`_trade_money`), then the
+        symbol (an option's OCC form, an internal code resolved), the settle
+        the market gives when the export does not, an expiry dated its
+        booking day (`_trade_dates`). The plans key a row's copies by its id
+        (`_planned_copy`)."""
+        m = self._trade_money(r, sh)
+        opt, qty = sh.opt, sh.qty
+        price, mult = m.price, m.mult
+        symbol, listing_currency = self._trade_listing(r, opt, m.listing_currency)
+        date, time, date_settle = self._trade_dates(r, sh, symbol, listing_currency)
         _tx = {
-            'action': 'ASSIGN' if is_assigned else 'BUYSELL',
+            'action': 'ASSIGN' if sh.is_assigned else 'BUYSELL',
             'date': date,
             'time': time,
             'date_settle': date_settle,
             'symbol': symbol,
             'quantity': qty,
-            'currency': currency,
+            'currency': r.currency,
             'price': price,
-            'commission': comm,
-            'net_amount': net,
+            'commission': m.comm,
+            'net_amount': m.net,
             # ×100 contract multiplier for options (mirrors RBC /
             # Webull's theoretical_gross): qty*price alone carried a
             # notional 100× too small into fee bucketing and per-row
@@ -2528,16 +3349,11 @@ class QuestradeBrokerage(BaseBrokerage):
             # Carry the raw description so a description-keyed
             # --security-overrides rule can correct a mislabeled ticker —
             # IB/RBC/Webull trade rows already do; Questrade's was the gap.
-            'description': desc,
+            'description': r.desc,
         }
-        if size_basis:
-            _tx['contract_size_basis'] = size_basis
-        if not opt and not is_expired and not is_assigned:
-            self.warn_zero_cost_buy(self._where(lineno), symbol, qty,
-                                    price, net)
-        if is_expired and not is_assigned:
-            self._expiries.append(_tx)
-        return [_tx]
+        if m.size_basis:
+            _tx['contract_size_basis'] = m.size_basis
+        return _tx
 
     def finish(self, transactions: List[Dict[str, Any]], path: Path
                ) -> List[Dict[str, Any]]:
@@ -2624,7 +3440,9 @@ class QuestradeBrokerage(BaseBrokerage):
         deposit, withdrawal or contribution (CON, DEP, EFT, EWD, WDR, CTR)
         and each cash-only transfer journal (TF6 with no units) as a
         CASHMOVE; stock-lending income (LFJ, which the books do not carry)
-        as a FLOW. A conversion leg with no other leg that day is a
+        and a commission refund no trade took (`_qt_refund_amount`, left
+        UNBOOKED) as a FLOW; one netted into its trade as an event that
+        moves none (lib/cash_lines `refund`). A conversion leg with no other leg that day is a
         CASHMOVE the user declares. The export carries no cash balance: a
         CASHBAL .tt line gives the ledger one.
 
@@ -2691,7 +3509,12 @@ class QuestradeBrokerage(BaseBrokerage):
             is_tf = (abs(qty) < 1e-9 and (action == 'TF6'
                                           or atype == 'Transfers'))
             is_lfj = action == 'LFJ'
-            if not (is_fx or is_move or is_tf or is_lfj):
+            # A commission refund (TJ-5689) is never a deposit to declare:
+            # one no trade took is a FLOW, cash received at the day's rate;
+            # one booked against its trade moves none of its own (the
+            # trade's row carries it); each marked (cash_lines `refund`).
+            is_refund = _qt_refund_amount(row) is not None
+            if not (is_fx or is_move or is_tf or is_lfj or is_refund):
                 continue
             d = self._cash_day(row, 'Transaction Date', lineno)
             s = self._cash_day(row, 'Settlement Date', lineno) or d
@@ -2704,6 +3527,12 @@ class QuestradeBrokerage(BaseBrokerage):
             if is_lfj:
                 ev = CL.flow(d, cur, net, settle=s, where=name, account=acct,
                              desc="LFJ stock-lending income")
+            elif is_refund:
+                ev = CL.refund(
+                    d, cur, net, settle=s, where=name, account=acct,
+                    booked=(self._qt.key, lineno) in self._ctx.refund_trade,
+                    desc=f"{action} commission refund",
+                    row=self.asked_key(self._qt.path, lineno, row))
             else:
                 ev = CL.move(d, cur, net, settle=s, where=name, account=acct,
                              desc=action or atype)
@@ -3038,8 +3867,7 @@ class QuestradeBrokerage(BaseBrokerage):
         'Dividends' row with 'STK SPLIT'/'STOCK SPLIT' in the description. The
         marker is specific enough not to match a normal trade whose name
         mentions a due-bill split."""
-        du = (desc or '').upper()
-        return ('STK SPLIT' in du or 'STOCK SPLIT' in du) and (
+        return _qt_split_words(desc) and (
             action_raw == 'DIS' or activity_type == 'Dividends')
 
     @staticmethod
@@ -3063,7 +3891,11 @@ class QuestradeBrokerage(BaseBrokerage):
         NEW shares in Quantity, the held count as 'ON <held> SHS', and a temp
         internal Symbol (e.g. X000001); the real ticker is resolved from a
         trade of the same security, so the SPLIT lands on the pool the user
-        actually holds."""
+        actually holds. The row, or None for one not understood (warned), or
+        the refusal's words (a str, said UNBOOKED by `_build_split`) when a
+        spin-off chain the position plan cannot place could turn the holding's
+        side (`chain_doubt`, TJ-5900), or when the exports' rows net a short
+        of another size than the shares the split is on."""
         received = self._num(row, 'Quantity', lineno)
         m = _SPLIT_ON_SHS_RE.search(desc)
         # A decimal comma ('ON 1,5 SHS') is refused, never read as 15
@@ -3093,10 +3925,34 @@ class QuestradeBrokerage(BaseBrokerage):
         # The broker account's own position (backlog TJ-0672), with
         # earlier splits replayed and overlapping copies counted once
         # (_plan_qt_positions).
-        pos = self._ctx.position_on(
-            symbol, dt.strftime("%Y-%m-%d"), before=True,
-            account=(row.get('Account #') or '').strip()) \
+        day, acct = dt.strftime("%Y-%m-%d"), (row.get('Account #') or '').strip()
+        pos = self._ctx.position_on(symbol, day, before=True, account=acct) \
             if self._ctx else 0.0
+        doubt = self._ctx.chain_doubt(symbol, day, acct, pos) if self._ctx else None
+        why = None
+        if doubt is not None:
+            # A spin-off chain the plan cannot place could turn the side:
+            # refused, never read on a guess (TJ-5900).
+            why = (f"depends on a spin-off or rights chain of {doubt.date} "
+                   f"({doubt.desc[:60]!r}) that the corporate-action stage "
+                   f"books on a listing the parser cannot tell")
+        elif pos < -1e-9 and abs(-pos - held) > 1e-6:
+            # The exports' rows net short, by another size than the shares
+            # the split is on: a holding they do not hold whole (bought in
+            # a .tt line, folded by ticker.map) may be long. Refused, never
+            # read on the exports' rows alone (the review of TJ-5900).
+            why = (f"is not clear: the exports' rows before it net short "
+                   f"{-pos:g}, not the {held:g} shares it is on (a purchase "
+                   f"or sale in no export: an older export missing, a .tt "
+                   f"line, a ticker.map rule)")
+        if why is not None:
+            sides = [f"{r:g} on a {side} holding" for r, side in (
+                ((held + received) / held, 'long'), ((held - received) / held, 'short'))
+                if r > 0]
+            return (f"{(row.get('Action') or '').strip() or '?'} {symbol} stock "
+                    f"split ({desc[:60]!r}): whether the holding before it is "
+                    f"long or short {why} — NOT booked: SPLIT "
+                    f"{' or '.join(sides) or 'no ratio'}.")
         if pos < -1e-9:
             ratio = (held - received) / held
         else:

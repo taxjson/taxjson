@@ -299,5 +299,70 @@ class TestFormExportCsvOwnTempFile(unittest.TestCase):
             self.assertEqual(out.stat().st_mode & 0o077, 0)
 
 
+class TestATtLineIsMarkedWithItsPlace(unittest.TestCase):
+    """Backlog TJ-5971: a row read from a .tt line is marked by the loader from
+    the converted file's line map, at any depth of the book's metadata, and
+    lib/tt_format `tt_row_place` reads its place, `<file>:<line>`, from the mark:
+    what an engine's warning names a hand line by. A mark, not a field: the
+    rows' --json keys stay."""
+
+    _TT = ("BUYSELL 2025-01-06 10:00:00 SYQ.US 100 USD 10 -1000 0\n"
+           "# a comment line\n"
+           "SPLIT 2025-01-05 00:00:00 SYQ.US SYQ.US 1.5\n")
+
+    def _converted(self, tmp):
+        from taxjson.lib.tt_format import tt_to_json
+        tt = Path(tmp) / "margin" / "hand.tt"
+        tt.parent.mkdir(parents=True)
+        tt.write_text(self._TT)
+        return tt_to_json(tt, "margin", equity=True)
+
+    def _load(self, tmp, doc):
+        p = Path(tmp) / "book.json"
+        p.write_text(json.dumps(doc))
+        return load_transactions(p)
+
+    def _places(self, txs):
+        from taxjson.lib.tt_format import tt_row_place
+        return [(t.action, tt_row_place(t)) for t in txs]
+
+    def test_the_converted_book_and_a_book_merged_twice(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            conv = self._converted(tmp)
+            meta = conv["metadata"]
+            twice = {"sources": [{"original_metadata": {
+                "sources": [{"original_metadata": meta}]}}]}
+            for doc in (conv, {"transactions": conv["transactions"], "metadata": twice}):
+                with self.subTest(nested=doc["metadata"] is twice):
+                    self.assertEqual(self._places(self._load(tmp, doc)),
+                                     [("BUYSELL", "hand.tt:1"), ("SPLIT", "hand.tt:3")])
+
+    def test_a_row_the_dedup_relabelled_takes_its_lines_place(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            conv = self._converted(tmp)
+            conv["transactions"][1]["id"] += "~2"
+            self.assertEqual(self._places(self._load(tmp, conv))[1], ("SPLIT", "hand.tt:3"))
+
+    def test_no_mark_without_the_files_line_map(self):
+        # A bare list, a book with no line map, and another file's row of the same id.
+        with tempfile.TemporaryDirectory() as tmp:
+            conv = self._converted(tmp)
+            rows = conv["transactions"]
+            other = [dict(r, source="other.tt") for r in rows]
+            for doc in (rows, {"transactions": rows, "metadata": {"converted_to": "USD"}},
+                        {"transactions": other, "metadata": conv["metadata"]}):
+                with self.subTest(doc=str(doc)[:40]):
+                    self.assertEqual({p for _a, p in self._places(self._load(tmp, doc))},
+                                     {None})
+
+    def test_the_rows_keys_do_not_move(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            conv = self._converted(tmp)
+            marked = self._load(tmp, conv)
+            bare = self._load(tmp, conv["transactions"])
+        self.assertEqual([t.to_dict() for t in marked], [t.to_dict() for t in bare])
+        self.assertNotIn("_tt_lines", json.dumps([t.to_dict() for t in marked]))
+
+
 if __name__ == "__main__":
     unittest.main()

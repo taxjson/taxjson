@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 from _style import CapturedWidth
 import _paths
+from _support.cli_inproc import tool_inproc
 from _support.release_versions import _PY_STUB
 
 
@@ -225,8 +226,6 @@ class TestGenerateParserPrivacy(unittest.TestCase):
     LLM provider. The provider calls are stubbed: no network."""
 
     def _main(self, d, sample, *extra):
-        import contextlib
-        import io
         from unittest import mock
         sys.path.insert(0, str(SRC))
         import taxjson.bin.taxjson_generate_parser as gp
@@ -237,21 +236,13 @@ class TestGenerateParserPrivacy(unittest.TestCase):
         def fake(system_text, user_text, model_id):
             sent.append(user_text)
             return "x = 1\n"
-        err = io.StringIO()
-        argv = ["taxjson-generate-parser", str(csv), "-o",
-                str(Path(d) / "out.py"), *extra]
+        argv = [str(csv), "-o", str(Path(d) / "out.py"), *extra]
         with mock.patch.object(gp, "_call_claude", fake), \
-                mock.patch.object(sys, "argv", argv), \
-                mock.patch.dict(os.environ, {"TAXJSON_PII_DENYLIST": ""}), \
-                contextlib.redirect_stderr(err):
+                mock.patch.dict(os.environ, {"TAXJSON_PII_DENYLIST": ""}):
             os.environ.pop("TAXJSON_PII_DENYLIST", None)
             with mock.patch("pathlib.Path.home", return_value=Path(d)):
-                try:
-                    gp.main()
-                    rc = 0
-                except SystemExit as e:
-                    rc = e.code
-        return rc, sent, err.getvalue()
+                rc, _out, err = tool_inproc(gp.main, argv, prog="taxjson-generate-parser")
+        return rc, sent, err
 
     def test_identity_in_sample_is_refused(self):
         with tempfile.TemporaryDirectory() as d:

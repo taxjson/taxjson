@@ -4,9 +4,9 @@ All data is synthetic.
 
 Formerly: test_fix_a2_engine_us
 """
+import collections
 import contextlib
 import io
-import time
 import unittest
 
 from taxjson.engine.us.taxrules import USATaxRules
@@ -15,6 +15,7 @@ from tax_rules import rule, rule_absent
 from tax_rules.dual import gains_both, tx
 from taxjson.rules import ids as R
 from _style import CapturedWidth
+import _engine
 
 
 # Captured output (TAXJSON_WIDTH=0, as scripts/ci.sh runs the suite):
@@ -52,12 +53,23 @@ class TestSameSaleNoCascade(unittest.TestCase):
     @rule(R.US_WASH_17)
     def test_tiny_old_lot_whole_position_sold(self):
         # A2-0001: A 1 sh @100 (2024), B 100 @50 (2025-02-20), sell 101 @40.
+        # The cascade counted, not timed (backlog TJ-5710, for a 2-second
+        # bound): one loss match for each lot the sale closes, no gain
+        # entry split.
         for a in (1.0, 0.001):
             rows = [_t('2024-06-03', a, 100), _t('2025-02-20', 100, 50),
                     _t('2025-03-03', -(100 + a), 40)]
-            t0 = time.time()
-            r = _us(rows)
-            self.assertLess(time.time() - t0, 2.0)
+            calls = collections.Counter()
+            with contextlib.ExitStack() as stack:
+                for name in ('_us_match_long_loss', '_us_split_gain_entry'):
+                    real = _engine.binding(name)
+
+                    def counted(*args, _name=name, _real=real, **kwargs):
+                        calls[_name] += 1
+                        return _real(*args, **kwargs)
+                    stack.enter_context(_engine.patch_engine(name, counted))
+                r = _us(rows)
+            self.assertEqual(dict(calls), {'_us_match_long_loss': 2}, a)
             tr = r['transactions']
             self.assertEqual(len(tr), 2, a)
             self.assertEqual(r['wash_sales'], [])
@@ -317,7 +329,7 @@ def _us_run(book, year):
     err = io.StringIO()
     with contextlib.redirect_stderr(err):
         r = run_gains(book, [], [], req=GainsRequest(
-            country="usa", taxable=True, year=year))
+            country="usa", taxable=True, year=year), unconverged='caller')
     r["_stderr"] = err.getvalue()
     return r
 
@@ -381,7 +393,7 @@ class TestUnappliedAdjustAndNotes(unittest.TestCase):
         from taxjson.lib.pipeline import GainsRequest, run_gains
         with contextlib.redirect_stderr(io.StringIO()):
             r = run_gains(book, [], [], req=GainsRequest(
-                country="canada", taxable=True, year=2025))
+                country="canada", taxable=True, year=2025), unconverged='caller')
         self.assertAlmostEqual(r["summary"]["total_gain"], 70.0, places=6)
 
     @rule(R.US_STKDIV_01)
@@ -450,7 +462,7 @@ class TestSpecStatesEngineBehaviour(unittest.TestCase):
                 settle="2025-06-03", currency="CAD")]
         with contextlib.redirect_stderr(io.StringIO()):
             r = run_gains(b, [], [], req=GainsRequest(
-                country="canada", taxable=True, year=2025))
+                country="canada", taxable=True, year=2025), unconverged='caller')
         g = [x for x in r["transactions"] if x.get("proceeds")][0]
         self.assertEqual(_acquired_date(g), "2024-12-31")
 

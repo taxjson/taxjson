@@ -197,6 +197,10 @@ class TestSymbolCollision(unittest.TestCase):
             (root / 'work' / 'margin_rbc_direct.json').write_text(
                 '{"metadata": {"source_brokerage": "rbc_direct"}, '
                 '"transactions": []}\n')
+            # ...recorded as a full run's: --write refuses books no full run
+            # recorded (backlog TJ-5854).
+            from _support.cli_checked_books_projects import record_full_run
+            record_full_run(root)
             r = cli(root, 'ticker-map', '--suggest', '--write', '--all')
             self.assertIn('Not added (a template', r.stdout + r.stderr)
             self.assertNotIn('<words', (root / 'ticker.map').read_text())

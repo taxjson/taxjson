@@ -28,10 +28,11 @@ from unittest import mock
 
 import _paths
 from taxjson.cli import common
+from taxjson.lib.records import note_written
 from taxjson.pipeline import run, run_state, stages
 from taxjson.pipeline import stage_table as ST
 from taxjson.pipeline.freshness import (
-    FolderInputError, _inputs_now, commit_records, record_path,
+    FolderInputError, _inputs_now, commit_records, record_path, unmark,
 )
 
 SRC = _paths.TESTS.parent / "src" / "taxjson"
@@ -253,6 +254,31 @@ class TestTheExecutor(_Project):
         ST.execute(table, self.ctx, "t_row", reuse=True, at_once=True)
         self.assertNotIn("build", [c[0] for c in self.calls])
 
+    def test_a_build_that_kept_the_file_it_found_notes_nothing(self):
+        # A refresh of the rates that failed keeps the file there (`unmark`,
+        # False): it wrote no bytes of this run's, so its record is left as
+        # it was, a stale ask's as a ground's; the run noted the file as its
+        # own, and `tjs clean` took it for a stopped run's (TJ-6188).
+        def kept(i, r):
+            self.calls.append(("build", i.broker))
+            unmark(ST.output(i))
+            return False
+        found = self.write("work/m_x.out", "found\n")
+        self.addCleanup(run_state.current.pending_records.clear)
+        ST.execute(ST.bound({"t_row": ST.Steps(kept)}), self.ctx, "t_row", reuse=True)
+        self.assertEqual(self.calls, [("build", "x"), ("build", "q")])
+        self.assertFalse(record_path(found).exists())
+        self.assertEqual(commit_records(), [])
+        self.assertFalse(record_path(found).exists())
+        # A build that wrote returns False on no ground of its own (the rates'
+        # file with no window): noted, as before.
+        def wrote(i, r):
+            ST.output(i).write_text("built\n", encoding="utf-8")
+            return False
+        ST.execute(ST.bound({"t_row": ST.Steps(wrote)}), self.ctx, "t_row", reuse=True)
+        rec = json.loads(record_path(found).read_text(encoding="utf-8"))
+        self.assertEqual(rec["pending"], hashlib.sha256(b"built\n").hexdigest())
+
     def test_a_declared_folder_stops_the_command_in_one_line(self):
         (self.work / "x.in").unlink()
         (self.work / "x.in").mkdir()
@@ -304,6 +330,14 @@ class TestTheExecutor(_Project):
         """A file a run built: its record vouches for it."""
         return self.vouch(self.write(rel, text))
 
+    def noted(self, rel: str, text: str = "x\n") -> Path:
+        """A file taxjson wrote beside an output (its notes, its stamps):
+        noted with its bytes as it is written (lib/safe_write `noted`); the
+        sweep removes it only so (TJ-6194)."""
+        p = self.write(rel, text)
+        note_written(p)
+        return p
+
     def test_the_last_run_is_swept_of_what_vanished_and_nothing_else(self):
         # work/.deps/run.json (TJ-4265): what the last run's instances built
         # and this run's did not goes, with the files beside it and its
@@ -313,13 +347,13 @@ class TestTheExecutor(_Project):
         # leaves none of its own files (its stamps, its notes, a view's
         # full-history gains: TJ-4264).
         gone = self.built("work/m_webull.out")
-        beside = self.write("work/m_webull.out.diag")
+        beside = self.noted("work/m_webull.out.diag")
         rec = record_path(gone)
         kept = self.built("work/m_questrade.out")
         late = self.built("reports/fees.rpt")
         radar = [self.built("reports/wash_radar_old.rpt"),
-                 self.write("reports/wash_radar_old.json")]
-        old = [self.write(f"work/old{s}") for s in (
+                 self.noted("reports/wash_radar_old.json")]
+        old = [self.noted(f"work/old{s}") for s in (
             "_sources.list", "_inputs.fingerprint", "_detect.diag")]
         old += [self.built("work/old_gains_all.json"), record_path(self.work / "old_gains_all.json")]
         mine = [self.write(rel) for rel in ("taxjson.toml", "inputs/m/x.csv",
@@ -425,9 +459,9 @@ class TestTheExecutor(_Project):
         # record, no hash in it or an older format's, is moved to work/kept/
         # (TJ-5274: it was kept in place, where every reader of work/ found
         # it) with its record gone, and said; a file beside it goes only with
-        # it, one with a record of its own only when that record vouches for
-        # it (moved aside when it does not); a removed account's own files
-        # only when an output of its went; a link in an output's place goes
+        # it, and only when its own record vouches for it (moved aside when it
+        # does not: TJ-6194); a removed account's own files only when an
+        # output of its went; a link in an output's place goes
         # alone when what it points to is the output as built, and is moved
         # as the link when it does not.
         outside = self.root.parent / "outside"
@@ -437,14 +471,14 @@ class TestTheExecutor(_Project):
         edited = self.built("work/a_webull.out")
         edited.write_text("edited\n", encoding="utf-8")
         ours = self.built("work/a_kraken.out")
-        diag = self.write("work/a_kraken.out.diag")
+        diag = self.noted("work/a_kraken.out.diag")
         self.built("work/a_questrade.out")
         diag_rec = self.vouch(self.write("work/a_questrade.out.diag"), "0" * 64)
         no_rec = self.write("work/b_webull.out")
         no_hash = self.vouch(self.write("work/b_kraken.out"), None)
         older = self.vouch(self.write("work/b_questrade.out"), True, fmt=1)
         b_files = [self.write(r) for r in ("work/b_sources.list", "work/b_detect.diag")]
-        c_files = [self.write(r) for r in ("work/c_sources.list", "work/c_detect.diag")]
+        c_files = [self.noted(r) for r in ("work/c_sources.list", "work/c_detect.diag")]
         for name, target in (("c_webull.out", "copy.out"), ("c_kraken.out", "other.out")):
             self.vouch(self.write(f"work/{name}", "as built\n"))
             (self.work / name).unlink()
@@ -508,6 +542,131 @@ class TestTheExecutor(_Project):
             found["mixed"] = True
             ran = ST.execute(table, ST.StageCtx(work=self.work, account="m"), "t_raw", "t_native")
             self.assertEqual([i.row for i in ran], ["t_raw"])
+
+    def _producer_and_consumer(self, made: dict):
+        """Two made-up ACCOUNT rows: t_prod, built when `made["when"]`, and
+        t_cons, which reads its output (and a stamp); the table bound."""
+        rows = {"t_prod": ST.Stage("t_prod", ST.ACCOUNT, "{work}/{a}_t_prod.out", (),
+                                   when=lambda i: made["when"]),
+                "t_cons": ST.Stage("t_cons", ST.ACCOUNT, "{work}/{a}_t_cons.out",
+                                   (ST.Out("t_prod"), ST.Out("sources")))}
+        patcher = mock.patch.dict(ST.TABLE, rows)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        def build(i, _r):
+            self.calls.append((i.row, i.account))
+            ST.output(i).write_text("built\n", encoding="utf-8")
+        return ST.bound({n: ST.Steps(build, prepare=lambda i: self.calls.append(("prepare", i.row)))
+                         for n in rows})
+
+    def test_a_full_run_reads_only_what_it_built(self):
+        # TJ-5619: on a full run a row whose producer did not run in this
+        # run (a swapped order, a producer whose `when` is false now) stops
+        # with both rows named, before it prepares or builds, instead of
+        # reading the last run's file; a file that is not there is read as
+        # absent, a stamp is the run's own, and a view or a partial run is
+        # not asked.
+        made = {"when": True}
+        table = self._producer_and_consumer(made)
+        last = self.write("work/m_t_prod.out", "last run's\n")
+        self.write("work/m_sources.list", "last run's\n")
+        acct = ST.StageCtx(work=self.work, account="m")
+        with mock.patch.object(run_state, "current", run_state.RunState(full_run=True)):
+            with self.assertRaises(LookupError) as cm:
+                ST.execute(table, acct, "t_cons", "t_prod")      # swapped
+            msg = str(cm.exception)
+            self.assertIn("the stage table's t_cons row reads work/m_t_prod.out, the "
+                          "t_prod row's output, which this run has not built", msg)
+            self.assertIn("run t_prod first", msg)
+            self.assertEqual(self.calls, [])
+            self.assertEqual(last.read_text(encoding="utf-8"), "last run's\n")
+            ST.execute(table, acct, "t_prod", "t_cons")          # in order
+            self.assertEqual([c for c in self.calls if c[0] != "prepare"],
+                             [("t_prod", "m"), ("t_cons", "m")])
+        # The producer's `when` false this run, last run's file still there.
+        made["when"] = False
+        with mock.patch.object(run_state, "current", run_state.RunState(full_run=True)):
+            with self.assertRaisesRegex(LookupError, "t_cons row reads .*t_prod row's output"):
+                ST.execute(table, ST.StageCtx(work=self.work, account="m"), "t_prod", "t_cons")
+            last.unlink()
+            self.calls.clear()
+            ST.execute(table, ST.StageCtx(work=self.work, account="m"), "t_prod", "t_cons")
+            self.assertEqual([c for c in self.calls if c[0] != "prepare"], [("t_cons", "m")])
+        # Not a full run (`run --account`), or a view's build: not asked.
+        self.write("work/m_t_prod.out", "last run's\n")
+        for full, at_once in ((False, False), (True, True)):
+            with self.subTest(full=full, at_once=at_once), \
+                    mock.patch.object(run_state, "current", run_state.RunState(full_run=full)):
+                ST.execute(table, ST.StageCtx(work=self.work, account="m"), "t_cons",
+                           at_once=at_once)
+
+    def test_the_check_ends_with_the_run(self):
+        # However a run ends (here an exit), its state says no full run is
+        # going on: a build after it in the process (a view later in a
+        # chain, another test's stages) is not asked what only a full
+        # run's are.
+        for end in (None, SystemExit(3)):
+            with self.subTest(end=end), \
+                    mock.patch.object(run_state, "current", run_state.RunState(full_run=True)), \
+                    mock.patch.object(run, "_run_all", side_effect=end):
+                with contextlib.suppress(SystemExit):
+                    run._cmd_run(SimpleNamespace())
+                self.assertFalse(run_state.current.full_run)
+
+    def test_what_another_context_built_in_this_run_is_read(self):
+        # The cases the backlog entry named as exceptions are none: a
+        # crypto account's first pass and its books pass run the parse in
+        # one run on two contexts (the second reads what the first built),
+        # and a merge across accounts reads each member's book its own
+        # context built; both are this run's outputs.
+        made = {"when": True}
+        table = self._producer_and_consumer(made)
+        with mock.patch.object(run_state, "current", run_state.RunState(full_run=True)):
+            ST.execute(table, ST.StageCtx(work=self.work, account="m"), "t_prod")  # first pass
+            ST.execute(table, ST.StageCtx(work=self.work, account="m"), "t_cons")  # books pass
+            blend = {"t_merge": ST.Stage("t_merge", ST.BLEND, "{work}/.{tag}_t_merge.out",
+                                         (ST.Out("t_prod"),))}
+            with mock.patch.dict(ST.TABLE, blend):
+                merge = ST.bound({"t_merge": ST.Steps(
+                    lambda i, r: self.calls.append(("t_merge", [p.name for p in r.inputs])))})
+                ST.execute(table, ST.StageCtx(work=self.work, account="n"), "t_prod")
+                ST.execute(merge, ST.StageCtx(work=self.work, tag="t", members=["m", "n"]),
+                           "t_merge")
+        self.assertIn(("t_merge", ["m_t_prod.out", "n_t_prod.out"]), self.calls)
+
+    def test_the_rates_of_a_project_with_no_source_currency_are_the_row_s(self):
+        # The empty rates file of a project whose source currencies are
+        # all its base is the rates row's build too, so the stages that
+        # read it read an output this run ran (TJ-5619): written empty,
+        # rewritten only when its record says stale (an edit), with no
+        # ground of its own.
+        from taxjson.project.settings import Settings
+        settings = Settings.from_table({"year": 2025, "country": "canada",
+                                        "base_currency": "CAD", "source_currencies": []})
+        rates = self.work / "to_base.csv"
+        rates.write_text("2025-01-02 12:00:00 USD CAD 1.40\n", encoding="utf-8")
+        # A file a run of taxjson wrote: the run writes only over such a file (TJ-6212).
+        from _planted_rates import as_a_run_wrote
+        as_a_run_wrote(rates)
+        with mock.patch.object(run_state, "current", run_state.RunState(full_run=True)):
+            self.assertEqual(stages.stage_currency_rates(settings, self.work), rates)
+            self.assertEqual(rates.read_bytes(), b"")
+            self.assertEqual(run_state.current.stage_outputs[rates],
+                             ("rates", None, None, None, None))
+            commit_records()
+        with mock.patch.object(run_state, "current", run_state.RunState(full_run=True)), \
+                mock.patch.object(stages, "_write_atomic") as wrote, \
+                mock.patch("taxjson.lib.safe_write.write_atomic") as wrote_too:
+            stages.stage_currency_rates(settings, self.work)
+            self.assertIn(rates, run_state.current.stage_outputs)
+        self.assertEqual((wrote.call_count, wrote_too.call_count), (0, 0), "fresh: kept")
+        self.assertFalse(ST._rates_grounds(ST.Inst("rates", ST.StageCtx(
+            work=self.work, settings=settings, currencies=()))))
+        rates.write_text("edited\n", encoding="utf-8")
+        with mock.patch.object(run_state, "current", run_state.RunState(full_run=True)):
+            stages.stage_currency_rates(settings, self.work)
+        self.assertEqual(rates.read_bytes(), b"")
 
     def test_the_instances_run_in_order_and_build_every_run_or_when_stale(self):
         table = self.bind()
@@ -661,6 +820,20 @@ class TestTheTable(unittest.TestCase):
             i = ST.Inst("base", ST.StageCtx(work=Path("work"), account="m", crypto=crypto))
             self.assertEqual([ST.TABLE[r].when(i) for r in ("base", "crypto_base")],
                              [not crypto, crypto])
+
+    def test_the_rows_that_write_an_accounts_books(self):
+        # What a listing of a book names (lib/report_model `BOOK_ROWS`, read
+        # by the filing commands' check of the books no run lists, TJ-6185):
+        # the rows whose output is the account's book of that suffix, as the
+        # sweep takes them (`derived`).
+        from taxjson.lib.report_model import BOOK_ROWS
+        for suf, rows in BOOK_ROWS.items():
+            with self.subTest(suf):
+                self.assertEqual(sorted(st.name for st in ST.ROWS
+                                        if st.out == "{work}/{a}" + suf), sorted(rows))
+                for row in rows:
+                    self.assertEqual(ST.derived(Path("work"), {"row": row, "account": "m"}),
+                                     Path(os.path.abspath(f"work/m{suf}")))
 
     def test_the_native_books_run_after_raw(self):
         # Their `when` reads what the raw row's every_run found (`raw_mixed`):

@@ -556,8 +556,8 @@ def handoff_issues(root: Path, cfg: Dict[str, Any],
                     f"{CLAIMED_KEY} {ry} was not compared with the {ry} "
                     f"record: only the carryover ledger knows the part "
                     f"carried back from this project's loss, and it could "
-                    f"not be used. Reason: {carry_back.unknown}. `tjs "
-                    f"carryover` says more.")
+                    f"not be used. Reason: {carry_back.unknown.rstrip('.')}. "
+                    f"`tjs carryover` says more.")
             elif ry in claimed and carry_back.incomplete:
                 caveat = (
                     f"{CLAIMED_KEY} {ry} was compared using a carryover "

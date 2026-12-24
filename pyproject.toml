@@ -1,6 +1,6 @@
 [project]
 name = "taxjson"
-version = "4.0.2"
+version = "5.0.0"
 description = "Capital gains, dividend income, and wash-sale / superficial-loss computation from brokerage CSVs (Canada + US)"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -153,6 +153,9 @@ select = ["E4", "E7", "E9", "F", "BLE001"]
 python_version = "3.12"
 mypy_path = "$MYPY_CONFIG_FILE_DIR/src"
 packages = ["taxjson.model", "taxjson.rules", "taxjson.characterize", "taxjson.engine"]
+# The --json and exit-code contract's own modules (backlog TJ-5898), strict too.
+modules = ["taxjson.lib.exit_codes", "taxjson.lib.json_contract", "taxjson.lib.json_out",
+           "taxjson.lib.run_problems"]
 strict = true
 follow_imports = "silent"
 no_site_packages = true

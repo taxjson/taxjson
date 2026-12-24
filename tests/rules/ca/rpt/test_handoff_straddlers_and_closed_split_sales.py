@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 
 from _qa_project import tj
+from _support.suite_projects import prior_record_project as _project
 
 _QT_HEADER = ("Transaction Date,Settlement Date,Action,Symbol,Description,"
               "Quantity,Price,Gross Amount,Commission,Net Amount,Currency,"
@@ -22,21 +23,6 @@ def _qt(trade, settle, action, sym, qty, price, acct="99900001"):
     return (f"{trade} 09:30:00 AM,{settle} 12:00:00 AM,{action},{sym},D,"
             f"{qty},{price:.2f},{gross:.2f},0.00,{net:.2f},CAD,{acct},"
             f"Trades,Individual\n")
-
-
-def _project(root, year, accounts=("margin",), prior=None):
-    root.mkdir(parents=True, exist_ok=True)
-    head = ('[settings]\nlocal_timezone = "America/Toronto"\n'
-            f'year = {year}\ncountry = "canada"\nbase_currency = "CAD"\n'
-            'source_currencies = []\n')
-    if prior:
-        head += f'prior_year_record = "{prior}"\n'
-    (root / "taxjson.toml").write_text(head + "".join(
-        f'[accounts.{a}]\ntype = "taxable"\n' for a in accounts))
-    (root / "ticker.map").write_text("")
-    for a in accounts:
-        (root / "inputs" / a).mkdir(parents=True, exist_ok=True)
-    return root
 
 
 class TestStraddlerAccount(unittest.TestCase):

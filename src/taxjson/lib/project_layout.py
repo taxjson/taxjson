@@ -320,6 +320,17 @@ def redacted_copy_beside_exports(path) -> bool:
                for q in kids)
 
 
+def input_file_skipped(path) -> bool:
+    """A file of an inputs folder the run never reads as an input, whatever
+    its suffix: a hidden file (macOS '._x.csv' AppleDouble) or an Office
+    lock file ('~$x.csv'), and `tjs redact FILE`'s copy beside its export
+    (`redacted_copy_beside_exports`). The one rule of pipeline/config
+    `input_files` (what the run reads) and of the readers that must agree
+    with it (lib/check_tt `_sized_exports`: a copy it took for an export
+    the run had not read stayed so for good, backlog TJ-5850)."""
+    return Path(path).name.startswith((".", "~$")) or redacted_copy_beside_exports(path)
+
+
 def is_account_folder(folder) -> bool:
     """`folder` is an inputs/<account>/ folder: of a folder named
     inputs, or of the shared inputs folder of the project
@@ -557,28 +568,76 @@ def exports_folder(root) -> Optional[Path]:
 EXPORTS_MANIFEST = ".taxjson-exports.json"
 
 
-def exports_record(dst) -> Optional[Tuple[Optional[int], List[str]]]:
-    """(the year whose run wrote it, the plain file names it recorded
-    writing) of the export in the folder `dst`; None without a readable
-    record (none there, not a regular file, not JSON). A name with a path
-    in it, or a dot name, is never one."""
+# The field of the export's record holding the sha256 of each copy as the
+# run wrote it (`exports_digests`; pipeline/run `_write_exports`, TJ-6193),
+# and, in the record an export writes before its first copy, of each copy
+# it is about to write (a stopped export's own copies: TJ-6193).
+EXPORTS_DIGESTS = "sha256"
+EXPORTS_PENDING = "pending"
+
+
+def _exports_doc(dst) -> Optional[Dict[str, Any]]:
+    """The export's record in the folder `dst` as JSON; None without a
+    readable one (none there, not a regular file, not JSON, too deeply
+    nested, no object)."""
     import json
     rec = Path(dst) / EXPORTS_MANIFEST
     try:
         if not stat.S_ISREG(os.lstat(rec).st_mode):
             return None
         doc = json.loads(rec.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
-    if not isinstance(doc, dict):
+    return doc if isinstance(doc, dict) else None
+
+
+def _export_name(f: Any) -> bool:
+    return (isinstance(f, str) and bool(f) and f == Path(f).name
+            and f not in (".", "..") and not f.startswith("."))
+
+
+def exports_record(dst) -> Optional[Tuple[Optional[int], List[str]]]:
+    """(the year whose run wrote it, the plain file names it recorded
+    writing) of the export in the folder `dst`; None without a readable
+    record (none there, not a regular file, not JSON). A name with a path
+    in it, or a dot name, is never one."""
+    doc = _exports_doc(dst)
+    if doc is None:
         return None
     files = doc.get("files")
     year = doc.get("year")
     return (year if isinstance(year, int) and not isinstance(year, bool)
             else None,
-            [f for f in (files if isinstance(files, list) else [])
-             if isinstance(f, str) and f and f == Path(f).name
-             and f not in (".", "..") and not f.startswith(".")])
+            [f for f in (files if isinstance(files, list) else []) if _export_name(f)])
+
+
+def exports_digests(dst) -> Dict[str, Tuple[str, ...]]:
+    """{file name: the sha256 of each of the bytes an export of taxjson's
+    wrote at that name in `dst`}: the completed export's (EXPORTS_DIGESTS)
+    and those of an export that stopped as it wrote (EXPORTS_PENDING); a
+    copy goes or is replaced only while it holds one of them
+    (pipeline/run `_write_exports`, lib/clean; TJ-6193, TJ-6186). {} for a
+    record of an older taxjson's (`exports_unhashed`), or none."""
+    doc = _exports_doc(dst)
+    out: Dict[str, Tuple[str, ...]] = {}
+    for key in (EXPORTS_DIGESTS, EXPORTS_PENDING):
+        got = doc.get(key) if doc is not None else None
+        for k, v in (got.items() if isinstance(got, dict) else ()):
+            if (_export_name(k) and isinstance(v, str)
+                    and re.fullmatch(r"[0-9a-f]{64}", v)):
+                out[k] = out.get(k, ()) + (v,)
+    return out
+
+
+def exports_unhashed(dst) -> List[str]:
+    """The copies an older taxjson's export in `dst` recorded writing (its
+    record holds no hash of any, EXPORTS_DIGESTS): [] for any other record,
+    or none."""
+    doc = _exports_doc(dst)
+    rec = exports_record(dst)
+    if doc is None or rec is None or EXPORTS_DIGESTS in doc:
+        return []
+    return rec[1]
 
 
 def tobase_setting(root, settings: Any = None
@@ -1688,6 +1747,96 @@ def frozen_project(d, settings: Any = None) -> bool:
     return frozen_year(d, year)
 
 
+def old_frozen_elections(d: Path) -> bool:
+    """`d` is a filed year with frozen inputs whose elections close-year
+    froze under the old name (inputs/<account>/manifest.json, no
+    elections.json): it reads that copy as frozen, so the rename asks
+    nothing of its taxjson.toml (`elections_file`)."""
+    if not frozen_project(d):
+        return False
+    acct = inputs_dir(d)
+    try:
+        names = {p.name for p in acct.glob("*/*")}
+    except OSError:
+        return False
+    return OLD_ELECTIONS in names and ELECTIONS not in names
+
+
+def frozen_years_apart(root: Path, elections: bool = False) -> List[str]:
+    """One line naming the filed years beside `root` that close-year
+    froze (`frozen_project`): they read their own copy of the exports,
+    so a file saved in the shared folder never reaches them (workflow
+    audit 2026-10-22). With `elections`, the name each reads its
+    elections under: manifest.json for a year frozen before v3.0.0
+    (`elections_file`), so a corrected copy is never put in beside it
+    under the other name. [] when there is none."""
+    try:
+        frozen = [(y, d) for y, d in year_dirs(root.parent)
+                  if frozen_project(d) and not shared_inputs(d)]
+    except (OSError, LayoutError):
+        return []
+    if not frozen:
+        return []
+    yrs = [y for y, _d in frozen]
+    old = [y for y, d in frozen if elections and old_frozen_elections(d)]
+    name = ""
+    if old:
+        name = (f" (the elections as {OLD_ELECTIONS}"
+                + (f" in {', '.join(map(str, old))}" if len(old) < len(yrs)
+                   else "")
+                + f", the name {'it was' if len(old) == 1 else 'they were'}"
+                f" filed under)")
+    return [f"Not {', '.join(map(str, yrs))} (filed, inputs frozen): "
+            f"{'it reads its' if len(yrs) == 1 else 'each reads its'} own "
+            f"copy — to amend a filed year, put the corrected file in "
+            f"its inputs/<account>/{name} and `tjs run` there."]
+
+
+def shared_write_note(root: Path, path: Path, *, draft: bool = False
+                      ) -> Optional[Tuple[str, List[str]]]:
+    """The one note of a file a command wrote into the exports folder
+    every year's project shares ([settings] inputs_dir), as its headline
+    and details: it applies to every year, not only this one, but the
+    filed years that read their own copy (`frozen_years_apart`). A
+    `draft` (a file the run does not read, find-missing-history's
+    purchase drafts) applies once renamed to .tt. None for a
+    single-folder project and for a file outside that folder. cli/common
+    `_shared_inputs_note` says it; taxjson-missing-history's drafts and
+    the fetchers' downloads (lib/fetchers FetchRequest `shared_write`)
+    say the same note (TJ-5914)."""
+    if not shared_inputs(root):
+        return None
+    try:
+        Path(path).resolve().relative_to(inputs_dir(root).resolve())
+    except (ValueError, OSError):
+        return None
+    return (f"{shown(path, root)} is in the exports folder every year's project shares: "
+            + ("renamed to .tt, it applies to every year" if draft
+               else "it applies to every year"),
+            [("Each year's run reads it once renamed; " if draft
+              else "Each year's run reads it; ")
+             + "`tjs run` in another year's folder shows what it changes there.",
+             *frozen_years_apart(root)])
+
+
+def shared_decision_note(root: Path, *, elections: bool
+                         ) -> Optional[Tuple[str, List[str]]]:
+    """The one note of a decision saved into an account's folder of the
+    exports every year's project shares ([settings] inputs_dir: its
+    elections.json or sends.json), as its headline and details: every year
+    reading those exports applies it, but the filed years that read their
+    own copy (`frozen_years_apart`, with `elections`: the name each reads
+    its elections under). None for a single-folder project. Said by
+    `tjs elections --set` / `crypto-sends --set` (cli/main
+    `_note_shared_decision`) and by `tjs run` for an election answered at
+    its prompt (pipeline/stages `_note_prompt_saved`, TJ-5951)."""
+    if not shared_inputs(root):
+        return None
+    return (f"saved in {shown(inputs_dir(root), root)}/<account>/ (elections.json, "
+            f"sends.json): every year reading these exports applies it on its next run",
+            frozen_years_apart(root, elections=elections))
+
+
 def tobase_layout(folder) -> Dict[str, Any]:
     """The tobase.map files of a multi-year folder's year projects:
     {"shared": {resolved path: [years naming it]}, "own": {year: its
@@ -1733,9 +1882,23 @@ def set_key_after(text: str, dotted: str, value: Any,
 # ------------------------------------------------------------ years view
 
 # The last drift check of the project's filed years, in work/ (written
-# by pipeline/run._check_filed_years: `tjs run`, `check-filed`).
+# by pipeline/run._check_filed_years: `tjs run`, `check-filed`; and by
+# cli/file `filed_check_stops` when check-filed stops before it judges).
 FILED_CHECK_STATE = "filed_check.state"
 _FILED_CHECK_FORMAT = "filed_check/1"
+# How the last check ended (its `outcome`): every lock it judged matched
+# (OK), a filed year drifted (DRIFTED), a lock or a year's recompute could
+# not be checked and none drifted (UNCHECKED), it stopped before it judged
+# a lock (REFUSED: books older than the inputs, a bad setting, a project
+# guard), there was no lock to check (NO_LOCK), or every lock matched
+# books that are not clean (NOT_CONCLUSIVE: the run-state problems a
+# check-filed that is not refused warns of, its `why`; "an OK here is not
+# conclusive" in its text, exit 0: backlog TJ-5720's re-read). The
+# checklist's filed-lock step reads it and check-filed's exit code, never
+# its text (backlog TJ-5720).
+(FILED_CHECK_OK, FILED_CHECK_DRIFTED, FILED_CHECK_UNCHECKED,
+ FILED_CHECK_REFUSED, FILED_CHECK_NO_LOCK, FILED_CHECK_NOT_CONCLUSIVE) = (
+    "ok", "drifted", "unchecked", "refused", "no lock", "not conclusive")
 
 
 def _lock_digest(lock: Path) -> Optional[str]:
@@ -1746,29 +1909,83 @@ def _lock_digest(lock: Path) -> Optional[str]:
         return None
 
 
-def record_filed_check(root, verdicts: Dict[Any, str]) -> None:
+def record_filed_check(root, verdicts: Dict[Any, str], *,
+                       outcome: str = "", why: str = "") -> None:
     """Keep the drift check's verdict on each filed year it judged
     (`verdicts`: {year: "drifted" | "ok"}) in work/FILED_CHECK_STATE,
     with the digest of the lock it judged, so `tjs years` shows a
-    filed year whose last run DRIFTED (filed_check, backlog TJ-0159).
+    filed year whose last run DRIFTED (filed_check, backlog TJ-0159);
+    and how the check ended (`outcome`, by default DRIFTED when a year
+    drifted, else OK; `why`: the line that says why it is not OK).
     Advisory: nothing is written without a work/ folder, and a write
     that fails is let go."""
-    import json
-    work = Path(root) / "work"
-    if not work.is_dir():
-        return
     years: Dict[str, Any] = {}
     for y, res in sorted(verdicts.items()):
         digest = _lock_digest(Path(root) / "filed" / f"{y}.json")
         if digest is not None:
             years[str(y)] = {"result": res, "lock": digest}
-    from taxjson.lib.safe_write import write_atomic
+    _write_filed_check(root, years, outcome or (
+        FILED_CHECK_DRIFTED if FILED_CHECK_DRIFTED in verdicts.values()
+        else FILED_CHECK_OK), why)
+
+
+def record_filed_check_end(root, outcome: str, why: str = "") -> None:
+    """Keep how a check that judged no lock ended (`outcome`: REFUSED,
+    UNCHECKED or NO_LOCK; `why`: its line) in work/FILED_CHECK_STATE.
+    The verdicts of the last check that judged the locks stay (`tjs
+    years` shows them: nothing was judged since). NOT_CONCLUSIVE, after a
+    check that judged them, keeps its verdicts too. Advisory, as
+    record_filed_check."""
     try:
+        years = _filed_check_doc(root)["years"]
+    except (OSError, ValueError, KeyError, TypeError):
+        years = {}
+    _write_filed_check(root, years if isinstance(years, dict) else {},
+                       outcome, why)
+
+
+def _write_filed_check(root, years: Dict[str, Any], outcome: str,
+                       why: str) -> None:
+    import json
+    from taxjson.lib.safe_write import write_atomic
+    work = Path(root) / "work"
+    try:
+        # (a work/ that cannot be looked at is a write that failed too)
+        if not work.is_dir():
+            return
         write_atomic(work / FILED_CHECK_STATE, json.dumps(
-            {"format": _FILED_CHECK_FORMAT, "years": years}, indent=2,
+            {"format": _FILED_CHECK_FORMAT, "years": years,
+             "outcome": outcome, "why": why}, indent=2,
             sort_keys=True) + "\n")
     except OSError:
         pass
+
+
+def _filed_check_doc(root) -> Dict[str, Any]:
+    """work/FILED_CHECK_STATE as written; raises what reading it raises."""
+    import json
+    doc = json.loads((Path(root) / "work" / FILED_CHECK_STATE)
+                     .read_text(encoding="utf-8"))
+    if not isinstance(doc, dict):
+        raise TypeError("not an object")
+    return doc
+
+
+def filed_check_end(root) -> Optional[Tuple[str, str]]:
+    """How the last drift check ended (record_filed_check,
+    record_filed_check_end): its outcome, one of FILED_CHECK_OK ...
+    FILED_CHECK_NOT_CONCLUSIVE, and its line; None when there is no record, it
+    cannot be read or it names no known outcome."""
+    try:
+        doc = _filed_check_doc(root)
+        outcome, why = doc["outcome"], doc.get("why") or ""
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if outcome not in (FILED_CHECK_OK, FILED_CHECK_DRIFTED,
+                       FILED_CHECK_UNCHECKED, FILED_CHECK_REFUSED,
+                       FILED_CHECK_NO_LOCK, FILED_CHECK_NOT_CONCLUSIVE):
+        return None
+    return outcome, str(why)
 
 
 def filed_check(root, year) -> Optional[bool]:
@@ -1777,11 +1994,8 @@ def filed_check(root, year) -> Optional[bool]:
     matched; None when there is no verdict on the lock as it is now (no
     check yet, a lock closed again since, a record that cannot be
     read)."""
-    import json
     try:
-        doc = json.loads((Path(root) / "work" / FILED_CHECK_STATE)
-                         .read_text(encoding="utf-8"))
-        rec = doc["years"][str(year)]
+        rec = _filed_check_doc(root)["years"][str(year)]
         res, digest = rec["result"], rec["lock"]
     except (OSError, ValueError, KeyError, TypeError):
         return None

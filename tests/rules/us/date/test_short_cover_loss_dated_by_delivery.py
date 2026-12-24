@@ -41,7 +41,7 @@ def _gains(book, country, year=2025):
             contextlib.redirect_stdout(io.StringIO()):
         return run_gains(list(book), [], [], req=GainsRequest(
             country=country, taxable=True, year=year,
-            phantom_hint=False))
+            phantom_hint=False), unconverged='caller')
 
 
 # ---------------------------------------------------------------- TJ-0953

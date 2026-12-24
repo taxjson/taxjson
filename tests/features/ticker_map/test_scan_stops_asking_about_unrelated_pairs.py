@@ -25,6 +25,7 @@ import unittest
 from pathlib import Path
 
 from _style import CapturedWidth
+from _support.cli_checked_books_projects import record_full_run
 from tax_rules import rule
 from taxjson.rules import ids as R
 import _paths
@@ -95,9 +96,11 @@ def _parsed(names):
         for s, n in names.items()]})
 
 
-def _project(tmp, *, names=None, ticker_map=None, pays=("QZX.US",)):
+def _project(tmp, *, names=None, ticker_map=None, pays=("QZX.US",), recorded=False):
     """margin (taxable) holds QZX.US, which pays; the rrsp holds QZX.TO.
-    `names`: {account: {symbol: name}} written as IB parsed exports."""
+    `names`: {account: {symbol: name}} written as IB parsed exports.
+    `recorded`: the books recorded as a full run's (`record_full_run`), for
+    a --write, which refuses books no full run recorded (backlog TJ-5854)."""
     root = Path(tmp)
     (root / "work").mkdir()
     (root / "reports").mkdir()
@@ -115,6 +118,8 @@ def _project(tmp, *, names=None, ticker_map=None, pays=("QZX.US",)):
         (root / "work" / f"{acct}_ib.json").write_text(_parsed(nm))
     if ticker_map:
         (root / "ticker.map").write_text(ticker_map)
+    if recorded:
+        record_full_run(root)
     return root
 
 
@@ -359,7 +364,7 @@ class TestMapGapIsASuggestionToVerify(unittest.TestCase):
 
     def test_write_all_never_adds_a_pair_to_verify(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = _project(tmp, names=_SAME)
+            root = _project(tmp, names=_SAME, recorded=True)
             r = _cmd(root, "ticker-map", "--suggest", "--write", "--all")
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertFalse((root / "ticker.map").exists(), r.stdout)
@@ -370,7 +375,7 @@ class TestMapGapIsASuggestionToVerify(unittest.TestCase):
         cannot be asked — exit 2, nothing printed on stdout, nothing
         written (as for an evidence line)."""
         with tempfile.TemporaryDirectory() as tmp:
-            root = _project(tmp, names=_SAME)
+            root = _project(tmp, names=_SAME, recorded=True)
             for extra in ((), ("--json",)):
                 r = _cmd(root, "ticker-map", "--suggest", "--write", *extra)
                 self.assertEqual(r.returncode, 2, (extra, r.stdout))
@@ -381,7 +386,7 @@ class TestMapGapIsASuggestionToVerify(unittest.TestCase):
 
     def test_write_all_json_keeps_stdout_json(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = _project(tmp, names=_SAME)
+            root = _project(tmp, names=_SAME, recorded=True)
             r = _cmd(root, "ticker-map", "--suggest", "--write", "--all",
                      "--json")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -414,7 +419,7 @@ class TestMapGapIsASuggestionToVerify(unittest.TestCase):
                              ("t", "TOBASE QZX.US QZX.TO")):
             with self.subTest(answer=answer), \
                     tempfile.TemporaryDirectory() as tmp:
-                root = _project(tmp, names=_SAME)
+                root = _project(tmp, names=_SAME, recorded=True)
                 out = self._ask(root, answer)
                 text = (root / "ticker.map").read_text()
                 self.assertIn(f"\n{want}\n", text, out)
@@ -424,7 +429,7 @@ class TestMapGapIsASuggestionToVerify(unittest.TestCase):
 
     def test_terminal_skip_writes_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = _project(tmp, names=_SAME)
+            root = _project(tmp, names=_SAME, recorded=True)
             out = self._ask(root, "s")
             self.assertFalse((root / "ticker.map").exists())
         self.assertIn("Nothing added to ticker.map.", out)

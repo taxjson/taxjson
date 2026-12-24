@@ -13,10 +13,10 @@ from dataclasses import replace
 import functools
 import inspect
 import io
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, cast
 
 from taxjson.rules.country import USA as _USA, check_engine_allowed as _check_engine_allowed
-from taxjson.lib.corporate_timeline import SplitTimeline, event_sort_key, renames_at_open
+from taxjson.lib.corporate_timeline import SplitTimeline, event_sort_key, renames_at_open, split_dates_key
 
 from taxjson.model import money as M
 from taxjson.rules import ids as R
@@ -33,14 +33,15 @@ from taxjson.engine.rows import (
     require_computable_rows, _by_account_name, _disambiguate_duplicate_ids,
     _warn_undrained_adjustments, _warn_ticker_reused_after_rename, _verify_share_conservation,
 )
-from taxjson.engine.splits import _fold_per_account_rename_ratios
+from taxjson.engine.splits import SplitBooks, _fold_per_account_rename_ratios
+from taxjson.engine.split_word import splits_given
 from taxjson.engine.replacement import (
     detect_right_replacement_matches, detect_unresolved_option_replacement_matches,
     detect_opening_lot_matches,
 )
 from taxjson.engine.taxrules import TaxRules
 from taxjson.engine.us.lot_store import _us_ikey
-from taxjson.engine.us.run import _RepIndex, _USRun
+from taxjson.engine.us.run import _RepIndex, _SplitWord, _USRun
 from taxjson.engine.us.terms import _per_account_rename_ratios, _US_EPSILON, _us_taxable_events
 from taxjson.engine.us.option_scan import detect_option_replacement_matches
 from taxjson.engine.us.wash import (
@@ -145,6 +146,8 @@ class USATaxRules(TaxRules):
     """
 
     country = _USA
+    split_clock = True      # (a day by the clock, US-DATE-13: TaxRules.split_clock)
+    sheltered_splits_reach_taxable = True   # (TaxRules: US-CORP-13, TJ-5480)
 
     WASH_WINDOW_DAYS = 30
 
@@ -215,7 +218,7 @@ class USATaxRules(TaxRules):
         return {'per_unit': plan['per_unit'], 'payments': plan['payments']}
 
     @M.engine
-    def compute_gains(self, transactions: List[TaxTransaction], sheltered_transactions: Optional[List[TaxTransaction]] = None, affiliated_transactions: Optional[List[TaxTransaction]] = None, cross_asset: bool = False, trace: bool = False, detect_wash_sales: bool = True, per_account_basis: bool = False, loss_overrides: Sequence[Dict[str, Any]] = (), year_end: Optional[str] = None, year_end_basis: Optional[str] = None, cost_timeline: Optional[str] = None, lots_at: Optional[str] = None, lots_at_basis: Optional[str] = None, _paid_comp: Optional[Dict[str, Any]] = None, filed_rows: Sequence[Dict[str, Any]] = (), registered_book: bool = False) -> Dict[str, Any]:
+    def compute_gains(self, transactions: List[TaxTransaction], sheltered_transactions: Optional[List[TaxTransaction]] = None, affiliated_transactions: Optional[List[TaxTransaction]] = None, cross_asset: bool = False, trace: bool = False, detect_wash_sales: bool = True, per_account_basis: bool = False, loss_overrides: Sequence[Dict[str, Any]] = (), year_end: Optional[str] = None, year_end_basis: Optional[str] = None, cost_timeline: Optional[str] = None, lots_at: Optional[str] = None, lots_at_basis: Optional[str] = None, _paid_comp: Optional[Dict[str, Any]] = None, filed_rows: Sequence[Dict[str, Any]] = (), registered_book: bool = False, pooled_elsewhere: bool = False) -> Dict[str, Any]:
         _run = self._prepare(
             _paid_comp=_paid_comp,
             affiliated_transactions=affiliated_transactions,
@@ -233,16 +236,64 @@ class USATaxRules(TaxRules):
             transactions=transactions,
             year_end=year_end,
             year_end_basis=year_end_basis)
+        # The taxable SPLIT rows as given, before the dedupe keeps one copy (TJ-5970), and
+        # `pooled_elsewhere`: the book is one taxable account's own of several whose pass
+        # across the accounts (`tjs run`'s blend, where a split reaches every account's lots)
+        # says what only it shows (a SPLIT that meets no lots): this walk leaves it there
+        # (taxjson-gains --pooled-elsewhere; TJ-5973's rule, both countries').
+        _run._split_word.given.extend(splits_given(transactions))
+        _run._split_word.pooled_elsewhere = pooled_elsewhere
         lots = _us_walk_rows(run=_run)
         _us_say_retests(_run)
 
         res = self._finish(lots=lots, run=_run)
         res.update(_unbacked_openings(_run.taxable_sorted))
+        res.update(split_dates_key(_run.taxable_sorted))  # (applied at another copy's moment, TJ-5991)
         # The rows booked on a short, as the Canadian engine's result names its own
         # (CA-STKDIV-02): the gains file keeps them for the views (backlog TJ-5281).
         if (_owed := _us_owed_ids(_run)):
             res['stock_dividends_owed'] = sorted(_owed, key=str)
         return res
+
+
+    def _books_preamble(self, transactions: List[TaxTransaction],
+                        sheltered_transactions: List[TaxTransaction],
+                        affiliated_transactions: List[TaxTransaction], *,
+                        per_account_basis: bool = False) -> SplitBooks:
+        """The US preamble over the three books (`TaxRules._books_preamble`):
+        the rows named by account, the renames at an opening, the ids made
+        distinct, a merger's ratios (per account, or folded) and each split
+        once."""
+        _taxable, sheltered_transactions, affiliated_transactions = \
+            cast("Tuple[List[TaxTransaction], List[TaxTransaction], List[TaxTransaction]]",
+                 _by_account_name(transactions, sheltered_transactions, affiliated_transactions))
+        transactions = _taxable
+        transactions, sheltered_transactions, affiliated_transactions = \
+            renames_at_open((transactions, sheltered_transactions,
+                             affiliated_transactions))
+        _disambiguate_duplicate_ids(transactions, sheltered_transactions,
+                                    affiliated_transactions)
+        # A merger's per-account EMPIRICAL ratios (US-CORP-14): with
+        # per-account lots each row applies to its own account
+        # (_per_account_rename_ratios); with symbol-wide lots the rows
+        # fold into one event at the holdings-weighted ratio, as the
+        # Canada engine's symbol-global pool does.
+        if per_account_basis:
+            _acct_ratios = _per_account_rename_ratios(
+                list(transactions), list(sheltered_transactions),
+                list(affiliated_transactions))
+        else:
+            _acct_ratios = {}
+            transactions, sheltered_transactions, affiliated_transactions = \
+                _fold_per_account_rename_ratios(
+                    list(transactions), list(sheltered_transactions),
+                    list(affiliated_transactions),
+                    profile='us_main', date_of=lambda t: t.date, clock=self.split_clock)
+        transactions, sheltered_transactions, affiliated_transactions = \
+            self._dedupe_splits(transactions, sheltered_transactions,
+                                affiliated_transactions, clock=self.split_clock)    # (by the clock, TJ-6029)
+        return SplitBooks(transactions, sheltered_transactions, affiliated_transactions,
+                          [], _acct_ratios)
 
     def _prepare(self, *, _paid_comp: Optional[Dict[str, Any]], affiliated_transactions: Optional[List[TaxTransaction]], cost_timeline: Optional[str], cross_asset: bool, detect_wash_sales: bool, filed_rows: Sequence[Dict[str, Any]], loss_overrides: Sequence[Dict[str, Any]], lots_at: Optional[str], lots_at_basis: Optional[str], per_account_basis: bool, registered_book: bool, sheltered_transactions: Optional[List[TaxTransaction]], trace: bool, transactions: List[TaxTransaction], year_end: Optional[str], year_end_basis: Optional[str]) -> _USRun:
         """The US engine's preamble: the input contract, the compensation plan (the
@@ -279,40 +330,15 @@ class USATaxRules(TaxRules):
         # (entry, cover row id, short lot id) of each cover, in the
         # planning run (_us_plan_payments).
         _short_cover_chunks: List[Tuple[_GainRow, RowId, RowId]] = []
-        _taxable, sheltered_transactions, affiliated_transactions = \
-            _by_account_name(transactions, sheltered_transactions,
-                             affiliated_transactions)
-        assert _taxable is not None, "a book in, a list out (only a None book stays None)"
-        transactions = _taxable
-        transactions, sheltered_transactions, affiliated_transactions = \
-            renames_at_open((transactions, sheltered_transactions or [],
-                             affiliated_transactions or []))
-        _disambiguate_duplicate_ids(transactions, sheltered_transactions,
-                                    affiliated_transactions)
         # §1091 contemplates a narrower "related party" rule than CRA's
         # affiliated-persons test, but the mechanics are the same: an
         # affiliated person's BUY/SELL is treated as a replacement for
         # wash-sale purposes. We additively merge both pools — passing
         # neither flag yields the baseline single-taxpayer behavior.
-        # A merger's per-account EMPIRICAL ratios (US-CORP-14): with
-        # per-account lots each row applies to its own account
-        # (_per_account_rename_ratios); with symbol-wide lots the rows
-        # fold into one event at the holdings-weighted ratio, as the
-        # Canada engine's symbol-global pool does.
-        if per_account_basis:
-            _acct_ratios = _per_account_rename_ratios(
-                list(transactions), list(sheltered_transactions or []),
-                list(affiliated_transactions or []))
-        else:
-            _acct_ratios = {}
-            transactions, sheltered_transactions, affiliated_transactions = \
-                _fold_per_account_rename_ratios(
-                    list(transactions), list(sheltered_transactions or []),
-                    list(affiliated_transactions or []),
-                    profile='us_main', date_of=lambda t: t.date)
-        transactions, sheltered_transactions, affiliated_transactions = \
-            self._dedupe_splits(transactions, sheltered_transactions,
-                                affiliated_transactions)
+        transactions, sheltered_transactions, affiliated_transactions, _, _acct_ratios = \
+            self._books_preamble(transactions, list(sheltered_transactions or []),
+                                 list(affiliated_transactions or []),
+                                 per_account_basis=per_account_basis)
 
         _split_covers = functools.partial(_us_split_covers, _acct_ratios=_acct_ratios)
 
@@ -377,7 +403,7 @@ class USATaxRules(TaxRules):
         _nkey = functools.partial(_us_nkey, per_account_basis=per_account_basis)
         # Per-symbol split timeline (TRADE-basis dates, IRS semantics), ALL
         # scopes — a split is a property of the security, and
-        # _dedupe_corporate_splits at entry guarantees one row per event.
+        # _dedupe_corporate_splits_across at entry guarantees one row per event.
         # Replacement records stay denominated in their own trade-date units
         # forever; _rep_units_factor converts between a rep's units and the
         # loss-date's units at match time. Built in all_events order (rename
@@ -550,6 +576,7 @@ class USATaxRules(TaxRules):
             _tl = _CT.Recorder(_us_state)
 
         _ev_pos = {id(_e): _i for _i, _e in enumerate(all_events)}
+        _split_word = _SplitWord()      # the empty split's word (TJ-5970)
         _run = _USRun(
             _acct_ratios=_acct_ratios,
             _assign_underlying=_assign_underlying,
@@ -585,7 +612,7 @@ class USATaxRules(TaxRules):
             _untimed_losses=_untimed_losses,
             _untimed_loss_groups=_untimed_loss_groups,
             _us_dust_dropped=_us_dust_dropped,
-            _ye_next=_ye_next,
+            _ye_next=_ye_next, _split_word=_split_word,
             all_events=all_events,
             cost_timeline=cost_timeline,
             detect_wash_sales=detect_wash_sales,

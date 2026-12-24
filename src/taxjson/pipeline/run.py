@@ -2,13 +2,17 @@
 import argparse
 import atexit
 import contextlib
+import hashlib
 import os
 import re
+import stat
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import (Any, Callable, Dict, Iterable, List, Mapping, NamedTuple, Optional,
+                    Sequence, Set, Tuple)
 
+from taxjson.lib.exit_codes import EXIT_ELECTIONS_REQUIRED, EXIT_FAILURE, EXIT_INPUT
 from taxjson.project.accounts import AccountSettings, account_of, accounts_of, typed_accounts
 from taxjson.project.toml_io import read_toml
 from taxjson.lib.pipeline import premium_timing
@@ -16,7 +20,6 @@ from taxjson.project.settings import Settings, settings_of
 from taxjson.lib import project_layout as _PL
 from taxjson.lib.cli_diag import write_text_atomic
 from taxjson.lib.out import exit_text
-from taxjson.lib.stage_msg import emit_line
 
 from taxjson.pipeline import run_state
 from taxjson.pipeline import stage_table as ST
@@ -29,7 +32,7 @@ from taxjson.pipeline.config import (
 from taxjson.pipeline.diagnostics import (
     _count_noun, _diag_lines, _split_msg,
 )
-from taxjson.pipeline.freshness import _read_work_stamp, package_fingerprint, timeline_beside
+from taxjson.pipeline.freshness import package_fingerprint, timeline_beside
 from taxjson.pipeline.inputs import (
     _base,
     _read_dated_events, _read_loss_overrides,
@@ -40,6 +43,8 @@ from taxjson.pipeline.messages import (
     _PROG, _run_concise, _say, _say_once, _step,
 )
 from taxjson.pipeline.sanity import _has_inputs
+from taxjson.lib.cg_dividends import NATIVE_SUFFIXES as CGD_NATIVE_SUFFIXES, native_book, native_file
+from taxjson.lib.assumed_withholding import WithholdingBasisError
 from taxjson.pipeline.stages import (
     _accounts_with_symbol_codes, _duplicate_crypto_exports,
     _duplicate_input_files, _listing_suffix_stale,
@@ -50,11 +55,13 @@ from taxjson.pipeline.stages import (
     _say_tobase_map, _say_tobase_until, _say_transfer_windows,
     _say_xlist_losses,
     stage_sweep, _tax_date_basis, _warn_cross_taxable_overlap,
-    _warn_shared_broker_accounts, _wash_flags, _wash_preferred_gains, OWN_MOVES_SUFFIX,
-    MISSING_HISTORY_STATE, PendingElectionsError, stage_account, stage_blended_wash_pass,
+    _warn_shared_broker_accounts, _wash_flags, _wash_preferred_gains,
+    us_crypto_carried,
+    MISSING_HISTORY_STATE, PendingElectionsError, _config_has_distributions, stage_account,
+    stage_blended_wash_pass,
     stage_cross_reports, stage_currency_rates, stage_fees,
     stage_in_kind_context, stage_own_account_moves, stage_moved_holdings,
-    stage_reports, stage_wash_pass,
+    stage_reports, stage_sums, stage_wash_pass,
     transfer_arrivals,
 )
 from taxjson.pipeline.tools import (
@@ -88,8 +95,248 @@ def _sheltered_build(i: ST.Inst, _r: ST.Ready) -> None:
     run_to_file(_cmd("taxjson-merge") + [str(p) for p in ST.member_books(i)], ST.output(i))
 
 
-# The stage table with the sheltered row's build bound.
-_RUN_STAGES = ST.bound({"sheltered": ST.Steps(_sheltered_build)})
+class _Box18Run(NamedTuple):
+    """What the box18 row's build reads beyond its StageCtx."""
+    cfg: Dict[str, Any]         # taxjson.toml, parsed
+    # an account deferred on corp-action elections: no entry is applied
+    pending: bool
+    # under --account, the entries reaching an account without books
+    # (cg_dividends `entries_without_books`): left out, each said
+    left_out: Sequence[Tuple[Any, List[str]]]
+    # the run is a `tjs run --account`: its split is no full run's, whether
+    # or not it left an entry out (the other accounts' reports are older)
+    account_run: bool
+
+
+def _box18_build(i: ST.Inst, _r: ST.Ready) -> None:
+    """The box18 row (_run_box18): lib/cg_dividends `box18_split` over the
+    members' native books, as the views read them, each row's part from
+    its base book in the base currency, written as `split_doc`. A book
+    that cannot be read stops the run (exit 2), and so does an entry that
+    cannot be applied (exit 1), naming it: the summaries would leave its
+    box 18 out. With an account deferred on corp-action elections, the
+    split is empty (`_run_box18` says why); under --account, each entry
+    `left_out` is said and left out. Either split records what it left
+    out, and every --account run's that it is one (cg_dividends
+    LEFT_OUT_KEY, PENDING_KEY, ACCOUNT_RUN_KEY): its readers take it for
+    no full run's split, never for the whole of it (TJ-5722's reviews)."""
+    from taxjson.lib import cg_dividends as CGD
+    c = i.ctx
+    root = c.root
+    import json as _json
+    if c.own.pending:
+        write_text_atomic(ST.output(i), _json.dumps(CGD.split_doc(CGD.Box18Split(
+            left_out=_box18_every_entry(c.own.cfg), pending=True,
+            account_run=c.own.account_run)), indent=2, sort_keys=True) + "\n")
+        return
+    _step("Applying [[capital_gains_dividends]] from taxjson.toml")
+    for e, missing in c.own.left_out:
+        one = len(missing) == 1
+        _say("note", f"{e.where()} left out: {', '.join(missing)} not built in this run",
+             f"{e.symbol} {e.when} is not in this run's T5 box 18 split: "
+             f"{'that account has' if one else 'those accounts have'} no books "
+             f"in {_PL.shown(c.work, root)}/ and --account does not build "
+             f"{'it' if one else 'them'}, so this run's .sum files show no box 18 "
+             f"part of the entry. `tjs run` without --account applies it.",
+             prog=_PROG, cmd="tjs run")
+    natives: Dict[str, List[dict]] = {}
+    for m in c.members:
+        p = _native_book(c, m)
+        try:
+            natives[m] = (_read_work_doc(p).get("transactions") or []
+                          if p.is_file() else [])
+        except (OSError, ValueError) as e:
+            _die_input(f"could not read {_PL.shown(p, root)}: {e}",
+                       "It holds the dividends [[capital_gains_dividends]] "
+                       "is matched against. Re-run `tjs run`.")
+    try:
+        split = CGD.box18_split(c.own.cfg, natives, base_books=c.work,
+                                date_of=_income_rules(c.settings).income_date,
+                                omit=[e.line for e, _m in c.own.left_out])
+    except CGD.Box18BookError as e:
+        _die_input(f"could not read {_PL.shown(e.path, root)}: {e.cause}",
+                   f"It holds the T5 box 18 capital-gains dividends "
+                   f"[[capital_gains_dividends]] names in {e.account}.")
+    except CGD.CgDividendMapError as e:
+        _die(str(e))
+    split = split or CGD.Box18Split()
+    split.left_out = [(e.line, list(missing)) for e, missing in c.own.left_out]
+    split.account_run = c.own.account_run
+    write_text_atomic(ST.output(i), _json.dumps(
+        CGD.split_doc(split), indent=2, sort_keys=True) + "\n")
+
+
+def _box18_every_entry(cfg: Dict[str, Any]) -> List[Tuple[int, List[str]]]:
+    """Every [[capital_gains_dividends]] entry, as the split of a run
+    stopped at corp-action elections records what it left out (it applies
+    none, whatever accounts an entry reaches: no account is named).
+    Entries that cannot be read are not listed: the split says the
+    elections were pending, and the run after them names the entry."""
+    from taxjson.lib import cg_dividends as CGD
+    try:
+        return [(e.line, []) for e in CGD.entries_from_config(cfg) or []]
+    except CGD.CgDividendMapError:
+        return []
+
+
+def _native_book(ctx: ST.StageCtx, account: str) -> Path:
+    """`account`'s native book for the kind `ctx` gives it (its
+    `crypto_members`): lib/cg_dividends `native_book`, the stage table's
+    raw or crypto_filled row, as every box 18 reader takes it."""
+    return native_book(ctx.work, account, account in ctx.crypto_members)
+
+
+def _elections_pending(settings: Settings, cache: Path, inputs_dir: Path,
+                       items: Sequence[Tuple[str, AccountSettings]], args: argparse.Namespace,
+                       reports_dir: Path, rates: Path, maps: Tuple[Optional[Path], ...]) -> bool:
+    """Whether this run stops at corp-action elections (exit 3): asked by
+    _refuse_unnamed_box18 before it refuses an entry, as such a run applies
+    no entry and the next one judges it. Only a run nobody can answer the
+    elections in (--no-input, or no terminal) stops there: the corporate
+    actions of each equity account in `items` (in the run's order) are read
+    now by its own stage (stage_account `corp_only`, no book built), up to
+    the first election left pending (backlog TJ-5662's review)."""
+    no_input = getattr(args, "no_input", False)
+    if not (no_input or not sys.stdin.isatty()):
+        return False
+    ticker_map_arg, sec_overrides_arg, mh_arg = maps
+    for name, acfg in items:
+        try:
+            stage_account(name, acfg, settings, inputs_dir, cache, reports_dir, rates,
+                          ticker_map_arg, sec_overrides_arg, incomplete_history=mh_arg,
+                          no_input=no_input, strict=getattr(args, "strict", False),
+                          corp_only=True)
+        except PendingElectionsError:
+            return True
+    return False
+
+
+def _parsed_symbols(paths: Iterable[Path]) -> List[str]:
+    """Every symbol the parse outputs `paths` name, a rename's new one
+    (`symbol_new`) too; an output that cannot be read adds none (its words
+    are in the export it was parsed from)."""
+    out: List[str] = []
+    for p in paths:
+        try:
+            rows = _read_work_doc(p).get("transactions") or []
+        except (OSError, ValueError):
+            continue
+        out += [str(t.get(k) or "") for t in rows if isinstance(t, dict)
+                for k in ("symbol", "symbol_new")]
+    return out
+
+
+def _input_texts(root: Path, cfg: Dict[str, Any]) -> Iterable[str]:
+    """The text of every file the books are built from (lib/checklist
+    input_files) but taxjson.toml, decoded as the parsers decode an export
+    (UTF-16 with a BOM, else UTF-8: lib/brokerages/base decode_broker_text;
+    UTF-8 with replacement where that refuses), one at a time."""
+    from taxjson.lib.brokerages.base import BrokerageParseError, decode_broker_text
+    from taxjson.lib.checklist import input_files
+    config = (root / "taxjson.toml").resolve()
+    for f in input_files(root, cfg):
+        try:
+            if f.resolve() == config:
+                continue
+            raw = f.read_bytes()
+        except OSError:
+            continue            # the stage that reads it says why
+        try:
+            yield decode_broker_text(raw, f.name)
+        except BrokerageParseError:
+            yield raw.decode("utf-8", "replace")
+
+
+def _refuse_unnamed_box18(root: Path, cfg: Dict[str, Any], accounts: Dict[str, AccountSettings],
+                          pending: Callable[[], bool]) -> None:
+    """A full run's [[capital_gains_dividends]] entries, right after the
+    parse stages (_run_first_pass): one whose symbol no export names
+    (cg_dividends `unnamed_entries`: no row this run parsed, a rename's new
+    symbol included, no file the books are built from) stops the run
+    before any account's books are built, with the message and exit (1)
+    the box18 row refuses it with at the end of the run (_box18_build),
+    which still judges every other entry. Not when the run stops at
+    corp-action elections (`pending`, _elections_pending: asked only then):
+    it applies no entry and ends with exit 3 as before. An entry that
+    cannot be read is left to the box18 row too, and a project with no
+    input at all builds nothing to refuse: the run says so (backlog
+    TJ-5662)."""
+    if not (run_state.current.box18 and any(_has_inputs(root, n) for n in accounts)):
+        return
+    from taxjson.lib import cg_dividends as CGD
+    parsed = {p: ident[1] for p, ident in run_state.current.stage_outputs.items()
+              if ident[0] == "parse"}
+    try:
+        unnamed = CGD.unnamed_entries(
+            cfg, _parsed_symbols(parsed), lambda: _input_texts(root, cfg),
+            unparsed_crypto=[n for n, a in accounts.items()
+                             if a.crypto and n not in parsed.values()])
+    except CGD.CgDividendMapError:
+        return
+    if unnamed and not pending():
+        _die(CGD.no_dividend_message(unnamed[0]))
+
+
+# The stage table with the sheltered row's and the box18 row's builds bound.
+_RUN_STAGES = ST.bound({"sheltered": ST.Steps(_sheltered_build),
+                        "box18": ST.Steps(_box18_build)})
+
+
+def _run_box18(cache: Path, cfg: Dict[str, Any], settings: Settings, args: argparse.Namespace,
+               accounts: Dict[str, AccountSettings], outputs: Tuple[List[Any], List[Any]],
+               pending: List[PendingElectionsError], wash: Tuple[Path, Optional[Path],
+                                                                 Optional[Path]]) -> None:
+    """With [[capital_gains_dividends]] entries (run_state `box18`): the T5
+    box 18 split once every account's books are built (the stage table's
+    box18 row: an amount is shared over the matching dividends of every
+    taxable account), then what the accounts' stages left for it to read:
+    each account's .sum (stages.stage_sums) and a Canadian crypto
+    account's own wash pass (`wash_deferred`, _run_taxable). Its members:
+    the accounts this run built; under --account also the other
+    configured accounts' books, as the views read them. With no account
+    built, nothing (_run_all says so). TJ-5651.
+
+    An account deferred on corp-action elections (`pending`): no entry is
+    applied (an empty split, said once here), as an amount is shared over
+    every account's dividends and an entry may name the deferred one; the
+    run then ends at its elections (exit 3). Under --account an entry
+    reaching an account without books is left out, each said
+    (cg_dividends `entries_without_books`); a full run applies every
+    entry or stops. Neither run records a full run, so the filing
+    commands refuse its books, and neither's split is a full run's
+    (cg_dividends SPLIT_PARTIAL, or stale by its record): the views that
+    warn show no box 18 part, and say why (TJ-5674, TJ-5722's reviews)."""
+    if not run_state.current.box18:
+        return
+    if pending:
+        _say("note", "the [[capital_gains_dividends]] entries are applied after the "
+             "elections",
+             "This run's .sum files show no T5 box 18 part of the dividends: an "
+             "account waits on corp-action elections (below), so not every "
+             "account's books are built, and an amount is shared over every "
+             "account's dividends. Make the elections, then run again.", prog=_PROG)
+    sheltered_outputs, taxable_outputs = outputs
+    built = ([n for n, _o in sheltered_outputs] + [n for n, _o, _c in taxable_outputs])
+    if not built:
+        return
+    kinds = ST.StageCtx(work=cache, crypto_members=frozenset(n for n in accounts
+                                                              if accounts[n].crypto))
+    names = built + ([n for n in accounts if n not in built
+                      and _native_book(kinds, n).is_file()] if args.account else [])
+    from taxjson.lib.cg_dividends import entries_without_books
+    ST.execute(_RUN_STAGES, ST.StageCtx(
+        work=cache, settings=settings, members=names,
+        crypto_members=frozenset(n for n in names if accounts[n].crypto),
+        own=_Box18Run(cfg, bool(pending),
+                      entries_without_books(cfg, names)
+                      if args.account and not pending else (),
+                      bool(args.account))), "box18")
+    stage_sums([o for _n, o in sheltered_outputs] + [o for _n, o, _c in taxable_outputs])
+    reports_dir, sheltered_base, mh_arg = wash
+    for name, o, _c in taxable_outputs:
+        if o.get("wash_deferred"):
+            stage_wash_pass(name, settings, cache, reports_dir, sheltered_base,
+                            incomplete_history=mh_arg)
 
 
 def _merge_sheltered(cache: Path, args: argparse.Namespace, names: List[str],
@@ -305,7 +552,7 @@ def _say_filing_reminder(cfg, settings, inputs_dir, cache, root) -> None:
                  whole=True)
 
 
-def _drop_run_records(cache: Path) -> None:
+def _drop_run_records(cache: Path) -> bool:
     """Drop the last full run's record of what the books were built from
     (work/.inputs_fingerprint.json) before any stage writes into work/: only
     the run's lock, and `tjs compare`'s copy of the reports it replaces (which
@@ -320,24 +567,60 @@ def _drop_run_records(cache: Path) -> None:
     says the last run did not finish one); a record that cannot be moved
     stops the run.
 
+    The run's mark (RUN_STARTED_FILE) is written here too, before any stage:
+    a first run, or the first after `tjs clean`, has no record to set aside,
+    and with no reports yet nothing else told the books it leaves when it
+    stops (the parse, the crypto chain: what the views read) from a project
+    no run has touched; the full run that finishes removes it, as it removes
+    the record set aside. One that cannot be written stops the run too.
+    True when an earlier run's mark was there (one that stopped, no full run
+    finishing since): a run with no input keeps it, since the rows that run
+    left stay in work/ (`_run_all`).
+
     The records of each stage say what it was built from (pipeline/freshness;
     a run that stops half-way records nothing); the code stamp of older
-    releases is read by nothing now: dropped too."""
-    from taxjson.lib.fingerprint_record import FINGERPRINT_FILE, SET_ASIDE_FILE
+    releases (work/.code_fingerprint) is read by nothing now: the first run
+    that lists moves it to work/kept/ with an older taxjson's other files
+    (stage_table `commit_run`, TJ-6194)."""
+    from taxjson.lib.fingerprint_record import (FINGERPRINT_FILE, RUN_STARTED_FILE,
+                                                SET_ASIDE_FILE)
+    from taxjson.lib.records import older_records
+    # (before this run notes a file: `_drop_unwritten`, TJ-6194)
+    run_state.current.older_work = older_records(cache)
     rec = cache / FINGERPRINT_FILE
     if rec.is_file() and not rec.is_symlink():
+        from taxjson.lib import records as _R
+        # (taxjson's bytes under the new name are noted as its own: TJ-6186)
+        got = _R.read_regular(rec)
+        ours = got.digest if _R.vouched(rec) == _R.OK else None
         try:
             rec.replace(cache / SET_ASIDE_FILE)
         except OSError as e:
             _die(f"cannot set aside work/{FINGERPRINT_FILE}: {e.strerror or e}",
                  "It would vouch for books this run rewrites. Nothing was run.")
+        if ours is not None:
+            from taxjson.lib.safe_write import noted
+            noted(cache / SET_ASIDE_FILE, ours)
     _drop_work_file(rec)
-    _drop_work_file(cache / ".code_fingerprint")
+    mark = cache / RUN_STARTED_FILE
+    earlier = mark.is_file() and not mark.is_symlink()
+    _drop_work_file(mark)       # (a link in its place is removed, never followed)
+    from taxjson.lib.safe_write import write_atomic
+    try:
+        write_atomic(mark, "a `tjs run` began here; the full run that finishes removes this file\n")
+    except OSError as e:
+        _die(f"cannot write work/{RUN_STARTED_FILE}: {e.strerror or e}",
+             "Without it the books a run that stops leaves would read as a full "
+             "run's. Nothing was run.")
+    return earlier
 
 
 def _run_config(args: argparse.Namespace) -> Tuple[Path, Dict[str, Any],
-                                                   Dict[str, AccountSettings], Settings]:
-    """`tjs run`'s project, taxjson.toml, accounts and settings, and what is
+                                                   Dict[str, AccountSettings], Settings,
+                                                   Optional[bytes]]:
+    """`tjs run`'s project, taxjson.toml, accounts and settings, the bytes
+    its settings were parsed from (None: the file changed while it was read;
+    lib/checklist `started_fingerprint`), and what is
     said before anything is read (_cmd_run): the US engine's note, folders
     others can read, orphaned work/ files (an exit with --strict),
     taxjson.toml's warnings; an exit with no account, year or country."""
@@ -345,13 +628,19 @@ def _run_config(args: argparse.Namespace) -> Tuple[Path, Dict[str, Any],
     # feed a filing decision (`--fast` is gone, 2026-11-17).
     run_state.begin_run(full=not args.account)
     root = Path(args.dir).resolve()
+    _read = _config_bytes(root)
     cfg = load_config(root)
+    config_read = _read if _read is not None and _read == _config_bytes(root) else None
     accounts = accounts_of(cfg)
     # Register the config path globally so every `needs_rebuild` call
     # picks it up as an implicit dependency. Touching taxjson.toml
     # (e.g. bumping `year` for a new tax season, switching country,
     # adding a source_currency) now invalidates cached outputs.
     run_state.config_path = root / "taxjson.toml"
+    # T5 box 18 capital-gains dividends named: split once every account's
+    # books are built, before the summaries that read the split (_run_box18).
+    from taxjson.lib.cg_dividends import has_entries
+    run_state.current.box18 = has_entries(cfg)     # (the readers' test too)
     settings = settings_of(cfg)
     if _country(settings) == "usa":
         _say("note", *_US_EXPERIMENTAL_NOTE,
@@ -375,19 +664,31 @@ def _run_config(args: argparse.Namespace) -> Tuple[Path, Dict[str, Any],
     # keep matching the discovery globs (resolve_gains_files, fees
     # --cache, the audit's --source scan), so a renamed account was
     # counted TWICE in every aggregate (2026-09 audit). Loud, with the
-    # exact fix. What the last run's row instances built, a full run
-    # sweeps before any report reads it (stage_sweep, TJ-4265): only an
-    # older taxjson's leftovers, or a partial run's, are warned about.
+    # exact fix. What the last run's row instances built, or a run that
+    # stopped or failed built, a full run sweeps before any report reads it
+    # (stage_sweep, TJ-4265, TJ-6038): only an older taxjson's leftovers, or
+    # a partial run's, are warned about.
     from taxjson.lib.checklist import orphan_work_accounts
     _orphans = [a for a in orphan_work_accounts(root, accounts) if args.account
-                or a not in ST.swept_accounts(root / "work", [a])]   # TJ-4265
+                or not (ST.swept_accounts(root / "work", [a])
+                        or ST.unfinished(root / "work", [a]))]   # TJ-4265, TJ-6038
     if _orphans:
+        # Books no run lists: the filing commands refuse them, and this says
+        # what their refusal says (lib/report_model `unlisted_books_do`,
+        # TJ-6185); a partial run's, which the next full run sweeps, as before.
+        from taxjson.lib.report_model import unlisted_books, unlisted_books_do
+        _unl = {a: b for a, b in unlisted_books(root / "work", accounts).items()
+                if a in _orphans}
         _say("warning", f"work/ carries artifacts for account(s) not in "
              f"taxjson.toml: {', '.join(_orphans)}",
-             "These are STILL COUNTED by sum/fees/wash tools (a renamed "
-             "account is counted twice). Delete work/<name>_* and "
-             "reports/<name>* for each, or restore the account in the "
-             "config.", prog=_PROG)
+             *([f"No run lists their books: the views still count them and the filing "
+                f"commands refuse them until you "
+                f"{unlisted_books_do(root, _unl, accounts)}."] if _unl else []),
+             *(["These are STILL COUNTED by sum/fees/wash tools (a renamed "
+                "account is counted twice). Delete work/<name>_* and "
+                "reports/<name>* for each, or restore the account in the "
+                "config."] if any(a not in _unl for a in _orphans) else []),
+             prog=_PROG)
         if getattr(args, "strict", False):
             # Every aggregate would count them twice (A2-1165).
             _die("--strict: work/ carries artifacts for account(s) not in "
@@ -428,15 +729,26 @@ def _run_config(args: argparse.Namespace) -> Tuple[Path, Dict[str, Any],
         # Unset means the country's currency, as every other command
         # reads it (INPUTS-07; re-audit A2-0712: only `run` refused it).
         cfg["settings"] = settings = settings.replace(base_currency=_base(settings))
-    return root, cfg, accounts, settings
+    return root, cfg, accounts, settings, config_read
 
 
-def _run_folders(root: Path, args: argparse.Namespace, cfg: Dict[str, Any]
-                 ) -> Tuple[Path, Path, Path, Optional[Dict[str, str]], Any]:
+def _config_bytes(root: Path) -> Optional[bytes]:
+    """taxjson.toml's bytes, None when it cannot be read (load_config says
+    why)."""
+    try:
+        return (root / _PL.CONFIG).read_bytes()
+    except OSError:
+        return None
+
+
+def _run_folders(root: Path, args: argparse.Namespace, cfg: Dict[str, Any],
+                 config_read: Optional[bytes] = None
+                 ) -> Tuple[Path, Path, Path, Optional[Dict[str, str]], Any, bool]:
     """`tjs run`'s inputs/, work/ and reports/ (an exit when work/ or
     reports/ cannot be used), the run's lock, the inputs' fingerprint as
     the run starts (and taxjson.toml's run-read part), the reports kept for `tjs compare`, the last full run's
-    record set aside, the project's files that cannot be read refused, and
+    record set aside (and whether an earlier run's mark was there:
+    `_drop_run_records`), the project's files that cannot be read refused, and
     the note naming a retired file (tv_exchange.map) (_cmd_run)."""
     inputs_dir = _PL.inputs_dir(root)
     cache = root / "work"
@@ -464,19 +776,25 @@ def _run_folders(root: Path, args: argparse.Namespace, cfg: Dict[str, Any]
     # so a cron `watch` racing an interactive run crashed one of them
     # with a FileNotFoundError on a shared .part file (A2-0778).
     _acquire_run_lock(cache)
-    # What a full run is about to read, before any stage reads it: an
-    # input edited while the run reads is told apart from what the
-    # books were built from (record_input_fingerprint, backlog
-    # TJ-0929).
+    # What a full run is about to read, before any stage reads it, its
+    # settings as parsed (`config_read`): an input edited while the run
+    # reads is told apart from what the books were built from, but what
+    # the run's own stages write (RUN_WRITES; record_input_fingerprint,
+    # backlog TJ-0929, TJ-5994).
     _fp_started: Optional[Dict[str, str]] = None
     _cfg_started: Any = None
+    from taxjson.lib.checklist import RUN_WRITES
+    RUN_WRITES.begin(cache)
     if not args.account:
         try:
-            from taxjson.lib.checklist import input_fingerprint, run_config_state
-            _fp_started = input_fingerprint(root, cfg)
-            _cfg_started = (run_config_state(root / _PL.CONFIG) or (None, None))[1]
-        except Exception:                # advisory, never a crash
+            from taxjson.lib.checklist import started_fingerprint
+            _fp_started, _cfg_started = started_fingerprint(root, cfg, config_read)
+        except Exception as _e:          # advisory, never a crash, but said
             _fp_started = None
+            _say("warning", f"could not fingerprint the inputs as this run starts: {_e}",
+                 "This run cannot tell an input edited while it reads them from what the "
+                 "books are built from: run `tjs run` again if you saved a file meanwhile.",
+                 prog=_PROG, cmd="tjs run")
     # The reports a full run replaces become `tjs compare`'s
     # `prev` snapshot (lib/compare.rotate_previous); a single-
     # account run keeps the full run's there before it replaces part
@@ -492,8 +810,10 @@ def _run_folders(root: Path, args: argparse.Namespace, cfg: Dict[str, Any]
              + (no_space_text(_e, "work/compare/")
                 if is_no_space(_e) else str(_e)), prog=_PROG)
     # The last full run's record goes before any stage writes into work/
-    # (TJ-4356), and the code stamp of older releases: _drop_run_records.
-    _drop_run_records(cache)
+    # (TJ-4356): _drop_run_records. A last run's list rejected now is no
+    # first run's (TJ-6185).
+    run_state.current.list_rejected = ST.list_rejected(cache)
+    _stopped_before = _drop_run_records(cache)
     # A project map that exists as a NAME but cannot be opened (a
     # dangling or looping symlink) read as "absent": the run exited 0
     # with other gains (audit A2-0313). Absent and unreadable differ.
@@ -505,7 +825,7 @@ def _run_folders(root: Path, args: argparse.Namespace, cfg: Dict[str, Any]
     if _retired:
         _say("note", *_split_msg(retired_file_note(_retired)),
              prog=_PROG)
-    return inputs_dir, cache, reports_dir, _fp_started, _cfg_started
+    return inputs_dir, cache, reports_dir, _fp_started, _cfg_started, _stopped_before
 
 
 def _run_maps(root: Path, accounts: Dict[str, AccountSettings],
@@ -547,9 +867,9 @@ def _run_maps(root: Path, accounts: Dict[str, AccountSettings],
     # and dated RENAME lines still work, said once.
     _tmap_parsed = None
     if ticker_map_arg:
-        from taxjson.lib.map_file import _parse_map_file
+        from taxjson.lib.map_file import parse_map_file
         try:
-            _tmap_parsed = _parse_map_file(ticker_map)[0]
+            _tmap_parsed = parse_map_file(ticker_map)[0]
         except (OSError, ValueError):
             _tmap_parsed = None
         from taxjson.lib.dated_events import legacy_note
@@ -905,11 +1225,7 @@ def _run_taxable(settings: Settings, accounts: Dict[str, AccountSettings], cache
     # the move carries its lots (US-CRYPTO-05). Without a move they stay
     # per account.
     _us_crypto_blend = (
-        _country(settings) in ("us", "usa")
-        and any(_c.taxable and _c.crypto
-                and not _c.transfers
-                and (cache / f"{_n}{OWN_MOVES_SUFFIX}").is_file()
-                for _n, _c in accounts.items()))
+        _country(settings) in ("us", "usa") and us_crypto_carried(accounts, cache))
     if not args.account:
         # A per-account blend mirror is rewritten only for accounts IN
         # this run's blend: one that left it (re-typed, the other
@@ -925,22 +1241,13 @@ def _run_taxable(settings: Settings, accounts: Dict[str, AccountSettings], cache
                 _m = cache / f"{_n}_{_tag}.diag"
                 if not _in_blend and _m.exists():
                     _m.unlink()
-    for name, acfg in taxable_items:
-        try:
-            out = stage_account(name, acfg, settings, inputs_dir, cache,
-                                reports_dir, rates, ticker_map_arg,
-                                sec_overrides_arg,
-                                incomplete_history=mh_arg,
-                                no_input=no_input,
-                                strict=getattr(args, "strict", False))
-        except PendingElectionsError as pe:
-            _say("warning", f"{name}: corp-action elections required — "
-                 f"account deferred", indent="  ")
-            pending_accounts.append(pe)
-            continue
-        if out is None:                     # unpopulated account — skipped
-            _skipped_no_input.append(name)
-            continue
+    # [[distributions]] are sized on every taxable equity account's merged books
+    # (stage_account `merge_first`): each such account is merged first, and
+    # its books built, in the accounts' order, once all are (backlog TJ-6029).
+    merge_first = _config_has_distributions()
+    staged: List[Tuple[str, AccountSettings, Dict[str, Any]]] = []
+
+    def _done(name: str, acfg: AccountSettings, out: Dict[str, Any]) -> None:
         is_crypto = bool(acfg.crypto)
         taxable_outputs.append((name, out, is_crypto))
         # Wash second pass: crypto is skipped only for US projects
@@ -962,8 +1269,12 @@ def _run_taxable(settings: Settings, accounts: Dict[str, AccountSettings], cache
             # across exchanges — each exchange's book alone missed both).
             _crypto_blend_names.append(name)
         elif _crypto_wash_covered and sheltered_base is not None:
-            stage_wash_pass(name, settings, cache, reports_dir, sheltered_base,
-                            incomplete_history=mh_arg)
+            if run_state.current.box18:
+                # Its wash twin reads the box 18 split: after it (_run_box18).
+                out["wash_deferred"] = True
+            else:
+                stage_wash_pass(name, settings, cache, reports_dir, sheltered_base,
+                                incomplete_history=mh_arg)
         elif _us_crypto_blend and not acfg.transfers:
             # USA, two or more crypto accounts: ONE blended crypto pass
             # (no wash-sale rule) so own moves carry their lots.
@@ -974,14 +1285,74 @@ def _run_taxable(settings: Settings, accounts: Dict[str, AccountSettings], cache
             # by data). A stale _gains_wash.json would otherwise keep
             # winning resolve_gains_files forever. (Kept under
             # --account and pending-election deferrals — transient.)
-            for _stale in (cache / f"{name}_gains_wash.json",
-                           cache / f"{name}_gains_wash.traces",
-                           cache / f"{name}_gains_wash.json.diag",
-                           timeline_beside(
-                               cache / f"{name}_gains_wash.json"),
-                           reports_dir / f"{name}_wash.sum"):
-                _stale.unlink(missing_ok=True)
+            # Only one taxjson wrote: a wash file it cannot tie to a run
+            # stays, with the files beside it, and the filing commands
+            # refuse it as one no run lists (TJ-6185).
+            _wash = cache / f"{name}_gains_wash.json"
+            if not os.path.lexists(_wash) or ST.vouched_for(_wash):
+                for _stale in (_wash,
+                               cache / f"{name}_gains_wash.traces",
+                               cache / f"{name}_gains_wash.json.diag",
+                               timeline_beside(_wash),
+                               reports_dir / f"{name}_wash.sum"):
+                    _stale.unlink(missing_ok=True)
+
+    for name, acfg in taxable_items:
+        try:
+            out = stage_account(name, acfg, settings, inputs_dir, cache,
+                                reports_dir, rates, ticker_map_arg,
+                                sec_overrides_arg,
+                                incomplete_history=mh_arg,
+                                no_input=no_input,
+                                strict=getattr(args, "strict", False),
+                                merge_first=merge_first)
+        except PendingElectionsError as pe:
+            _say("warning", f"{name}: corp-action elections required — "
+                 f"account deferred", indent="  ")
+            pending_accounts.append(pe)
+            continue
+        if out is None:                     # unpopulated account — skipped
+            _skipped_no_input.append(name)
+        elif merge_first:
+            staged.append((name, acfg, out))
+        else:
+            _done(name, acfg, out)
+    peers = _distribution_peers(accounts, args, [n for n, _a, o in staged if "books" in o])
+    shelt = _distribution_sheltered(accounts, args, cache, sheltered_base)
+    for name, acfg, out in staged:
+        _done(name, acfg, out["books"](peers, shelt) if "books" in out else out)
     return taxable_outputs, _blend_names, _crypto_blend_names, _crypto_blend
+
+
+def _distribution_peers(accounts: Dict[str, AccountSettings], args: argparse.Namespace,
+                          merged: List[str]) -> Tuple[str, ...]:
+    """The taxable accounts whose merged books an account's [[distributions]]
+    are sized with (stages `_distributions_build`): the ones this run merged
+    (`merged`); with `--account`, every configured taxable equity account,
+    whose books are the last run's where this run did not merge them (said
+    there, never silent)."""
+    if not args.account:
+        return tuple(merged)
+    return tuple(merged) + tuple(n for n, c in accounts.items()
+                                 if c.taxable and not c.crypto and n not in merged)
+
+
+def _distribution_sheltered(accounts: Dict[str, AccountSettings], args: argparse.Namespace,
+                            cache: Path, sheltered_base: Optional[Path]) -> Optional[Path]:
+    """The registered accounts' book an account's [[distributions]] are
+    sized with (stages `_distributions_build`): this run's; with `--account`
+    naming a taxable account, which builds none, work/sheltered_base.json as
+    the last run left it, or none yet where registered accounts are
+    configured (said there, never silent: a registered account's copy of a
+    split dates the count as the gains run dates it). None where no
+    registered account is configured, as a full run reads none: a file left
+    there is an earlier configuration's, or the in-kind contributions'
+    context (`stage_in_kind_context`), written after the count."""
+    if sheltered_base is not None or not args.account:
+        return sheltered_base
+    if not any(not c.taxable for c in accounts.values()):
+        return None
+    return cache / "sheltered_base.json"
 
 
 def _record_loss_checks(root: Path, settings: Settings, accounts: Dict[str, AccountSettings],
@@ -991,7 +1362,9 @@ def _record_loss_checks(root: Path, settings: Settings, accounts: Dict[str, Acco
     wash-sale rule, recorded as the run decided it once its passes are done,
     or once it stopped after them (_cmd_run: a `--strict` exit or a report
     that fails leaves the passes' files in work/, so their check is
-    recorded whatever ends `_run_reports`; a pass that did not run decided
+    recorded whatever ends `_run_reports`; a full run again once its sweep
+    moved what it does not build, so no check names a file the sweep took:
+    TJ-6221, TJ-6222; a pass that did not run decided
     nothing: `wash_current` holds only the files written)
     (lib/report_model `record_loss_checks`; the basis labels read it): no
     rule where the account's gains run carries none (_wash_flags: a
@@ -1035,6 +1408,64 @@ def _record_loss_checks(root: Path, settings: Settings, accounts: Dict[str, Acco
              prog=_PROG)
 
 
+def _say_washes_no_stage_writes(root: Path, accounts: Dict[str, AccountSettings]) -> None:
+    """The run's word on each wash file in work/ no stage of the project
+    writes (lib/report_model `no_stage_writes`, by the checks this run
+    recorded): no run lists or cures it, so its cure, to move it out of
+    work/, from the run that decided what it writes, whatever the file's
+    time or a check an earlier run saved (TJ-6220); the filing commands
+    refuse the books until then."""
+    from taxjson.lib.report_model import (
+        account_books, no_stage_writes, unlisted_books_do)
+    work = root / "work"
+    found = {a: [n for n in account_books(work, a)
+                 if n == f"{a}_gains_wash.json" and no_stage_writes(work, a, n)]
+             for a in accounts}
+    found = {a: n for a, n in found.items() if n}
+    if found:
+        files = ", ".join(f"work/{n}" for ns in found.values() for n in ns)
+        _say("warning", f"no `tjs run` built or lists {files}: the filing commands refuse "
+             f"the books until you {unlisted_books_do(root, found, accounts)}", prog=_PROG)
+
+
+def _say_rates_after_published(root: Path, settings: Settings,
+                               accounts: Dict[str, AccountSettings]) -> None:
+    """The run's word on each currency a row of the books it built is dated
+    after the last published rate of (lib/report_model `rates_late`, kept
+    in its list for `tjs sum`, `tjs checklist` and the filing commands:
+    kind `rates-not-published`, the rows whose figures land in the
+    project's year or before): one line naming the pair, that day and the
+    rows' count, one for those of later years, which filing the project's
+    year reads none of, and one for a sheltered account's, which no filed
+    figure reads and nothing refuses (`sheltered_books`; as lib/readiness
+    says a sheltered account's unapplied row, TJ-6125); the rows, and the
+    cure, with --details (TJ-6213)."""
+    from taxjson.lib.report_model import (rates_after_published, rates_after_published_text,
+                                          rates_late, sheltered_books)
+    late = run_state.current.rates_late = rates_late(root / "work", settings)
+    year, sheltered = settings.year, sheltered_books(accounts)
+    for later, of_sheltered in ((False, False), (True, False), (False, True)):
+        for cur, to, end, rows, day in rates_after_published(
+                root / "work", settings, later=later, late=late, sheltered=sheltered,
+                of_sheltered=of_sheltered):
+            line = rates_after_published_text(cur, to, end, rows, day,
+                                              later_than=year if later else None,
+                                              sheltered=of_sheltered)
+            if not run_state.current_details:
+                run_state.current.details_hidden = True
+                _say("warning", line, prog=_PROG)
+                continue
+            last = max(r[:10] for r in rows)
+            first = ("No filed figure reads them (a sheltered account's). A `tjs run` online"
+                     if of_sheltered else
+                     f"Their figures are after {year}'s: filing {year} reads none of them. A "
+                     "`tjs run` online" if later else
+                     "The filing commands refuse the books until a `tjs run` online")
+            _say("warning", line, *[f"- {r}" for r in rows],
+                 first + f", once the source has published the rate of {last}, "
+                 "converts them at their own.", prog=_PROG)
+
+
 def _run_reports(root: Path, settings: Settings, cache: Path, ticker_map_arg: Optional[Path],
                  mh_arg: Optional[Path], cfg: Dict[str, Any], _tmap_parsed: Any,
                  pending_accounts: List[PendingElectionsError], args: argparse.Namespace,
@@ -1057,6 +1488,9 @@ def _run_reports(root: Path, settings: Settings, cache: Path, ticker_map_arg: Op
         _check_renamed_late(root, strict=getattr(args, "strict", False))
         _check_year_end_exact(cache, strict=getattr(args, "strict", False))
     _check_cash_ids(root, cfg, strict=getattr(args, "strict", False))
+    _check_refund_lines(root, cfg, cache)
+    _check_withholding_lines(cfg, cache, [n for n, _o, crypto in taxable_outputs if not crypto]
+                             + [n for n, _o in sheltered_outputs])
     if _blend_names and not args.account and not pending_accounts:
         stage_blended_wash_pass(_blend_names, settings, cache,
                                 reports_dir, sheltered_base,
@@ -1199,7 +1633,7 @@ def _run_pending_elections(pending_accounts: List[PendingElectionsError], cache:
             "asked; then run again.", indent="" if _shown else "  ",
             stream=sys.stderr)
         _out.show(_lines, sys.stderr)
-        raise SystemExit(3)
+        raise SystemExit(EXIT_ELECTIONS_REQUIRED)
     _agg_path = cache / "pending_elections.json"
     if args.account and _agg_path.exists():
         # This run only proved args.account resolved — drop just its
@@ -1284,11 +1718,16 @@ def _run_finish(cache: Path, settings: Settings, rates: Path, reports_dir: Path,
                 accounts: Dict[str, AccountSettings], args: argparse.Namespace,
                 cfg: Dict[str, Any], _booked_twice: List[str],
                 _fp_started: Optional[Dict[str, str]], inputs_dir: Path,
-                _cfg_started: Any = None) -> None:
+                _cfg_started: Any = None, unconverged: Sequence[str] = ()) -> None:
     """`tjs run`'s close: the fees report, the year and option-grant
-    warnings, the filed years checked, the inputs' fingerprint recorded,
-    the fx-cash report and the exports, the filing reminder, the late
-    sweep and the rebuild records, then "Done" (_cmd_run)."""
+    warnings, the filed years checked, the inputs' fingerprint recorded
+    (with `unconverged`, the accounts whose books the superficial-loss
+    solver built without converging: `_solver_not_converged_in`), the
+    fx-cash report, the filing reminder, the late sweep, the exports,
+    an earlier run's summary removed (`_first_run_summary` writes this
+    run's) and the rebuild records, then "Done" (_cmd_run). Each report
+    out of the stage table that this run does not write is gone before
+    the run is recorded (TJ-5620)."""
     stage_fees(cache, settings, rates, reports_dir)
     _warn_year_without_activity(
         settings.year,
@@ -1321,9 +1760,13 @@ def _run_finish(cache: Path, settings: Settings, rates: Path, reports_dir: Path,
             # (A frozen year whose lock was deleted: said as a damaged
             # one is; backlog TJ-0263.)
             _step("Checking the filed years")
+            # The books this run lists when it completes (its commit is
+            # later), as `tjs check-filed` reads them then (TJ-6185).
+            from taxjson.lib.report_model import unlisted_books
             _check_filed_years(root, cache, settings,
                                strict=getattr(args, "strict", False),
-                               console=True)
+                               console=True, unlisted=unlisted_books(
+                                   cache, accounts, listed=ST.ran_now(cache)))
     except SystemExit:
         raise
     except Exception as _e:              # advisory guard, never a crash
@@ -1334,17 +1777,19 @@ def _run_finish(cache: Path, settings: Settings, rates: Path, reports_dir: Path,
         # checklist's run-clean step sees a deleted input or a
         # corrected export copied with an old mtime (S067-07).
         try:
-            from taxjson.lib.checklist import record_input_fingerprint
+            from taxjson.lib.checklist import RUN_WRITES, record_input_fingerprint
             _edited = record_input_fingerprint(
                 root, cfg, booked_twice=_booked_twice,
                 started=_fp_started, code=package_fingerprint(),
-                config_started=_cfg_started)
+                config_started=_cfg_started, solver_not_converged=unconverged,
+                writes=RUN_WRITES.seen)
             if _edited:
                 _say("warning", f"{len(_edited)} input(s) changed while "
                      f"this run read them: {', '.join(_edited[:3])}"
                      + (" ..." if len(_edited) > 3 else ""),
-                     "The books may hold the earlier version, so they "
-                     "are recorded as stale: run `tjs run` again.",
+                     "The books may hold either version, so they are recorded "
+                     "as stale until the next full run, even with the file put "
+                     "back: run `tjs run` again.",
                      prog=_PROG, cmd="tjs run")
         except Exception as _e:          # advisory, never a crash
             _say("warning", f"could not record the input fingerprint: "
@@ -1353,22 +1798,28 @@ def _run_finish(cache: Path, settings: Settings, rates: Path, reports_dir: Path,
     try:
         _fx_cash_after_run(root, cache, reports_dir)
     except Exception as _e:              # advisory guard, never a crash
-        _say("warning", f"fx-cash report failed: {_e}", prog=_PROG)
-
-    if not args.account:
-        try:
-            _write_exports(root, settings, reports_dir)
-        except Exception as _e:          # advisory guard, never a crash
-            _say("warning", f"exports not written: {_e}", prog=_PROG)
+        _say("warning", f"fx-cash report failed, so reports/{FX_CASH_REPORT} "
+             f"is not written: {_e}", prog=_PROG)
 
     _say_filing_reminder(cfg, settings, inputs_dir, cache, root)
 
     # The stages' outputs are vouched for (what the sweep and the views read).
     if not args.account:
         stage_sweep(cache, reports_dir, late=True, accounts=list(accounts))
+        # After the late sweep: never a copy of a report it removed (a
+        # radar of an account no longer taxable: TJ-5620).
+        try:
+            _write_exports(root, settings, reports_dir)
+        except Exception as _e:          # advisory guard, never a crash
+            _say("warning", f"exports not written: {_e}", prog=_PROG)
+        # Written again once the run is recorded (`_first_run_summary`):
+        # none of an earlier run's is left meanwhile, or when that fails.
+        from taxjson.lib.first_run import SUMMARY_FILE
+        _drop_unwritten(reports_dir / SUMMARY_FILE, root, again=True)
     if ST.commit_run(cache, full=not args.account):
         _say("warning", "the rebuild records could not be written (is work/ "
              "full?): the next `tjs run` writes them again", prog=_PROG)
+    _say_older_files()
     if not args.account:
         # reports/ are one full run's again (lib/compare, TJ-0254).
         from taxjson.lib import compare as _cmp_done
@@ -1377,9 +1828,21 @@ def _run_finish(cache: Path, settings: Settings, rates: Path, reports_dir: Path,
 
 
 def _cmd_run(args: argparse.Namespace) -> None:
-    root, cfg, accounts, settings = _run_config(args)
+    """`tjs run` (cli/books `cmd_run`): the run (`_run_all`), and its
+    state told it ended, however it ends: what only a full run's stages
+    are asked (stage_table `_refuse_unbuilt`, TJ-5619) is not asked of a
+    build after it in this process (a view later in a chain, a test's)."""
+    try:
+        _run_all(args)
+    finally:
+        run_state.current.full_run = False
 
-    inputs_dir, cache, reports_dir, _fp_started, _cfg_started = _run_folders(root, args, cfg)
+
+def _run_all(args: argparse.Namespace) -> None:
+    root, cfg, accounts, settings, config_read = _run_config(args)
+
+    (inputs_dir, cache, reports_dir, _fp_started, _cfg_started,
+     _stopped_before) = _run_folders(root, args, cfg, config_read)
     ticker_map_arg, _tmap_parsed, sec_overrides_arg, mh_arg = _run_maps(root, accounts, cache)
 
     _booked_twice = _run_duplicate_inputs(inputs_dir, accounts, args)
@@ -1387,6 +1850,11 @@ def _cmd_run(args: argparse.Namespace) -> None:
     rates, sheltered_items, taxable_items, no_input, pending_accounts = _run_first_pass(
         settings, cache, root, inputs_dir, accounts, args, reports_dir, ticker_map_arg,
         sec_overrides_arg, mh_arg, cfg)
+    if not args.account:
+        _refuse_unnamed_box18(root, cfg, accounts, lambda: _elections_pending(
+            settings, cache, inputs_dir, [(n, a) for n, a in sheltered_items + taxable_items
+                                          if not a.crypto and _has_inputs(root, n)],
+            args, reports_dir, rates, (ticker_map_arg, sec_overrides_arg, mh_arg)))
 
     sheltered_outputs, _skipped_no_input, sheltered_base, _sheltered_merge_inputs = (
         _run_sheltered(sheltered_items, settings, inputs_dir, cache, reports_dir, rates,
@@ -1397,6 +1865,8 @@ def _cmd_run(args: argparse.Namespace) -> None:
         settings, accounts, cache, args, taxable_items, inputs_dir, reports_dir, rates,
         ticker_map_arg, sec_overrides_arg, mh_arg, no_input, pending_accounts,
         _skipped_no_input, sheltered_base)
+    _run_box18(cache, cfg, settings, args, accounts, (sheltered_outputs, taxable_outputs),
+               pending_accounts, (reports_dir, sheltered_base, mh_arg))
 
     # An in-kind contribution's plan acquisition is a purchase for the
     # loss rule (CA-INKIND-04): marked in the combined book (or the book
@@ -1412,15 +1882,35 @@ def _cmd_run(args: argparse.Namespace) -> None:
         # Every account was skipped for having no inputs: "Done" with
         # exit 0 read as success on an empty project (2026-09 CLI audit).
         # The exports folder as configured (../inputs, backlog TJ-0133).
+        # It built no books, so it leaves no mark of a run that stopped
+        # (_drop_run_records): the commands say "the last run had no input"
+        # (cli/command_checks `_refuse_no_input_books`, TJ-0155). An earlier run's
+        # mark stays: that run stopped, and the rows it wrote are still in
+        # work/, which an export put back would let the commands read as
+        # clean books (the review of TJ-5722).
+        if not _stopped_before:
+            from taxjson.lib.fingerprint_record import RUN_STARTED_FILE
+            _drop_work_file(cache / RUN_STARTED_FILE)
         _in = _PL.shown(_PL.inputs_dir(root), root)
+        # It returns before the sweep: the books of earlier runs stay, said
+        # as they are (a run with --account told the next full run would
+        # remove them: one that builds an account's books; TJ-6185).
+        from taxjson.lib.report_model import account_books, book_names
+        _kept = [f"work/{n}" for a in dict.fromkeys([*accounts, *book_names(cache)])
+                 for n in account_books(cache, a)]
         _say("warning", "no account had any input — nothing was computed",
              f"Drop broker CSV exports (or .tt files) into "
-             f"{_in}/<account>/ and re-run.", prog=f"{_PROG} run",
+             f"{_in}/<account>/ and re-run.",
+             *([f"The books in work/ from earlier runs stay as they were: "
+                f"{', '.join(_kept)}. A run that builds no account's books removes "
+                f"none of them."] if _kept else []), prog=f"{_PROG} run",
              short=f"no account had any input — nothing was computed: put "
                    f"each broker's export in {_in}/<account>/ "
-                   f"(docs/brokers.md) and re-run")
+                   f"(docs/brokers.md) and re-run"
+                   + (f" (the books in work/ from earlier runs stay: "
+                      f"{', '.join(_kept)})" if _kept else ""))
         if getattr(args, "strict", False):
-            raise SystemExit(1)
+            raise SystemExit(EXIT_FAILURE)
         return
     try:
         _run_reports(root, settings, cache, ticker_map_arg, mh_arg, cfg, _tmap_parsed,
@@ -1435,16 +1925,36 @@ def _cmd_run(args: argparse.Namespace) -> None:
                             [n for n, _o, _c in taxable_outputs]
                             + [n for n, _o in sheltered_outputs], _crypto_blend)
 
+    if pending_accounts:
+        # The run ends at its elections (exit 3) before the solver's check
+        # below: the books it did build are checked first and said, in the
+        # same words, so they are not read as clean meanwhile (TJ-5656).
+        # The exit stays 3: the elections are what to do next, and the run
+        # after them stops on the solver with exit 1.
+        _say_unconverged_before_elections(_solver_not_converged_in(
+            cache, [n for n, _o, _c in taxable_outputs] + [n for n, _o in sheltered_outputs]))
     _run_pending_elections(pending_accounts, cache, args, root)
 
-    _booked_twice = _run_cross_reports(args, cache, reports_dir, accounts, sheltered_outputs,
-                                       taxable_outputs, settings, sheltered_base,
-                                       ticker_map_arg, mh_arg, _booked_twice, _crypto_blend)
+    try:
+        _booked_twice = _run_cross_reports(args, cache, reports_dir, accounts, sheltered_outputs,
+                                           taxable_outputs, settings, sheltered_base,
+                                           ticker_map_arg, mh_arg, _booked_twice, _crypto_blend)
+    finally:
+        if not args.account:
+            # Again, of the books as its sweep left them (TJ-6221, TJ-6222).
+            _record_loss_checks(root, settings, accounts, args, inputs_dir,
+                                [n for n, _o, _c in taxable_outputs]
+                                + [n for n, _o in sheltered_outputs], _crypto_blend)
+    _say_washes_no_stage_writes(root, accounts)
+    _say_rates_after_published(root, settings, accounts)
+    _unconverged = _solver_not_converged_in(
+        cache, [n for n, _o, _c in taxable_outputs] + [n for n, _o in sheltered_outputs])
     _run_finish(cache, settings, rates, reports_dir, sheltered_outputs, taxable_outputs, root,
-                accounts, args, cfg, _booked_twice, _fp_started, inputs_dir, _cfg_started)
+                accounts, args, cfg, _booked_twice, _fp_started, inputs_dir, _cfg_started,
+                _unconverged)
 
     if not args.account:
-        _first_run_summary(root, cfg, cache, mh_arg)
+        _first_run_summary(root, cfg, cache, mh_arg, _unconverged)
     if args.account:
         # A single-account run can't do cross-account wash detection or the
         # combined cross-account reports — those are SKIPPED (previously they
@@ -1463,6 +1973,55 @@ def _cmd_run(args: argparse.Namespace) -> None:
              short=f"single-account run ({args.account}) skipped the "
                    f"cross-account {_rule_n} pass, so `tjs run` fully "
                    f"before filing")
+    _stop_on_unconverged_solver(_unconverged)
+
+
+def _solver_not_converged_in(cache: Path, names: Iterable[str]) -> List[str]:
+    """The accounts among `names` (the ones this run built) whose books the
+    superficial-loss solver built without converging: a gains book of
+    theirs, the account's own (`<name>_gains.json`) or the pass across
+    accounts' (`<name>_gains_wash.json`, the blended pass's summary split
+    into it), whose summary says `wash_solver_converged` false (engine/ca/
+    taxrules; only Canada's engine has the solver, TJ-5615). A book that
+    does not read is left to the checks that read it; a wash file no record
+    vouches for is none of the run's (lib/report_model `stray_wash`,
+    TJ-6185)."""
+    from taxjson.lib.pipeline import solver_converged_in
+    from taxjson.lib.report_model import stray_wash
+    return [name for name in names
+            if not all(solver_converged_in(p) for p in (
+                cache / f"{name}_gains.json", cache / f"{name}_gains_wash.json")
+                if not stray_wash(p))]
+
+
+def _say_unconverged_before_elections(names: Sequence[str]) -> None:
+    """An Error, no exit, for the books of `names` the solver built without
+    converging in a run that ends at its elections (exit 3, the elections'
+    message last: `_run_pending_elections`)."""
+    if not names:
+        return
+    from taxjson.lib.fingerprint_record import (SOLVER_NOT_CONVERGED_FIX,
+                                                solver_not_converged_text)
+    _say("error", solver_not_converged_text(list(names)),
+         "The books built so far are written so you can look at them; the "
+         "filing commands refuse them.", SOLVER_NOT_CONVERGED_FIX, prog=f"{_PROG} run")
+
+
+def _stop_on_unconverged_solver(names: Sequence[str]) -> None:
+    """Exit 1, last, when the superficial-loss solver did not converge on
+    the books of `names` (`_solver_not_converged_in`): an Error naming them
+    and what it means, every book and report already written so they can
+    be read, and the full run's record says it so the filing commands
+    refuse them (lib/fingerprint_record `solver_not_converged`). Exit 1 as
+    a failed stage's: not a `--strict` gate, as such books are never to be
+    filed (TJ-5615; the console said nothing, the run exited 0)."""
+    if not names:
+        return
+    from taxjson.lib.fingerprint_record import (SOLVER_NOT_CONVERGED_FIX,
+                                                solver_not_converged_text)
+    _die(solver_not_converged_text(list(names)),
+         "The books and reports are written so you can look at them; the "
+         "filing commands refuse them.", SOLVER_NOT_CONVERGED_FIX)
 
 
 def _short_positions_cands(base_json: Path, account: str,
@@ -1760,13 +2319,24 @@ def _with_a_gain_in_year(cache: Path, keys: Iterable[Tuple[str, str]],
 
 
 def _first_run_summary(root: Path, cfg: Dict[str, Any], cache: Path,
-                       mh_file: Optional[Path]) -> None:
+                       mh_file: Optional[Path],
+                       unconverged: Sequence[str] = ()) -> None:
     """What the books show is still incomplete, each with the command
     that lists it (lib/first_run): printed after a full run when any
     count is nonzero, silent when clean; the counts also go to
-    reports/run_summary.json. Advisory — never breaks a run."""
+    reports/run_summary.json. Advisory — never breaks a run. The run
+    removed the last run's file before it was recorded (`_run_finish`):
+    a summary that cannot be built or written is said, and none is left
+    (TJ-5620). The file carries the solver's verdict too: `solver_not_converged`,
+    the accounts (`unconverged`) whose books the superficial-loss solver built
+    without converging, [] on a clean run (TJ-5656; the run's record has the
+    same list)."""
     from taxjson.lib import first_run as FR
     from taxjson.lib.holdings_dir import where_used
+    # In reports/, not work/: every work/*.json is read as a stage file by
+    # the fees report (and a planted symlink there must not break the next
+    # run's fees stage).
+    _summary = cache.parent / "reports" / FR.SUMMARY_FILE
     try:
         doc = FR.collect(root, cfg, missing_history=mh_file,
                          arrivals=transfer_arrivals(root, cache,
@@ -1777,20 +2347,23 @@ def _first_run_summary(root: Path, cfg: Dict[str, Any], cache: Path,
         # though input_fingerprint hashes none of them (backlog TJ-5386).
         holdings = where_used(root, cfg.get("accounts"))
     except Exception as e:                          # noqa: BLE001
-        emit_line(f"tjs: warning: the closing summary could not be built "
-                  f"({type(e).__name__}: {e}).", file=sys.stderr)
+        _drop_unwritten(_summary, root)
+        _say("warning", f"the closing summary could not be built, so "
+             f"reports/{FR.SUMMARY_FILE} is not written ({type(e).__name__}: {e})",
+             prog=_PROG)
         return
     import json as _json
     try:
-        # In reports/, not work/: every work/*.json is read as a stage
-        # file by the fees report (and a planted symlink there must not
-        # break the next run's fees stage). Written when it changed.
-        _summary = cache.parent / "reports" / FR.SUMMARY_FILE
-        if not (_summary.is_dir() and not _summary.is_symlink()):
-            from taxjson.lib.safe_write import write_changed
-            write_changed(_summary, _json.dumps(doc, indent=2, sort_keys=True) + "\n")
-    except OSError:
-        pass
+        if _summary.is_dir() and not _summary.is_symlink():
+            raise IsADirectoryError(f"{_out_relpath(_summary, root)} is a folder")
+        from taxjson.lib.safe_write import write_changed
+        write_changed(_summary, _json.dumps(
+            dict(doc, solver_not_converged=[str(n) for n in unconverged]),
+            indent=2, sort_keys=True) + "\n")
+    except OSError as e:
+        _say("warning", f"reports/{FR.SUMMARY_FILE} could not be written: {e}",
+             "`tjs checklist` and `tjs sanity` read its counts: run `tjs run` "
+             "again once it can be.", prog=_PROG)
     from taxjson.lib.out import show_blocks
     # (a project with only .tt OPENING cost=unknown lines: named so)
     show_blocks(FR.render_blocks(doc, mh_name="missing_history.tt",
@@ -1860,15 +2433,15 @@ def _load_pending_agg(path: Path) -> Dict[str, Any]:
 # equity merge, then the crypto native (post fill-crypto-prices), then sorted.
 # These carry NATIVE currency with NO TOBASE / currency-to-base mapping —
 # exactly what `tjs events` shows.
-_NATIVE_TX_SUFFIXES = ("_raw.json", "_filled.json", "_sorted.json")
+_NATIVE_TX_SUFFIXES = CGD_NATIVE_SUFFIXES
 
 
-def _native_tx_file(cache: Path, account: str) -> Optional[Path]:
-    for suf in _NATIVE_TX_SUFFIXES:
-        p = cache / f"{account}{suf}"
-        if p.exists():
-            return p
-    return None
+def _native_tx_file(cache: Path, account: str, crypto: Optional[bool] = None
+                    ) -> Optional[Path]:
+    """`account`'s native transaction file in `cache`, of the kind
+    `crypto` taxjson.toml gives it when known: lib/cg_dividends
+    `native_file`, the one choice every view and slip-audit make."""
+    return native_file(cache, account, crypto)
 
 
 def _locked_grant_since(root: Path, settings: Settings
@@ -2038,8 +2611,7 @@ def _write_dated_events_state(root: Path, cfg: Dict[str, Any], cache: Path,
     text = json.dumps(doc, indent=2, sort_keys=True,
                       ensure_ascii=False) + "\n"
     path = cache / DE.STATE
-    if _read_work_stamp(path) != text:
-        _write_work_stamp(path, text)
+    _write_work_stamp(path, text, changed_only=True)
     return records
 
 
@@ -2139,10 +2711,110 @@ def _check_cash_ids(root: Path, cfg: Dict[str, Any], *, strict: bool) -> None:
              "of each row.")
 
 
+def _check_refund_lines(root: Path, cfg: Dict[str, Any], cache: Path) -> None:
+    """A .tt CASHMOVE line written for a broker's row that is read as a
+    commission refund now (an RBC or Questrade trade rebate, a deposit to
+    declare until backlog TJ-5689; lib/cash_events `refund_declarations`)
+    stops the run, whatever its amount, its year and the ledger setting:
+    the row's cash is in the books already, the line would count it a
+    second time, and a statement balance within its tolerance shows no
+    such line. Where the check cannot be made (the cash events or a .tt
+    cash file cannot be read) a Warning says so and why: the cash commands
+    refuse such a line themselves, and a run that skipped the check
+    without a word had not checked."""
+    from taxjson.lib import cash_events as CE
+    from taxjson.lib.country import CountryError, settings_country
+    settings = settings_of(cfg)
+
+    def natives() -> Dict[str, List[Dict[str, Any]]]:
+        by_label: Dict[str, List[Dict[str, Any]]] = {}
+        for name, acfg in accounts_of(cfg).items():
+            f = _native_tx_file(cache, name, acfg.crypto) if acfg.taxable else None
+            if f is not None:
+                by_label[name] = list(_read_work_doc(f).get("transactions", []))
+        return by_label
+    try:
+        found = CE.refund_declarations(root, cfg, settings_country(settings), natives,
+                                       str(_base(settings)).upper(), work=cache)
+    except (CountryError, OSError, ValueError) as e:
+        _say("warning", "the run could not check the .tt CASHMOVE lines against the "
+             f"commission refunds of the exports: {' '.join(str(e).split())}",
+             "A line written for a refund's row when it was read as a deposit counts "
+             "its cash a second time: `tjs cash` and `tjs fx-cash` refuse such a line.",
+             prog=_PROG, whole=True)
+        return
+    if found:
+        _die(f"{len(found)} .tt CASHMOVE line(s) declare a deposit or a withdrawal "
+             f"for a row that is a commission refund — aborting", *found,
+             "Delete each such line and run `tjs run` again. A trade rebate is "
+             "no deposit, and one taken back no withdrawal: it changes the "
+             "commission of the trade it refunds.")
+
+
+def _check_withholding_lines(cfg: Dict[str, Any], cache: Path, built: List[str]) -> None:
+    """The ticker.map WITHHOLD lines against the books this run built
+    (`built`: its accounts, a crypto account's aside; lib/assumed_withholding
+    `line_findings`; TJ-6176): a line that would miss a payment silently
+    (it names the payment as a dated rename or the base-currency books
+    show it, not as the parse read it) stops the run; with --details, each
+    stated payment of the year and the line it records, and each line
+    that matched none, are said (the default console only points to
+    --details). Another account's books, older than the run, are not
+    read: a skipped account has no payment of this run to miss."""
+    from taxjson.lib import assumed_withholding as AW
+    from taxjson.lib import markets as MK
+    from taxjson.lib.income_dating import IncomeRules
+    lines = MK.overrides().withhold
+    if not lines:
+        return
+    books = {}
+    for name, acfg in accounts_of(cfg).items():
+        f = _native_tx_file(cache, name, acfg.crypto) if name in built else None
+        if f is not None and not acfg.crypto:
+            base = cache / f"{name}_base.json"
+            books[name] = (list(_read_work_doc(f).get("transactions", [])),
+                           list(_read_work_doc(base).get("transactions", []))
+                           if base.is_file() else [])
+    settings = settings_of(cfg)
+    found = AW.line_findings(books, lines, year=settings.year,
+                             income_date=IncomeRules.from_settings(settings).income_date,
+                             in_force=MK.in_force)
+    if found.problems:
+        _die(f"{len(found.problems)} ticker.map WITHHOLD line(s) do not reach a "
+             f"payment they name — aborting", *found.problems,
+             f"A WITHHOLD line is read under the symbol the export gives the "
+             f"payment, through the listing fix and the map's GLOBAL lines: the "
+             f"one `tjs divs` shows unless a dated rename or a TOBASE line moves "
+             f"it later ({MK.ticker_map_path()}).")
+    if not (found.stated or found.unmatched):
+        return
+    if _run_concise(sys.stderr):
+        run_state.current.details_hidden = True
+        return
+    if found.stated:
+        n = len(found.stated)
+        _say("note", f"{n} {AW.plural(n, 'payment')} of {settings.year} at "
+             f"the payer's rate a ticker.map WITHHOLD line gives, not the assumed "
+             f"{AW.RATE_TEXT}:", *found.stated)
+    if found.unmatched:
+        n = len(found.unmatched)
+        _say("note", f"{n} {AW.plural(n, 'ticker.map WITHHOLD line')} "
+             f"matched no payment this run booked (only a dividend whose export "
+             f"gives just the net reads one):", *found.unmatched)
+
+
 def _filed_run_gains(cmd_tail, out_path):
-    """taxjson-gains invocation for the filed-year recompute."""
+    """taxjson-gains invocation for the filed-year recompute (and close-year's
+    and handoff's recomputes, which pass it on). A recompute the
+    superficial-loss solver did not converge on is no figure to compare or
+    lock: a SolverNotConverged (a ValueError) in the run's words, which
+    each caller says as a recompute that failed (lib/pipeline
+    `unconverged_file_text`, TJ-5656)."""
     run_to_file(_cmd("taxjson-gains") + cmd_tail, Path(out_path),
                 capture_diag=False)
+    from taxjson.lib.pipeline import SolverNotConverged, unconverged_file_text
+    if said := unconverged_file_text(out_path):
+        raise SolverNotConverged(said)
 
 
 def _child_error_line(e: BaseException) -> str:
@@ -2154,6 +2826,9 @@ def _child_error_line(e: BaseException) -> str:
         if lines:
             return lines[-1]
         return f"the gains engine exited {e.returncode}"
+    from taxjson.lib.pipeline import SolverNotConverged
+    if isinstance(e, SolverNotConverged):
+        return str(e)                   # (the run's own words: TJ-5656)
     return f"{type(e).__name__}: {e}"
 
 
@@ -2161,7 +2836,11 @@ def _recompute_hint(said: str) -> str:
     """What to do about a filed year's recompute that failed, said as
     `said`: fix the input it names, or, for exact money's stop, report
     a bug in taxjson (TJ-3316)."""
+    from taxjson.lib.fingerprint_record import (SOLVER_NOT_CONVERGED,
+                                                SOLVER_NOT_CONVERGED_FIX)
     from taxjson.model import money as M
+    if said.startswith(SOLVER_NOT_CONVERGED):
+        return f"{SOLVER_NOT_CONVERGED_FIX} The lock itself was not judged."
     if M.STOPPED in said:
         return ("The recompute stopped on a bug in taxjson: report it with "
                 "that line (the lock itself was not judged).")
@@ -2726,16 +3405,82 @@ def _closed_with(lock: Dict[str, Any]) -> List[str]:
             f"between them say what each moved (docs/upgrading.md)."]
 
 
+def _unchecked(said: List[str], text: str, *details: str) -> None:
+    """A filed year `_check_filed_years` could not check: the warning
+    (`text`, then `details`), and `text` kept in `said` (its record says
+    why the check is not OK: lib/project_layout `record_filed_check`)."""
+    from taxjson.lib import out as _out
+    said.append(text)
+    _out.warn(text, prog=_cmd_prog(), details=list(details))
+
+
+def _lock_timing_notes(year: int, settings: Settings, timing: Dict[str, Any],
+                       line: Callable[[str], None]) -> None:
+    """The notes of a filed year recomputed with the option timing its lock
+    records (`timing`) where this project's settings differ: a contract's
+    year, or the buy-back flag (A2-0348)."""
+    from taxjson.lib.pipeline import option_timing_from_settings
+    _cur = option_timing_from_settings(settings) or {}
+    if _cur and (
+            _cur.get("option_premium_timing")
+            != timing.get("option_premium_timing")
+            or _cur.get("option_grant_since")
+            != timing.get("option_grant_since")):
+        line(f"note: filed {year} recomputed with the option "
+             f"timing its lock records "
+             f"({timing.get('option_premium_timing')}, "
+             f"since {timing.get('option_grant_since')}); "
+             f"this project uses "
+             f"{_cur.get('option_premium_timing')}, since "
+             f"{_cur.get('option_grant_since')} — set "
+             f"option_grant_timing_since to match or contracts "
+             f"written around {year} are taxed in the wrong "
+             f"year or twice")
+    # The buy-back flag is recomputed from the lock too: an OK
+    # line said nothing while the project's own .sum for that
+    # year moved (A2-0348).
+    if _cur and "option_buyback_loss_superficial" in timing \
+            and bool(timing.get(
+                "option_buyback_loss_superficial")) \
+            != bool(_cur.get("option_buyback_loss_superficial")):
+        line(f"note: filed {year} recomputed with "
+             f"option_buyback_loss_superficial = "
+             f"{str(bool(timing['option_buyback_loss_superficial'])).lower()}"
+             f" as its lock records; this project now says "
+             f"{str(bool(_cur.get('option_buyback_loss_superficial'))).lower()}"
+             f" — this project's reports for {year} no longer "
+             f"match what was filed")
+
+
+def _unlisted_in(root: Path, unlisted: Mapping[str, Sequence[str]]) -> Optional[Tuple[str, str]]:
+    """The books no run lists (`unlisted`, lib/report_model `unlisted_books`),
+    of any account, whatever accounts a filed year's recompute reads: what to
+    say, and what to do, as `tjs check-filed` refuses them before it narrows
+    to the lock's accounts (TJ-6185); None when there are none."""
+    left = [f"work/{n}" for a in unlisted for n in unlisted[a]]
+    if not left:
+        return None
+    from taxjson.lib.report_model import unlisted_books_do
+    do = unlisted_books_do(root, {a: list(unlisted[a]) for a in unlisted})
+    return (f"its books include {', '.join(left)}, which the run neither built nor listed",
+            f"{do[:1].upper()}{do[1:]}; `tjs check-filed` refuses them until then.")
+
+
 def _check_filed_years(root: Path, cache: Path,
                        settings: Settings, *,
                        strict: bool,
                        counts: Optional[Dict[str, int]] = None,
-                       console: bool = False) -> int:
+                       console: bool = False,
+                       unlisted: Optional[Mapping[str, Sequence[str]]] = None) -> int:
     """Drift check for every filed/<year>.json. Returns the number of
     years that drifted or could not be checked; prints per-year
     OK/DRIFT lines. `counts` (when given) receives them split:
     drifted, lock (unreadable, damaged or other-country locks) and
-    input (the recompute itself failed on the books or an input)."""
+    input (the recompute itself failed on the books or an input).
+    `unlisted`: the books no run lists (lib/report_model `unlisted_books`,
+    the run's own before its commit): a year that would be recomputed from
+    one of them is not checked, as `tjs check-filed` refuses them, and is
+    counted with the inputs that failed (`--strict` stops on it; TJ-6185)."""
     from taxjson.bin import taxjson_filed
     from taxjson.lib import filed_locks
     from taxjson.lib import out as _out
@@ -2795,16 +3540,16 @@ def _check_filed_years(root: Path, cache: Path,
     # Each judged year's verdict, kept for `tjs years` (backlog
     # TJ-0159: a filed year whose run DRIFTED looked clean there).
     _verdicts: Dict[int, str] = {}
+    _said: List[str] = []           # each year not checked, said (_unchecked)
     _lost = _lock_missing_year(root, settings)
     if _lost is not None:
         # A frozen year whose lock was deleted: said and counted as a
         # damaged lock is (backlog TJ-0263).
         unreadable += 1
         _h, _d = _PL.lock_missing_parts(_lost)
-        _out.warn(f"filed {_lost} could not be checked: {_h}", prog=_prog,
-                  details=[f"{_d} The lock is the record of the filed "
-                           f"return; the next year's estimate, amt, "
-                           f"carryover and handoff need it too."])
+        _unchecked(_said, f"filed {_lost} could not be checked: {_h}",
+                   f"{_d} The lock is the record of the filed return; the "
+                   f"next year's estimate, amt, carryover and handoff need it too.")
     for year, path in snaps:
         _stage = "lock"
         # One lock at a time: an unreadable or hand-edited lock is
@@ -2823,12 +3568,9 @@ def _check_filed_years(root: Path, cache: Path,
                                                label=f"filed/{path.name}")
             except filed_locks.LockProblem as e:
                 unreadable += 1
-                _out.warn(f"filed {year} could not be checked: {e}",
-                          prog=_prog,
-                          details=["The lock is the record of the filed "
-                                   "return; the next year's estimate, "
-                                   "amt, carryover and handoff refuse it "
-                                   "too."])
+                _unchecked(_said, f"filed {year} could not be checked: {e}",
+                           "The lock is the record of the filed return; the next "
+                           "year's estimate, amt, carryover and handoff refuse it too.")
                 continue
             # A lock closed under the other country is never recomputed
             # under this one's law (partition COMMANDS-08).
@@ -2836,7 +3578,7 @@ def _check_filed_years(root: Path, cache: Path,
                 snap, settings, f"filed/{path.name}")
             if _cp:
                 mismatched += 1
-                _out.warn(f"filed {year}: {_cp}", prog=_prog)
+                _unchecked(_said, f"filed {year}: {_cp}")
                 continue
             _snap_accts = list(snap.get("accounts", {}))
             # A locked account that is no longer a configured taxable
@@ -2854,6 +3596,10 @@ def _check_filed_years(root: Path, cache: Path,
                 a for a in _taxable_cfg
                 if a not in _snap_accts
                 and (cache / f"{a}_base.json").exists())
+            if _left := _unlisted_in(root, unlisted or {}):
+                input_failed += 1
+                _unchecked(_said, f"filed {year} could not be checked: {_left[0]}", _left[1])
+                continue
             # Merge in taxjson.toml order, as the run's blended pass
             # does (CA-DATE-14 / US-DATE-13: rows of different accounts
             # at one moment follow the accounts' order). The lock's
@@ -2872,11 +3618,11 @@ def _check_filed_years(root: Path, cache: Path,
                 cache, _equity, _crypto, year,
                 taxjson_filed.lock_settings(snap, settings),
                 snap.get("basis", ""), _filed_run_gains,
-                option_timing=_lock_timing)
+                option_timing=_lock_timing, box18=filed_locks.run_parts(load_config(root), cache, snap))
+            filed_locks.box18_now(snap, load_config(root), cache, year, recomputed)
             _stage = "lock"
             _diff_notes: List[str] = []
-            lines = taxjson_filed.diff_snapshot(snap, recomputed,
-                                                unconfigured=_gone,
+            lines = taxjson_filed.diff_snapshot(snap, recomputed, unconfigured=_gone,
                                                 notes=_diff_notes)
             for _dn in _diff_notes:
                 _line(f"note: filed {year}: {_dn}")
@@ -2888,48 +3634,16 @@ def _check_filed_years(root: Path, cache: Path,
                 # failed in the child's words and do not send the user
                 # to edit the filed record (A2-0676).
                 input_failed += 1
-                _out.warn(f"filed {year}: {path.name} could not be "
-                          f"checked: {_child_error_line(e)}", prog=_prog,
-                          details=[_recompute_hint(_child_error_line(e))])
+                _unchecked(_said, f"filed {year}: {path.name} could not be checked: "
+                           f"{_child_error_line(e)}", _recompute_hint(_child_error_line(e)))
                 continue
             unreadable += 1
-            _out.warn(f"filed {year}: {path.name} could not be checked: "
-                      f"{type(e).__name__}: {e}", prog=_prog,
-                      details=["Fix or restore the lock (it is the record "
-                               "of the filed return)."])
+            _unchecked(_said, f"filed {year}: {path.name} could not be checked: "
+                       f"{type(e).__name__}: {e}",
+                       "Fix or restore the lock (it is the record of the filed return).")
             continue
         if isinstance(_lock_timing, dict):
-            from taxjson.lib.pipeline import option_timing_from_settings
-            _cur = option_timing_from_settings(settings) or {}
-            if _cur and (
-                    _cur.get("option_premium_timing")
-                    != _lock_timing.get("option_premium_timing")
-                    or _cur.get("option_grant_since")
-                    != _lock_timing.get("option_grant_since")):
-                _line(f"note: filed {year} recomputed with the option "
-                      f"timing its lock records "
-                      f"({_lock_timing.get('option_premium_timing')}, "
-                      f"since {_lock_timing.get('option_grant_since')}); "
-                      f"this project uses "
-                      f"{_cur.get('option_premium_timing')}, since "
-                      f"{_cur.get('option_grant_since')} — set "
-                      f"option_grant_timing_since to match or contracts "
-                      f"written around {year} are taxed in the wrong "
-                      f"year or twice")
-            # The buy-back flag is recomputed from the lock too: an OK
-            # line said nothing while the project's own .sum for that
-            # year moved (A2-0348).
-            if _cur and "option_buyback_loss_superficial" in _lock_timing \
-                    and bool(_lock_timing.get(
-                        "option_buyback_loss_superficial")) \
-                    != bool(_cur.get("option_buyback_loss_superficial")):
-                _line(f"note: filed {year} recomputed with "
-                      f"option_buyback_loss_superficial = "
-                      f"{str(bool(_lock_timing['option_buyback_loss_superficial'])).lower()}"
-                      f" as its lock records; this project now says "
-                      f"{str(bool(_cur.get('option_buyback_loss_superficial'))).lower()}"
-                      f" — this project's reports for {year} no longer "
-                      f"match what was filed")
+            _lock_timing_notes(year, settings, _lock_timing, _line)
         # Likewise the date basis (lock_settings): the lock is checked
         # on the basis it was filed on, so OK says nothing about this
         # project's own report for that year (A2-0672).
@@ -3147,7 +3861,8 @@ def _check_filed_years(root: Path, cache: Path,
                               f"the {_pl[0]} record as it is now), then "
                               f"after filing `tjs close-year "
                               f"--force`.")])
-    _PL.record_filed_check(root, _verdicts)
+    _PL.record_filed_check(root, _verdicts, why=_said[0] if _said else "", outcome=(
+        "" if drifting or not _said else _PL.FILED_CHECK_UNCHECKED))
     if counts is not None:
         counts.update(drifted=drifting, lock=unreadable + mismatched,
                       input=input_failed)
@@ -3208,11 +3923,58 @@ def _exports_manifest(dst: Path) -> List[str]:
     return rec[1] if rec is not None else []
 
 
+def _this_runs_exports(reports_dir: Path) -> Tuple[List[Path], List[Path]]:
+    """(the reports/ files the export copies, those this run wrote under a
+    name it takes that no record shows are as it wrote them): only a file
+    a stage of this run wrote (run_state `stage_outputs`, or the radar's
+    JSON beside its report: stage_table `companions`) whose record holds
+    its bytes (lib/records `vouched`); a file of yours there under such a
+    name is never copied as the run's (TJ-6193)."""
+    from taxjson.lib import records as _R
+    ran: Dict[Path, str] = {}
+    for p, ident in run_state.current.stage_outputs.items():
+        for q in [Path(p), *ST.companions(ident[0] or "", Path(p))]:
+            ran.setdefault(Path(os.path.abspath(q)), ident[0] or "")
+    srcs, unproven = [], []
+    for f in sorted({f for pat in _EXPORT_PATTERNS for f in reports_dir.glob(pat)
+                     if not f.name.startswith(".")}):
+        if Path(os.path.abspath(f)) not in ran:
+            continue
+        (srcs if _R.vouched(f) == _R.OK else unproven).append(f)
+    return srcs, unproven
+
+
+def _copy_as_written(p: Path, digests: Sequence[str], new: Optional[bytes] = None) -> bool:
+    """Whether the copy at `p` in the exports folder may be replaced or
+    removed: not there, or holding bytes an export's record says it wrote
+    (`digests`), or already the bytes `new` (TJ-6193). A file of yours
+    there, or a copy edited since, is not."""
+    from taxjson.lib import records as _R
+    got = _R.read_regular(p)
+    if got.status == _R.ABSENT:
+        return True
+    if got.status != _R.OK:
+        return False
+    return got.digest in digests or (
+        new is not None and got.digest == hashlib.sha256(new).hexdigest())
+
+
 def _write_exports(root: Path, settings: Settings,
                    reports_dir: Path) -> None:
     """The newest year's run: copy its positions and wash radar from
     reports/ into exports_dir with a README naming the year; an older
-    year's run leaves them alone."""
+    year's run leaves them alone. Only what this run's stages wrote, as
+    they wrote it (`_this_runs_exports`), and an earlier copy is replaced
+    or removed only while it holds bytes an export recorded (its record's
+    hashes, `_copy_as_written`): any other file at a name the export
+    writes or wrote is kept, said (TJ-6193); an older taxjson's copies,
+    which its record holds no hash of, are moved aside first
+    (`_older_exports_aside`). The record is written before the first copy
+    too, each copy's hash to come beside the earlier ones
+    (`_exports_record`), and a copy that fails part-way, or a stop, leaves
+    none of the export's files, the earlier run's included
+    (`_drop_exports`, TJ-5620): the folder holds one run's or none, and
+    whatever a stop leaves is known as taxjson's."""
     dst = _PL.exports_folder(root)
     if dst is None:
         return
@@ -3224,6 +3986,7 @@ def _write_exports(root: Path, settings: Settings,
     # (each copy written when it changed: a run that changed nothing
     # writes nothing)
     from taxjson.lib.safe_write import write_changed
+    from taxjson.lib import records as _R
     if dst.is_symlink():
         raise OSError(f"{dst} is a symlink")
     # (load_config refused an exports_dir overlapping another folder:
@@ -3233,44 +3996,243 @@ def _write_exports(root: Path, settings: Settings,
     if _ov:
         raise OSError(_ov)
     dst.mkdir(parents=True, exist_ok=True, mode=0o700)
-    srcs = [f for pat in _EXPORT_PATTERNS
-            for f in sorted(reports_dir.glob(pat))
-            if f.is_file() and not f.name.startswith(".")]
-    names = sorted({f.name for f in srcs} | {_EXPORTS_README_NAME})
-    # Only the files the previous export wrote (its manifest) and this
-    # one no longer writes are removed: a file someone else put in the
-    # folder is never touched.
-    for old in sorted(set(_exports_manifest(dst)) - set(names)):
-        p = dst / old
-        if p.is_file() or p.is_symlink():
-            p.unlink()
-    for f in srcs:
-        write_changed(dst / f.name, f.read_bytes())
-    n = len(srcs)
-    write_changed(dst / _EXPORTS_README_NAME, _EXPORTS_README.format(
-        year=year, folder=root.name))
+    srcs, unproven = _this_runs_exports(reports_dir)
+    for f in unproven:
+        _say("warning", f"not exported: {_out_relpath(f, root)}: no record shows it is "
+             f"as this run wrote it", "Run `tjs run` again.", prog=_PROG)
+    data = {f.name: f.read_bytes() for f in srcs}
+    data[_EXPORTS_README_NAME] = _EXPORTS_README.format(
+        year=year, folder=root.name).encode("utf-8")
+    stay = _older_exports_aside(dst, root, data)
+    before = _PL.exports_digests(dst)
+    # A file at a name this export writes, or that the earlier one wrote and
+    # this one does not, that holds bytes no export wrote: kept, said.
+    kept = sorted(n for n in set(data) | set(_exports_manifest(dst))
+                  if n not in stay
+                  and not _copy_as_written(dst / n, before.get(n, ()), data.get(n)))
+    held = {n: d for n in sorted(set(data) | set(_exports_manifest(dst)))
+            if n not in stay and n not in kept
+            and (d := _R.read_regular(dst / n).digest) is not None}
+    new = {n: hashlib.sha256(data[n]).hexdigest()
+           for n in sorted(set(data) - set(kept) - stay)}
+    written: Dict[str, str] = {}
+    try:
+        if set(held) - set(new) or any(held.get(n) != d for n, d in new.items()):
+            _exports_record(dst, year, held, new)   # (first: a stop's known)
+        # Only the files the previous export wrote (its manifest) and this
+        # one no longer writes are removed, each as it wrote it: a file
+        # someone else put in the folder is never touched.
+        for old in sorted(set(held) - set(new)):
+            p = dst / old
+            if p.is_file() or p.is_symlink():
+                p.unlink()
+        for name in new:
+            write_changed(dst / name, data[name])
+            written[name] = new[name]
+        _exports_record(dst, year, written)
+    except BaseException as e:   # (advisory: said, never the run's end)
+        stuck = _drop_exports(dst, written, before)
+        if not isinstance(e, (OSError, ValueError)):
+            raise                       # (a stop: none of the export left)
+        _say("warning", f"exports not written: {e}",
+             f"These earlier copies in {_PL.shown(dst, root)}/ could not be "
+             f"removed: {', '.join(stuck)}; remove them by hand." if stuck else
+             f"None of an earlier run's copies is left in {_PL.shown(dst, root)}/.",
+             prog=_PROG)
+        return
+    if kept:
+        shown = [f"{_PL.shown(dst, root)}/{n}" for n in kept]
+        _say("warning", f"kept {len(kept)} file(s) in {_PL.shown(dst, root)}/ "
+             f"that no export of taxjson's wrote as they are: {', '.join(shown)}",
+             "An earlier copy edited since, or a file of yours: this run's copy "
+             "of each is not written there. Move them out of the folder, then "
+             "`tjs run`.", prog=_PROG)
+    _say("note", f"{len([n for n in written if n != _EXPORTS_README_NAME])} "
+         f"file(s) for other tools -> {_PL.shown(dst, root)}/ (the newest year's)",
+         indent="  ", file=sys.stdout)
+
+
+def _exports_record(dst: Path, year: Any, held: Mapping[str, str],
+                    pending: Optional[Mapping[str, str]] = None) -> None:
+    """The export's record in `dst`: the copies there (`held`, each with the
+    hash of its bytes) and, written before the first copy, those it is
+    about to write (`pending`, each with the hash it will hold): whatever a
+    stop leaves there is known as an export's (TJ-6193)."""
+    from taxjson.lib.safe_write import write_changed
     import json
-    write_changed(dst / _EXPORTS_MANIFEST, json.dumps(
-        {"schema_version": 1, "year": year, "files": names},
-        indent=2) + "\n")
-    _say("note", f"{n} file(s) for other tools -> "
-         f"{_PL.shown(dst, root)}/ (the newest year's)", indent="  ",
-         file=sys.stdout)
+    doc: Dict[str, Any] = {"schema_version": 1, "year": year,
+                           "files": sorted(set(held) | set(pending or ())),
+                           _PL.EXPORTS_DIGESTS: dict(sorted(held.items()))}
+    if pending is not None:
+        doc[_PL.EXPORTS_PENDING] = dict(sorted(pending.items()))
+    write_changed(dst / _EXPORTS_MANIFEST, json.dumps(doc, indent=2) + "\n")
+
+
+def _older_exports_aside(dst: Path, root: Path, data: Mapping[str, bytes]) -> Set[str]:
+    """An older taxjson's export in `dst`, whose record holds no hash of
+    its copies (lib/project_layout `exports_unhashed`): each copy it lists,
+    a regular file, moved to work/kept/ (stage_table `move_aside`, from
+    another file system too), said in one line (the list behind
+    `--details`), so this run's are written in their place and the folder
+    holds one run's. No record shows whether one was edited since: moved,
+    never removed (TJ-6193); one holding the bytes this run writes there
+    (`data`) stays. Returns the names that could not be moved (each said;
+    this run writes no copy there)."""
+    names = _PL.exports_unhashed(dst)
+    moved: List[Tuple[str, str]] = []
+    stuck: Set[str] = set()
+    from taxjson.lib import records as _R
+    for n in names:
+        p = dst / n
+        try:
+            if not stat.S_ISREG(os.lstat(p).st_mode):
+                continue
+            if n in data and _R.read_regular(p).digest == hashlib.sha256(data[n]).hexdigest():
+                continue
+            to = ST.move_aside(root / "work", p)
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            stuck.add(n)
+            _say("warning", f"{_PL.shown(p, root)}: an older taxjson's copy could not be "
+                 f"moved to work/{ST.KEPT_DIR}/: {e.strerror or e}",
+                 "This run's copy is not written there: move it out of the "
+                 "folder, then `tjs run`.", prog=_PROG)
+            continue
+        moved.append((_PL.shown(p, root), _out_relpath(to, root)))
+    if moved:
+        _say("note", f"moved {len(moved)} {'copy' if len(moved) == 1 else 'copies'} an "
+             f"older taxjson's export wrote in {_PL.shown(dst, root)}/ to "
+             f"work/{ST.KEPT_DIR}/ (its record holds no hash, so an edit since cannot be "
+             f"told): {', '.join(f for f, _to in moved[:3])}"
+             f"{f' +{len(moved) - 3} more' if len(moved) > 3 else ''}; this run's are "
+             f"written in their place: delete those there if they are not yours",
+             *([f"{f} -> {to}" for f, to in moved] if run_state.current_details else []),
+             indent="  ", file=sys.stdout)
+    return stuck
+
+
+def _drop_exports(dst: Path, written: Mapping[str, str],
+                  before: Mapping[str, Sequence[str]]) -> List[str]:
+    """An export into `dst` that failed part-way, or stopped (TJ-5620): the
+    files its record lists (the earlier export's and this one's) and those
+    this one wrote (`written`, each with its hash), then the record,
+    removed, each only as one of the two exports wrote it (`before`: the
+    hashes the earlier record holds; TJ-6193); a file someone else put
+    there is never touched. Returns the names that could not be removed."""
+    stuck: List[str] = []
+    for name in sorted(set(_exports_manifest(dst)) | set(written)):
+        p = dst / name
+        if not _copy_as_written(p, (*before.get(name, ()),
+                                    *([written[name]] if name in written else []))):
+            continue
+        try:
+            if p.is_symlink() or p.is_file():
+                p.unlink()
+        except OSError:
+            stuck.append(name)
+    p = dst / _EXPORTS_MANIFEST
+    try:
+        if p.is_symlink() or p.is_file():
+            p.unlink()
+    except OSError:
+        stuck.append(_EXPORTS_MANIFEST)
+    return stuck
+
+
+def _say_older_files() -> None:
+    """The older taxjson's files the run's commit moved to work/kept/ (stage_table
+    `commit_run`, TJ-6194), in one line (the list behind `--details`), and those
+    it could not move."""
+    older = run_state.current.older_files
+    moved = [(f, to) for f, to, _e in older if to is not None]
+    if moved:
+        _say("note", f"moved {len(moved)} file(s) an older taxjson kept in work/, which "
+             f"no command reads now and no record shows taxjson wrote, to "
+             f"work/{ST.KEPT_DIR}/: {', '.join(f for f, _to in moved[:3])}"
+             f"{f' +{len(moved) - 3} more' if len(moved) > 3 else ''}; delete them "
+             f"there if they are not yours", *[f"{f} -> {to}" for f, to in moved],
+             indent="  ", file=sys.stdout)
+    for f, _to, e in older:
+        if e is not None:
+            _say("warning", f"{f}: an older taxjson's file, which no record shows "
+                 f"taxjson wrote, could not be moved to work/{ST.KEPT_DIR}/: {e}",
+                 "No command reads it: move it out of work/ yourself.", prog=_PROG)
+
+
+def _drop_unwritten(p: Path, root: Path, *, again: bool = False) -> Optional[str]:
+    """Remove `p`, a report out of the stage table (reports/fx_cash.rpt,
+    reports/run_summary.json) an earlier run wrote, before the run is
+    recorded: reports/ holds one run's outputs, the summary (`again`) the
+    one this run writes after (TJ-5620). Only as taxjson wrote it (its
+    record holds its bytes: lib/records `vouched`), or the summary of a
+    work/ only an older taxjson wrote, which noted nothing (run_state
+    `older_work`), when it reads as a run summary (lib/first_run
+    `reads_as_summary`): it goes by its name, as that taxjson's did; any other
+    file there, edited since or with no record (yours), is moved to
+    work/kept/ and named (stage_table `move_aside`, TJ-6194). "removed" or
+    "moved" when one went (None: none); a folder there is no report and
+    stays; one that cannot go is said."""
+    from taxjson.lib import records as _R
+    from taxjson.lib.first_run import reads_as_summary
+    try:
+        if not os.path.lexists(p) or (p.is_dir() and not p.is_symlink()):
+            return None
+        got = _R.vouched(p)
+        if got != _R.OK and not (again and got == _R.NONE and run_state.current.older_work
+                                 and reads_as_summary(p)):
+            why = ST.aside_why(got, p)       # (before the move takes its record)
+            to = ST.move_aside(root / "work", p)
+            _say("note", ST.moved_aside_text(
+                _out_relpath(p, root), _out_relpath(to, root), why,
+                "; this run writes its own" if again else ", a report this run does not write"),
+                indent="  ", file=sys.stdout)
+            return "moved"
+        p.unlink()
+        _R.drop_note(p)
+        return "removed"
+    except OSError as e:
+        _say("warning", f"{_out_relpath(p, root)} is an earlier run's and could "
+             f"not be removed: {e}", "This run did not write it: remove it by hand.",
+             prog=_PROG)
+        return False
+
+
+# The FX-cash report a run writes when [settings] fx_cash_gains is true
+# (`_fx_cash_after_run`; `tjs clean` removes it: lib/clean REPORT_FILES).
+FX_CASH_REPORT = "fx_cash.rpt"
 
 
 def _fx_cash_after_run(root: Path, cache: Path,
                        reports_dir: Path) -> None:
-    """End-of-run FX-cash report, ONLY when [settings] fx_cash_gains
-    is true — the ledger is advisory and many filers have never
-    reported s.39(1.1), so it stays opt-in and touches no other
-    output."""
+    """End-of-run FX-cash report (`_write_fx_cash_report`). A run that
+    does not write it (the setting off, the ledger skipped, or a failure:
+    the caller says that) removes the one an earlier run wrote, so
+    reports/ holds this run's outputs alone (TJ-5620)."""
+    rpt = reports_dir / FX_CASH_REPORT
+    written = False
+    try:
+        written = _write_fx_cash_report(root, cache, rpt)
+    finally:
+        if not written:
+            _drop_unwritten(rpt, root)
+
+
+def _write_fx_cash_report(root: Path, cache: Path, rpt: Path) -> bool:
+    """The FX-cash report written to `rpt` (True), ONLY when [settings]
+    fx_cash_gains is true — the ledger is advisory and many filers have
+    never reported s.39(1.1), so it stays opt-in and touches no other
+    output. False: the setting off (an earlier run's report removed and
+    said once), or the ledger stopped (SystemExit: a warning)."""
     settings = load_settings(root, missing_ok=True)
     from taxjson.bin import taxjson_fx_cash as FX
     if not settings.fx_cash_gains:
-        return
+        if _drop_unwritten(rpt, root) == "removed":
+            _say("note", f"removed {_out_relpath(rpt, root)}, an earlier run's: "
+                 f"fx_cash_gains is off", indent="  ", file=sys.stdout)
+        return False
     _step("Calculating FX gains on cash (fx_cash_gains = true)")
     from taxjson.lib.safe_write import write_atomic
-    rpt = reports_dir / "fx_cash.rpt"
     try:
         if _fx_cash_ledger_choice(settings) == "v2":
             from taxjson.lib import fx_cash_v2 as V2
@@ -3282,11 +4244,12 @@ def _fx_cash_after_run(root: Path, cache: Path,
             _say("note", f"{V2.headline(doc, verdict)}"
                  + (f"; {_w}" if _w else f" -> {_out_relpath(rpt, root)}"),
                  indent="  ", file=sys.stdout)
-            return
+            return True
         ledger, verdict, base, year, country = _fx_cash_doc(root, cache)
     except SystemExit as e:
-        _say("warning", f"FX gains on cash skipped: {e}", indent="  ")
-        return
+        _say("warning", f"FX gains on cash skipped, so {_out_relpath(rpt, root)} "
+             f"is not written: {e}", indent="  ")
+        return False
     # A file, like the captured stage reports: never wrapped.
     text = FX.render_report(ledger, base, year, country, verdict,
                             width_=0)
@@ -3295,6 +4258,7 @@ def _fx_cash_after_run(root: Path, cache: Path,
     st = FX.unreliable_status(ledger, year, verdict)
     _say("note", f"{st['headline']} -> {_out_relpath(rpt, root)}",
          indent="  ", file=sys.stdout)
+    return True
 
 
 FX_CASH_LEDGERS = ("v1", "v2")
@@ -3333,7 +4297,7 @@ def _fx_cash_native(root: Path, cache: Path, prog: str = "tjs fx-cash"):
     for name, acfg in sorted(accounts_of(cfg).items()):
         if not acfg.taxable:
             continue
-        f = _native_tx_file(cache, name)
+        f = _native_tx_file(cache, name, acfg.crypto)
         if f is None:
             if _has_inputs(root, name):
                 # A partial ledger flipped the line-15300 figure's sign
@@ -3345,6 +4309,8 @@ def _fx_cash_native(root: Path, cache: Path, prog: str = "tjs fx-cash"):
             continue
         try:
             doc = _read_work_doc(f)
+        except WithholdingBasisError:
+            raise           # another mark: exit 2, as at every reader (TJ-5548)
         except (OSError, ValueError) as e:
             _m = str(e)                 # (named once: A2-1413)
             sys.exit(exit_text(f"{prog}: "
@@ -3396,8 +4362,8 @@ def _fx_cash_carry(root: Path, settings: Settings, year: int,
     text}: lib/fx_cash_v2.build lists the problem and computes nothing.
     It used to read as no record, and an empty year was certified on it
     (2026-10 audit C02, C04)."""
-    import json as _json
-    from taxjson.lib.filed_locks import PriorRecordError, prior_record_setting
+    from taxjson.lib.filed_locks import (PriorRecordError, load_lock_json,
+                                         prior_record_setting)
     from taxjson.lib.country import (CountryError, canonical_country,
                                      display_name, home_currency)
 
@@ -3419,7 +4385,9 @@ def _fx_cash_carry(root: Path, settings: Settings, year: int,
         _gone = missing_lock_problem(p, label)
         return bad(_gone) if _gone else None
     try:
-        rec = _json.loads(p.read_text(encoding="utf-8"))
+        # As `tjs check-filed` reads it: a key written twice is damage, not
+        # its last value (backlog TJ-6178).
+        rec = load_lock_json(p)
     except (OSError, ValueError) as e:
         return bad(f"{label}: the prior-year record cannot be read ({e}) "
                    f"— restore it from git or re-close {year - 1}; until "
@@ -3520,7 +4488,9 @@ def _fx_cash_v2_doc(root: Path, cache: Path, holdings: bool = False,
                        carry=carry,
                        inflow_spot=str(settings.fx_cash_inflow_cost
                                        or "").strip().lower() == "spot",
-                       holdings=holdings, holdings_basis=holdings_basis)
+                       holdings=holdings, holdings_basis=holdings_basis,
+                       # The income views' dates (backlog TJ-6178).
+                       income_rules=_income_rules(settings))
     except ValueError as e:
         sys.exit(exit_text(f"tjs fx-cash: error: {e}"))
     verdict = FX.v2_verdict(doc, country)
@@ -3528,7 +4498,7 @@ def _fx_cash_v2_doc(root: Path, cache: Path, holdings: bool = False,
 
 
 def _refuse_map_problems(ticker_map: Path, problems: Sequence[str],
-                         effect: str, code: int = 1) -> None:
+                         effect: str, code: int = EXIT_FAILURE) -> None:
     """Stop on ticker.map / tobase.map lines map_file_problems found
     (`effect`: what a dropped or contradictory rule changes), naming
     each line, exit `code`. `tjs run` and the wash checks refuse
@@ -3543,7 +4513,7 @@ def _refuse_map_problems(ticker_map: Path, problems: Sequence[str],
         if n not in files:
             files.append(n)
     files.sort(key=lambda n: n != ticker_map.name)
-    (_die_input if code == 2 else _die)(
+    (_die_input if code == EXIT_INPUT else _die)(
         f"{len(problems)} {' and '.join(files)} problem(s)",
         *[f"- {p}" for p in problems],
         f"A malformed line's rule would be silently dropped, and "

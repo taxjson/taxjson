@@ -10,7 +10,7 @@ may not reach.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Dict, List, Mapping, Optional, Tuple
+from typing import Dict, List, Mapping, Optional, Set, Tuple
 
 from taxjson.lib.corp_actions import CorporateAction
 
@@ -32,7 +32,8 @@ def extract_events(extractor, csv_paths: List[Path],
                    renames: Optional[dict] = None,
                    symbol_codes: Optional[Path] = None,
                    case: Optional[Mapping[str, str]] = None,
-                   spellings: Optional[List[Tuple[str, Dict]]] = None
+                   spellings: Optional[List[Tuple[str, Dict]]] = None,
+                   booked: Optional[Set[Tuple[str, str]]] = None
                    ) -> List[CorporateAction]:
     """Run `extractor` over every file of one broker group of an
     account. Extractors that resolve securities by name (Questrade and
@@ -54,7 +55,10 @@ def extract_events(extractor, csv_paths: List[Path],
     spelled alike and the id recomputed, so overlapping exports in two
     spellings give one event and one election; an export in upper case
     keeps its id, and an election saved under the id as read follows
-    the event (`CorporateAction.read_event_id`, backlog TJ-4616)."""
+    the event (`CorporateAction.read_event_id`, backlog TJ-4616).
+    `booked`: the (file, hash) of the account's .tt row keys, for an
+    extractor whose UNBOOKED line names the copy a .tt line books
+    (Questrade's chains: corp_actions `_qt_chain_key`, backlog TJ-5663)."""
     from taxjson.lib.symbol_case import (book_ident, book_symbol, has_lower,
                                          record)
     events: List[CorporateAction] = []
@@ -67,6 +71,8 @@ def extract_events(extractor, csv_paths: List[Path],
         if (symbol_codes
                 and getattr(extractor, 'accepts_symbol_codes', False)):
             kw['symbol_codes'] = symbol_codes
+        if booked and getattr(extractor, 'accepts_booked', False):
+            kw['booked'] = booked
         if account is None:
             got = extractor(csv_path, **kw)
         else:
@@ -98,8 +104,8 @@ def map_tables(path: Path) -> Tuple[dict, Dict[str, str]]:
     APART}, lib/symbol_case) of a ticker.map, read once. OSError /
     ValueError when the map cannot be read."""
     from taxjson.lib.ticker_map_rules import merge_renames
-    from taxjson.lib.map_file import _parse_map_file
-    tmap = _parse_map_file(Path(path))[0]
+    from taxjson.lib.map_file import parse_map_file
+    tmap = parse_map_file(Path(path))[0]
     return merge_renames(tmap, to_base=True), dict(tmap.case_spellings)
 
 
@@ -108,8 +114,8 @@ def map_renames(path: Path) -> dict:
     spin-off's parent named by a broker code: `GLOBAL X123456
     PARENT.TO`). OSError / ValueError when the map cannot be read."""
     from taxjson.lib.ticker_map_rules import merge_renames
-    from taxjson.lib.map_file import _parse_map_file
-    return merge_renames(_parse_map_file(Path(path))[0], to_base=True)
+    from taxjson.lib.map_file import parse_map_file
+    return merge_renames(parse_map_file(Path(path))[0], to_base=True)
 
 
 def project_corp_map(root: Path) -> Optional[Path]:

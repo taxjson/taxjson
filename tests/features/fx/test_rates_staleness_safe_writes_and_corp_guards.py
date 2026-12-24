@@ -21,6 +21,7 @@ from datetime import date, timedelta
 from pathlib import Path
 
 from _run_patch import patch_run
+from taxjson.lib.records import sha256_file, write_record
 from taxjson.pipeline.config import validate_config
 from taxjson.pipeline.inputs import _rates_coverage_stale
 from taxjson.pipeline.stages import (
@@ -58,14 +59,21 @@ class TestRatesCoverageStale(unittest.TestCase):
         return p
 
     def test_recent_data_is_fresh(self):
+        # Fresh with the source's own rate for today; a file of yesterday
+        # is asked again (TJ-6213: it was reused for 3 days).
         with tempfile.TemporaryDirectory() as td:
-            p = self._file(td, rates_line(TODAY - timedelta(days=10))
-                           + rates_line(TODAY - timedelta(days=1)))
+            p = self._file(td, rates_line(TODAY - timedelta(days=10)) + rates_line(TODAY))
             self.assertFalse(_rates_coverage_stale(p, TODAY))
+            p = self._file(td, rates_line(TODAY - timedelta(days=1)))
+            self.assertTrue(_rates_coverage_stale(p, TODAY))
 
     def test_weekend_gap_tolerated(self):
+        # Sunday 2026-07-05: the weekend's rows are Friday's rate, filled.
+        friday = (TODAY - timedelta(days=2)).isoformat()
         with tempfile.TemporaryDirectory() as td:
-            p = self._file(td, rates_line(TODAY - timedelta(days=3)))
+            p = self._file(td, rates_line(TODAY - timedelta(days=2))
+                           + rates_line(TODAY - timedelta(days=1)).replace("\n", f" boc {friday}\n")
+                           + rates_line(TODAY).replace("\n", f" boc {friday}\n"))
             self.assertFalse(_rates_coverage_stale(p, TODAY))
 
     def test_old_data_is_stale(self):
@@ -118,6 +126,10 @@ class TestStageCurrencyRates(unittest.TestCase):
             cache = Path(td)
             content = rates_line(date.today())
             (cache / "to_base.csv").write_text(content)
+            # A completed run's file: one no record holds is fetched again
+            # and moved to work/kept/ (TJ-6212).
+            write_record(cache / "to_base.csv", {"out": sha256_file(cache / "to_base.csv"),
+                                                 "inputs": {}, "config": None, "code": "t"})
             out = stage_currency_rates(self.SETTINGS, cache)
             self.assertEqual(out.read_text(), content)
 
@@ -129,6 +141,11 @@ class TestStageCurrencyRates(unittest.TestCase):
             cache = Path(td)
             old = rates_line(date.today() - timedelta(days=60))
             (cache / "to_base.csv").write_text(old)
+            # A file a run of taxjson wrote: its record, of the shape a run
+            # writes, holds its bytes (one with none stops the run, TJ-6184;
+            # a record of another shape is none, TJ-6212).
+            write_record(cache / "to_base.csv", {"out": sha256_file(cache / "to_base.csv"),
+                                                 "inputs": {}, "config": None, "code": "t"})
             err = io.StringIO()
             with redirect_stdout(io.StringIO()), redirect_stderr(err):
                 out = stage_currency_rates(self.SETTINGS, cache)

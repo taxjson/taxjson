@@ -175,15 +175,16 @@ class TestPhantomsReadTheCode(unittest.TestCase):
 class TestFindMissingHistoryCli(unittest.TestCase):
     """Formerly: test_fix_ib_futures.TestFindMissingHistoryCli"""
 
-    def _run(self, rows):
+    def _run(self, rows, form='--details'):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / 'margin_base.json'
             p.write_text(json.dumps({'transactions': rows}))
             env = dict(os.environ, PYTHONPATH=str(REPO_ROOT / 'src'))
             r = subprocess.run(
                 [sys.executable, '-m', 'taxjson.bin.taxjson_missing_history',
-                 # each row's why: --details (docs/output-style.md)
-                 '--year', '2025', '--details', str(p)],
+                 # each row's why: --details (docs/output-style.md); the
+                 # findings' document: --json, which the checklist reads
+                 '--year', '2025', form, str(p)],
                 capture_output=True, text=True, env=env)
         return r.stdout
 
@@ -196,14 +197,18 @@ class TestFindMissingHistoryCli(unittest.TestCase):
         self.assertIn('QZQ251219C00030000.TO', affects)
         self.assertIn('broker says closing (IB code C)', affects)
         self.assertIn('IB Basis 450.00 CAD', affects)
-        # The checklist counts table rows only: the option, not the short.
+        # The checklist counts the AFFECTS rows only (its --json): the
+        # option, not the short.
         from taxjson.lib import checklist as cl
+        doc = self._run(_parsed(STOCK_ROWS + OPTION_ROWS), '--json')
+        self.assertEqual([(r['symbol'], r['section']) for r in json.loads(doc)['affects']],
+                         [('QZQ251219C00030000.TO', 'truncated')])
 
         class _Ctx:
             year = 2025
 
             def sub(self, *a):
-                return 0, out, ''
+                return 0, doc, ''
         r = cl.d_missing_history(_Ctx())
         self.assertEqual(r.status, 'attention')
         self.assertIn('1 position(s)', r.detail)

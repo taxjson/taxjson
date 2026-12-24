@@ -1,7 +1,7 @@
 """A ticker.map file is parsed once a process while what the parse reads
 is unchanged (backlog TJ-4961): `tjs run` read the demo book's map 103
 times, each a full parse of its 1,900 lines with the tobase.map overlay.
-lib/map_file `_parse_map_file` keeps each parse (`_PARSED`), keyed on the
+lib/map_file `parse_map_file` keeps each parse (`_PARSED`), keyed on the
 file's text as read and its overlay, never its modification time; every
 caller gets a copy of its own; the problems and notes come back on every
 call, in the same order; a file that is gone or unreadable raises as
@@ -23,7 +23,7 @@ from types import MappingProxyType
 from unittest import mock
 
 from taxjson.lib import map_file
-from taxjson.lib.map_file import _parse_map_file, load_map_file, map_file_problems
+from taxjson.lib.map_file import parse_map_file, load_map_file, map_file_problems
 from taxjson.lib.ticker_map_rules import merge_renames
 from _style import CapturedWidth
 from _support.symbols_interlisted_master import F1, F2, _project
@@ -48,7 +48,7 @@ def _text(test: unittest.TestCase, body: str) -> str:
 
 
 def _counted():
-    """A patch counting the map parses _parse_map_file makes."""
+    """A patch counting the map parses parse_map_file makes."""
     return mock.patch.object(map_file, "_parse_map_text",
                              wraps=map_file._parse_map_text)
 
@@ -82,10 +82,10 @@ class TestParsedOnce(unittest.TestCase):
             p = Path(td) / "ticker.map"
             p.write_text(_text(self, "GLOBAL ZZOL.US ZZNW.US\n"), encoding="utf-8")
             with _counted() as parse, redirect_stderr(io.StringIO()):
-                first = _parse_map_file(p)
-                again = [_parse_map_file(p), _parse_map_file(str(p)),
+                first = parse_map_file(p)
+                again = [parse_map_file(p), parse_map_file(str(p)),
                          (load_map_file(p), [], []), (load_map_file(p), [], []),
-                         (_parse_map_file(p)[0], map_file_problems(p), [])]
+                         (parse_map_file(p)[0], map_file_problems(p), [])]
             self.assertEqual(parse.call_count, 1)
             for got in again:
                 self.assertEqual(got, first)
@@ -96,10 +96,10 @@ class TestParsedOnce(unittest.TestCase):
             root = _project(td, ticker=_text(self, "GLOBAL ZZOL.US ZZNW.US\n"),
                             tobase=f"TOBASE QZAB.US QZA.TO  # master:{F1}\n")
             with _counted() as parse:
-                first = _parse_map_file(root / "ticker.map")
+                first = parse_map_file(root / "ticker.map")
                 # the map with its overlay, then the map's own lines
                 self.assertEqual(parse.call_count, 2)
-                second = _parse_map_file(root / "ticker.map")
+                second = parse_map_file(root / "ticker.map")
                 self.assertEqual(parse.call_count, 2)
             self.assertEqual(second, first)
             self.assertEqual(merge_renames(first[0], True)["QZAB.US"], "QZA.TO")
@@ -111,7 +111,7 @@ class TestParsedOnce(unittest.TestCase):
                 p = Path(td) / f"m{i}" / "ticker.map"
                 p.parent.mkdir()
                 p.write_text(_text(self, f"DELETE ZZD{i}.US\n"), encoding="utf-8")
-                self.assertEqual(_parse_map_file(p)[0].delete, {f"ZZD{i}.US"})
+                self.assertEqual(parse_map_file(p)[0].delete, {f"ZZD{i}.US"})
         self.assertLessEqual(len(map_file._PARSED), map_file._PARSED_MAX)
 
 
@@ -124,24 +124,24 @@ class TestWhatTheParseReads(unittest.TestCase):
             head = _text(self, "")
             p.write_text(head + "GLOBAL ZZOL.US ZZAA.US\n", encoding="utf-8")
             st = p.stat()
-            self.assertEqual(merge_renames(_parse_map_file(p)[0], False),
+            self.assertEqual(merge_renames(parse_map_file(p)[0], False),
                              {"ZZOL.US": "ZZAA.US"})
             p.write_text(head + "GLOBAL ZZOL.US ZZBB.US\n", encoding="utf-8")
             os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
             self.assertEqual((p.stat().st_size, p.stat().st_mtime_ns),
                              (st.st_size, st.st_mtime_ns))
-            self.assertEqual(merge_renames(_parse_map_file(p)[0], False),
+            self.assertEqual(merge_renames(parse_map_file(p)[0], False),
                              {"ZZOL.US": "ZZBB.US"})
 
     def test_a_changed_tobase_map_is_read(self):
         with tempfile.TemporaryDirectory() as td:
             root = _project(td, ticker=_text(self, ""),
                             tobase=f"TOBASE QZAB.US QZA.TO  # master:{F1}\n")
-            self.assertNotIn("QZCD.US", _parse_map_file(root / "ticker.map")[0].tobase)
+            self.assertNotIn("QZCD.US", parse_map_file(root / "ticker.map")[0].tobase)
             (root / "tobase.map").write_text(
                 f"TOBASE QZAB.US QZA.TO  # master:{F1}\n"
                 f"TOBASE QZCD.US QZC.TO  # master:{F2}\n")
-            tm = _parse_map_file(root / "ticker.map")[0]
+            tm = parse_map_file(root / "ticker.map")[0]
             self.assertEqual(tm.tobase.get("QZCD.US"), "QZC.TO")
             self.assertIn("QZCD.US", tm.generated)
 
@@ -158,10 +158,10 @@ class TestWhatTheParseReads(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "ticker.map"
             p.write_text(_text(self, "DELETE ZZJK.TO\n"), encoding="utf-8")
-            self.assertEqual(_parse_map_file(p)[0].delete, {"ZZJK.TO"})
+            self.assertEqual(parse_map_file(p)[0].delete, {"ZZJK.TO"})
             p.unlink()
             with self.assertRaises(FileNotFoundError):
-                _parse_map_file(p)
+                parse_map_file(p)
             with self.assertRaises(FileNotFoundError):
                 load_map_file(p)
 
@@ -171,11 +171,11 @@ class TestWhatTheParseReads(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "ticker.map"
             p.write_text(_text(self, "DELETE ZZJK.TO\n"), encoding="utf-8")
-            self.assertEqual(_parse_map_file(p)[0].delete, {"ZZJK.TO"})
+            self.assertEqual(parse_map_file(p)[0].delete, {"ZZJK.TO"})
             p.chmod(0)
             try:
                 with self.assertRaises(PermissionError):
-                    _parse_map_file(p)
+                    parse_map_file(p)
             finally:
                 p.chmod(0o600)
 
@@ -190,7 +190,7 @@ class TestEachCallerOwnsItsCopy(unittest.TestCase):
     def test_a_caller_that_changes_its_map_changes_no_other_callers(self):
         with tempfile.TemporaryDirectory() as td:
             p = self._map(td)
-            tm, problems, notes = _parse_map_file(p)
+            tm, problems, notes = parse_map_file(p)
             pristine = copy.deepcopy((tm, problems, notes))
             self.assertTrue(problems and notes and tm.case_spellings)
             for field, value in tm._asdict().items():
@@ -200,7 +200,7 @@ class TestEachCallerOwnsItsCopy(unittest.TestCase):
                     value.add("ZZX.US")
             problems.append("ticker.map:99: planted")
             notes.clear()
-            self.assertEqual(_parse_map_file(p), pristine)
+            self.assertEqual(parse_map_file(p), pristine)
             with redirect_stderr(io.StringIO()):
                 self.assertEqual(load_map_file(p), pristine[0])
 
@@ -210,7 +210,7 @@ class TestEachCallerOwnsItsCopy(unittest.TestCase):
         # dicts, sets and lists of a parse, one level.
         with tempfile.TemporaryDirectory() as td:
             p = self._map(td)
-            (one, p1, n1), (two, p2, n2) = _parse_map_file(p), _parse_map_file(p)
+            (one, p1, n1), (two, p2, n2) = parse_map_file(p), parse_map_file(p)
             self.assertTrue(one.dated and one.lookup_named and one.case_spellings)
             self.assertIsNot(p1, p2)
             self.assertIsNot(n1, n2)

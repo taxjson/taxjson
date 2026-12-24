@@ -49,7 +49,8 @@ class TestCorpViews(unittest.TestCase):
             (root / "work").mkdir()
             (root / "work" / "margin_base.json").write_text(
                 json.dumps({"transactions": rows[:3]}))
-            s = cv.splits(root, {"accounts": {"margin": {"type": "taxable"}}})
+            s = cv.splits(root, {"settings": {"country": "canada"},
+                                 "accounts": {"margin": {"type": "taxable"}}})
             self.assertEqual((s[0]["held_before"], s[0]["held_after"]),
                              (10.0, 20.0))
 

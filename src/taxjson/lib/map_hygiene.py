@@ -186,7 +186,7 @@ def _map_view(root: Path) -> Tuple[Dict[str, str], Dict[str, str],
     upper-cased ({} for a map that cannot be read: `tjs run`
     refuses it). Read quietly: a listing's JSON stays JSON."""
     from taxjson.lib.ticker_map_rules import merge_renames
-    from taxjson.lib.map_file import _parse_map_file
+    from taxjson.lib.map_file import parse_map_file
     from taxjson.lib.project_layout import EFFECTIVE_MAP
     root = Path(root)
     base: Dict[str, str] = {}
@@ -197,14 +197,14 @@ def _map_view(root: Path) -> Tuple[Dict[str, str], Dict[str, str],
     eff = root / "work" / EFFECTIVE_MAP
     if eff.is_file():
         try:
-            base.update(up(merge_renames(_parse_map_file(eff)[0],
+            base.update(up(merge_renames(parse_map_file(eff)[0],
                                          to_base=True)))
         except Exception:                               # noqa: BLE001
             pass
     tm_path = _PL.ticker_map_path(root)
     if tm_path.is_file():
         try:
-            tmap = _parse_map_file(tm_path)[0]
+            tmap = parse_map_file(tm_path)[0]
             base.update(up(merge_renames(tmap, to_base=True)))
             glob = up(merge_renames(tmap, to_base=False))
             distinct = {frozenset(str(x).upper() for x in pair)
@@ -353,9 +353,9 @@ def unused_rules(root: Path) -> Tuple[List[UnusedRule], List[str]]:
     tm_path = _PL.ticker_map_path(root)
     if not tm_path.is_file():
         return [], []
-    from taxjson.lib.map_file import _parse_map_file
+    from taxjson.lib.map_file import parse_map_file
     try:
-        tmap = _parse_map_file(tm_path)[0]
+        tmap = parse_map_file(tm_path)[0]
     except Exception:                                   # noqa: BLE001
         return [], []
     rules: Dict[str, Tuple[str, str]] = {}

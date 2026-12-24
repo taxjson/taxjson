@@ -57,7 +57,12 @@
       "type": "sheltered"
     }
   ],
+  "assumed_withholding_sheltered": [],
   "basis": "wash-adjusted",
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "currency": "CAD",
   "estimate": {
     "amt": {
@@ -186,6 +191,8 @@
     "foreign_tax_creditable": 26.93,
     "foreign_tax_from_rows": 23.28,
     "foreign_tax_not_credited": 0.0,
+    "foreign_tax_rows_inferred": false,
+    "foreign_withholding_inferred": false,
     "foreign_withholding_over_cap": 0.01,
     "foreign_withholding_over_cap_by_security": {
       "MSFT.US": 0.01
@@ -561,8 +568,7 @@
       }
     ]
   },
-  "run_state_problems": [],
-  "schema_version": 1,
+  "schema_version": 2,
   "sheltered_included": [
     "rrsp",
     "tfsa"

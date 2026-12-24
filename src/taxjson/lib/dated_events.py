@@ -617,6 +617,8 @@ def write_sidecars(cache: Path, accounts: Iterable[str],
     """Write each account's declared journal legs to its transfer
     evidence file (sidecar_path); remove the file of an account that has
     none. Returns the files written."""
+    from taxjson.lib.records import drop_note
+    from taxjson.lib.safe_write import note_unchanged
     by_acct: Dict[str, List[Dict[str, Any]]] = {}
     for j in journals:
         by_acct.setdefault(j.account, []).extend(j.rows())
@@ -627,6 +629,7 @@ def write_sidecars(cache: Path, accounts: Iterable[str],
         if not rows:
             if p.exists():
                 p.unlink()
+                drop_note(p)            # (TJ-6186)
             continue
         doc = {"transactions": rows,
                "metadata": {"kind": "transfer_sidecar", "account": acct,
@@ -635,11 +638,8 @@ def write_sidecars(cache: Path, accounts: Iterable[str],
                             "converted_by": "tjs run (dated events)"}}
         text = json.dumps(doc, indent=2, sort_keys=True,
                           ensure_ascii=False) + "\n"
-        try:
-            old = p.read_text(encoding="utf-8")
-        except OSError:
-            old = None
-        if old != text:
+        # (unchanged: noted as written, TJ-6186)
+        if not note_unchanged(p, text):
             from taxjson.lib.cli_diag import write_text_atomic
             write_text_atomic(p, text)
         written.append(p)

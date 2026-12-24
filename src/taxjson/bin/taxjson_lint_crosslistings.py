@@ -45,6 +45,7 @@ import sys
 
 from taxjson.lib.cli_diag import guard_main
 from typing import Any, Dict, List
+from taxjson.lib.exit_codes import EXIT_FAILURE, EXIT_INPUT, EXIT_OK
 
 OPT_RE = re.compile(r"\d{6}[CP]\d{6,}")  # OCC option symbol
 
@@ -77,7 +78,7 @@ def _load_txs(paths: List[str]) -> List[Dict[str, Any]]:
             except ValueError as e:
                 emit_line(f"taxjson-lint-crosslistings: error: {e}",
                           file=sys.stderr)
-                sys.exit(2)
+                sys.exit(EXIT_INPUT)
             out.append(dict(t, _src=i) if isinstance(t, dict) else t)
     return out
 
@@ -100,7 +101,7 @@ def _load_map(path):
         # caller can tell the two apart (re-audit A2-1421 / A2-1435).
         emit_line(f"taxjson-lint-crosslistings: error: cannot read map "
                   f"{path}: {e}", file=sys.stderr)
-        sys.exit(2)
+        sys.exit(EXIT_INPUT)
     tobase = {frozenset((a, b)) for a, b in tmap.tobase.items()}
     journal = {frozenset((a, b)) for a, b in tmap.journal.items()}
     distinct = {frozenset(p) for p in tmap.distinct}
@@ -350,8 +351,8 @@ def main():
         if args.strict and actionable:
             _out.put(f"\nstrict: {actionable} Canadian venue split(s) with "
                      f"taxable exposure.", sys.stderr)
-            return 1
-        return 0
+            return EXIT_FAILURE
+        return EXIT_OK
 
     order = {"WARN": 0, "REVIEW": 1, "OK": 2}
     for f in sorted(findings, key=lambda x: (order[x["severity"]], x["root"])):
@@ -377,8 +378,8 @@ def main():
     if args.strict and actionable:
         _out.put(f"\nstrict: {actionable} actionable cross-listing(s) with "
                  f"taxable exposure.", sys.stderr)
-        return 1
-    return 0
+        return EXIT_FAILURE
+    return EXIT_OK
 
 
 if __name__ == "__main__":

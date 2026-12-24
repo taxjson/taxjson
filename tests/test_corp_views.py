@@ -7,6 +7,18 @@ from taxjson.bin.taxjson_corp_actions import extractor_for
 from _support.corp_views import _proj, _row, EV, SPIN_DESC, SUMMARY
 
 
+def _blended(root, dates):
+    """The account's filing books split from the blended pass, whose
+    document carries `dates` as its `split_dates` (as `tjs run` writes
+    them: lib/positions_check `split_dates_of`)."""
+    import json
+    from pathlib import Path
+    Path(root, "work", "m_gains_wash.json").write_text(json.dumps(
+        {"transactions": [], "metadata": {"split_from": "blended taxable pass"}}))
+    Path(root, "work", ".blend_gains_wash.json").write_text(json.dumps(
+        {"transactions": [], "split_dates": dates}))
+
+
 class TestSpinoffs(unittest.TestCase):
     def test_zero_value_flagged_with_broker_value(self):
         rows = [_row("BUYSELL", "2024-01-02", "PRNT.US", 80, 13000),
@@ -55,6 +67,45 @@ class TestSpinoffs(unittest.TestCase):
             sheltered=True)
         with td:
             self.assertEqual(spinoffs(root, cfg, extractor_for=extractor_for)["spinoffs"][0]["flags"], [])
+
+    def test_held_now_splits_on_the_date_the_engine_applied(self):
+        # The child's split is the account's own copy of 2024-06-05;
+        # the engine applied the event on another account's copy of
+        # 06-03 (the filing books' split_dates, backlog TJ-6029): the 10
+        # bought on 06-04 are not split. 20 -> 40, +10: 50 (it said 60).
+        rows = [_row("BUYSELL", "2024-05-13", "SPNC.US", 20, 0.0,
+                     corp_event_id=EV, description=SPIN_DESC),
+                _row("BUYSELL", "2024-06-04", "SPNC.US", 10, -50.0),
+                _row("SPLIT", "2024-06-05", "SPNC.US", 2.0, id="sp-m")]
+        td, root, cfg = _proj(rows, {EV: {
+            "election": "taxable_deemed_dividend",
+            "hints": {"fmv_per_share": 1.0}, "summary": SUMMARY}})
+        with td:
+            held = spinoffs(root, cfg, extractor_for=extractor_for)["spinoffs"][0]["held_now"]
+            self.assertEqual(held, 60.0)
+            # (where a run writes it: the blended pass's document, its
+            # filing books split from it)
+            _blended(root, {"sp-m": {"date": "2024-06-03", "time": "00:00:00"}})
+            held = spinoffs(root, cfg, extractor_for=extractor_for)["spinoffs"][0]["held_now"]
+        self.assertEqual(held, 50.0)
+
+    def test_the_walk_is_read_once_per_account(self):
+        # Two spin-offs in one account: its rows are walked as the engine
+        # dated its split copies once, at the first, not per spin-off.
+        from unittest import mock
+        import taxjson.lib.corp_views as CV
+        ev2 = "20240520-prnt-spnd-0a1b"
+        rows = [_row("BUYSELL", "2024-05-13", "SPNC.US", 20, 0.0,
+                     corp_event_id=EV, description=SPIN_DESC),
+                _row("BUYSELL", "2024-05-20", "SPND.US", 5, 0.0, corp_event_id=ev2,
+                     description=SPIN_DESC.replace("SPNC", "SPND"))]
+        td, root, cfg = _proj(rows, {EV: {
+            "election": "taxable_deemed_dividend",
+            "hints": {"fmv_per_share": 1.0}, "summary": SUMMARY}})
+        with td, mock.patch.object(CV, "_walked", side_effect=CV._walked) as walked:
+            doc = spinoffs(root, cfg, extractor_for=extractor_for)
+        self.assertEqual(sorted(s["held_now"] for s in doc["spinoffs"]), [5.0, 20.0])
+        self.assertEqual(walked.call_count, 1)
 
     def test_stale_election_listed_separately(self):
         rows = [_row("BUYSELL", "2024-05-13", "SPNC.US", 20, 0.0,
@@ -107,6 +158,27 @@ class TestSplits(unittest.TestCase):
         qhn = [i for i in items if i["symbol"] == "QHN.US"][0]
         self.assertIn("FRACTION", qhn["flags"])
         self.assertIn("consolidation", "\n".join(render_splits(items)))
+
+    def test_copies_the_engine_applied_on_another_accounts_date(self):
+        # The account books the split twice (06-05, 06-07); the engine
+        # applied the event on another account's copy of 06-03 and dates
+        # both of these there (split_dates, backlog TJ-6029): the 10
+        # bought on 06-04 are held after the split, the second copy
+        # changes nothing.
+        rows = [_row("BUYSELL", "2024-01-02", "SPLT.US", 40, -400.0),
+                _row("BUYSELL", "2024-06-04", "SPLT.US", 10, -50.0),
+                _row("SPLIT", "2024-06-05", "SPLT.US", 2.0, id="sp-a"),
+                _row("SPLIT", "2024-06-07", "SPLT.US", 2.0, id="sp-b")]
+        td, root, cfg = _proj(rows)
+        with td:
+            _blended(root, {"sp-a": {"date": "2024-06-03", "time": "00:00:00"},
+                            "sp-b": {"date": "2024-06-03", "time": "00:00:00"}})
+            items = splits(root, cfg)
+        self.assertEqual([(i["date"], i["held_before"], i["held_after"]) for i in items],
+                         [("2024-06-05", 40, 80), ("2024-06-07", 80, 80)])
+        self.assertIn("applied on 2024-06-03, another account's copy of the event: "
+                      "held is that day's", items[0]["why"])
+        self.assertIn("applied ONCE, on 2024-06-03", " ".join(items[1]["why"]))
 
 
 if __name__ == "__main__":

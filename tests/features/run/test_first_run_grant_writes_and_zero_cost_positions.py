@@ -42,6 +42,7 @@ from _support.ib_statement_rows import HEAD, TRADES_H
 
 from taxjson.lib import first_run as FR
 import _paths
+from _support.qt_projects import qt_activity_project as _project
 
 REPO = _paths.REPO
 _WIDTH = CapturedWidth()
@@ -65,37 +66,6 @@ def _cli(root, *args, width=None):
         [sys.executable, "-m", "taxjson.bin.taxjson_run", "-C", str(root),
          *args], capture_output=True, text=True, env=env,
         stdin=subprocess.DEVNULL, timeout=300)
-
-
-_QT_HEAD = ("Transaction Date,Settlement Date,Action,Symbol,Description,"
-            "Quantity,Price,Gross Amount,Commission,Net Amount,Currency,"
-            "Activity Type,Account #,Account Type")
-
-
-_TOML = """\
-[settings]
-country = "canada"
-local_timezone = "America/Toronto"
-tax_date = "settle"
-year = {year}
-base_currency = "CAD"
-source_currencies = []
-{extra}
-[accounts.margin]
-type = "taxable"
-"""
-
-
-def _project(tmp, name, rows, *, year=2024, extra="", files=None):
-    root = Path(tmp) / name
-    (root / "inputs" / "margin").mkdir(parents=True)
-    (root / "taxjson.toml").write_text(_TOML.format(year=year, extra=extra))
-    if rows:
-        (root / "inputs" / "margin" / "activity.csv").write_text(
-            "\n".join([_QT_HEAD] + rows) + "\n")
-    for fname, text in (files or {}).items():
-        (root / "inputs" / "margin" / fname).write_text(text)
-    return root
 
 
 # ------------------------------------------------- what the gains booked

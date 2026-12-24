@@ -191,9 +191,34 @@ class TestMirrorManagerAndPointers(_Installed):
         self.assertIn("The default is v0.2.0, as before.", r.stderr)
         self.assertNotIn("is not the default", r.stderr)
 
+    def ready_for_the_probe(self):
+        """This test's tjs, its answer to install.sh's `has_commands` probe
+        (`default --help`, from /, no TAXJSON_* but TAXJSON_OFFLINE=1 and
+        COLUMNS=200) ready: the real program's answer, taken once here
+        with no time limit, given at once; every other command line runs
+        the real program as before. The probe gives up after 10 seconds,
+        which a Python start can outlast on a loaded machine (backlog
+        TJ-5704): what is tested here is what the installer does with the
+        answer, not how fast this tree starts."""
+        e = {k: v for k, v in self.env().items() if not k.startswith("TAXJSON_")}
+        r = subprocess.run([str(self.tjs), "default", "--help"], cwd="/",
+                           env=dict(e, TAXJSON_OFFLINE="1", COLUMNS="200"),
+                           stdin=subprocess.DEVNULL, capture_output=True,
+                           text=True, timeout=600)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(r.stdout, r"^usage: (tjs|taxjson) default( |$)")
+        answer = self.d / "tjs-default-help.txt"
+        answer.write_text(r.stdout)
+        real = self.tjs.read_text().split("\n", 1)[1]
+        self.tjs.write_text(
+            "#!/bin/sh\n"
+            'if [ "$#" = 2 ] && [ "$1" = default ] && [ "$2" = --help ] '
+            f'&& [ "$PWD" = / ]; then cat "{answer}"; exit 0; fi\n' + real)
+
     def test_every_run_looks_at_the_manager_and_mends_it(self):
         """Only a real build wrote the manager, so the messages
         naming `tjs install` were true for a new release only."""
+        self.ready_for_the_probe()
         a, b = self.install("v0.2.0", "v0.3.0")
         pointer = self.versions / vs.MANAGER_PTR
         layout = self.versions / vs.LAYOUT_FILE
@@ -1944,18 +1969,21 @@ class TestGuardRebuildAndInstallerEnvironment(_Pinned):
         # One list in shell and Python: what names a repository, nothing
         # that configures git.
         text = (REPO / "install.sh").read_text(encoding="utf-8")
-        # One list in four places: the installer's own (cleared at its
-        # top and again in git_state), the copy of it a shim carries, and
-        # Python's.
+        # One list in five places: the installer's own (cleared at its
+        # top and again in git_state), the copies of it the shim and the
+        # launcher carry (their one state_of: TJ-5632), and Python's.
         block = re.search(r'\nGIT_REPO_VARS="((?:[A-Z_ ]|\\\n)+)"\n', text).group(1)
         cleared = set(block.replace("\\\n", " ").split())
         self.assertEqual(cleared, set(vs._GIT_ELSEWHERE))
         self.assertEqual(text.count("unset $GIT_REPO_VARS"), 2)
         state = text[text.index("\ngit_state() {"):text.index("\n# mirror_sync:")]
         self.assertIn("unset $GIT_REPO_VARS", state)
-        self.assertEqual(text.count("unset GIT_"), 1, "the shim's alone")
-        shim = re.search(r"\n +unset (GIT_DIR(?:[A-Z_ ]|\\\n)+)\n", SHIM).group(1)
-        self.assertEqual(set(shim.replace("\\\n", " ").split()), cleared)
+        self.assertEqual(text.count("unset GIT_"), 2, "the shim's and the launcher's alone")
+        launcher = text[text.index("<<'LAUNCH'\n"):text.index("\nLAUNCH\n")]
+        for where in (SHIM, launcher):
+            shim = re.findall(r"\n +unset (GIT_DIR(?:[A-Z_ ]|\\\n)+)\n", where)
+            self.assertEqual(len(shim), 1)
+            self.assertEqual(set(shim[0].replace("\\\n", " ").split()), cleared)
         self.assertFalse({n for n in cleared if "CONFIG" in n})
 
     def test_a_python_that_does_not_start_isolated_is_not_called_old(self):
@@ -1992,8 +2020,11 @@ class TestGuardRebuildAndInstallerEnvironment(_Pinned):
         self.assertEqual(self.default("v0.2.0").returncode, 0)
         tjs = self.launchers / "tjs"
         text = tjs.read_text()
-        self.assertIn("\n# launcher-api: 2\n", text)
-        newer = text.replace("# launcher-api: 2\n", "# launcher-api: 7\n"
+        # (the installer's number: LAUNCH_API)
+        api = re.search(r"^LAUNCH_API=(\d+)$", (REPO / "install.sh").read_text(
+            encoding="utf-8"), re.M).group(1)
+        self.assertIn(f"\n# launcher-api: {api}\n", text)
+        newer = text.replace(f"# launcher-api: {api}\n", "# launcher-api: 7\n"
                              "# what a later installer added\n")
         tjs.write_text(newer)
         for run in (lambda: self.default("v0.3.0"),
@@ -2001,15 +2032,15 @@ class TestGuardRebuildAndInstallerEnvironment(_Pinned):
             r = run()
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertIn(f"{tjs} was written by a newer installer "
-                          f"(launcher-api 7; this one writes 2): left as it "
+                          f"(launcher-api 7; this one writes {api}): left as it "
                           f"is", r.stdout)
             self.assertEqual(tjs.read_text(), newer)
             self.assertEqual((self.launchers / "taxjson").read_text(), text)
         self.assertEqual(self.launch("sum").stdout, "copy v0.2.0: sum\n")
         # A lower number, none, or the same number with another text (an
         # edit) is written again.
-        for old in (text.replace("# launcher-api: 2\n", "# launcher-api: 0\n"),
-                    text.replace("# launcher-api: 2\n", ""),
+        for old in (text.replace(f"# launcher-api: {api}\n", "# launcher-api: 0\n"),
+                    text.replace(f"# launcher-api: {api}\n", ""),
                     text + "# edited\n"):
             tjs.write_text(old)
             self.assertEqual(self.default("v0.3.0").returncode, 0)

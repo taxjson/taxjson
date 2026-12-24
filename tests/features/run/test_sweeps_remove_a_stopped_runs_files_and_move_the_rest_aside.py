@@ -199,6 +199,7 @@ class TheRunsOwnBytes(unittest.TestCase):
         out = self.work / "m_ib.json"
         _write(out, "[]\n")
         needs_rebuild(out, force=True)
+        record_written(out)         # (as the executor does: the commit reads it, TJ-6209)
         commit_records()
         committed = _record(out)
         self.assertNotIn("pending", committed)
@@ -217,6 +218,7 @@ class TheRunsOwnBytes(unittest.TestCase):
         out = self.work / "m_ib.json"
         _write(out, "[]\n")
         needs_rebuild(out, force=True)
+        record_written(out)
         commit_records()
         before = record_path(out).read_bytes()
         record_written(out)
@@ -290,8 +292,15 @@ class TheSweeps(unittest.TestCase):
         rec = _record(root / "work/margin_ib.json")
         self.assertNotIn("pending", rec)
         self.assertEqual(rec["out"], _sha(root / "work/margin_ib.json"))
-        self.assertEqual([p for p in (root / "work/.deps").glob("*.json")
-                          if "pending" in json.loads(p.read_text(encoding="utf-8"))], [])
+        # Of the run's outputs (the files its list names): every file no
+        # stage records, a stamp or the notes beside an output, keeps the
+        # note its writer made, which is how it is known as taxjson's
+        # (lib/safe_write `noted`, TJ-6186).
+        listed = json.loads((root / "work/.deps/run.json").read_text(encoding="utf-8"))
+        self.assertIn("work/margin_ib.json", listed["instances"])
+        self.assertEqual([k for k in listed["instances"]
+                          if record_path(root / k).is_file() and "pending" in _record(root / k)],
+                         [])
 
     def test_a_parse_removed_after_a_clean_run_goes_as_before(self):
         root, out = self.ok("parse removed")

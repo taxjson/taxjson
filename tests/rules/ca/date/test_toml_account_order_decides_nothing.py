@@ -30,6 +30,7 @@ from taxjson.rules import ids as R
 from taxjson.lib import checklist as CL
 from taxjson.lib import project_layout as PL
 import _paths
+from _support.tt_projects import taxable_trades_project as _project, _taxable_accounts_toml as _config
 
 REPO_ROOT = _paths.REPO
 SRC = REPO_ROOT / "src"
@@ -45,26 +46,6 @@ def _cli(root, *args):
         [sys.executable, "-m", "taxjson.bin.taxjson_run", "-C",
          str(root), *args], capture_output=True, text=True, env=_env(),
         stdin=subprocess.DEVNULL, timeout=300)
-
-
-def _config(year, accounts, country="canada"):
-    cur = "CAD" if country == "canada" else "USD"
-    return (f'[settings]\ncountry = "{country}"\nyear = {year}\n'
-            f'base_currency = "{cur}"\nsource_currencies = []\n'
-            + "".join(f'\n[accounts.{a}]\ntype = "taxable"\n'
-                      for a in accounts))
-
-
-def _project(root, year, accounts, books, country="canada"):
-    root = Path(root)
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "taxjson.toml").write_text(_config(year, accounts, country))
-    (root / "ticker.map").write_text("")
-    for a, text in books.items():
-        d = root / "inputs" / a
-        d.mkdir(parents=True, exist_ok=True)
-        (d / "trades.tt").write_text(text)
-    return root
 
 
 def _gain(root, account):

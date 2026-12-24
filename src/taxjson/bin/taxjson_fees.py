@@ -36,7 +36,6 @@ Usage:
 from taxjson.lib.stage_msg import emit_line
 import argparse
 import glob
-import json
 import statistics
 import sys
 from datetime import datetime, timezone
@@ -59,8 +58,11 @@ from taxjson.bin.taxjson_convert_currency import (get_rate_for_date, reset_fallb
                                                   emit_fallback_summary)
 from taxjson.lib.ticker_map import is_option_ticker
 from taxjson.lib.json_input import load_json_doc_or_exit
-from taxjson.lib.json_contract import versioned
+from taxjson.lib.json_contract import Said
+from taxjson.lib.json_out import ORDERED, json_out
 from taxjson.model import money as M
+from taxjson.lib.exit_codes import EXIT_INPUT, EXIT_OK
+import io
 
 PROG = "taxjson-fees-sum"
 
@@ -591,10 +593,12 @@ class _StdoutList:
 # ---------------------------------------------------------------- json render
 
 def render_json(buckets, grand, info, *, to_curr, by_account, year,
-                since=None, until=None) -> str:
+                since=None, until=None, said: Optional[Said] = None) -> str:
     """The --json document (`fees-sum` in lib/json_contract: its
-    schema_version first, the keys not sorted); a non-finite figure (a
-    NaN) is null, as `_json_out` writes it (lib/out.clean_json)."""
+    schema_version first, the keys not sorted), through the one writer
+    (lib/json_out `json_out`, ORDERED): a non-finite figure (a NaN) refused,
+    `books_state` when `said` (the command's check that runs it) is
+    `fees-sum`'s."""
     def serialize(bucket):
         # The no-data path hands us a bare {"total": 0.0} placeholder —
         # indexing bucket["base"] raised KeyError and broke the FUZZ #H
@@ -632,11 +636,13 @@ def render_json(buckets, grand, info, *, to_curr, by_account, year,
         "brokerages": {name: serialize(b) for name, b in buckets.items()},
         "total": serialize(grand),
     }
-    return json.dumps(_out.clean_json(versioned(doc, "fees-sum")), indent=2)
+    buf = io.StringIO()
+    json_out(doc, schema="fees-sum", said=said, form=ORDERED, file=buf)
+    return buf.getvalue()[:-1]
 
 
 @guard_main("taxjson-fees-sum")
-def main():
+def main(*, said: Optional[Said] = None) -> int:
     p = argparse.ArgumentParser(
         description="Report trading fees by brokerage, with comparison stats.")
     p.add_argument("files", nargs="*",
@@ -703,7 +709,7 @@ def main():
             # A NaN/0/negative rate: one line, exit 2, as `tjs
             # audit` says it (re-audit A2-1423).
             cli_diag.error(PROG, str(e))
-            sys.exit(2)
+            sys.exit(EXIT_INPUT)
 
     reset_fallback_tally()
     # aggregate() and the renderers match dates by string prefix; --year is
@@ -743,19 +749,19 @@ def main():
             d.line(render_json({}, {"total": 0.0}, info,
                                to_curr=args.to_curr,
                                by_account=args.by_account, year=year,
-                               since=args.since, until=args.until))
+                               since=args.since, until=args.until, said=said))
         else:
             scope_s = scope or (f"tax year {year}" if year else "all")
             d.line(f"No trading fees found ({scope_s}).")
         if info["skipped"]:
             _out.put(f"({len(info['skipped'])} file(s) had no source_brokerage and "
                      f"were skipped: {', '.join(info['skipped'])})", sys.stderr)
-        return 0
+        return EXIT_OK
 
     if args.json:
         d.line(render_json(buckets, grand, info, to_curr=args.to_curr,
                            by_account=args.by_account, year=year,
-                           since=args.since, until=args.until))
+                           since=args.since, until=args.until, said=said))
     else:
         for line in render_text(buckets, grand, info, to_curr=args.to_curr,
                                 by_account=args.by_account, year=year,
@@ -771,7 +777,7 @@ def main():
                  f"row in overlapping exports.)", sys.stderr)
     for line in info.get("attention") or ():
         emit_line(f"warning: ATTENTION: {line}", file=sys.stderr)
-    return 0
+    return EXIT_OK
 
 
 if __name__ == "__main__":

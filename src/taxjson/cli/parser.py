@@ -3,11 +3,12 @@ import argparse
 from typing import Any, Optional, Tuple
 
 from taxjson.cli import (
-    books, elections, estimate, explain, file, gains_filing, listings,
+    amt_instalments, books, elections, estimate, explain, fetch, file, gains_filing, listings,
     maintainer, maps, migrate, plan, positions, setup,
     slips, stress, summaries, technicals, tips, tools, totals, unclose,
     versions,
 )
+from taxjson.lib.exit_codes import EXIT_INPUT
 
 
 class _CappedHelpFormatter(argparse.HelpFormatter):
@@ -170,10 +171,12 @@ class _GroupedHelpParser(argparse.ArgumentParser):
 
 
 # The groups, in help-page order: an unknown command's error lists the
-# names in this order.
-_GROUPS = (setup, maps, migrate, elections, books, summaries, estimate,
-           positions, technicals, stress, listings, totals, tips, plan, file, gains_filing, unclose,
-           slips, explain, maintainer, versions, tools)
+# names in this order (fetch's, a Set up command of a module of its own,
+# right after setup's, where setup registered it; amt and instalments, built
+# on the estimate, right after it).
+_GROUPS = (setup, fetch, maps, migrate, elections, books, summaries, estimate,
+           amt_instalments, positions, technicals, stress, listings, totals, tips, plan,
+           file, gains_filing, unclose, slips, explain, maintainer, versions, tools)
 
 
 def _build_parser(prog: str = "tjs"
@@ -225,12 +228,12 @@ def _build_parser(prog: str = "tjs"
                 prog="tjs help", stream=sys.stderr)
                 + [ready if _out.width(sys.stderr) > 0 else f"  {ready}"],
                 sys.stderr)
-            raise SystemExit(2)
+            raise SystemExit(EXIT_INPUT)
         elif a.topic:
             from taxjson.lib.out import error
             error(f"no such command {a.topic!r}", prog="tjs help")
             p.print_help()
-            raise SystemExit(2)
+            raise SystemExit(EXIT_INPUT)
         else:
             p.print_help()
     p_help.set_defaults(func=_help)

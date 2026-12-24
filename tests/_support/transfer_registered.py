@@ -92,4 +92,4 @@ def _gains_with_context(sheltered):
             contextlib.redirect_stdout(io.StringIO()):
         return run_gains(copy.deepcopy(book), copy.deepcopy(sheltered), [],
                          GainsRequest(country="canada", year=2025,
-                                      taxable=True, phantom_hint=False))
+                                      taxable=True, phantom_hint=False), unconverged='caller')

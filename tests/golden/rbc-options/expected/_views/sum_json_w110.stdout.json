@@ -24,7 +24,12 @@
       "type": "sheltered"
     }
   ],
+  "assumed_withholding_sheltered": [],
   "basis": "wash-adjusted",
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "currency": "CAD",
   "filing": {
     "accounts": [
@@ -45,6 +50,7 @@
     "engine_denied_unrounded": 98.0,
     "engine_gain_unrounded": 712.75,
     "fx_cash": {
+      "assumed_withholding": [],
       "currency": "CAD",
       "headline": "FX on foreign cash, ledger v2 (opt-in, under audit): computed for 2025 \u2014 net 0.00 CAD, reportable 0.00; review it before using it",
       "label": "v2 (opt-in, under audit)",
@@ -121,8 +127,7 @@
     "complete": true,
     "issues": []
   },
-  "run_state_problems": [],
-  "schema_version": 1,
+  "schema_version": 2,
   "sheltered_included": [
     "tfsa"
   ],

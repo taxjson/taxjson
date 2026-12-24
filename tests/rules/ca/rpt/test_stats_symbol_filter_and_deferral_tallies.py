@@ -42,6 +42,7 @@ from taxjson.engine.ca.taxrules import CanadaTaxRules
 from taxjson.model.transaction import TaxTransaction
 from taxjson.lib.dispatch import python_module_argv
 import _paths
+from _support.tt_projects import typed_books_project as _project
 
 REPO_ROOT = _paths.REPO
 SRC = REPO_ROOT / "src"
@@ -57,25 +58,6 @@ def _cli(root: Path, *args: str) -> subprocess.CompletedProcess:
         + ["-C", str(root), *args],
         capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL,
         timeout=600)
-
-
-def _project(tmp: str, country: str, year: int, books: dict,
-             types: dict) -> Path:
-    """A project with one .tt book per account ({account: lines})."""
-    root = Path(tmp) / "p"
-    base = "USD" if country == "usa" else "CAD"
-    toml = (f'[settings]\nlocal_timezone = "America/Toronto"\n'
-            f'year = {year}\ncountry = "{country}"\n'
-            f'base_currency = "{base}"\nsource_currencies = []\n')
-    for acct, typ in types.items():
-        toml += f'[accounts.{acct}]\ntype = "{typ}"\n'
-    (root / "inputs").mkdir(parents=True)
-    (root / "taxjson.toml").write_text(toml)
-    for acct, lines in books.items():
-        d = root / "inputs" / acct
-        d.mkdir()
-        (d / f"{acct}.tt").write_text("\n".join(lines) + "\n")
-    return root
 
 
 class TestClosedTradesSymbolFilter(unittest.TestCase):

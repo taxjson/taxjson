@@ -243,6 +243,7 @@
       "status": "todo",
       "effective": "todo",
       "detail": "not checked yet: `tjs checklist --run`",
+      "problems": null,
       "override": null,
       "note": "",
       "finding": "",

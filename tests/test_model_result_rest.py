@@ -28,7 +28,6 @@ import contextlib
 import io
 import json
 import os
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -36,8 +35,8 @@ from unittest import mock
 
 import _golden
 from _support.view_lock import RawRow
+from _support.cli_inproc import inproc
 from taxjson.cli import summaries as SU
-from taxjson.cli.main import main as tjs_main
 from taxjson.lib import in_kind as IK
 from taxjson.lib import trade_stats as TS
 from taxjson.model.result import GainRow
@@ -59,15 +58,8 @@ class _Counted(RawRow):
 
 
 def _tjs(root, argv):
-    out, err = io.StringIO(), io.StringIO()
-    code = 0
-    with mock.patch.object(sys, "argv", ["tjs", "-C", str(root), *argv]), \
-            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        try:
-            tjs_main()
-        except SystemExit as e:
-            code = e.code
-    return code, out.getvalue(), err.getvalue()
+    """`tjs -C ROOT ARGV` in this process (_support/cli_inproc)."""
+    return inproc(root, *argv)
 
 
 class TestTheCommands(unittest.TestCase):

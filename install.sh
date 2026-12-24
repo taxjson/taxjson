@@ -8,11 +8,11 @@
 #   bash install.sh --add v1.2.3       (what `tjs install v1.2.3` runs)
 #   bash install.sh --default v1.2.3   (what `tjs default v1.2.3` runs)
 #
-# THIS FILE MUST STAY UNDER 110,000 BYTES: the line above hands the whole
-# script to bash as ONE argument, and Linux allows one argument 131,072
-# bytes (MAX_ARG_STRLEN); larger, nothing runs ("Argument list too
-# long"). tests/features/install/test_installer_size_and_start.py holds
-# it. What is long to explain is in docs/releasing.md ("The installer")
+# The line runs taxjson.com's wrapper, which writes this script to a
+# private temporary folder and runs it there as a file, as `tjs upgrade`
+# does (SELF_TMP below). It is written for bash 3.2, the bash of macOS
+# (tests/features/install/test_installer_runs_on_bash_3_2.py). What is
+# long to explain is in docs/releasing.md ("What the installer keeps")
 # and docs/commands.md (tjs install, tjs upgrade, tjs default).
 #
 # What it does: checks git (2.20+) and Python 3.12+, reads the releases
@@ -46,7 +46,7 @@ GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR \
 GIT_PREFIX GIT_GRAFT_FILE GIT_SHALLOW_FILE GIT_NO_REPLACE_OBJECTS \
 GIT_REPLACE_REF_BASE GIT_NAMESPACE GIT_CEILING_DIRECTORIES \
 GIT_QUARANTINE_PATH"
-# shellcheck disable=SC2086
+# shellcheck disable=SC2086 # (a list of names, split into words on purpose)
 unset $GIT_REPO_VARS
 # The override that runs another installed version
 # (`TAXJSON_VERSION=vX.Y.Z tjs ...`) is not for the `taxjson --version`
@@ -66,6 +66,7 @@ case "${BASH_SOURCE[0]:-}" in
   /*/taxjson-upgrade-*/install.sh) SELF_TMP="${BASH_SOURCE[0]%/install.sh}" ;;
 esac
 self_tmp_gone() {
+  # shellcheck disable=SC2012 # (the listing is compared with two known names: any other name fails it)
   if [ -n "$SELF_TMP" ] && [ -d "$SELF_TMP" ] && [ ! -L "$SELF_TMP" ] && [ -O "$SELF_TMP" ] \
       && [ -f "$SELF_TMP/$SELF_MARK" ] && [ ! -L "$SELF_TMP/$SELF_MARK" ] \
       && [ "$(ls -A "$SELF_TMP" 2>/dev/null | LC_ALL=C sort | tr '\n' ' ')" = "$SELF_MARK install.sh " ]; then
@@ -92,8 +93,8 @@ BUILD_MARK=".taxjson-building"
 OLD_MANAGER_FILE=".taxjson-manager"     # a copy's own, before shim-api 2
 # The versions folder's layout and its files (lib/versions MANAGER_API).
 LAYOUT=2
-SHIM_API=4
-LAUNCH_API=2
+SHIM_API=6
+LAUNCH_API=3
 VDIR=""
 LOCK=""
 MIRROR=""
@@ -164,7 +165,7 @@ done
 if [ -n "$SETDEF" ]; then
   [ -z "$CHANNEL_ARG$VERSION_ARG$SBS$FETCH_ARG" ] || { printf '%s\n' "--default names an installed release: give it alone" "$USAGE" >&2; exit 2; }
   case "$SETDEF" in [0-9]*) SETDEF="v$SETDEF" ;; esac
-  [[ "$SETDEF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+  [[ "$SETDEF" =~ ^v[0123456789]+\.[0123456789]+\.[0123456789]+$ ]] \
     || { printf '%s\n' "--default takes an installed release like v0.16.0 (got '$SETDEF')" >&2; exit 2; }
   MODE=default
 fi
@@ -175,7 +176,7 @@ if [ -n "$SBS" ]; then
     [0-9]*) SBS="v$SBS" ;;
     stable|beta|latest) ADD_CHANNEL="$SBS" ;;
   esac
-  [ -n "$ADD_CHANNEL" ] || [[ "$SBS" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+  [ -n "$ADD_CHANNEL" ] || [[ "$SBS" =~ ^v[0123456789]+\.[0123456789]+\.[0123456789]+$ ]] \
     || { printf '%s\n' "--add takes a release like v0.16.0, or stable, beta, latest (got '$SBS')" >&2; exit 2; }
   [ "${TAXJSON_DRY_RUN:-0}" != 1 ] \
     || { printf '%s\n' "TAXJSON_DRY_RUN is not for --add (it builds exactly the release named)" >&2; exit 2; }
@@ -219,7 +220,7 @@ if [ "$MODE" = upgrade ]; then
     release) asked=latest ;;              # its name before channels existed
     [0-9]*) asked="v$asked" ;;            # 0.16.0 = v0.16.0
   esac
-  if [ -n "$VERSION_ARG" ] && ! [[ "$asked" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  if [ -n "$VERSION_ARG" ] && ! [[ "$asked" =~ ^v[0123456789]+\.[0123456789]+\.[0123456789]+$ ]]; then
     printf '%s\n' "--version takes a release like v0.16.0 (got '$VERSION_ARG')" >&2; exit 2
   fi
   case "$asked" in
@@ -229,7 +230,7 @@ if [ "$MODE" = upgrade ]; then
            "The newest release as soon as it is tagged: --channel latest (tjs upgrade latest)." \
            "The main branch itself: a git clone and scripts/dev-setup.sh." >&2
          exit 2 ;;
-    *) [[ "$asked" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+    *) [[ "$asked" =~ ^v[0123456789]+\.[0123456789]+\.[0123456789]+$ ]] \
          || { printf 'unknown channel %s — use stable, beta, latest, or a release like v0.16.0\n' "'$asked'" >&2; exit 2; }
        ONCE="$asked" ;;
   esac
@@ -299,6 +300,7 @@ have() { command -v "$1" >/dev/null 2>&1; }
 remember() {
   local d tmp; d="$(dirname "$1")"
   mkdir -p "$(dirname "$d")"
+  # shellcheck disable=SC2174 # (its parents are made on the line above: the mode is for $d alone)
   mkdir -p -m 700 "$d"
   tmp="$(mktemp "$d/.$(basename "$1").XXXXXX")" || return 1
   printf '%s\n' "$2" > "$tmp"
@@ -369,8 +371,10 @@ lock_try() {
     sleep 0.2
     LOCK_SLEPT=$((LOCK_SLEPT + 1))
   done
+  # (a process id has no leading zero: "0123 ..." was written by no
+  # process, as lib/versions _lock_try and the launcher read it)
   pid="${holder%% *}"
-  if [[ "$pid" =~ ^[0-9]+$ ]] && [ "$(proc_id "$pid")" = "$holder" ]; then
+  if [[ "$pid" =~ ^[123456789][0123456789]*$ ]] && [ "$(proc_id "$pid")" = "$holder" ]; then
     LOCK_PID="$pid"
     return 1
   fi
@@ -405,7 +409,7 @@ STATE_HELD=""
 state_lock() {
   local lock="$VDIR/.state.lock" rc i=0 said="" soft="${1:-}" tries="${TAXJSON_STATE_WAIT:-300}"
   [ -z "$STATE_HELD" ] || return 0
-  [[ "$tries" =~ ^[0-9]+$ ]] || { printf '%s\n' "TAXJSON_STATE_WAIT=$tries is not a number of tries (0.2 s apart; 300 unless set) — nothing was done." >&2; exit 2; }
+  [[ "$tries" =~ ^[0123456789]+$ ]] || { printf '%s\n' "TAXJSON_STATE_WAIT=$tries is not a number of tries (0.2 s apart; 300 unless set) — nothing was done." >&2; exit 2; }
   need_ps
   mkdir -p "$VDIR"
   while :; do
@@ -446,13 +450,17 @@ on_exit() {
 }
 
 # ---- the versions folder's shared state
-VTAG='^v[0-9]+\.[0-9]+\.[0-9]+$'
+VTAG='^v[0123456789]+\.[0123456789]+\.[0123456789]+$'
 SHIM_SIGN="taxjson side-by-side shim"
 LAUNCH_SIGN="taxjson launcher of the default copy"
-# pointer NAME: the text of <versions folder>/NAME when the file is exactly
-# one line and its newline.
-pointer() {
-  local f="$VDIR/$1" v
+# line_at FILE: the text of FILE (a regular file, no link) when it is
+# exactly one line and its newline, with no control character and no space
+# at either end; nothing for any other shape. The versions folder's
+# pointer files and a copy's marker are read by this one rule: the shim's
+# and the launcher's line_of, lib/channels one_line (TJ-5632; the test
+# test_versions_folder_rules_agree runs each reader on every shape).
+line_at() {
+  local f="$1" v
   { [ -f "$f" ] && [ ! -L "$f" ]; } || return 0
   # One open (a rename between two would read as a damaged file).
   v="$({ LC_ALL=C tr '\000' '\001' < "$f"; } 2>/dev/null; printf x)"; v="${v%x}"
@@ -460,6 +468,8 @@ pointer() {
   case "$v" in ""|*[[:cntrl:]]*|" "*|*" ") return 0 ;; esac
   printf '%s' "$v"
 }
+# pointer NAME: <versions folder>/NAME's one line (line_at).
+pointer() { line_at "$VDIR/$1"; }
 # real_path PATH: PATH with the links of its last part followed and its
 # folder made physical.
 real_path() {
@@ -493,7 +503,7 @@ put_line() {
 layout_check() {
   local n; n="$(pointer .layout)"
   [ -n "$n" ] || return 0
-  if ! [[ "$n" =~ ^[0-9]+$ ]] || [ "$n" -gt "$LAYOUT" ]; then
+  if ! [[ "$n" =~ ^[0123456789]+$ ]] || [ "$n" -gt "$LAYOUT" ]; then
     printf '\n\033[31m✗ %s\033[0m\n' "$VDIR is in a layout this installer does not know ($VDIR/.layout says '$n'; this installer knows $LAYOUT): a newer taxjson made it — run that one's installer. Nothing was done." >&2
     exit 2
   fi
@@ -504,15 +514,23 @@ copy_usable() {   # a marked copy with its launcher script and its venv program
 }
 copy_installed() {   # copy_installed TAG: <versions folder>/TAG is a marked copy
   local d="$VDIR/$1"
-  [ -d "$d" ] && [ ! -L "$d" ] && [ -f "$d/$PIN_MARK" ] && [ ! -L "$d/$PIN_MARK" ] \
-    && [ "$(tr -d '[:space:]' < "$d/$PIN_MARK")" = "$1" ]
+  # (its marker is one line naming the tag: line_at)
+  [ -n "$1" ] && [ -d "$d" ] && [ ! -L "$d" ] && [ "$(line_at "$d/$PIN_MARK")" = "$1" ]
+}
+# api_known: the versions.py on stdin has the version commands for this
+# layout: its first `MANAGER_API = N` line says LAYOUT or later (compared
+# by its digits, never as a number that can overflow). The shim's and the
+# launcher's api_ok, lib/versions knows_layout: one rule.
+api_known() {
+  local n
+  n="$(sed -n 's/^MANAGER_API = \([0-9][0-9]*\)[[:space:]]*$/\1/p' | sed -n 1p)"
+  n="${n#"${n%%[!0]*}"}"
+  [ -n "$n" ] && { [ "${#n}" -gt "${#LAYOUT}" ] || { [ "${#n}" -eq "${#LAYOUT}" ] && [ "$n" -ge "$LAYOUT" ]; }; }
 }
 # knows_layout TAG: that copy's release has the version commands for this
 # layout.
 knows_layout() {
-  local n
-  n="$(sed -n 's/^MANAGER_API = \([0-9][0-9]*\)[[:space:]]*$/\1/p' "$VDIR/$1/src/taxjson/lib/versions.py" 2>/dev/null | sed -n 1p)"
-  [ -n "$n" ] && [ "$n" -ge "$LAYOUT" ]
+  { api_known < "$VDIR/$1/src/taxjson/lib/versions.py"; } 2>/dev/null
 }
 # mgr_tag_ok TAG: that copy can be the manager: installed, its release has
 # the version commands.
@@ -552,15 +570,19 @@ mgr_path_ok() {
     *) return 1 ;;
   esac
 }
-# git_state DIR TAG: at-tag, moved, modified or unknown.
+# git_state DIR TAG: at-tag, moved (HEAD is not at the tag, or the
+# checkout has no such tag), modified or unknown (no git, or git cannot
+# read the checkout).
 git_state() {
   { [ -e "$1/.git" ] && have git; } || { echo unknown; return 0; }
   (
-    # shellcheck disable=SC2086
+    # shellcheck disable=SC2086 # (a list of names, split into words on purpose)
     unset $GIT_REPO_VARS
     export GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0 LC_ALL=C
     g() { git -c core.fsmonitor=false -c core.hooksPath=/dev/null -C "$1" "${@:2}" 2>/dev/null </dev/null; }
-    head="$(g "$1" rev-parse HEAD)" && tagged="$(g "$1" rev-parse "refs/tags/$2^{commit}")" || { echo unknown; exit 0; }
+    head="$(g "$1" rev-parse HEAD)" || { echo unknown; exit 0; }
+    # (git reads the checkout: without its tag, it is not at its tag)
+    tagged="$(g "$1" rev-parse "refs/tags/$2^{commit}")" || { echo moved; exit 0; }
     [ "$head" = "$tagged" ] || { echo moved; exit 0; }
     changed="$(g "$1" status --porcelain --untracked-files=no)" || { echo unknown; exit 0; }
     if [ -z "$changed" ]; then echo at-tag; else echo modified; fi
@@ -658,8 +680,8 @@ mirror_read() {
     d="${d%/}"; tag="${d##*/}"
     copy_installed "$tag" || continue
     mgit show-ref --verify --quiet "refs/tags/$tag" 2>/dev/null && continue
-    new="$(mgit show-ref --verify --quiet "refs/staging/tags/$tag" 2>/dev/null \
-             && mgit rev-parse -q --verify "refs/staging/tags/$tag^{commit}" 2>/dev/null || true)"
+    new="$({ mgit show-ref --verify --quiet "refs/staging/tags/$tag" 2>/dev/null \
+             && mgit rev-parse -q --verify "refs/staging/tags/$tag^{commit}" 2>/dev/null; } || true)"
     old="$(git -C "$d" rev-parse -q --verify "refs/tags/$tag^{commit}" 2>/dev/null || true)"
     if [ -n "$new" ] && [ -n "$old" ] && [ "$new" != "$old" ]; then moved="$moved$tag "; fi
   done
@@ -685,8 +707,14 @@ mirror_read() {
   mv -f "$MIRROR/$REMOTE_TAGS.new.$$" "$MIRROR/$REMOTE_TAGS" \
     || { rm -f "$MIRROR/$REMOTE_TAGS.new.$$"; die "Could not write $MIRROR/$REMOTE_TAGS."; }
 }
-# on_remote TAG: the remote had that tag at this run's reading.
-on_remote() { sed 1d "$MIRROR/$REMOTE_TAGS" 2>/dev/null | grep -qxF "$1"; }
+# on_remote TAG: the remote had that tag at this run's reading. The list is
+# read whole first: `| grep -q` stops at its first match, and under
+# pipefail the sed it cut off would read as no such tag (TJ-5609).
+on_remote() {
+  local tags
+  tags="$(sed 1d "$MIRROR/$REMOTE_TAGS" 2>/dev/null)" || return 1
+  [ -n "$tags" ] && grep -qxF "$1" <<<"$tags"
+}
 # add_resolve: --add stable|beta|latest names a release: read in the mirror.
 add_resolve() {
   local t
@@ -712,7 +740,7 @@ shim_text() {
 #!/bin/sh
 # taxjson side-by-side shim, written by install.sh --add (do not edit):
 # runs this copy's own program, never another version in its place.
-# shim-api: 4
+# shim-api: 6
 here=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P) || exit 2
 name=${0##*/}
 # (the marker is a regular file: a link in its place is no marker, as
@@ -737,7 +765,8 @@ case ${TAXJSON_DEV_DIR-} in
 esac
 export TAXJSON_SHIM_DEV_DIR
 # line_of FILE: `line` is FILE's text when the file (no link) is exactly
-# one line and its newline.
+# one line and its newline (install.sh line_at: one rule, a test runs
+# each reader of the versions folder on every shape, TJ-5632).
 nl='
 '
 line_of() {
@@ -750,6 +779,94 @@ line_of() {
     *) line= ;;
   esac
   case $line in *[[:cntrl:]]*|' '*|*' ') line= ;; esac
+}
+# is_copy DIR TAG: DIR (a folder, no link) is the installed copy of TAG:
+# its marker is one line naming TAG (install.sh copy_installed).
+is_copy() {
+  [ -n "$2" ] && [ -d "$1" ] && [ ! -L "$1" ] || return 1
+  line_of "$1/.taxjson-pinned"
+  [ "$line" = "$2" ]
+}
+# api_ok FILE: that versions.py has the version commands for this layout,
+# 2: its first `MANAGER_API = N` line says 2 or more, by its digits
+# (install.sh api_known).
+api_ok() {
+  api=$(sed -n 's/^MANAGER_API = \([0-9][0-9]*\)[[:space:]]*$/\1/p' "$1" 2>/dev/null | sed -n 1p)
+  api=${api#"${api%%[!0]*}"}
+  case $api in ''|1) return 1 ;; esac
+}
+# state_of DIR TAG: `state` is at-tag, moved (HEAD is not at the tag, or
+# the checkout has no such tag), modified (a tracked file is) or unknown
+# (git is not on PATH, or cannot read the checkout): is the copy's
+# checkout still its release (install.sh git_state).
+state_of() {
+  state=unknown
+  { [ -e "$1/.git" ] && command -v git >/dev/null 2>&1; } || return 0
+  state=$(
+    # (install.sh GIT_REPO_VARS: the same names, a test compares them)
+    unset GIT_DIR GIT_WORK_TREE GIT_IMPLICIT_WORK_TREE GIT_INDEX_FILE \
+      GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR \
+      GIT_PREFIX GIT_GRAFT_FILE GIT_SHALLOW_FILE GIT_NO_REPLACE_OBJECTS \
+      GIT_REPLACE_REF_BASE GIT_NAMESPACE GIT_CEILING_DIRECTORIES \
+      GIT_QUARANTINE_PATH
+    GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0 LC_ALL=C
+    export GIT_OPTIONAL_LOCKS GIT_TERMINAL_PROMPT LC_ALL
+    at=$1 tag=$2
+    g() { git -c core.fsmonitor=false -c core.hooksPath=/dev/null -C "$at" "$@" 2>/dev/null </dev/null; }
+    head=$(g rev-parse HEAD) || { echo unknown; exit 0; }
+    # (git reads the checkout: without its tag, it is not at its tag)
+    tagged=$(g rev-parse "refs/tags/$tag^{commit}") || { echo moved; exit 0; }
+    [ "$head" = "$tagged" ] || { echo moved; exit 0; }
+    changed=$(g status --porcelain --untracked-files=no) || { echo unknown; exit 0; }
+    if [ -z "$changed" ]; then echo at-tag; else echo modified; fi
+  )
+}
+# newest_copy ROOT: `best` is the newest installed copy in ROOT that has
+# the version commands and whose checkout is at its tag: the one install.sh
+# mgr_tag_ok takes and mend_manager records. With git not on PATH none can
+# be checked: `best` is then the newest that has the commands, and
+# `unchecked` is set.
+newest_copy() {
+  best= unchecked=
+  command -v git >/dev/null 2>&1 || unchecked=1
+  for d in "$1"/v*/; do
+    d=${d%/}; t=${d##*/}
+    expr "$t" : 'v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*$' >/dev/null || continue
+    is_copy "$d" "$t" || continue
+    { [ -f "$d/venv/bin/tjs" ] && [ -x "$d/venv/bin/tjs" ]; } || continue
+    api_ok "$d/src/taxjson/lib/versions.py" || continue
+    if [ -z "$unchecked" ]; then
+      state_of "$d" "$t"
+      [ "$state" = at-tag ] || continue
+    fi
+    best="$best$t$nl"
+  done
+  # (newest by its numbers, a tie by its bytes: install.sh sort -V,
+  # lib/channels release_tags)
+  best=$(printf '%s' "$best" | LC_ALL=C sort -t. -k1.2,1n -k2,2n -k3,3n | tail -n 1)
+}
+# refuse_mgr HEADLINE [TAG]: the version command is refused (exit 2,
+# nothing run), for HEADLINE. The second line names what works: the copy
+# newest_copy names, whose `install` records the manager again (install.sh
+# mend_manager); with none, TAG (the copy recorded, not its release) built
+# again in place by the installer, after which it runs them; else the
+# installer.
+refuse_mgr() {
+  newest_copy "$root"
+  if [ -n "$best" ] && [ -n "$unchecked" ]; then
+    stop "$1" \
+      "Type the command to $root/$best/venv/bin/tjs (it has the version commands; git is not on PATH, so whether its checkout is still its release was not checked); with git on PATH, \`$root/$best/venv/bin/tjs install $best\` records the manager again, for every shell."
+  fi
+  if [ -n "$best" ]; then
+    stop "$1" \
+      "Type the command to $root/$best/venv/bin/tjs (it has the version commands); \`$root/$best/venv/bin/tjs install $best\` records the manager again, for every shell."
+  fi
+  if [ -n "${2-}" ]; then
+    stop "$1, and no other installed copy has the version commands" \
+      "Build $2 again in place with the installer, after which it runs them: bash -c \"\$(curl -fsSL https://taxjson.com/install.sh)\" _ --add $2 --rebuild"
+  fi
+  stop "$1, and no installed copy has the version commands" \
+    "Install again: bash -c \"\$(curl -fsSL https://taxjson.com/install.sh)\""
 }
 # The version commands first, before TAXJSON_VERSION is read: they are
 # not run by a version, and they do not read the variable.
@@ -769,14 +886,42 @@ line_of() {
 case $name in
   tjs|taxjson)
     first= skip= count=0
+    # compare-versions' options, spelled in full as its parser takes them
+    # (cli/versions.py `register`, its --details from cli/parser.py
+    # `_DETAILS_CMDS`, argparse's -h/--help; a test compares the two).
+    cv_opts='--json --details --keep -h --help'
     for a in "$@"; do
       if [ "$first" = compare-versions ]; then
         case $a in
-          -h|--help|--json|--details|--keep) ;;
-          v[0-9]*|[0-9]*|dev|default) count=$((count + 1)) ;;
-          *) count=3 ;;
+          --) stop "compare-versions must run alone: -- after it starts another command" \
+                "Run it alone on its command line: two versions and its options ($cv_opts)." ;;
+          -*[!a-z-]*) stop "compare-versions has no option \"$a\"" "Its options, spelled in full: $cv_opts." ;;
+          -*)
+            case " $cv_opts " in
+              *" $a "*) ;;
+              *)
+                # (one option it begins: an abbreviation, which the
+                # parser refuses too)
+                full=
+                for o in $cv_opts; do
+                  case $o in "$a"?*) if [ -z "$full" ]; then full=$o; else full=-; fi ;; esac
+                done
+                case $full in
+                  ''|-) full= ;;
+                  *) full=" ($a is short for $full: spell it in full)" ;;
+                esac
+                stop "compare-versions has no option $a$full" "Its options, spelled in full: $cv_opts." ;;
+            esac ;;
+          v[0-9]*|[0-9]*|dev|default)
+            count=$((count + 1))
+            [ "$count" -le 2 ] || stop "compare-versions must run alone: $a is a third version after its two" \
+              "Run it alone on its command line: two versions and its options ($cv_opts)." ;;
+          *)
+            [ "$count" -lt 2 ] || stop "compare-versions must run alone: \"$a\" follows its two versions" \
+              "Run it alone on its command line: two versions and its options ($cv_opts)."
+            stop "compare-versions compares two versions, and \"$a\" is not one" \
+              "A and B: an installed release vX.Y.Z (tjs versions lists them), dev or default." ;;
         esac
-        [ "$count" -le 2 ] || stop "compare-versions must run alone" "Use two versions and its options."
         continue
       fi
       if [ -n "$skip" ]; then skip=; continue; fi
@@ -802,14 +947,19 @@ case $name in
         case $mgr in
           v[0-9]*)
             if expr "$mgr" : 'v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*$' >/dev/null \
-                && [ ! -L "$root/$mgr/.taxjson-pinned" ] \
-                && [ "$(cat "$root/$mgr/.taxjson-pinned" 2>/dev/null)" = "$mgr" ] \
+                && is_copy "$root/$mgr" "$mgr" \
                 && [ -f "$root/$mgr/venv/bin/tjs" ] && [ -x "$root/$mgr/venv/bin/tjs" ]; then
-              # (its release says it has the version commands: a copy
-              # without that line is never handed one)
-              grep -q '^MANAGER_API = [0-9]' "$root/$mgr/src/taxjson/lib/versions.py" 2>/dev/null \
-                || stop "\`$name $first\` is run by the manager tjs, and the one recorded, $mgr, is a release without the version commands ($root/manager)" \
-                  "Run \`install vX.Y.Z\` (a release that is installed will do) with a tjs that has the version commands, by its path: it records the manager again."
+              # (install.sh mgr_tag_ok's rule: its release says it has
+              # the version commands for this layout; and a checkout seen
+              # to be another than its release is never handed one: one
+              # git cannot read is not checked, as for TAXJSON_VERSION)
+              api_ok "$root/$mgr/src/taxjson/lib/versions.py" \
+                || refuse_mgr "\`$name $first\` is run by the manager tjs, and the one recorded, $mgr, is a release without the version commands ($root/manager)"
+              state_of "$root/$mgr" "$mgr"
+              case $state in
+                moved) refuse_mgr "\`$name $first\` is run by the manager tjs, and the one recorded, $mgr, is not its release: its checkout is not at the tag ($root/$mgr)" "$mgr" ;;
+                modified) refuse_mgr "\`$name $first\` is run by the manager tjs, and the one recorded, $mgr, is not its release: tracked files of its checkout are modified ($root/$mgr)" "$mgr" ;;
+              esac
               mgr=$root/$mgr/venv/bin/tjs
             else
               mgr=
@@ -819,27 +969,10 @@ case $name in
                 && ! grep -q -e 'taxjson side-by-side shim' -e 'taxjson launcher of the default copy' "$mgr" 2>/dev/null; } || mgr= ;;
           *) mgr= ;;
         esac
-        if [ -z "$mgr" ]; then
-          # Named: the newest installed copy that has the version
-          # commands, by its path (typed so, it runs them, and its
-          # `install` records the manager again); with none, the
-          # installer.
-          best=
-          for d in "$root"/v*/; do
-            d=${d%/}; t=${d##*/}
-            { [ ! -L "$d/.taxjson-pinned" ] && [ "$(cat "$d/.taxjson-pinned" 2>/dev/null)" = "$t" ]; } || continue
-            { [ -f "$d/venv/bin/tjs" ] && [ -x "$d/venv/bin/tjs" ]; } || continue
-            grep -q '^MANAGER_API = [0-9]' "$d/src/taxjson/lib/versions.py" 2>/dev/null || continue
-            best="$best$t$nl"
-          done
-          best=$(printf '%s' "$best" | sort -t. -k1.2,1n -k2,2n -k3,3n | tail -n 1)
-          if [ -n "$best" ]; then
-            stop "\`$name $first\` is run by the manager tjs, and it is gone ($root/manager)" \
-              "Type the command to $root/$best/venv/bin/tjs (it has the version commands); \`$root/$best/venv/bin/tjs install $best\` records the manager again, for every shell."
-          fi
-          stop "\`$name $first\` is run by the manager tjs, and it is gone ($root/manager), and no installed copy has the version commands" \
-            "Install again: bash -c \"\$(curl -fsSL https://taxjson.com/install.sh)\""
-        fi
+        # None that works: named, the newest installed copy that has the
+        # version commands, by its path (typed so, it runs them, and its
+        # `install` records the manager again); with none, the installer.
+        [ -n "$mgr" ] || refuse_mgr "\`$name $first\` is run by the manager tjs, and it is gone ($root/manager)"
         # The manager gets the user's own TAXJSON_DEV_DIR back (a parent
         # copy's process has this shim's, a file).
         if [ -n "$TAXJSON_SHIM_DEV_DIR" ]; then
@@ -876,34 +1009,17 @@ if [ -n "$want" ] && [ "$want" != "$own" ]; then
   other="$here/../$want"
   [ -z "${TAXJSON_SHIM_HOP-}" ] || stop "TAXJSON_SHIM_HOP=$TAXJSON_SHIM_HOP is set in this shell's environment" \
     "Only a copy's shim sets it, for the one step to the copy TAXJSON_VERSION names: unset TAXJSON_SHIM_HOP"
-  if [ -f "$other/bin/$name" ] && [ -x "$other/bin/$name" ] \
-      && [ ! -L "$other/.taxjson-pinned" ] \
-      && [ "$(cat "$other/.taxjson-pinned" 2>/dev/null)" = "$want" ]; then
+  if [ -f "$other/bin/$name" ] && [ -x "$other/bin/$name" ] && is_copy "$other" "$want"; then
     # Is that copy still its release (as `tjs use` and the default tjs
-    # check it): HEAD at the tag, no tracked file modified.
-    if [ -e "$other/.git" ] && command -v git >/dev/null 2>&1; then
-      state=$(
-        # (install.sh GIT_REPO_VARS: the same names, a test compares them)
-        unset GIT_DIR GIT_WORK_TREE GIT_IMPLICIT_WORK_TREE GIT_INDEX_FILE \
-          GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR \
-          GIT_PREFIX GIT_GRAFT_FILE GIT_SHALLOW_FILE GIT_NO_REPLACE_OBJECTS \
-          GIT_REPLACE_REF_BASE GIT_NAMESPACE GIT_CEILING_DIRECTORIES \
-          GIT_QUARANTINE_PATH
-        GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0 LC_ALL=C
-        export GIT_OPTIONAL_LOCKS GIT_TERMINAL_PROMPT LC_ALL
-        g() { git -c core.fsmonitor=false -c core.hooksPath=/dev/null -C "$other" "$@" 2>/dev/null </dev/null; }
-        head=$(g rev-parse HEAD) && tagged=$(g rev-parse "refs/tags/$want^{commit}") || exit 0
-        [ "$head" = "$tagged" ] || { echo moved; exit 0; }
-        changed=$(g status --porcelain --untracked-files=no) || exit 0
-        [ -z "$changed" ] || echo modified
-      )
-      case $state in
-        moved) stop "TAXJSON_VERSION=$want is not run: its checkout is not at the tag, so it is not the release it is marked as ($other)" \
-          "Build it again with the default tjs: tjs uninstall $want, then tjs install $want" ;;
-        modified) stop "TAXJSON_VERSION=$want is not run: tracked files of its checkout are modified, so it is not the release as published ($other)" \
-          "Build it again with the default tjs: tjs uninstall $want, then tjs install $want" ;;
-      esac
-    fi
+    # check it): HEAD at the tag, no tracked file modified (a checkout
+    # git cannot read is not checked).
+    state_of "$other" "$want"
+    case $state in
+      moved) stop "TAXJSON_VERSION=$want is not run: its checkout is not at the tag, so it is not the release it is marked as ($other)" \
+        "Build it again with the default tjs: tjs uninstall $want, then tjs install $want" ;;
+      modified) stop "TAXJSON_VERSION=$want is not run: tracked files of its checkout are modified, so it is not the release as published ($other)" \
+        "Build it again with the default tjs: tjs uninstall $want, then tjs install $want" ;;
+    esac
     # That version's own shim, the variable kept: its children stay on it.
     TAXJSON_VERSION=$want TAXJSON_SHIM_HOP=$own
     export TAXJSON_VERSION TAXJSON_SHIM_HOP
@@ -930,14 +1046,14 @@ SHIM
 }
 write_shims() {
   local n f
-  [ ! -e "$DIR/bin" ] && [ ! -L "$DIR/bin" ] \
+  { [ ! -e "$DIR/bin" ] && [ ! -L "$DIR/bin" ]; } \
     || die "$DIR/bin exists in release $SBS — the shim folder cannot be written there."
   mkdir "$DIR/bin"
   shim_text > "$DIR/bin/tjs"
   chmod 755 "$DIR/bin/tjs"
   cp "$DIR/bin/tjs" "$DIR/bin/taxjson"
   for f in "$DIR"/venv/bin/taxjson-*; do
-    [ -f "$f" ] && [ -x "$f" ] || continue
+    { [ -f "$f" ] && [ -x "$f" ]; } || continue
     n="${f##*/}"
     cp "$DIR/bin/tjs" "$DIR/bin/$n"
   done
@@ -1026,7 +1142,11 @@ launcher_text() {
   printf "versions='%s'\n" "$(printf '%s' "$VDIR" | sed "s/'/'\\\\''/g")"
   cat <<'LAUNCH'
 name=${0##*/}
-# line_of FILE: as in a copy's shim (install.sh `pointer`'s rule).
+# The rules of the versions folder, as a copy's shim has them (the same
+# text: a test compares the two).
+# line_of FILE: `line` is FILE's text when the file (no link) is exactly
+# one line and its newline (install.sh line_at: one rule, a test runs
+# each reader of the versions folder on every shape, TJ-5632).
 nl='
 '
 line_of() {
@@ -1040,11 +1160,75 @@ line_of() {
   esac
   case $line in *[[:cntrl:]]*|' '*|*' ') line= ;; esac
 }
+# is_copy DIR TAG: DIR (a folder, no link) is the installed copy of TAG:
+# its marker is one line naming TAG (install.sh copy_installed).
+is_copy() {
+  [ -n "$2" ] && [ -d "$1" ] && [ ! -L "$1" ] || return 1
+  line_of "$1/.taxjson-pinned"
+  [ "$line" = "$2" ]
+}
+# api_ok FILE: that versions.py has the version commands for this layout,
+# 2: its first `MANAGER_API = N` line says 2 or more, by its digits
+# (install.sh api_known).
+api_ok() {
+  api=$(sed -n 's/^MANAGER_API = \([0-9][0-9]*\)[[:space:]]*$/\1/p' "$1" 2>/dev/null | sed -n 1p)
+  api=${api#"${api%%[!0]*}"}
+  case $api in ''|1) return 1 ;; esac
+}
+# state_of DIR TAG: `state` is at-tag, moved (HEAD is not at the tag, or
+# the checkout has no such tag), modified (a tracked file is) or unknown
+# (git is not on PATH, or cannot read the checkout): is the copy's
+# checkout still its release (install.sh git_state).
+state_of() {
+  state=unknown
+  { [ -e "$1/.git" ] && command -v git >/dev/null 2>&1; } || return 0
+  state=$(
+    # (install.sh GIT_REPO_VARS: the same names, a test compares them)
+    unset GIT_DIR GIT_WORK_TREE GIT_IMPLICIT_WORK_TREE GIT_INDEX_FILE \
+      GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR \
+      GIT_PREFIX GIT_GRAFT_FILE GIT_SHALLOW_FILE GIT_NO_REPLACE_OBJECTS \
+      GIT_REPLACE_REF_BASE GIT_NAMESPACE GIT_CEILING_DIRECTORIES \
+      GIT_QUARANTINE_PATH
+    GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0 LC_ALL=C
+    export GIT_OPTIONAL_LOCKS GIT_TERMINAL_PROMPT LC_ALL
+    at=$1 tag=$2
+    g() { git -c core.fsmonitor=false -c core.hooksPath=/dev/null -C "$at" "$@" 2>/dev/null </dev/null; }
+    head=$(g rev-parse HEAD) || { echo unknown; exit 0; }
+    # (git reads the checkout: without its tag, it is not at its tag)
+    tagged=$(g rev-parse "refs/tags/$tag^{commit}") || { echo moved; exit 0; }
+    [ "$head" = "$tagged" ] || { echo moved; exit 0; }
+    changed=$(g status --porcelain --untracked-files=no) || { echo unknown; exit 0; }
+    if [ -z "$changed" ]; then echo at-tag; else echo modified; fi
+  )
+}
+# newest_copy ROOT: `best` is the newest installed copy in ROOT that has
+# the version commands and whose checkout is at its tag: the one install.sh
+# mgr_tag_ok takes and mend_manager records. With git not on PATH none can
+# be checked: `best` is then the newest that has the commands, and
+# `unchecked` is set.
+newest_copy() {
+  best= unchecked=
+  command -v git >/dev/null 2>&1 || unchecked=1
+  for d in "$1"/v*/; do
+    d=${d%/}; t=${d##*/}
+    expr "$t" : 'v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*$' >/dev/null || continue
+    is_copy "$d" "$t" || continue
+    { [ -f "$d/venv/bin/tjs" ] && [ -x "$d/venv/bin/tjs" ]; } || continue
+    api_ok "$d/src/taxjson/lib/versions.py" || continue
+    if [ -z "$unchecked" ]; then
+      state_of "$d" "$t"
+      [ "$state" = at-tag ] || continue
+    fi
+    best="$best$t$nl"
+  done
+  # (newest by its numbers, a tie by its bytes: install.sh sort -V,
+  # lib/channels release_tags)
+  best=$(printf '%s' "$best" | LC_ALL=C sort -t. -k1.2,1n -k2,2n -k3,3n | tail -n 1)
+}
 line_of "$versions/default"
 tag=$line
 if expr "$tag" : 'v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*$' >/dev/null; then
-  if [ ! -L "$versions/$tag/.taxjson-pinned" ] \
-      && [ "$(cat "$versions/$tag/.taxjson-pinned" 2>/dev/null)" = "$tag" ] && [ -d "$versions/$tag/bin" ]; then
+  if is_copy "$versions/$tag" "$tag" && [ -d "$versions/$tag/bin" ]; then
     if [ -f "$versions/$tag/bin/$name" ] && [ -x "$versions/$tag/bin/$name" ]; then
       exec "$versions/$tag/bin/$name" "$@"
     fi
@@ -1053,18 +1237,19 @@ if expr "$tag" : 'v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*$' >/dev/null; then
       "  This launcher runs tjs and taxjson: run it by one of those names." "  Nothing was run." >&2
     exit 2
   fi
-  if [ ! -L "$versions/$tag/.taxjson-pinned" ] \
-      && [ "$(cat "$versions/$tag/.taxjson-pinned" 2>/dev/null)" = "$tag" ]; then
+  if is_copy "$versions/$tag" "$tag"; then
     what="the default taxjson, $tag, is broken: its bin/ folder is gone ($versions/$tag)"
   else
     what="the default taxjson, $tag, is not installed any more ($versions/$tag)"
     # (being built again while the builder lives: its lock's pid file)
     if [ -d "$versions/.$tag.lock" ]; then
-      pid=$(sed -n '1s/ .*//p' "$versions/.$tag.lock/pid" 2>/dev/null)
+      # (install.sh lock_try's rule: the file's text, its newline off, is
+      # exactly "PID START" of a live process, as ps says it)
+      holder=$(cat "$versions/.$tag.lock/pid" 2>/dev/null)
+      pid=${holder%% *}
       case $pid in ''|0*|*[!0-9]*) pid= ;; esac
-      if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null \
-          && [ "$pid $(LC_ALL=C TZ=UTC0 ps -o lstart= -p "$pid" 2>/dev/null | tr -s ' ' | sed 's/^ //; s/ $//')" \
-               = "$(sed -n 1p "$versions/.$tag.lock/pid" 2>/dev/null)" ]; then
+      if [ -n "$pid" ] \
+          && [ "$pid $(LC_ALL=C TZ=UTC0 ps -o lstart= -p "$pid" 2>/dev/null | tr -s ' ' | sed 's/^ //; s/ $//')" = "$holder" ]; then
         printf '%s\n' "$name: error: the default taxjson, $tag, is being built again right now (process $pid)" \
           "  Wait for it to finish, then run the command again." "  Nothing was run." >&2
         exit 2
@@ -1075,40 +1260,39 @@ if expr "$tag" : 'v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*$' >/dev/null; then
 else
   what="no default taxjson is set ($versions/default)"
 fi
-# Nothing runs in the default's place. The manager can name another.
+# Nothing runs in the default's place. The manager can name another (the
+# one a copy's shim hands a version command to: the same rule).
 line_of "$versions/manager"
 mgr=$line
 case $mgr in
   v[0-9]*)
     if expr "$mgr" : 'v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*$' >/dev/null \
-        && [ ! -L "$versions/$mgr/.taxjson-pinned" ] \
-        && [ "$(cat "$versions/$mgr/.taxjson-pinned" 2>/dev/null)" = "$mgr" ] \
-        && [ -x "$versions/$mgr/venv/bin/tjs" ]; then
+        && is_copy "$versions/$mgr" "$mgr" \
+        && [ -f "$versions/$mgr/venv/bin/tjs" ] && [ -x "$versions/$mgr/venv/bin/tjs" ] \
+        && api_ok "$versions/$mgr/src/taxjson/lib/versions.py" \
+        && state_of "$versions/$mgr" "$mgr" && [ "$state" != moved ] && [ "$state" != modified ]; then
       mgr=$versions/$mgr/venv/bin/tjs
     else
       mgr=
     fi ;;
-  /*) [ -x "$mgr" ] || mgr= ;;
+  "$versions"/*) mgr= ;;
+  /*) { [ -f "$mgr" ] && [ -x "$mgr" ] \
+        && ! grep -q -e 'taxjson side-by-side shim' -e 'taxjson launcher of the default copy' "$mgr" 2>/dev/null; } || mgr= ;;
   *) mgr= ;;
 esac
+unchecked=
 if [ -z "$mgr" ]; then
   # No manager that works: the newest installed copy that has the
   # version commands, by its path.
-  best=
-  for d in "$versions"/v*/; do
-    d=${d%/}; t=${d##*/}
-    { [ ! -L "$d/.taxjson-pinned" ] && [ "$(cat "$d/.taxjson-pinned" 2>/dev/null)" = "$t" ]; } || continue
-    { [ -f "$d/venv/bin/tjs" ] && [ -x "$d/venv/bin/tjs" ]; } || continue
-    grep -q '^MANAGER_API = [0-9]' "$d/src/taxjson/lib/versions.py" 2>/dev/null || continue
-    best="$best$t$nl"
-  done
-  best=$(printf '%s' "$best" | sort -t. -k1.2,1n -k2,2n -k3,3n | tail -n 1)
+  newest_copy "$versions"
   [ -z "$best" ] || mgr=$versions/$best/venv/bin/tjs
 fi
 printf '%s\n' "$name: error: $what" >&2
 if [ -n "$mgr" ]; then
   printf '%s\n' "  The installed releases: $mgr versions" \
     "  Make one the default: $mgr default vX.Y.Z" >&2
+  [ -z "$unchecked" ] \
+    || printf '%s\n' "  (git is not on PATH: whether the checkout of $best is still its release was not checked)" >&2
   case $what in
     *"is broken"*|*"was stopped"*)
       # (not for a withdrawn release)
@@ -1130,6 +1314,12 @@ aside_done() {
   local extra n=1 kept
   extra="$( (git -C "$1" status --porcelain 2>/dev/null || echo '?? (git could not say)') \
             | grep -vE '^\?\? (venv/|bin/|\.taxjson-(pinned|building|manager|built))$' || true)"
+  # (a checkout moved off its tag may hold a commit of the user's, which
+  # git status does not show)
+  if [ "$(git_state "$1" "$SBS")" = moved ]; then
+    extra="${extra:+$extra
+}HEAD is not at $SBS (its checkout was moved: a commit there is kept with it)"
+  fi
   if [ -z "$extra" ]; then
     rm -rf "$1"
     return 0
@@ -1180,8 +1370,8 @@ launcher_kind() {
   # A launcher of another versions folder is that folder's.
   theirs="$(sed -n "s/^versions='\\(.*\\)'\$/\\1/p" "$f" | sed -n 1p | sed "s/'\\\\''/'/g")"
   if [ -n "$theirs" ] && [ "$theirs" != "$VDIR" ]; then
-    ours="$(cd -P -- "$VDIR" 2>/dev/null && pwd || true)"
-    [ -n "$ours" ] && [ "$(cd -P -- "$theirs" 2>/dev/null && pwd || true)" = "$ours" ] \
+    ours="$({ cd -P -- "$VDIR" 2>/dev/null && pwd; } || true)"
+    { [ -n "$ours" ] && [ "$({ cd -P -- "$theirs" 2>/dev/null && pwd; } || true)" = "$ours" ]; } \
       || { echo other; return 0; }
   fi
   # Only upwards, as the shims: a launcher a newer installer wrote (its
@@ -1429,7 +1619,7 @@ old_base() {
 # runs_it DIR: the `tjs` and `taxjson` that still lead into the folder,
 # one a line: on PATH, in the launchers' folder.
 runs_it() {
-  local d="$1" dirs dir n f t seen=":" h x pats
+  local d="$1" dirs dir n f t seen=":" h x pats hits
   pats=(-e "$d/" -e "${OLD_DIR%/}/")
   h="$(cd -P -- "$HOME" 2>/dev/null && pwd)" || h="$HOME"
   for x in "${d#"$h"/}" "${OLD_DIR#"${HOME%/}"/}"; do
@@ -1451,7 +1641,11 @@ runs_it() {
       [ -f "$f" ] || continue
       [ -r "$f" ] || { printf '?%s\n' "$f"; continue; }
       grep -q -e "$SHIM_SIGN" -e "$LAUNCH_SIGN" "$f" 2>/dev/null && continue
-      if head -c 65536 "$f" 2>/dev/null | grep -qaF "${pats[@]}"; then
+      # Counted whole (grep -c reads to the end): `| grep -q` stops at its
+      # first match, and under pipefail the head it cut off would read as
+      # no match, the older install as no longer run (TJ-5609).
+      hits="$(head -c 65536 "$f" 2>/dev/null | grep -caF "${pats[@]}" || true)"
+      if [ "${hits:-0}" -gt 0 ]; then
         printf '%s\n' "$f"
       elif [ "$(wc -c < "$f" 2>/dev/null || echo 99999)" -gt 65536 ]; then
         printf '?%s\n' "$f"
@@ -1499,14 +1693,14 @@ old_left() {
 
 # The newest release: exactly vX.Y.Z.
 newest() {
-  sed 1d "$MIRROR/$REMOTE_TAGS" 2>/dev/null | { grep -E "$VTAG" || true; } | sort -V | sed -n '$p'
+  sed 1d "$MIRROR/$REMOTE_TAGS" 2>/dev/null | { grep -E "$VTAG" || true; } | LC_ALL=C sort -V | sed -n '$p'
 }
 # What channels.json on main names for a channel.
 named() {
   local text ws rel member re
   text="$(mgit show "refs/heads/main:channels.json" 2>/dev/null)" || return 0
   ws=$'[ \t\r\n]*'
-  rel='"v[0-9]+[.][0-9]+[.][0-9]+"'
+  rel='"v[0123456789]+[.][0123456789]+[.][0123456789]+"'
   member="\"(stable|beta)\"${ws}:${ws}${rel}"
   re="^${ws}[{]${ws}(${member}(${ws},${ws}${member})*)?${ws}[}]${ws}\$"
   if ! [[ "$text" =~ $re ]]; then
@@ -1522,8 +1716,10 @@ is_release() {
   [ "$(mgit cat-file -t "refs/tags/$1" 2>/dev/null)" = tag ] \
     && mgit merge-base --is-ancestor "refs/tags/$1^{commit}" "refs/heads/main" 2>/dev/null
 }
-# The newer of two vX.Y.Z.
-vernewer() { printf '%s\n%s\n' "$1" "$2" | sort -V | tail -1; }
+# The newer of two vX.Y.Z: by its numbers, a tie (v1.2.0, v1.02.0) by its
+# bytes, whatever the locale (the shim's and the launcher's keyed sort,
+# lib/channels release_tags: one order).
+vernewer() { printf '%s\n%s\n' "$1" "$2" | LC_ALL=C sort -V | tail -1; }
 
 # step TEXT: a heading of this run.
 STEP=0
@@ -1630,8 +1826,9 @@ built_said() {
   local e f p
   [ -n "$(built_file "$1")" ] || { printf 'how it was built is not recorded'; return 0; }
   e="$(built_of "$1" extras)"; f="$(built_of "$1" fetch)"; p="$(built_of "$1" python)"
+  # ("(0)": bash 3.2 ends a $(...) at the ")" of a bare case pattern)
   printf 'extras %s; %s; Python %s' "${e:-none}" \
-    "$(case "$f" in 0) echo "taxjson-fetch left out" ;; 1) echo "taxjson-fetch in" ;; *) echo "fetch built in" ;; esac)" "${p:-?}"
+    "$(case "$f" in (0) echo "taxjson-fetch left out" ;; (1) echo "taxjson-fetch in" ;; (*) echo "fetch built in" ;; esac)" "${p:-?}"
 }
 # options_from TAG: the copies this run builds get the options TAG was
 # built with, where the caller gave none: the extras.
@@ -1697,6 +1894,20 @@ options_kept() {
 }
 # built: the taxjson just installed, asked about itself.
 built() { ( cd / && "$DIR/venv/bin/taxjson" "$@" ); }
+# copy_marked: DIR's marker (a regular file) by copy_installed's rule,
+# line_at: SBS's, nothing to do; one that is not one line, in a checkout
+# still at SBS's tag, is this release's copy with its marker damaged:
+# REBUILD, as for a broken copy (lib/versions copy_state "broken"); one
+# naming another release, or in another checkout: the run stops.
+copy_marked() {
+  local marked
+  marked="$(line_at "$DIR/$PIN_MARK")"
+  [ "$marked" != "$SBS" ] || return 0
+  { [ -z "$marked" ] && [ "$(git_state "$DIR" "$SBS")" = at-tag ]; } \
+    || die "$DIR is marked as ${marked:-something that is not one line naming a release}, not $SBS ($PIN_MARK) — move it aside and re-run."
+  echo "   $SBS: its marker ($PIN_MARK) is not one line naming it, and its checkout is at the tag: built again in place, the same release"
+  REBUILD=1
+}
 # add_copy: the copy of SBS is installed when this returns: built, built
 # again in place, its shims written again.
 add_copy() {
@@ -1707,7 +1918,7 @@ add_copy() {
   # A rebuild that was killed (this lock is had: no other run is at it).
   left="$VDIR/.rebuild-$SBS"
   if [ -d "$left" ] && [ ! -L "$left" ] && [ -f "$left/$PIN_MARK" ]; then
-    if [ -f "$DIR/$PIN_MARK" ] && [ ! -L "$DIR/$PIN_MARK" ]; then
+    if copy_installed "$SBS"; then
       echo "   a rebuild of $SBS was stopped after it had built the copy and before it looked at the old folder:"
       aside_done "$left"
     else
@@ -1717,15 +1928,15 @@ add_copy() {
     fi
   fi
   if [ -e "$DIR" ] || [ -L "$DIR" ]; then
-    [ ! -L "$DIR" ] && [ -d "$DIR" ] \
+    { [ ! -L "$DIR" ] && [ -d "$DIR" ]; } \
       || die "$DIR is not a folder (a link or a file) — move it aside and re-run."
     if [ -f "$DIR/$PIN_MARK" ] && [ ! -L "$DIR/$PIN_MARK" ]; then
-      [ "$(tr -d '[:space:]' < "$DIR/$PIN_MARK")" = "$SBS" ] \
-        || die "$DIR is marked as $(tr -d '[:space:]' < "$DIR/$PIN_MARK"), not $SBS ($PIN_MARK) — remove the folder and re-run."
+      # (SBS's marker; a damaged one sets REBUILD; another stops the run)
+      copy_marked
       rm -f "${DIR:?}/${BUILD_MARK:?}"      # (left by a run killed after the marker)
-      if [ -n "$REBUILD_ASKED" ]; then
-        # Built again in place, asked for: as a broken copy is.
-        echo "   $SBS is built again in place (--rebuild), the same release"
+      if [ -n "$REBUILD$REBUILD_ASKED" ]; then
+        # Built again in place: asked for, or its marker damaged.
+        [ -n "$REBUILD" ] || echo "   $SBS is built again in place (--rebuild), the same release"
         REBUILD=1
       elif ! { [ -x "$DIR/venv/bin/tjs" ] || [ -x "$DIR/venv/bin/taxjson" ]; }; then
         # Broken: the same release tag, built again in place under
@@ -1735,7 +1946,7 @@ add_copy() {
       elif [ ! -x "$DIR/bin/tjs" ]; then
         # Only its launcher scripts are gone: written again, nothing built.
         echo "   $SBS: its bin/ folder (the launcher scripts) is gone: written again"
-        rm -rf "$DIR/bin"
+        rm -rf "${DIR:?}/bin"
         write_shims
         mend_manager
         [ "$MODE" != add ] || echo "$SBS is installed side by side again: $DIR"
@@ -1772,7 +1983,7 @@ add_copy() {
   if [ -n "$REBUILD" ]; then
     # Everything that can refuse was asked: the broken folder goes aside.
     ASIDE="$VDIR/.rebuild-$SBS"
-    [ ! -e "$ASIDE" ] && [ ! -L "$ASIDE" ] \
+    { [ ! -e "$ASIDE" ] && [ ! -L "$ASIDE" ]; } \
       || die "$ASIDE is in the way (what a rebuild of $SBS that was stopped moved aside, not put back): nothing was moved. Look at it and move it away, then re-run."
     mv "$DIR" "$ASIDE"
   fi
@@ -1835,7 +2046,7 @@ build_env() {
   other_py="
   $SBS's lock was made for Python ${lock_py:-(it does not say)}; this is $("$VPY" --version 2>&1). Name an interpreter it has wheels for and re-run:
     TAXJSON_PYTHON=/path/to/python3.NN $again"
-  if [[ "$lock_py" =~ ^\>=([0-9]+)\.([0-9]+)$ ]] \
+  if [[ "$lock_py" =~ ^\>=([0123456789]+)\.([0123456789]+)$ ]] \
       && ! "$VPY" -I -c 'import sys; sys.exit(0 if sys.version_info >= (int(sys.argv[1]), int(sys.argv[2])) else 1)' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" 2>/dev/null; then
     die "$SBS needs Python $lock_py (its dependency lock, requirements/core.txt).$other_py"
   fi
@@ -1849,9 +2060,9 @@ build_env() {
     for e in ${wanted[@]+"${wanted[@]}"}; do
       e="$(printf '%s' "$e" | tr -d '[:space:]')"
       [ -n "$e" ] || continue
-      if ! [[ "$e" =~ ^[A-Za-z0-9._-]+$ ]] || [ ! -f "$locks/$e.txt" ] \
+      if ! [[ "$e" =~ ^[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-]+$ ]] || [ ! -f "$locks/$e.txt" ] \
           || [ "$e" = build ] || [ "$e" = core ]; then
-        die "TAXJSON_EXTRAS: no extra [$e] in this release's dependency locks ($(cd "$locks" && ls -- *.txt | sed 's/\.txt$//' | grep -vxE 'build|core' | tr '\n' ' '))"
+        die "TAXJSON_EXTRAS: no extra [$e] in this release's dependency locks ($(cd "$locks" && printf '%s\n' *.txt | sed 's/\.txt$//' | grep -vxE 'build|core' | tr '\n' ' '))"
       fi
       extra_locks+=("$locks/$e.txt")
     done
@@ -1878,7 +2089,7 @@ build_env() {
     # nothing is pinned.
     echo "   WARNING: no dependency locks (requirements/) in this release or on main — dependencies come from PyPI unpinned."
     if [ -n "$EXTRAS" ]; then
-      "$VPY" -I -m pip install --quiet -e "$DIR[$EXTRAS]" \
+      "$VPY" -I -m pip install --quiet -e "${DIR}[$EXTRAS]" \
         || { echo "   WARNING: extras [$EXTRAS] failed to install — falling back to the core package."; \
              "$VPY" -I -m pip install --quiet -e "$DIR"; }
     else
@@ -1902,7 +2113,7 @@ build_env() {
     else
       "$VPY" -I -m pip install --quiet --no-deps -e "$DIR/packages/taxjson-fetch"
     fi
-    echo "   taxjson-fetch installed: $(built fetch --list | head -1)"
+    echo "   taxjson-fetch installed: $(built fetch --list | sed -n 1p)"
   fi
   echo "   $(built --version)"
 }
@@ -1949,17 +2160,15 @@ dry_mirror() {
 # has_api TAG: that release, as the mirror has it, has the version commands
 # for this layout.
 has_api() {
-  local n
-  n="$(mgit show "refs/tags/$1:src/taxjson/lib/versions.py" 2>/dev/null \
-       | sed -n 's/^MANAGER_API = \([0-9][0-9]*\)[[:space:]]*$/\1/p' | sed -n 1p)"
-  [ -n "$n" ] && [ "$n" -ge "$LAYOUT" ]
+  # (sed reads its input whole: nothing is cut off under pipefail)
+  mgit show "refs/tags/$1:src/taxjson/lib/versions.py" 2>/dev/null | api_known
 }
 # capable_release: the newest release the remote has now that has the
 # version commands; nothing when none has.
 capable_release() {
   local t
-  for t in $(sed 1d "$MIRROR/$REMOTE_TAGS" 2>/dev/null | { grep -E "$VTAG" || true; } | sort -V -r); do
-    is_release "$t" && has_api "$t" || continue
+  for t in $(sed 1d "$MIRROR/$REMOTE_TAGS" 2>/dev/null | { grep -E "$VTAG" || true; } | LC_ALL=C sort -V -r); do
+    { is_release "$t" && has_api "$t"; } || continue
     printf '%s' "$t"
     break
   done
@@ -1982,13 +2191,19 @@ manager_copy() {
     (
       set -e
       SELF_TMP=""
-      SBS_ME="$(proc_id "$BASHPID")"
+      # The lock names this subshell, which builds: its own process id,
+      # read here, never inside a $(...) (another, short-lived process).
+      # bash 3.2 has no BASHPID: there, the parent of a sh that takes the
+      # place of the $(...)'s process.
+      SUB_PID="${BASHPID:-$(exec sh -c 'echo "$PPID"')}"
+      SBS_ME="$(proc_id "$SUB_PID")"
       trap on_exit EXIT
       copy_of "$best"
       add_copy
     )
     rc=$?
     set -e
+    # shellcheck disable=SC2064 # (ERR_TRAP holds the trap's command text: expanded when it is set, on purpose)
     trap "$ERR_TRAP" ERR
     if [ "$rc" != 0 ]; then
       HELPER_FAILED="$best"
@@ -2178,7 +2393,7 @@ extras_known() {
   local e
   mgit cat-file -e "refs/tags/$1:requirements/core.txt" 2>/dev/null || return 0
   for e in $(printf '%s' "$EXTRAS" | tr ',' ' '); do
-    if ! [[ "$e" =~ ^[A-Za-z0-9._-]+$ ]] || [ "$e" = build ] || [ "$e" = core ] \
+    if ! [[ "$e" =~ ^[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-]+$ ]] || [ "$e" = build ] || [ "$e" = core ] \
         || ! mgit cat-file -e "refs/tags/$1:requirements/$e.txt" 2>/dev/null; then
       die "TAXJSON_EXTRAS: no extra [$e] in $1's dependency locks."
     fi
@@ -2188,7 +2403,7 @@ extras_known() {
 OLD_WAS=""
 old_look() {
   local old="$1" base url head
-  head="$(ogit "$old" rev-parse -q --verify 'HEAD^{commit}')" && base="$(old_base "$old")" || {
+  { head="$(ogit "$old" rev-parse -q --verify 'HEAD^{commit}')" && base="$(old_base "$old")"; } || {
     # Not read is not "at no release": no channel is followed past a
     # release that is not known.
     [ -n "$ONCE" ] || {
@@ -2351,6 +2566,6 @@ main() {
 DONE
 }
 ERR_TRAP='printf "\n\033[31m✗ it did not complete — running the same command again is safe and goes on from here.\033[0m\n" >&2'
-# shellcheck disable=SC2064
+# shellcheck disable=SC2064 # (ERR_TRAP holds the trap's command text: expanded when it is set, on purpose)
 trap "$ERR_TRAP" ERR
 main "$@"

@@ -272,27 +272,24 @@ class TestHarvest(unittest.TestCase):
         self.assertIn("warning:", err)
         self.assertNotIn("NOPRICE.TO", out)
 
-    def test_json_a_nan_figure_is_null(self):
-        # A made-up NaN in a money figure (the schedule's `now`) is null,
-        # as `_json_out` writes it: json.dumps' bare NaN is not JSON.
+    def test_json_a_nan_figure_is_refused(self):
+        # A made-up NaN in a money figure (the schedule's `now`): refused,
+        # nothing written, the document and the key named (exit 2 through the
+        # tool's guard; the owner's decision of 2026-12-10, backlog TJ-5889:
+        # it was null).
         import taxjson.bin.taxjson_harvest as H
+        from taxjson.lib.json_input import NonFiniteOutputError
         real = H._recovery_schedule
 
         def nan_now(rows, today=None):
             return dict(real(rows, today), now=float("nan"))
-
-        def no_token(token):
-            raise AssertionError(f"{token} is no JSON value")
         with tempfile.TemporaryDirectory() as td, \
-                mock.patch.object(H, "_recovery_schedule", nan_now):
+                mock.patch.object(H, "_recovery_schedule", nan_now), \
+                self.assertRaises(NonFiniteOutputError) as cm:
             gains, _ = _project(td)
-            rc, out, _ = _run([str(gains), "--no-ibkr",
-                               "--country", "canada", "--json"])
-        self.assertEqual(rc, 0)
-        doc = json.loads(out, parse_constant=no_token)
-        self.assertEqual(doc["schema_version"], SCHEMAS["harvest"])
-        self.assertIsNone(doc["totals"]["harvestable"]["now"])
-        self.assertAlmostEqual(doc["totals"]["unrealized"], 1790.0)
+            _run([str(gains), "--no-ibkr", "--country", "canada", "--json"])
+        self.assertIn("refusing to write `tjs harvest --json`: a non-finite figure (NaN or an "
+                      "infinity) at totals.harvestable.now", str(cm.exception))
 
     def test_json_no_positions_carries_its_number(self):
         with tempfile.TemporaryDirectory() as td:

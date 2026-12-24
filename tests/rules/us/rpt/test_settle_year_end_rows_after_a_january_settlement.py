@@ -97,13 +97,20 @@ class TestUSSettleYearEndRowsPastTheFirstJanuarySettlement(
     _SAID = ("warning: ATTENTION: year end: margin: {}: the lots at the end of 2025-12-31 (by "
              "settlement date) are not exact")
 
-    def _crossed(self, later, names="ZZQ.US"):
+    def _crossed(self, later, names="ZZQ.US", split_word=None):
         # The position stays as it stood before the January-settling
         # sale and one warning names it (once, for the year end and
         # `lots_at`): headline, then its detail lines.
         ye, lots, err = _us_engine(_STRADDLE + later, **_SETTLE)
         self.assertEqual(ye, [("ZZQ.US", 10.0, 100.0, 0.0)])
         self.assertEqual(lots, [("ZZQ.US", "2025-01-06", 10.0, 100.0, 0.0)])
+        if split_word:
+            # The walk reads on trade dates: the sale drew the lots before the
+            # split, which meets none there and says so first, headline and
+            # detail (TJ-5970; the settle lag's own reading: TJ-5983).
+            word, detail, err = err.split("\n", 2)
+            self.assertEqual(word, split_word)
+            self.assertIn("If you had sold them before it, no units are scaled", detail)
         self.assertEqual(err.count("warning: "), 1, err)
         head, why, check = err.rstrip("\n").split("\n")
         self.assertEqual(head, self._SAID.format(names))
@@ -129,7 +136,9 @@ class TestUSSettleYearEndRowsPastTheFirstJanuarySettlement(
     def test_a_split_of_the_position_the_sale_emptied_is_said(self):
         # Review, 4: the split changes no lot in the walk (the sale drew
         # them all), and on settlement dates the 10 shares became 20.
-        self._crossed([self._row(quantity=2.0)])
+        self._crossed([self._row(quantity=2.0)], split_word=(
+            "warning: ATTENTION: split: ZZQ.US: the SPLIT of 2 scales no units: none held "
+            "on 2025-12-30"))
 
     def test_a_ticker_change_of_it_names_both_symbols(self):
         self._crossed([self._row(quantity=1.0, symbol_new="ZZV.US")],

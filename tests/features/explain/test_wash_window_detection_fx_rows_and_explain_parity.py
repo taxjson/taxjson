@@ -149,8 +149,11 @@ class TestExplainParity(unittest.TestCase):
                  "account": "rrsp"}]}))
             r = subprocess.run(
                 [sys.executable, "-m", "taxjson.bin.taxjson_explain",
-                 "--country", "canada", "--list", str(base)],
+                 "--country", "canada", "--registered-book", "--list", str(base)],
                 cwd=REPO_ROOT, capture_output=True, text=True)
+        # (the book is a registered account's, and is given as one: as a
+        # taxable account's its TRANSFER row is refused, as the run refuses
+        # it; backlog TJ-5690)
         self.assertEqual(r.returncode, 0,
                          f"transfer-funded sale must trace: {r.stderr}")
         self.assertIn("TRF.TO", r.stdout)

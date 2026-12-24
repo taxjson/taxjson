@@ -479,6 +479,11 @@ _QTY_FIELDS = frozenset({
     # missing_history_log opening_qty).
     'trigger_qty', 'opening_qty', 'option_qty', 'covered_shares',
     'open_qty', 'remaining_qty',
+    # An ALLOWLOSS record's sale units, which the run's message puts in the
+    # line it advises (lib/loss_overrides; backlog TJ-6108: a sale of
+    # 0.0000358023 coin was advised as `0`). A `settle_apart` entry's
+    # denied amount is cut to cents before it is written.
+    'fill_of', 'settle_apart',
 })
 
 

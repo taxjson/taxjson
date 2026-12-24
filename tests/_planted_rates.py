@@ -109,12 +109,29 @@ def _restorer(p: Path) -> Callable[[], None]:
     return restore
 
 
+def as_a_run_wrote(path) -> Path:
+    """Note the rates file `path`, a project's work/to_base.csv a test
+    wrote, as the file a completed run wrote: its record, of the shape a
+    run writes, holds its bytes as `out` (its code no taxjson's, so a run
+    still fetches the rates again). A refresh moves a file no record holds
+    to work/kept/ (TJ-6212); a test that stands for an earlier run's rates
+    notes them so."""
+    from taxjson.lib import records
+    path = Path(path)
+    records.write_record(path, {"out": records.sha256_file(path), "inputs": {},
+                                "config": None, "code": "planted"})
+    return path
+
+
 def plant(path, text: str, home=None, *,
           cleanup: Optional[Callable] = None) -> Path:
     """Write `text` (a rates file) to `path`, a project's
-    work/to_base.csv, and mirror() it into `home`'s cache."""
+    work/to_base.csv, as the file a run wrote (`as_a_run_wrote`), and
+    mirror() it into `home`'s cache."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
+    if path.parent.name == "work":
+        as_a_run_wrote(path)
     mirror(path, home, cleanup=cleanup)
     return path

@@ -35,7 +35,7 @@ def _run(year, *, records=(), locked=True, book=None):
                                             taxable=True, tax_date="trade",
                                             per_account_basis=True,
                                             locked_years=(2024,) if locked else (),
-                                            locked_records=records))
+                                            locked_records=records), unconverged='caller')
     return result, err.getvalue()
 
 

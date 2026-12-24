@@ -24,6 +24,7 @@ from taxjson.lib import slip_audit as SA
 from taxjson.lib.dispatch import python_module_argv
 from taxjson.cli.checklist_run import default_run_sub
 import _paths
+from _support.ca_slip_rows import write_cad_books
 
 REPO = _paths.REPO
 
@@ -50,8 +51,9 @@ _CA = ('[settings]\nyear = 2025\ncountry = "canada"\nbase_currency = "CAD"\n'
 
 
 def _slip_project(tmp: Path) -> Path:
-    """Account a: a 100.00 Canadian dividend and its T5 (box 24);
-    account b: an input folder and no books (its run failed)."""
+    """Account a: a 100.00 Canadian dividend and its T5 (box 24), its books
+    as a run leaves them (base and native: `write_cad_books`); account b:
+    an input folder and no books (its run failed)."""
     root = tmp / "p"
     for d in ("work", "inputs/slips", "inputs/a", "inputs/b"):
         (root / d).mkdir(parents=True)
@@ -65,8 +67,7 @@ def _slip_project(tmp: Path) -> Path:
     row = {"id": "income-a", "action": "DIVIDEND", "date": "2025-04-01",
            "symbol": "ZZQ.TO", "net_amount": 100.0, "gross_amount": 100.0,
            "currency": "CAD", "account": "a"}
-    (root / "work/a_base.json").write_text(
-        json.dumps({"transactions": [row]}))
+    write_cad_books(root / "work", "a", [row])
     return root
 
 
@@ -101,11 +102,25 @@ class TestTJ0305SlipAuditNotCompared(unittest.TestCase):
             self.assertIn("(b) — tjs run", last)
             self.assertLessEqual(len(last), 100)
 
+    def test_a_base_book_without_its_native_book_is_not_compared(self):
+        # Its income in its own currency cannot be read: never compared in
+        # the base currency as if it were the slip's, but said (TJ-5674).
+        with tempfile.TemporaryDirectory() as td:
+            root = _slip_project(Path(td))
+            (root / "work/a_raw.json").unlink()
+            rep = SA.audit(root, _cfg(root))
+            # Never ok (a's T5 meets no income read, as for any account the
+            # audit cannot read), and both accounts are named as not compared.
+            self.assertNotEqual(rep["status"], "ok")
+            self.assertEqual([(e["kind"], e["account"]) for e in rep["not_compared"]],
+                             [("no-books", "a"), ("no-books", "b")])
+            self.assertIn("a: no readable work/a_raw.json — run `tjs run`",
+                          rep["not_compared"][0]["text"])
+
     def test_its_books_back_make_it_ok(self):
         with tempfile.TemporaryDirectory() as td:
             root = _slip_project(Path(td))
-            (root / "work/b_base.json").write_text(
-                json.dumps({"transactions": []}))
+            write_cad_books(root / "work", "b", [])
             rep = SA.audit(root, _cfg(root))
             self.assertEqual(rep["not_compared"], [])
             self.assertEqual(rep["status"], "ok")
@@ -181,8 +196,7 @@ class TestTJ0305SlipAuditNotCompared(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = _slip_project(Path(td))
             (root / "inputs/slips/slips.toml").unlink()
-            (root / "work/a_base.json").write_text(
-                json.dumps({"transactions": []}))
+            write_cad_books(root / "work", "a", [])
             rep = SA.audit(root, _cfg(root))
             self.assertEqual(rep["status"], "incomplete")
             self.assertEqual(self._step(root).status, "blocked")

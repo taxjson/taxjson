@@ -28,6 +28,8 @@ the venv's versions of both match the code (`scripts/editable_check.py`;
 an install keeps the version it was made at, so re-run setup after a
 version bump), installs the pre-push hook (tag guard and personal-data
 scan, below) and scaffolds your private denylist. `scripts/dev-setup.sh --hook-only` (re)installs just the hook.
+The gate's shell stage also needs shellcheck, which no lock holds: `sudo apt install shellcheck`
+(Ubuntu's package, 0.9.0 on 24.04, as CI has); `scripts/dev-setup.sh` says when it is missing.
 End users install with the one-line installer instead (README, "Install").
 
 ## Help wanted: broker exports
@@ -168,7 +170,15 @@ run recorded in `.ci/test-durations.json` (gitignored; the file size
 stands in on a fresh clone). It prints a line per module that fails
 (`-v`: every module), each failure's full output, the total and the
 slowest 15 modules, and it fails unless every module passed AND the
-tests run add up to the serial discovery's count. A module slow enough
+tests run add up to the serial discovery's count AND every test that
+skipped is held: `tests/skips_held.txt` lists the skips a run may report,
+`MODULE :: REASON` (`*` for a skip a shared helper makes; `{...}` in a
+reason stands for any text), and a skip it does not hold fails the run as
+`NEW SKIP:` with its test and reason. A test that skips tests nothing: a
+new skip is for an environment (root, a missing tool or extra, a shallow
+clone), never for an exception from the code it tests, and its line goes
+in the list with it (`tests/features/suite/test_every_skip_is_held.py`
+holds the list to the skip sites in the tree). A module slow enough
 to hold up the whole run is split into a process per test class. It
 never retries: a test that fails only in parallel shares something it
 must not — a fixed temp path, a port, a file in the checkout — and is a
@@ -178,12 +188,12 @@ Helpers, fixture text and rows that more than one test module uses live
 in `tests/_support/` (`from _support.ib_statement_rows import _trade`):
 a test module never imports another test module. `CROSS_IMPORTS_MAX` in
 `tests/test_test_layout.py` counts the imports between test modules still
-left, and only goes down; `scripts/extract_support.py TABLE` moves a
-module's shared names there, and its `--check` proves the move (its
-docstring says how). A support module's name starts with a broker, a
+left, and only goes down. A support module's name starts with a broker, a
 country or an area (`SUPPORT_PREFIXES`, the same file): a reader finds a
-helper by its subject; the B1z renames are in
-`scripts/support-renames.tsv`.
+helper by its subject. A test runs `tjs` in its own process with
+`_support.cli_inproc.inproc(root, *argv)` (through the console script's
+`main()`, its exit code as a process gives it), never a runner of its
+own or `_main()`.
 
 Or use the wrapper (serial, verbose):
 
@@ -209,153 +219,36 @@ Run taxjson on a project with the `taxjson` (`tjs`) console script, not
 Python process uses `taxjson.lib.dispatch.python_module_argv`, never
 `[sys.executable, "-m", ...]`.
 
-A change to how a report prints that means to move no byte (PLAN step 15,
-one report renderer) proves it with `scripts/style/byte_proof.py`: in a
-clone at the commit's parent and in one at the commit, each holding this
-commit's copy of the tool's files (`TOOL_FILES`: the script,
-`tests/_clockshift/sitecustomize.py`, `tests/_shimchain.py`,
-`tests/_golden.py` and `tests/_hermetic/__init__.py`), one recording at a
-time and both with one TMPDIR (a temp folder's path is labelled, but its
-length still moves a wrap or an archive's size; `--compare` refuses two
-of other lengths), `python3 scripts/style/byte_proof.py --record DIR
---jobs 3`, at the parent with `--reach-head COMMIT` and at the commit with
-`--reach-base PARENT` (each traces the files of src/taxjson the two trees
-differ in, and watches the lines its side of the diff changes), then
-`--compare BASE_DIR HEAD_DIR --trees PARENT COMMIT`, which must say
-`equal` (exit 0; exit 3, equal with a warning, means both recordings are
-of one tree). The reach gate refuses it (exit 4, naming each `file:line`,
-`(BASE)` for a line of the parent, and what it needs) unless each line
-the commit changes was reached as its rules ask (below), or is listed in
-`scripts/style/byte_proof_unreachable.txt` with a reason: `[BASE
-]src/taxjson/PATH:LINE :: TEXT :: REASON`, an entry that excuses that one
-line while it holds TEXT. As a control, record the parent twice more,
-once with a comment appended to a module of src/taxjson, each traced
-against the other as above: `--compare` must say `equal` too. The
-commands, by default: every golden book's `tjs run`, its views (../2025's
-too), the tool's `EXTRA_COMMANDS` (a few stand-alone `taxjson-*` tools
-among them; each prompt answered on the terminal, `# stdin: y`, and
-refused off it; the messages of a project edited first, `# edit: append
-PATH TEXT`, and built first when they need books, `# before: run
---no-input`, an edit after it made after it), its
-`OPTION_LINES` and every registry command's default form, `--details` and
-`--json` (these two at the first instant only); every option of the
-registry is passed by one of them or listed in `REVIEWED_OPTIONS` with its
-reason, and `--list-commands` names what they reach. `--argv FILE` adds
-lines (`BOOK ARGV...`, then `# exit N`, `# stdin: TEXT`, `# edit: OP PATH
-[TEXT]`, `# before: ARGV`), never in their stead. Each command runs on a
-fresh copy at two instants (`INSTANTS`, 21:30 in November and in March;
-the children's clock stands still, the copies' files are dated a day and a
-half earlier): at TAXJSON_WIDTH 0 and 40 and unset, stdout and stderr
-apart and merged; on a terminal (a pty of 100 columns: colour, the
-terminal's width, a prompt reading the line's stdin, then EOF); with
-stdout piped and stderr and stdin on the terminal, and the reverse; with
-stdout's reader gone (`| true`) when it wrote to stdout; with
-PYTHONIOENCODING=ascii when it wrote a byte past ASCII; and, when its
-bytes move with the width (at 40 not as at 0, or on the terminal not as
-at 0), at 120, 160, 30 and a TAXJSON_WIDTH that is not a number, on a
-terminal of 30 and of 200 columns (under out's floor and over its cap)
-and with COLUMNS=72 on the terminal and, with NO_COLOR, on pipes; a
-command that colours (`COLOURS`, or an escape on the terminal) once more
-with NO_COLOR set. Its environment is the tool's own (no NO_COLOR, LANG
-fixed, a HOME with synthetic rates), and every child runs in a network
-namespace of its own (`unshare --user --map-current-user --net`) under a
-shim that refuses each socket connect and name lookup and says so: where
-no namespace can be made the tool refuses to record. Each child leads a
-process group of its own, killed when it exits, when it is refused (900
-seconds, or a test's timeout) and when the tool dies (`setpriv --pdeathsig
-KILL`): nothing a command starts outlives it. Every file, folder and mode
-a command changes in the copy, the folder above it and HOME is recorded,
-the files as bytes; only the folders, a build record's commit and the
-package fingerprint are labelled. A command that exits 2 (a usage error)
-is refused unless its line says so (`ARGV # exit 2`; such a line passes
-no option); a line naming a
-command that pushes, installs, changes a release channel, writes outside
-the copy or reaches the network (`DENIED`: `fetch`, `channels`, `deploy`,
-`promote`; `DENIED_FORMS`: `tips --online`, `parser-check
---update-golden`), a stand-alone tool but those five, a glued `-C`, or an
-argument, edit or appended text that names a path out of the copy
-(absolute, `~`, `..`, through a link) is refused before anything runs. `--compare` checks every
-file against the recording's manifest and refuses recordings of other
-instants, passes, environments, isolation, Pythons, packages, tools,
-commands or checkouts (a clone's against an archive's). One recording of
-the defaults (1365 command lines and nine runs, 107,933 files) takes 50 to
-80 minutes at `--jobs 2` or 3, traced or not, by the machine's load (77
-minutes each, traced, at `--jobs 2` under a load of 12 to 15); a commit
-records two, its parent and itself, and `--compare` with the reach gate
-takes about a minute.
-
-What the proof shows, and what it does not. Equal bytes show that the
-parent and the commit print and write the same on the inputs recorded:
-the commands above, on the golden books, at the instants, widths and
-terminals of the passes. The reach gate (`reach_gate`) bounds how much of
-the change those inputs cover. On each side, each line the diff adds,
-changes, deletes or replaces ran: in every code object on it (a lambda
-on it called, not just the line around it); a line with no instruction of
-its own, through the part of its statement on it and each conditional
-around that part; a clause line (`else:`, `finally:`), through the first
-statement of its body. Every branch out of such a line (if, elif, while,
-a for's end, a conditional expression, each operand of an and/or, a
-comprehension's condition, a match case, an except's match) went both
-ways; a line in a
-loop's or a comprehension's body ran in two iterations of one entry of the
-loop (a closure that reads the loop's variable later differs only then);
-a default on it was used; each function whose body changed was called.
-Each changed text (a string's pieces between its format fields, of four
-characters or more) shows in the commit's recorded output; a changed file
-that is not Python was opened, and its changed lines show. Each statement
-keeps the tries, finallys and withs around it (a statement moved out of
-its try, or a call moved into one, is refused, whatever ran). A byte that changes no code (a
-comment, a blank, a line's end, a coding cookie) needs its module
-imported. What it does not show: that every input prints the same. A
-change whose bytes differ only on a value no recorded command makes (a
-thousands separator no amount of four digits reaches, a date past the
-instants, a branch taken both ways but never with the value that differs)
-escapes it; the branch, loop and text rules are what bound that, and such
-a change needs a command line that makes the value (`--argv`) or a
-reviewer who checks it.
-
-What an equal comparison is, after the fifth soundness review (Fable,
-2026-11-20; backlog TJ-4820 to TJ-4826): BASE and HEAD wrote the same
-bytes for the commands recorded, on the golden books, at the instants,
-widths and terminals of the passes, and nothing past them. The reach
-gate does not make it a proof: it asks that each changed line ran, not
-that every input prints the same, and the review passed changed bytes
-through it in five classes: a block moved into a new function with its
-text kept, which the diff aligns as unchanged (a `return` that now
-leaves only the helper); a report held back and printed at its end, so a
-crash or a stderr line part-way shows other bytes; a changed binding
-read only on lines no command ran; a difference only some data shows (no
-row, one item, an empty last column, a longer line, a text of under four
-characters, an exception no input raises); and an UNREACHABLE entry,
-which originally waived every rule of its line. TJ-4824 now requires
-`[BASE ]src/taxjson/PATH:LINE :: KIND :: TEXT :: REASON`: each entry
-waives only its named requirement kind, with the other checks on that
-line still required. Old unscoped entries are refused. This hardening
-does not establish equivalence for inputs absent from the recordings. The
-byte proof is a regression check (main against step 15's combined tip),
-not a proof; each step 15 commit is proved by structure, by AST checks
-kept with the step's records: a move by inlining each new function back
-at its call (BASE's AST required), a conversion by rewriting each op of
-a live exact Doc back to the print it is (BASE's AST required).
+A change to how a report prints that means to move no byte shows it on
+the golden books (`tests/_golden.py`): `tests/test_golden_ledgers.py` and
+`tests/test_golden_views.py` compare every output of the synthetic books
+under `tests/golden/` and their views with what was recorded, and a
+difference means behaviour changed. A change that means to move a figure
+or a message records the new answer
+(`venv/bin/python3 tests/_golden.py --update [book ...]`), and the diff of
+`expected/` is what its review reads. (Step 15's byte proof retired with
+the other one-shot migration tools, TJ-5628; git keeps it.)
 
 ### The full gate: `scripts/ci.sh`
 
 Run this before every push. It is the full local gate (fuzzers, the
 private lists); the workflow file (`.github/workflows/tests.yml`, Python
 3.12 and 3.13 on Linux) runs its stages on every pull request and push to
-`main` — lint, the architecture ratchet, consistency, tax-rules, the PII scan (generic patterns
+`main` — lint, shell (shellcheck), the architecture ratchet, consistency, tax-rules, the PII scan (generic patterns
 only: a hosted runner has no private denylist), gitleaks and the suite —
 and its checks must pass before a change lands and before a release is
 tagged (docs/releasing.md). A missing `ruff` fails
 the lint stage, and one of another version than the dev lock's
-(`requirements/dev.txt`, which CI installs) gets a note; a missing `mypy`
+(`requirements/dev.txt`, which CI installs) gets a note; a missing
+`shellcheck` fails the shell stage (`sudo apt install shellcheck`), and
+one other than 0.9.0 gets a note; a missing `mypy`
 fails the types stage (strict on the packages `pyproject.toml`'s
 `[tool.mypy]` names: model, rules, characterize and the engine; a function
 there is annotated in full, but in the engine modules its overrides table
 still silences: that list only shrinks, as step 10 types them). `scripts/dev-setup.sh` installs the lock's:
 
 ```bash
-scripts/ci.sh            # every stage: lint (ruff: critical tier, unused imports), types (mypy), consistency, tax-rules, pii, architecture, suite, no-extras, fetch-plugin, fuzzers at CI depth
+scripts/ci.sh            # every stage: lint (ruff: critical tier, unused imports), types (mypy), shell (shellcheck), consistency, tax-rules, pii, architecture, suite, no-extras, fetch-plugin, fuzzers at CI depth
 scripts/ci.sh --nightly  # fuzzers at 5000/3000/1600 books
 scripts/ci.sh --quick    # every stage but the fuzzers
 scripts/ci.sh --serial   # ...with the suite in one process (the old way; a fallback)
@@ -417,12 +310,15 @@ with the module's generator in a scratch script and shrink from there.
 ### Mutation testing
 
 `scripts/mutation_audit.py --yes` mutates the wash-relevant regions of
-the gains engines (the modules below `src/taxjson/engine/`, step 10 of the
-engine refactor) and
-`src/taxjson/lib/pipeline.py` one operator at a time and reports
+the gains engines one operator at a time: the functions its `TARGET_FUNCS`
+names, in the modules below `src/taxjson/engine/` (step 10 of the engine
+refactor) and, in `src/taxjson/lib/pipeline.py`, the three that prepare
+transfers (`_drop_self_cancelling_transfers`, `_net_cross_account_transfers`,
+`_handle_transfers`; nothing else of that file, and nothing of the
+`src/taxjson/pipeline/` package). It reports
 survivors — mutants no test kills — each by its repo-relative path.
 Triage survivors with `scripts/mutation_triage.py` (equivalent mutants vs
-genuine test gaps). **It rewrites engine files in place**: run it alone
+genuine test gaps). **It rewrites those files in place**: run it alone
 on a clean tree, never alongside edits, and if it is interrupted restore
 with `git checkout -- src/taxjson/`.
 `--list-targets` shows the regions and the parser targets without running anything.
@@ -449,10 +345,20 @@ whole run (`set_aside`) reaches, or for which a module was set aside, is flagged
 (`flagged`); a module set aside for another mutant ran for it, and flags nothing there.
 The trace decides the work, never the verdict: a kill rests on the control and its
 module alone, with and without the mutant, a survivor on all the quick modules, the
-golden books and the slow modules the trace cut. A process of the trace that cannot tell
-its test module, or ends before its last record, is counted in the report and the record
-(`lost`, `unflushed`); a run with the first, or with the second in a module of the quick
-or slow sets, is not recorded.
+golden books and the slow modules the trace cut. The trace writes each line a process
+reaches through to that process's record, before the line runs (TJ-5841), so a process
+killed at any point keeps every line it ran; each row names the file by its name in the
+tree, so a test that runs the parsers in a copy of the tree is traced as in the tree. A
+process of the trace that cannot tell its test module, or ends before its last record (a
+SIGKILL, `os._exit`), is counted in the report and the record (`lost`, `unflushed`); the
+first refuses the run, and the second is said, not refused. A record whose last write was
+cut short, that holds a line that is no record's, or that its process stopped writing (a
+file-size limit, a full disk: a `PID.torn` mark; such a write is raised into the tested
+code only when no mark can be made) is torn (`torn`): its module's lines are not all
+known, so it is in every mutant's cut, named in the record (`whole_cut`), and one set
+aside for failing flags every survivor. A run that cannot be recorded (a lost process) is refused once the trace is
+loaded, before its mutants (`--no-record` runs it as a proof), and `--trace-only` says the
+trace's losses and the modules in every cut.
 
 `--jobs N` runs N mutants at once, each in its own copy of the tree (in a temporary
 folder, the venv linked; removed at the end). A copy has a git store of its own that
@@ -493,6 +399,38 @@ reuse its `--trace-file`); a part prints no record: only a whole run is recorded
 3` (the 5e measurement, a 20-core machine at a load of 10 to 50). Record each run in
 `scripts/mutation-runs.json` after its triage.
 
+A parser owes a new run when its code has moved (TJ-5625):
+`tests/features/repo_checks/test_mutation_parser_targets.py` fails for a parser with no
+record, or whose latest record (the last one for its id) no longer stands for its code,
+and names it. The code has moved when its mutable sites (`--list-targets` counts them)
+differ from the record's `sites` by more than a tenth (`STALE_SHARE`), or when more than
+a tenth of its statements are new since the record's `tree` (comments, blank lines,
+docstrings, a re-wrap and a function moved whole count for nothing; an edited statement
+is a new one; compared where the object store holds that tree, so not in CI's shallow
+clone, where the sites decide alone). Run the parser again on a clean checkout of the
+commit that moved it (the change cannot land first: the check holds it), and add the
+record the run prints in a commit of its own on top, beside the old ones. The record
+names that commit's tree, which a rebase-merge keeps reachable through the landing
+branch. In the record, move the survivors the triage judges
+equivalent from `survived` to `equivalent`, and name the triage's backlog id in `triage`.
+A run counts only if it sampled at least 30 mutants (`MIN_SAMPLE`, TJ-5767; a parser of
+fewer sites, every one): the check also fails for a parser whose latest record sampled
+fewer, and says it owes a run of at least 30, though its code has not moved. Give
+`--sample N` (N 30 or more; `sampled` counts the mutants that ran, so more if one does not
+compile) and a `--seed` whose draw holds the functions new since the parser's latest record
+(`--list-sites` prints the draw without running). At `--jobs 2` a
+run is mostly fixed cost: the control runs every slow module that any sampled site's cut
+holds (20 to 163 modules in the five runs of 2026-12-05, 5 to 25 minutes), and each
+survivor runs the rest of the quick modules, its own slow modules (half an hour of them
+for a line every parse runs) and the golden books. Those runs took 16 to 107 minutes for
+10 to 50 mutants each, on one saved trace (1,555 test modules, 1 hour 49 minutes at
+`--jobs 2`). A run of 30 takes about two hours: Questrade's, RBC Direct's and Webull's at
+fa3a7175f took 101, 129 and 113 minutes at `--jobs 2`, after a trace of 1,564 test modules
+that took 88 minutes; a module in every cut for a torn record (`whole_cut`) adds its time
+to each mutant that reaches the slow modules. So a parser under the least sample, or one
+whose code has moved, costs a trace and about two hours. The kill rate of 30 mutants still
+carries about 14 to 18 points of error at 95%: say the sample's size with the rate.
+
 ## Adding a brokerage parser
 
 1. Subclass `BaseBrokerage` in `src/taxjson/lib/brokerages/your_broker.py` and
@@ -507,18 +445,42 @@ reuse its `--trace-file`); a part prints no record: only a whole run is recorded
    template's split-fill marks (an output order, a costing the marks must
    not see). A skip is `Outcome.skip` (the summary lists it as
    unclassified), `Outcome.nonevent` (a recognized non-event, listed
-   calmly) or `Outcome.reported` (your own note already reports it:
-   counted, not listed); `parse_file` is
+   calmly) or `Outcome.reported` (your own line already reports it:
+   counted, not listed). Define `money_of(row)`: what money or shares the
+   row's cells carry, as its UNBOOKED line would say it ('' for none;
+   `base.py` `carried_text` reads the cells, with your parser's own
+   readers). The template asks it of every row you answer a skip, a
+   non-event or a reported row without a reason, and takes a row that
+   carries some as UNBOOKED, so answer such a row yourself through
+   `self.unbooked(...)` and then `Outcome.reported`, with the row's facts.
+   A `reported` answer stands only when the parse wrote that row's line
+   (asked its key: `self.unbooked(...)`, or `self.unbooked_key(...)` for a
+   line you write yourself, in `read` or in the row's own turn) before
+   the answer, or when it says where the row is said instead:
+   `Outcome.reported(label, money_ok="...")`. A non-event that carries
+   money by design (a subtotal, a deposit) says why:
+   `Outcome.nonevent(label, money_ok="...")`. A parser that answers a
+   skip, a non-event or such a reported row and defines no `money_of` is
+   refused (a `TypeError`), and each row `read` returns keeps its cells as `cells`
+   beside its `line`: the two name an UNBOOKED row. `parse_file` is
    the base's template over them and runs the closing steps every parser
    shares. Reuse the `base.py`
    helpers (option symbol formatting, currency suffix, fee back-compute,
    dividend qty/rate extraction, `tx_roc_adjust`) instead of reinventing them,
    and follow the schema in `src/taxjson/lib/brokerages/schema.py` — it is
    enforced: `taxjson-brokerage` validates every parse against it.
-2. Count what you drop, through the template: a row the parser can't classify is
-   answered `Outcome.skip('<category>')` (see the Questrade/RBC/Coinbase
+2. Count what you drop, through the template: a row the parser can't classify
+   and that moves nothing is answered `Outcome.skip('<category>')`; one that
+   carries money or shares is UNBOOKED (step 1) (see the Questrade/RBC/Coinbase
    `classify`); the template counts each row once, so a hook never calls
    `count_skip` for a row it answers, and a move the finish makes is `recount`.
+   A count the template has no row for names its reason, or the parse
+   stops with a `TypeError`: `count_skip` and `count_nonevent` (rows `read`
+   drops) take a required `money_ok`, why the rows may carry money and
+   stay out of the books, and a `recount` that moves rows out of the
+   books (to a skip, a non-event or a reported row) gives one on the
+   Outcome it moves them to: `self.recount(Outcome.nonevent(label,
+   money_ok="..."), n)`. A move to consumed needs none.
    `taxjson-brokerage --lint` reconciles rows in vs rows out.
 3. Add the parser to `src/taxjson/parsers/registry.py`: one `ParserSpec`
    (its id, the other spellings `taxjson-brokerage --brokerage` accepts,
@@ -538,7 +500,7 @@ reuse its `--trace-file`); a part prints no record: only a whole run is recorded
    `UPDATE_GOLDEN=1 python -m unittest tests/test_parser_conformance.py` (it writes
    `expected.json`, and `expected_cash.json`, the cash events your broker's parse
    builds of the sample: `[]` for none).
-   The conformance kit (schema, golden, determinism, skip accounting, the account phase's
+   The conformance kit (schema, golden, determinism, skip accounting, the money rule, the account phase's
    signatures, detection through
    `tjs run`'s routing, the schema and the accounting under each country, the same
    rows under each country at one basis) plus a
@@ -586,10 +548,17 @@ docstring of `src/taxjson/lib/fetchers.py`; in short:
      folder: with `[settings] inputs_dir` it is the folder of exports
      every year's project shares, and `request.shared_inputs` is true),
      in a format an existing parser reads (or a `.tt` file), and return a
-     JSON-able result per account (the `--json` document). A positions
-     snapshot goes in `request.holdings` (the year's holdings folder).
-     An older core sends no `inputs` / `holdings`: fall back to
-     `request.root / "inputs"` / `request.root / "holdings"` then. Fail
+     JSON-able result per account (the `--json` document). Hand each file
+     you write under `request.inputs` to `request.shared_write(path)`:
+     with exports every year's project shares, the core says the one note
+     of such a file (it applies to every year, but the filed years whose
+     inputs close-year froze, which it names); say no such note of your
+     own. A dry run writes nothing, so it hands nothing back (its lines
+     may say where the file would go: the bundled fetcher's name the
+     shared folder). A positions snapshot goes in `request.holdings`
+     (the year's holdings folder). An older core sends no `inputs` /
+     `holdings` / `shared_write`: fall back to `request.root / "inputs"`
+     / `request.root / "holdings"` then, and skip the hand-back. Fail
      with `SystemExit("tjs fetch: ...")`, never a traceback.
    - optional: `add_arguments(parser)` (its own `tjs fetch` options;
      an option two fetchers both define is shared, so keep the
@@ -729,8 +698,11 @@ wherever they sit.
 The tests are moving into packages by rule family (`tests/rules/ca/sl/`) and by
 feature (`tests/features/<area>/`, an area of `FEATURE_AREAS` in
 tests/test_test_layout.py, one per section of docs/architecture-map.md);
-`scripts/moved.py test_fix_x` says where a module the backlog or the CHANGELOG
-names went (its docstring ends `Formerly: test_fix_x`).
+`grep -rn "Formerly: test_fix_x" tests/` says where a module the backlog or the
+CHANGELOG names went (its docstring ends `Formerly: test_fix_x`; a class split out
+of one, `Formerly: test_fix_x.TestY`;
+`tests/features/suite/test_formerly_lines_name_where_a_module_went.py` holds
+the lines true).
 
 ## Pull request checklist
 

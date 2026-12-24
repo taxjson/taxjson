@@ -86,9 +86,12 @@ def _project(tmp, *, country="canada", base="CAD", sidecar=None,
     (root / "work" / "a_kraken_transfers.json").write_text(json.dumps({
         "metadata": {"kind": "transfer_sidecar", "brokerage": "kraken"},
         "transactions": sidecar or []}))
+    # The sends of February 1 and 2 take January 31's rate, inside the rates
+    # the file holds: none is taken past its last row (TJ-6213).
     (root / "work" / "to_base.csv").write_text(
         rates or ("2025-01-01 12:00:00 USD CAD 1.40 boc\n"
-                  "2025-01-31 12:00:00 USD CAD 1.40 boc\n"))
+                  "2025-01-31 12:00:00 USD CAD 1.40 boc\n"
+                  "2025-02-28 12:00:00 USD CAD 1.40 boc\n"))
     if decisions is not None:
         (root / "inputs" / "a" / "sends.json").write_text(
             json.dumps({"sends": decisions}))

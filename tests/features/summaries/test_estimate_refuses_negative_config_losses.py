@@ -34,7 +34,7 @@ class TestEstimateConfigGuard(unittest.TestCase):
         # The config path skipped the CLI's sign/finiteness guard —
         # a "-10,000 carryover" fabricated taxable gains silently.
         from argparse import Namespace
-        from taxjson.cli.summaries import _estimate_inputs
+        from taxjson.cli.estimate_inputs import _estimate_inputs
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             (root / 'taxjson.toml').write_text(

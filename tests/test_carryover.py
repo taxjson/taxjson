@@ -18,6 +18,7 @@ from taxjson.model.transaction import TaxTransaction
 from taxjson.lib.pipeline import GainsRequest, run_gains
 from tax_rules import rule
 from taxjson.rules import ids as R
+from _support.filing_run_record import record_full_run
 
 
 def tx(action="BUYSELL", date="2025-01-15", symbol="XEI.TO", qty=0.0,
@@ -40,7 +41,7 @@ def ca_nets(claimed=None, history=CA_HISTORY):
     txs = [TaxTransaction(**d) for d in history]
     with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
         results = run_gains(txs, (), (), GainsRequest(
-            country="canada", taxable=True, phantom_hint=False))
+            country="canada", taxable=True, phantom_hint=False), unconverged='caller')
     nets = yearly_nets(results, "settle")
     return build_canada_ledger(nets, claimed or {})
 
@@ -175,7 +176,7 @@ class TestPipelineParity(unittest.TestCase):
         txs = [TaxTransaction(**d) for d in history]
         with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
             full = run_gains(txs, (), (), GainsRequest(
-                country="canada", taxable=True, phantom_hint=False))
+                country="canada", taxable=True, phantom_hint=False), unconverged='caller')
         nets = yearly_nets(full, "settle")
         for year in sorted(nets):
             with redirect_stderr(io.StringIO()), \
@@ -183,7 +184,7 @@ class TestPipelineParity(unittest.TestCase):
                 yearly = run_gains(
                     [TaxTransaction(**d) for d in history], (), (),
                     GainsRequest(country="canada", taxable=True, year=year,
-                                 phantom_hint=False))
+                                 phantom_hint=False), unconverged='caller')
             self.assertAlmostEqual(
                 nets[year]["net"], yearly["summary"]["total_gain"],
                 places=2, msg=f"year {year} diverges from pipeline")
@@ -250,6 +251,7 @@ class TestRunWrapper(unittest.TestCase):
             work.mkdir()
             (work / "margin_base.json").write_text(
                 json.dumps({"transactions": CA_HISTORY}))
+            record_full_run(root)   # carryover refuses books no full run recorded (TJ-5617)
             args = argparse.Namespace(dir=str(root), json=True)
             out = io.StringIO()
             with redirect_stdout(out), redirect_stderr(io.StringIO()):

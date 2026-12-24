@@ -11,12 +11,13 @@ import json
 import subprocess
 import tempfile
 import unittest
-from pathlib import Path
 
 from taxjson.bin.taxjson_export import render_holdings_toml
 from taxjson.lib.dispatch import python_module_argv
 import tomllib
 import _paths
+import functools
+from _support.kraken_projects import kraken_project
 
 REPO_ROOT = _paths.REPO
 HDR = ("txid,ordertxid,pair,time,type,ordertype,price,cost,fee,vol,margin,"
@@ -31,16 +32,8 @@ KR = (HDR
       + "TXA3,OA3,ZZC/CAD,2025-03-15 10:00:00.1234,buy,limit,0.000012345,"
         "12.345,0,1000000,,,\n")
 
-
-def _project(td):
-    root = Path(td)
-    (root / "inputs" / "kr1").mkdir(parents=True)
-    (root / "inputs" / "kr1" / "kr_trades.csv").write_text(KR)
-    (root / "taxjson.toml").write_text(
-        '[settings]\nlocal_timezone = "America/Toronto"\nyear = 2025\n'
-        'country = "canada"\nbase_currency = "CAD"\nsource_currencies = []\n'
-        '[accounts.kr1]\ntype = "taxable"\ncrypto = true\n')
-    return root
+# (the shared builder with this module's trades)
+_project = functools.partial(kraken_project, trades=KR)
 
 
 def _cli(root, *a):

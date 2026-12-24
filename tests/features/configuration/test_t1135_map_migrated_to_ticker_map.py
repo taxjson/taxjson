@@ -25,12 +25,10 @@ from pathlib import Path
 from tax_rules import rule
 from tax_rules.dual import cli
 from taxjson.rules import ids as R
+import functools
+from _support.qt_projects import qt_margin_project
 
-ACCT = "55500001"  # pii-ok
 
-_QT = ("Transaction Date,Settlement Date,Action,Symbol,Description,Quantity,"
-       "Price,Gross Amount,Commission,Net Amount,Currency,Account #,"
-       "Activity Type,Account Type\n")
 # 100 units at 1,500 = 150,000 CAD: foreign property above the threshold
 # only when the override calls the TSX listing a US company.
 _ROWS = [
@@ -45,13 +43,8 @@ _TOML = ('[settings]\nyear = 2025\ncountry = "canada"\n'
          'option_grant_timing_since = 2025\n\n'
          '[accounts.margin]\ntype = "taxable"\n')
 
-
-def _project(root: Path) -> Path:
-    (root / "inputs" / "margin").mkdir(parents=True)
-    (root / "inputs" / "margin" / "questrade.csv").write_text(
-        _QT + "\n".join(r.format(a=ACCT) for r in _ROWS) + "\n")
-    (root / "taxjson.toml").write_text(_TOML)
-    return root
+# (the shared builder with this module's taxjson.toml and rows)
+_project = functools.partial(qt_margin_project, toml=_TOML, rows=_ROWS)
 
 
 class TestProject(unittest.TestCase):

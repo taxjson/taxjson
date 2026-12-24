@@ -349,6 +349,22 @@ class TestOverlappingDownloads(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         self.assertEqual(len({t['id'] for t in out}), 3)
 
+    def test_an_extra_copy_keeps_its_description_before_the_tag(self):
+        # The extra fill's description is its own words, then the tag: a
+        # name-keyed ticker.map EXTRACT line still reaches it. With a blank
+        # Description the words are the Symbol Description's (S065-01).
+        # Tagged with the tag alone, the extra copy stayed on the raw
+        # listing while the rest moved, one pool split in two (TJ-5767's
+        # run of rbc_direct, #557).
+        blank = RY_BUY[:RY_BUY.rindex(',')] + ',""\n'
+        tag = "[extra copy, not in overlapping rbc_a.csv]"
+        for buy in (RY_BUY, blank):
+            with self.subTest(description=buy.rsplit(',', 1)[1].strip()):
+                txs, err, _ = parse_files({'rbc_a.csv': buy,
+                                           'rbc_b.csv': buy + buy})
+                self.assertEqual(sorted(t['description'] for t in txs),
+                                 ["ROYAL BANK X", f"ROYAL BANK X {tag}"], err)
+
     def test_other_account_is_never_deduped(self):
         other = RY_BUY.replace(ACCT, ACCT2)
         txs, err, _ = parse_files({'rbc_a.csv': RY_BUY, 'rbc_b.csv': other})

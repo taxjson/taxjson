@@ -10,6 +10,10 @@ purchase and no disposition; idle and spare are declared with no inputs
 accounts (a Canadian project blends them). Every ticker, coin and
 figure is made up.
 
+`unbuilt_project` is a folder no run made: a taxjson.toml as given and
+an empty base book in work/ for each name, for a check that reads only
+the configuration and the names of work/'s files.
+
 Shared from: test_account_lists_in_the_book_checks,
 test_account_lists_in_renames_and_journals,
 test_account_lists_in_wash_sales_and_gain_traces (tests/features/)
@@ -118,6 +122,19 @@ quantity = 30
 symbol = "XXC.TO"
 quantity = 10
 """
+
+
+def unbuilt_project(tmp: Path, toml: str, books=()) -> Path:
+    """A project folder in `tmp`/p that no run made: `toml` as its
+    taxjson.toml and an empty `work/<name>_base.json` for each of
+    `books`; its root."""
+    root = Path(tmp) / "p"
+    (root / "work").mkdir(parents=True)
+    (root / "taxjson.toml").write_text(toml, encoding="utf-8")
+    for name in books:
+        (root / "work" / f"{name}_base.json").write_text(
+            '{"transactions": []}', encoding="utf-8")
+    return root
 
 
 def account_list_books(tmp: Path) -> Path:

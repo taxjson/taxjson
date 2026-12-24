@@ -36,7 +36,7 @@
 # error, no python3) — it fails closed, never "clean" on what it could
 # not read.
 set -uo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 2
 SLUG="${TAXJSON_SLUG:-}"
 DAYS=""
 while [ $# -gt 0 ]; do
@@ -54,8 +54,8 @@ for r in public origin; do
   SLUG="$(git remote get-url "$r" 2>/dev/null | sed -nE 's#^.*github\.com[:/]+([^/]+/[^/]+)$#\1#p' | sed 's/\.git$//')"
 done
 SLUG="${SLUG:-taxjson/taxjson}"
-[[ "$SLUG" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "check-public: '$SLUG' is not OWNER/NAME" >&2; exit 2; }
-[ -z "$DAYS" ] || [[ "$DAYS" =~ ^[1-9][0-9]*$ ]] || { echo "check-public: --days takes a whole number of days (got '$DAYS')" >&2; exit 2; }
+[[ "$SLUG" =~ ^[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-]+/[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-]+$ ]] || { echo "check-public: '$SLUG' is not OWNER/NAME" >&2; exit 2; }
+[ -z "$DAYS" ] || [[ "$DAYS" =~ ^[123456789][0123456789]*$ ]] || { echo "check-public: --days takes a whole number of days (got '$DAYS')" >&2; exit 2; }
 command -v gh >/dev/null 2>&1 || { echo "check-public: gh is not installed — cannot read what GitHub serves" >&2; exit 2; }
 [ -n "${GH_TOKEN:-}" ] || gh auth status >/dev/null 2>&1 || { echo "check-public: gh is not logged in (gh auth login) — cannot read what GitHub serves" >&2; exit 2; }
 PY="$(command -v "${PYTHON:-python3}" 2>/dev/null)" || { echo "check-public: python3 is needed" >&2; exit 2; }
@@ -79,6 +79,7 @@ commits --message repos/$SLUG/commits?per_page=100$Q"
 # back) -> KIND.txt (every item, one after another), and for each item
 # KIND.d/N.txt plus a line "N<TAB>address" in KIND.idx, to name the item
 # that holds a hit (a line number in KIND.txt would not say which item).
+# shellcheck disable=SC2016 # (a Python program: nothing in it is the shell's to expand)
 SPLIT_PY='
 import json, os, sys
 kind, src, txt, idx, since = sys.argv[1:6]

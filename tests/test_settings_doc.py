@@ -155,7 +155,9 @@ class TestSettingsDocFiles(unittest.TestCase):
                 # an INTEREST line's property, a settled futures part's
                 # facts (backlog TJ-0856, TJ-0662)
                 | {f"{tt.INTEREST_SYMBOL_KEY}=", f"{tt.SETTLE_KEY}=",
-                   tt.FUTURES_SETTLEMENT_TOKEN})
+                   tt.FUTURES_SETTLEMENT_TOKEN}
+                # the key of an UNBOOKED row a line books (backlog TJ-5652)
+                | {f"{tt.ROW_KEY_KEY}="})
         self.assertEqual({k for k in want if k not in sec}, set())
 
     def test_generic_mapping_vocabulary(self):
@@ -184,6 +186,16 @@ class TestSettingsDocFiles(unittest.TestCase):
         have = _ticked(SETTINGS)
         want = set(cs.DECISIONS) | {cs.FEE_DECISION}
         self.assertEqual(want - have, set())
+
+    def test_run_problem_kinds(self):
+        # The closed set a script reads (`books_state.problems[].kind`): the
+        # docs named 9 of 28 and sent the reader to the source (backlog
+        # TJ-5879). The table holds each kind, and no other.
+        from taxjson.lib.run_problems import KINDS
+        sec = _section(SETTINGS, "### The kinds of a run-state problem")
+        self.assertIsNotNone(sec)
+        rows = re.findall(r"^\| `([a-z0-9-]+)` \|", sec, re.M)
+        self.assertEqual(rows, list(KINDS))
 
 
 class TestTaxRulesDoc(unittest.TestCase):

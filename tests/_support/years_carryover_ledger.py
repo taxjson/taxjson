@@ -34,5 +34,15 @@ def _cli(root, *args, broken=None, width="0"):
         stdin=subprocess.DEVNULL, env=env, timeout=900)
 
 
+def _ledger_on_books(root):
+    """The ledger with the year's own lock not read, the books' figure for its
+    row: what close-year and the estimate ask for (cli/carry_ledger
+    `_ledger_doc`'s `on_books`, which was `tjs carryover`'s hidden --on-books:
+    TJ-5639), as its JSON document."""
+    from pathlib import Path
+    from taxjson.cli.carry_ledger import _ledger_doc
+    return _ledger_doc(Path(root), on_books=True)
+
+
 _GAIN_2022 = ("BUYSELL 2022-02-01 09:30:00 ZZQA.TO 50 CAD 10.00 -500.00 0.00\n"
               "BUYSELL 2022-08-01 09:30:00 ZZQA.TO -50 CAD 12.00 600.00 0.00\n")

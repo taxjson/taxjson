@@ -1,5 +1,9 @@
 {
   "basis": "wash-adjusted",
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "currency": "CAD",
   "manual_check_flags": [],
   "rows": [

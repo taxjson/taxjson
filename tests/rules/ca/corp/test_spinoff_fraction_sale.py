@@ -189,6 +189,8 @@ def _project_run(td, fname, text, election='rollover_s_86_1',
         lines.append(f"{d.isoformat()} 12:00:00 USD CAD 1.40 yahoo\n")
         d += timedelta(days=1)
     (root / 'work' / 'to_base.csv').write_text(''.join(lines))
+    from _planted_rates import as_a_run_wrote
+    as_a_run_wrote(root / 'work' / 'to_base.csv')   # a refresh writes over it (TJ-6212)
     (root / 'inputs' / 'margin' / fname).write_text(text)
     res = _cli(root, 'run', '--no-input')
     pend = json.loads((root / 'work' / 'pending_elections.json').read_text())

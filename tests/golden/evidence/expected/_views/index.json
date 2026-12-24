@@ -98,5 +98,10 @@
   "view": "audit --json",
   "cwd": ".",
   "exit": 0
+ },
+ {
+  "view": "find-missing-history --json",
+  "cwd": ".",
+  "exit": 0
  }
 ]

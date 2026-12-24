@@ -19,6 +19,7 @@ import sys
 import unittest
 from pathlib import Path
 import _paths
+from _support.release_changelog import cancelled_copy, unreleased
 
 REPO_ROOT = _paths.REPO
 SRC = REPO_ROOT / "src"
@@ -54,10 +55,10 @@ def _hint_files():
             yield REPO_ROOT / fn
 
 
-def _unreleased_changelog():
-    text = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    head, _sep, _rest = text.partition("\n## v")
-    return head
+def _unreleased_changelog(text=None):
+    """CHANGELOG.md (or `text`) up to its newest release's heading: a
+    cancelled version's section under "## Unreleased" is in it (backlog TJ-5830)."""
+    return unreleased((REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8") if text is None else text)
 
 
 class TestNoPyPIInstallHints(unittest.TestCase):
@@ -98,6 +99,17 @@ class TestNoPyPIInstallHints(unittest.TestCase):
             if _PYPI_INSTALL.search(line):
                 hits.append(f"CHANGELOG.md:{n}: {line.strip()}")
         self.assertEqual(hits, [])
+
+    def test_the_unreleased_part_runs_past_a_cancelled_version(self):
+        # Backlog TJ-5830: what `scripts/release.sh --cancel` gives back to
+        # "## Unreleased" is read up to the newest release, past the
+        # "## vX.Y.Z (cancelled)" heading it leaves.
+        real = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        copy = cancelled_copy(real)
+        part = _unreleased_changelog(copy)
+        self.assertRegex(part, r"\n## v\S+ \(cancelled\)\n")
+        self.assertEqual([ln for ln in part.splitlines() if ln.startswith("- ")],
+                         [ln for ln in _unreleased_changelog().splitlines() if ln.startswith("- ")])
 
     def test_readmes_say_taxjson_is_not_on_pypi(self):
         for rel in ("README.md", "packages/taxjson-fetch/README.md"):

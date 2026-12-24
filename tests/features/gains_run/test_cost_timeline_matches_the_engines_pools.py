@@ -36,7 +36,7 @@ def engine(rows, country="canada", year=2025, **kw):
     with contextlib.redirect_stderr(err):
         return run_gains(list(rows), [], [], GainsRequest(
             country=country, taxable=True, year=year, cost_timeline=True,
-            **kw))
+            **kw), unconverged='caller')
 
 
 def by_symbol(inv, key="total_cost"):
@@ -112,7 +112,7 @@ class TestTimelineIsTheEnginesPools(unittest.TestCase):
         with contextlib.redirect_stderr(err):
             r = run_gains(list(CA_BOOK), [], [], GainsRequest(
                 country="canada", taxable=True, year=2025,
-                phantom_hint=False))
+                phantom_hint=False), unconverged='caller')
         self.assertNotIn("cost_timeline", r)
 
 

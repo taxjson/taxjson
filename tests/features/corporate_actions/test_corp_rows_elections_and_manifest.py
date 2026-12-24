@@ -299,7 +299,10 @@ class TestRbcLow(unittest.TestCase):
             self.assertEqual(len(frac), 1, other)
             self.assertAlmostEqual(frac[0]["net_amount"], 4.0)
             self.assertIn("cash-in-lieu row with no reorganization", err)
-            self.assertIn(osym, err[err.index("cash-in-lieu row with no"):])
+            # The row's facts first, its symbol among them (TJ-5663).
+            line = next(ln for ln in err.splitlines()
+                        if "cash-in-lieu row with no" in ln)
+            self.assertIn(osym, line)
 
     def test_s072_03_spinoff_temp_code_warning(self):
         from taxjson.lib.rbc_corp_actions import parse_rbc_corporate_actions

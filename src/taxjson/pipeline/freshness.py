@@ -34,10 +34,12 @@ place and its hasher are lib/records' (one for the run and the views:
 TJ-1804).
 """
 import hashlib
+import os
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from taxjson.lib.records import read_record, record_path, sha256_file, write_record
+from taxjson.lib.records import (note_written, read_record, record_path, sha256_file,
+                                 write_record)
 from taxjson.pipeline import run_state
 
 # Files in the package that are not code or data the code reads: byte
@@ -202,22 +204,40 @@ def _config_key() -> Optional[str]:
     return None if cp is None else _file_hash(Path(cp))
 
 
-# A record's hash of the bytes a run's stage wrote before that run completed
-# (`record_written`): who wrote them, read only by the sweeps
-# (pipeline/stage_table `_vouched`); the run's commit drops it.
+# A record's hash of the bytes a writer of taxjson's published last, before
+# a run completed (lib/records `note_written`: each publish, and a run's stage
+# as its build returns, `record_written`): who wrote them, read by the sweeps
+# (pipeline/stage_table `_vouched`); the run's commit makes it the record's
+# `out` (TJ-6209).
 PENDING = "pending"
 # What a record holds that freshness writes; the rest is another module's
 # (a wash pass's `wash`: lib/report_model), kept.
 _OWN = frozenset({"format", "out", "inputs", "config", "code", PENDING})
 
 
-def _write_record(out: Path, pending: Dict[str, object]) -> None:
+def _write_record(out: Path, pending: Dict[str, object]) -> bool:
     """The record of `out`: what the stage asked with (`_pending`: the
     inputs, taxjson.toml and the code as they were then) and the output's
-    hash, taken now (lib/records: written when it changed)."""
+    hash: the bytes a writer of taxjson's published last, its record's note
+    (PENDING), else the hash the record holds already (the writer published
+    those bytes again: no note), never the file read again, so a file saved
+    over since its write (a report open in an editor while the run runs) is
+    not vouched for as taxjson's (TJ-6209; lib/records: written when it
+    changed). A file of yours at the record's place, which no note writes
+    over (lib/records `note_written`), only the completed run's record
+    does, of the bytes there as the run completes (TJ-6186). False, and
+    nothing written, with no note and nothing at the record's place: none
+    could be written (a full disk)."""
     out = Path(out)
-    kept = {k: v for k, v in (read_record(out) or {}).items() if k not in _OWN}
-    write_record(out, {**kept, "out": _file_hash(out), **pending})
+    rec = read_record(out) or {}
+    digest = rec.get(PENDING) or rec.get("out")
+    if digest is None and os.path.lexists(record_path(out)):
+        digest = _file_hash(out)
+    if digest is None:
+        return False
+    kept = {k: v for k, v in rec.items() if k not in _OWN}
+    write_record(out, {**kept, "out": digest, **pending})
+    return True
 
 
 def needs_rebuild(out: Path, *inputs: Path, force: bool = False) -> bool:
@@ -289,10 +309,10 @@ def record_now(out: Path) -> List[Path]:
     if inputs is None or not out.exists():
         return []
     try:
-        _write_record(out, inputs)
+        note_written(out)           # (its bytes as its build returned)
+        return [] if _write_record(out, inputs) else [out]
     except OSError:
         return [out]
-    return []
 
 
 def record_written(out: Path) -> None:
@@ -300,34 +320,29 @@ def record_written(out: Path) -> None:
     record as PENDING, the rest of the record kept (backlog TJ-5273). A run
     that stops later vouches for nothing it built (`_is_stale` reads only
     `out`), but the bytes are still taxjson's: the next run's sweeps remove
-    such a file as one it wrote. `commit_records` drops the note when the run
-    completes. Nothing is written when the record already holds those bytes,
+    such a file as one it wrote. `commit_records` takes the note as the
+    record's `out` when the run completes. Nothing is written when the
+    record already holds those bytes,
     and a record that cannot be written (a full disk) is left: the sweeps then
     move the file aside, as one whose record holds other bytes."""
-    out = Path(out)
-    digest = _file_hash(out)
-    if digest is None:
-        return
-    rec = read_record(out) or {}
-    if digest in (rec.get("out"), rec.get(PENDING)):
-        return
-    try:
-        write_record(out, {**rec, PENDING: digest})
-    except OSError:
-        pass
+    note_written(Path(out))
 
 
 def commit_records() -> List[Path]:
     """A run completed: vouch for every output it was asked about and that
     exists now (one that it did not write, or that a stage removed, stays
-    unvouched: the sweep leaves it). Returns the outputs whose record could
-    not be written."""
+    unvouched: the sweep leaves it), as the bytes taxjson published last
+    (`_write_record`: its record's note), so a file saved over by hand since
+    the run wrote it holds other bytes than its record: no output of the
+    run's (`tjs clean` refuses it, the books it feeds are not clean,
+    TJ-6209). Returns the outputs whose record could not be written."""
     pending = run_state.current.pending_records
     unwritten: List[Path] = []
     for out, inputs in list(pending.items()):
         if out.exists():
             try:
-                _write_record(out, inputs)
+                if not _write_record(out, inputs):
+                    unwritten.append(out)
             except OSError:
                 unwritten.append(out)
     pending.clear()

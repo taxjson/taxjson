@@ -50,7 +50,7 @@ def _edge(books, sheltered=(), *, tax_date="settle", crypto=(),
         doc = run_gains(taxable, list(sheltered),
                         req=GainsRequest(country="canada", year=2025,
                                          taxable=True, tax_date=tax_date,
-                                         **req))
+                                         **req), unconverged='caller')
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         work = root / "work"

@@ -6,6 +6,10 @@
     "qt"
   ],
   "basis": "economic P/L before any wash-sale denial",
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "by": "symbol",
   "currency": "USD",
   "denied_count": 3,

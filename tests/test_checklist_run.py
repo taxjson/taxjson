@@ -55,9 +55,8 @@ class TestParallel(unittest.TestCase):
         first (TJ-3205)."""
         import concurrent.futures as cf
         import threading
-        import time
         from unittest import mock
-        started, gate = [], threading.Event()
+        started, ended, gate = [], [], threading.Event()
 
         def stops(ctx):
             started.append("a")
@@ -65,32 +64,39 @@ class TestParallel(unittest.TestCase):
 
         def slow(ctx):
             started.append("b")
-            gate.wait(5)
+            gate.wait(60)
+            ended.append("b")
             return cl.Result("b", "done", "")
 
         def queued(ctx):
             started.append("c")
             return cl.Result("c", "done", "")
         dets = {"zz-a": stops, "zz-b": slow, "zz-c": queued}
-        real_wait = cf.wait
+        real_wait, real_shutdown = cf.wait, cf.ThreadPoolExecutor.shutdown
 
-        def late_wait(*a, **kw):
+        def late_wait(fs, *a, **kw):
             # The main thread wakes late, as it can on any Python (CI's
-            # 3.13 did): the stopped check's worker is free to take "c".
-            done = real_wait(*a, **kw)
-            time.sleep(0.2)
+            # 3.13 did): here, only once the stopped check's worker has
+            # taken "c" (its future done), so the race the stop closes is
+            # run each time, on that and not on a pause (backlog TJ-5710).
+            done = real_wait(fs, *a, **kw)
+            taken = threading.Event()
+            fs[2].add_done_callback(lambda f: taken.set())
+            self.assertTrue(taken.wait(60), "the worker never took the queued check")
             return done
+
+        def shutdown(pool, wait=True, **kw):
+            if wait:                # the stop waits for the running checks: b may end
+                gate.set()
+            return real_shutdown(pool, wait=wait, **kw)
         with mock.patch.dict(cl.DETECTORS, dets), mock.patch.object(cl, "SLOW", set(dets)), \
                 mock.patch.object(cl, "step_meta", lambda sid, country: ("", "", "", sid)), \
-                mock.patch.object(cf, "wait", late_wait):
-            timer = threading.Timer(0.5, gate.set)
-            timer.start()
-            t0 = time.monotonic()
+                mock.patch.object(cf, "wait", late_wait), \
+                mock.patch.object(cf.ThreadPoolExecutor, "shutdown", shutdown):
             with self.assertRaises(KeyboardInterrupt):
                 cl._run_detectors(None, ["zz-b", "zz-a", "zz-c"], "canada", None, jobs=2)
-            timer.cancel()
+            self.assertEqual(ended, ["b"])          # b ended first
         self.assertNotIn("c", started)
-        self.assertGreaterEqual(time.monotonic() - t0, 0.4)     # b ended first
 
 
 class TestStore(unittest.TestCase):

@@ -3,6 +3,10 @@
   "as_of": "2025-04-30",
   "assumed_zero": [],
   "basis": "current_year",
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "charge_interest": 275.74,
   "credit_interest": 50.47,
   "current_net_tax": 9727.94,

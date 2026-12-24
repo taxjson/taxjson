@@ -1,6 +1,13 @@
 {
   "added": [],
   "added_in_books": [],
+  "books_built": true,
+  "books_not_built": [],
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
+  "books_unread": [],
   "edited": [],
   "edited_replaces": [],
   "ended": [],
@@ -13,7 +20,7 @@
   "removed_by_you": [],
   "retracted": [],
   "retracted_but_edited": [],
-  "schema_version": 1,
+  "schema_version": 2,
   "ticker_changed": [],
   "ticker_map_decides": [],
   "unknown_figi": [],

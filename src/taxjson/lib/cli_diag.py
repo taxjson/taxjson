@@ -21,7 +21,10 @@ import contextlib
 import re
 import sys
 from typing import (Any, Callable, Dict, Iterable, Iterator, Optional,
-                    Tuple)
+                    Tuple, Union)
+
+from taxjson.lib.exit_codes import EXIT_BROKEN_PIPE as BROKEN_PIPE_EXIT
+from taxjson.lib.exit_codes import EXIT_FAILURE, EXIT_INPUT, EXIT_INTERRUPTED
 
 
 def warn(prog: str, msg: str, details=()) -> None:
@@ -172,8 +175,8 @@ class OutputWriteError(OSError):
     file and the wrong direction (re-audit A2-0707)."""
 
 
-def write_text_atomic(path, text: str, encoding: str = "utf-8") -> None:
-    """Write `text` to `path` through a temp file of this write's own
+def write_text_atomic(path, text: Union[str, bytes], encoding: str = "utf-8") -> None:
+    """Write `text` (bytes as they are) to `path` through a temp file of this write's own
     in the same folder (`<path>.<random>.part`; the old contents stay
     until the new ones are complete). A failure raises OutputWriteError
     naming `path` and leaves no .part behind. The temp is created fresh
@@ -218,8 +221,9 @@ class InputContentError(ValueError):
 
 
 # Exit status of a tool whose reader went away (`taxjson-x | head`): the
-# shell's 128 + SIGPIPE, with no traceback (re-audit A2-1426 / A2-1417).
-BROKEN_PIPE_EXIT = 141
+# shell's 128 + SIGPIPE, with no traceback (re-audit A2-1426 / A2-1417), the
+# table's code for it (lib/exit_codes).
+# (BROKEN_PIPE_EXIT, imported above from lib/exit_codes: EXIT_BROKEN_PIPE.)
 
 
 def tolerant_stdout() -> None:
@@ -250,15 +254,13 @@ def _stdout_closed_exit() -> None:
     raise SystemExit(BROKEN_PIPE_EXIT)
 
 
-def _flush_stdout(prog=None, *, outermost: bool = False,
-                  failed: bool = False) -> None:
+def _flush_stdout(prog=None, *, failed: bool = False) -> None:
     """Flush stdout at the top of the process. Output a full disk
     refused is said in one line naming `prog` (none given: not said):
     the command's error, exit 2, when it ended well; `failed`, it ends
     with an exit of its own other than 0 (an error, a finding), which it
-    keeps (backlog TJ-4831). `outermost`: no command runs this one, so
-    output its guard sent to /dev/null (_RoomGuard) is said too; a
-    command run inside another leaves that to the outer one."""
+    keeps (backlog TJ-4831). Output its guard sent to /dev/null
+    (_RoomGuard) is said too."""
     try:
         sys.stdout.flush()
     except BrokenPipeError:
@@ -271,16 +273,15 @@ def _flush_stdout(prog=None, *, outermost: bool = False,
             if prog is not None:
                 error(prog, describe_input_error(e))
                 if not failed:
-                    raise SystemExit(2)
+                    raise SystemExit(EXIT_INPUT)
     except (ValueError, AttributeError):
         pass
     guard = _GUARDS.get("stdout")
-    if prog is not None and outermost and guard is not None \
-            and guard.lost is not None:
+    if prog is not None and guard is not None and guard.lost is not None:
         lost, guard.lost = guard.lost, None     # said once
         error(prog, describe_input_error(lost))
         if not failed:
-            raise SystemExit(2)
+            raise SystemExit(EXIT_INPUT)
 
 
 def _stdout_to_devnull() -> None:
@@ -473,7 +474,7 @@ def labelled_usage_errors() -> None:
     argparse.ArgumentParser.error = _argparse_error
 
 
-def run_top_level(prog, fn, *a, interrupt_note="", nested=False, **kw):
+def run_top_level(prog, fn, *a, interrupt_note="", **kw):
     """Run a command's main at the top of the process (the `taxjson`
     entry point and every `taxjson-*` console script): Ctrl-C is one
     `<prog>: interrupted` line with exit 130 (re-audit A2-0782 /
@@ -481,21 +482,20 @@ def run_top_level(prog, fn, *a, interrupt_note="", nested=False, **kw):
     stdout pipe exits 141 quietly (A2-0785), and a usage error carries
     the house label (labelled_usage_errors). A standard stream closed at
     the start is /dev/null, and one a full device refuses is guarded
-    (_closed_streams_to_devnull, _RoomGuard: backlog TJ-4831). Around a
-    tool run in-process by another, `nested`: its Ctrl-C must stop the
-    whole run, so it goes on to the caller (backlog TJ-1413)."""
-    if not nested:
-        _closed_streams_to_devnull()
+    (_closed_streams_to_devnull, _RoomGuard: backlog TJ-4831). Never
+    around a command another runs (cli/main `main` refuses one inside a
+    command, TJ-5931; a tool run in this process is under guard_main
+    alone, so its Ctrl-C goes on to the caller, backlog TJ-1413)."""
+    _closed_streams_to_devnull()
     tolerant_stdout()
     labelled_usage_errors()
     from taxjson.lib import out as _out
-    with (contextlib.nullcontext() if nested else _guarded_streams()):
-        return _run_guarded(prog, fn, a, kw, interrupt_note, nested, _out)
+    with _guarded_streams():
+        return _run_guarded(prog, fn, a, kw, interrupt_note, _out)
 
 
 def _run_guarded(prog: Any, fn: Callable[..., Any], a: Tuple[Any, ...],
-                 kw: Dict[str, Any], interrupt_note: Any, nested: bool,
-                 _out: Any) -> Any:
+                 kw: Dict[str, Any], interrupt_note: Any, _out: Any) -> Any:
     """run_top_level's command, its streams set up."""
     try:
         # A message of more than one line shown to a person owes one
@@ -504,7 +504,7 @@ def _run_guarded(prog: Any, fn: Callable[..., Any], a: Tuple[Any, ...],
         with _out.settling_streams():
             r = fn(*a, **kw)
         _flush_stdout(prog() if callable(prog) else prog,
-                      outermost=not nested, failed=r not in (None, 0))
+                      failed=r not in (None, 0))
         return r
     except SystemExit as e:
         if e.code is not None and not isinstance(e.code, int):
@@ -514,13 +514,11 @@ def _run_guarded(prog: Any, fn: Callable[..., Any], a: Tuple[Any, ...],
         # Output a full device refused: said, as when it returns (exit
         # 2 for one that ended well; another exit is kept).
         _flush_stdout(prog() if callable(prog) else prog,
-                      outermost=not nested, failed=e.code not in (None, 0))
+                      failed=e.code not in (None, 0))
         raise
     except BrokenPipeError:
         _stdout_closed_exit()
     except KeyboardInterrupt:
-        if nested:
-            raise
         try:
             sys.stdout.flush()
         except Exception:                                # noqa: BLE001
@@ -532,7 +530,7 @@ def _run_guarded(prog: Any, fn: Callable[..., Any], a: Tuple[Any, ...],
         note_ = interrupt_note() if callable(interrupt_note) \
             else interrupt_note
         error(prog, "interrupted" + (f" — {note_}" if note_ else ""))
-        raise SystemExit(130)
+        raise SystemExit(EXIT_INTERRUPTED)
 
 
 def describe_input_error(exc: BaseException) -> str:
@@ -681,10 +679,10 @@ def guard_main(prog: str, *, value_errors: bool = False):
                 _stdout_closed_exit()       # quiet, exit 141
             except _INPUT_ERRORS + (json.JSONDecodeError, OSError) as e:
                 error(prog, describe_input_error(e))
-                raise SystemExit(2)
+                raise SystemExit(EXIT_INPUT)
             except (InputContentError, FuturesSymbolError) as e:
                 error(prog, str(e))
-                raise SystemExit(2)
+                raise SystemExit(EXIT_INPUT)
             except TypeError as e:
                 from taxjson.model import money as M
                 if not isinstance(e, M.MoneySiteError):
@@ -692,17 +690,17 @@ def guard_main(prog: str, *, value_errors: bool = False):
                 # Exact money's stop: the site, to report, not a
                 # traceback (TJ-3104).
                 error(prog, M.stopped_text(e.site, e.cause))
-                raise SystemExit(1)
+                raise SystemExit(EXIT_FAILURE)
             except ValueError as e:
                 if not value_errors:
                     raise
                 error(prog, str(e))
-                raise SystemExit(2)
+                raise SystemExit(EXIT_INPUT)
             except RuntimeError as e:
                 if not _is_symlink_loop(e):
                     raise
                 error(prog, describe_input_error(e))
-                raise SystemExit(2)
+                raise SystemExit(EXIT_INPUT)
         return wrapper
     return deco
 

@@ -3,6 +3,9 @@
 Formerly: test_refactor_step1"""
 import argparse
 import ast
+import contextlib
+import io
+import os
 import re
 import subprocess
 import sys
@@ -11,9 +14,11 @@ from pathlib import Path
 from unittest import mock
 
 from _run_patch import _holders, patch_run
+from _support.cli_inproc import tool_inproc
+from _support.suite_projects import taxable_tt_project
+from _tmpfiles import private_dir
 from taxjson.bin import taxjson_run as R
 from taxjson.cli import parser
-from taxjson.cli.common import _self_cmd
 from taxjson.pipeline.dispatch import run_cmd
 from taxjson.pipeline import messages, run_state, stages, tools
 import _paths
@@ -35,17 +40,42 @@ class TestTheEntryPointHoldsNoCode(unittest.TestCase):
             ast.dump(guard),
             ast.dump(ast.parse('if __name__ == "__main__":\n    main()\n').body[0]))
 
-    def test_no_command_module_over_3000_lines(self):
-        long = [p.name for p in (SRC / "cli").glob("*.py")
-                if p.read_text("utf-8").count("\n") > 3000]
-        self.assertEqual(long, [])
+    # The cap, and a margin under it that fails as the cap does: a module
+    # entering the last MARGIN lines is split then, by moving whole functions
+    # to a module of their own, before a fix made under the cap gets squeezed
+    # to fit (the 2026-12-04 audit). The margin named the near modules only in
+    # the message of a failure that needed one over the cap, so a module 33
+    # lines from it went unseen (the 2026-12-05 re-read).
+    CAP, MARGIN = 3000, 100
+
+    def test_no_command_module_over_2900_lines(self):
+        lines = {p.name: p.read_text("utf-8").count("\n") for p in (SRC / "cli").glob("*.py")}
+        limit = self.CAP - self.MARGIN
+        self.assertEqual(sorted(f"{n} ({k})" for n, k in lines.items() if k > limit), [],
+                         f"over {limit} lines, within {self.MARGIN} of the {self.CAP}-line cap: move "
+                         f"whole functions to a module of their own (cli/fetch from cli/setup)")
+
+    def test_the_margin_is_a_check(self):
+        # A module of CAP - MARGIN + 1 lines fails it; one of CAP - MARGIN passes.
+        limit = self.CAP - self.MARGIN
+        self.assertEqual((limit, self.CAP), (2900, 3000))
+        for k, fails in ((limit, False), (limit + 1, True)):
+            with self.subTest(lines=k):
+                with mock.patch.object(Path, "read_text", lambda _p, *_a, **_k: "\n" * k):
+                    if fails:
+                        with self.assertRaises(AssertionError):
+                            self.test_no_command_module_over_2900_lines()
+                    else:
+                        self.test_no_command_module_over_2900_lines()
 
 
 class TestEachGroupRegistersItsCommands(unittest.TestCase):
     """A command's parser sits beside its handler: `register` in the group
     module, called by `_build_parser`, which keeps only `help` (it closes over
     the top parser)."""
-    NOT_GROUPS = {"__init__", "checklist_run", "common", "main", "parser"}
+    NOT_GROUPS = {"__init__", "books_checks", "books_state", "carry_ledger", "checklist_run",
+                  "command_checks", "common", "estimate_amt", "estimate_inputs", "freeze", "main",
+                  "parser"}
 
     @staticmethod
     def _registered_by(group):
@@ -408,74 +438,255 @@ class TestPatchRun(unittest.TestCase):
         self.assertIn(messages, _holders("_step"))
 
 
-class TestNestedCommandKeepsTheOutersName(unittest.TestCase):
-    """TJ-1408, TJ-1410: `tjs amt` runs the estimate in this process; on an
-    installed `tjs` its errors then said `tjs estimate: error`, and `--details`
-    was off for what followed."""
+class TestNoCommandRunsMainInsideItself(unittest.TestCase):
+    """TJ-5931: a command another builds on is a function call (TJ-5920:
+    `_ledger_run`, `_estimate_run`, `_harvest_run`), so `main` called inside
+    a command is refused, never run as a second top level (it would close the
+    outer command's log and say its once-only warnings again); the caller's
+    state is kept. At the top, the caller's name and --details come back when
+    the command ends, as they did for `tjs amt`'s nested estimate (TJ-1408,
+    TJ-1410)."""
 
-    def _nested_main(self, nested):
+    def test_a_main_inside_a_command_is_refused(self):
+        top = mock.Mock()
         with mock.patch.object(run_state, "current_cmd", "amt"), \
                 mock.patch.object(run_state, "current_details", True), \
                 mock.patch.object(run_state, "in_main", True), \
-                mock.patch("taxjson.lib.cli_diag.run_top_level", nested):
-            try:
+                mock.patch("taxjson.lib.cli_diag.run_top_level", top):
+            with self.assertRaisesRegex(RuntimeError, "main called inside a command"):
                 R.main()
-            except SystemExit as e:
-                self.assertEqual(e.code, 1)
+            top.assert_not_called()
             self.assertEqual((run_state.current_cmd, run_state.current_details,
                               run_state.in_main), ("amt", True, True))
 
-    def test_restored_when_the_nested_command_returns(self):
-        def nested(_prog, _main, **_kw):
-            run_state.current_cmd = "estimate"
-            run_state.current_details = False
-        self._nested_main(nested)
+    def test_the_command_log_counts_no_nested_main(self):
+        # TJ-5976: the nested path TJ-5931 refused left its branch in
+        # lib/command_log: `console(nested=True)` and the depth it counted,
+        # which `begin` read. `main` is the one caller, at the top, once.
+        import inspect
+        from taxjson.lib import command_log
+        self.assertEqual(list(inspect.signature(command_log.console).parameters), [])
+        self.assertFalse(hasattr(command_log._State(), "depth"))
+        self.assertNotIn("depth", inspect.getsource(command_log.begin))
 
-    def test_restored_when_the_nested_command_fails(self):
-        def nested(_prog, _main, **_kw):
+    def test_at_the_top_the_callers_state_comes_back(self):
+        def command(_prog, _main, **kw):
+            self.assertEqual(sorted(kw), ["interrupt_note"])
+            self.assertIs(run_state.in_main, True)
             run_state.current_cmd = "estimate"
             run_state.current_details = False
-            raise SystemExit(1)
-        self._nested_main(nested)
+            if fails:
+                raise SystemExit(1)
+        for fails, code in ((False, 0), (True, 1)):
+            with self.subTest(fails=fails), \
+                    mock.patch.object(run_state, "current_cmd", ""), \
+                    mock.patch.object(run_state, "current_details", True), \
+                    mock.patch("taxjson.lib.cli_diag.run_top_level", command):
+                self.assertEqual(tool_inproc(R.main, prog="tjs")[0], code)
+                self.assertEqual((run_state.current_cmd, run_state.current_details,
+                                  run_state.in_main), ("", True, False))
+
+
+class TestACallForADocumentKeepsTheCallersState(unittest.TestCase):
+    """TJ-5639, TJ-5915: the ledger and the estimate a command builds on are
+    calls in this process (cli/carry_ledger `_ledger_run`, cli/estimate
+    `_estimate_run`), each run in this process as cli/main's dispatcher runs
+    the command. Each
+    guard by what it does (the review of 2026-12-11): what the call said and
+    its caller dropped is said again (pipeline/run_state `nested_command`); an
+    error after the call names the caller (the restore); the estimate runs as
+    `tjs estimate --json`, so a line it says only with --details is not
+    relayed in a default view; an input it cannot read keeps amt at exit 2.
+    The callee is faked; the project is a made-up Canadian one."""
+
+    KEY = ("zz-made-up-once", 1)
+    SAID = "a made-up warning said once"
+
+    def setUp(self):
+        self.root = taxable_tt_project(Path(private_dir()) / "p")
+        for p in (mock.patch.dict(os.environ, {"TAXJSON_WIDTH": "0"}),
+                  mock.patch.object(run_state, "current_cmd", "close-year"),
+                  mock.patch.object(run_state, "current_details", True),
+                  # (the dispatcher's checks of the command's own: none apply)
+                  mock.patch("taxjson.cli.command_checks._enforce_command_country"),
+                  mock.patch("taxjson.cli.command_checks._refuse_no_input_books")):
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(run_state.current.shown.discard, self.KEY)
+
+    def _say_once(self, *_a, **_kw):
+        messages._say_once(self.KEY, "warning", self.SAID)
+
+    def _caller(self):
+        """`tjs close-year --details`, before each call (a subtest's fault
+        reaches no other)."""
+        run_state.current_cmd, run_state.current_details = "close-year", True
+        run_state.current.shown.discard(self.KEY)
+
+    def _calls(self):
+        """(name, the call, its callee) of each."""
+        from taxjson.cli import carry_ledger, estimate
+        return (("ledger", lambda: carry_ledger._ledger_run(self.root),
+                 "taxjson.cli.carry_ledger._carryover_main"),
+                ("estimate", lambda: estimate._estimate_run(self.root),
+                 "taxjson.cli.estimate.cmd_estimate"))
+
+    def test_what_the_call_said_and_the_caller_dropped_is_said_again(self):
+        for name, call, callee in self._calls():
+            self._caller()
+            with self.subTest(name), mock.patch(callee, self._say_once):
+                self.assertIn(self.SAID, call().stderr)
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    self._say_once()        # the caller, or a later command
+                self.assertIn(self.SAID, err.getvalue())
+
+    def test_an_error_after_the_call_names_the_caller(self):
+        def returns(*_a, **_kw):
+            return None
+
+        def interrupted(*_a, **_kw):
+            raise KeyboardInterrupt
+        for name, call, callee in self._calls():
+            for fake in (returns, interrupted):
+                self._caller()
+                with self.subTest(name, callee_does=fake.__name__), \
+                        mock.patch(callee, fake):
+                    with contextlib.suppress(KeyboardInterrupt):
+                        call()
+                    self.assertEqual((run_state.current_cmd, run_state.current_details),
+                                     ("close-year", True))
+                    with self.assertRaises(SystemExit) as cm:
+                        messages._die("a made-up stop")
+                    self.assertEqual(str(cm.exception.code),
+                                     "tjs close-year: error: a made-up stop")
+
+    def test_a_line_the_estimate_says_only_with_details_is_not_relayed(self):
+        # (as reconcile-slips' crypto note is, cli/file; the estimate's own
+        # text view reads --details too)
+        from taxjson.cli import estimate
+        from taxjson.cli.common import child_messages, relay_messages
+
+        def cmd(*_a, **_kw):
+            if run_state.current_details:
+                messages._say("note", "a made-up line said only with --details")
+        run_state.current_details = False       # the caller's default view
+        with mock.patch.object(estimate, "cmd_estimate", cmd):
+            res = estimate._estimate_run(self.root)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            relay_messages(child_messages(res.stderr))
+        self.assertNotIn("only with --details", res.stderr + err.getvalue())
+
+    def test_close_year_counts_what_it_showed_of_the_estimate_not_the_ledger(self):
+        # TJ-5950: close-year ran the estimate, then the ledger (the check of
+        # a claim's split, `_gain_left_out`), then relayed the estimate's
+        # messages: the ledger's said-once mark, never shown, counted as said,
+        # and the estimate's, shown, did not. What was shown counts, and only
+        # that.
+        from taxjson.cli import file as cli_file
+        from taxjson.lib.json_out import json_out
+        from taxjson.project.settings import Settings
+        est_key, ledger_key = ("zz-made-up-estimate-once", 1), ("zz-made-up-ledger-once", 1)
+        for k in (est_key, ledger_key):
+            run_state.current.shown.discard(k)
+            self.addCleanup(run_state.current.shown.discard, k)
+        est = {"losses_opening": 0.0, "losses_created": 0.0, "losses_applied": 0.0,
+               "losses_unused": 0.0, "carry_sources": {}}
+
+        def estimate(*_a, **_kw):
+            messages._say_once(est_key, "warning", "a made-up warning the estimate says once")
+            json_out({"estimate": est, "filing": {"totals": {"gain": 10.0}},
+                      "totals": {"realized": 10.0}}, said=None)
+
+        ledger_ran = []
+
+        def ledger(*_a, **_kw):
+            ledger_ran.append(1)
+            messages._say_once(ledger_key, "warning", "a made-up warning the ledger says once")
+            json_out({"rows": []}, said=None)
+        cfg = {"settings": Settings.from_table({"year": 2025, "country": "canada",
+                                                "province": "ON"}),
+               "carryover": {"claimed": {"2024": 40.0}}}
+        err = io.StringIO()
+        with mock.patch("taxjson.cli.estimate.cmd_estimate", estimate), \
+                mock.patch("taxjson.cli.carry_ledger._carryover_main", ledger), \
+                contextlib.redirect_stderr(err):
+            cli_file._carryforwards_for_lock(self.root, cfg)
+        self.assertIn("the estimate says once", err.getvalue())
+        self.assertNotIn("the ledger says once", err.getvalue())
+        self.assertEqual(ledger_ran, [1])       # (the ledger ran after the estimate)
+        self.assertIn(est_key, run_state.current.shown)
+        self.assertNotIn(ledger_key, run_state.current.shown)
+
+    def test_an_input_the_estimate_cannot_read_keeps_amt_at_exit_2(self):
+        from taxjson.cli import estimate
+        from taxjson.cli.amt_instalments import cmd_amt
+        from taxjson.lib.json_input import InputFileError
+
+        def cmd(*_a, **_kw):
+            raise InputFileError("work/zz_gains.json: not valid JSON (made up)")
+        args = argparse.Namespace(dir=str(self.root), cmd="amt", year=None, json=False,
+                                  details=False, other_income=None, other_losses=None,
+                                  deductions=None, carrying_charges=None, province=None)
+        err = io.StringIO()
+        with mock.patch.object(estimate, "cmd_estimate", cmd), \
+                mock.patch.object(run_state, "current_cmd", "amt"), \
+                contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
+            cmd_amt(args)
+        self.assertEqual(cm.exception.code, 2, err.getvalue())
+        said = " ".join(err.getvalue().split())
+        self.assertIn("tjs amt: error: could not compute the estimate it builds on", said)
+        self.assertEqual(said.count("work/zz_gains.json: not valid JSON (made up)"), 1, said)
 
 
 class TestCtrlCInANestedCommand(unittest.TestCase):
     """TJ-1413: it became rc 130 from dispatch.run_cmd, which a caller reads as
-    a failed child: close-year went on with a carry-back of 0."""
+    a failed child: close-year went on with a carry-back of 0. A command
+    another builds on is a function call now (TJ-5920: the ledger's
+    `_ledger_run`), and `tjs` run as a tool command inside a command is
+    refused, its command never run (cli/main `main`, TJ-5931): a Ctrl-C in
+    the call reaches the command making it, which stops with one line."""
+
+    def test_tjs_as_a_tool_command_inside_a_command_is_refused(self):
+        ran = mock.Mock(return_value=None)
+        with patch_run("_main", ran), \
+                mock.patch.object(run_state, "in_main", True):
+            r = run_cmd(tools._cmd("taxjson-run") + ["-C", ".", "carryover", "--json"],
+                        capture_output=True)
+        ran.assert_not_called()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("main called inside a command", r.stderr)
 
     def test_it_reaches_the_command_running_it(self):
-        def interrupted():
+        from taxjson.cli import carry_ledger
+
+        def interrupted(*_a, **_kw):
             raise KeyboardInterrupt
-        with patch_run("_main", interrupted), \
-                mock.patch.object(run_state, "in_main", True), \
+        with mock.patch.object(carry_ledger, "_carryover_main", interrupted), \
                 self.assertRaises(KeyboardInterrupt):
-            run_cmd(_self_cmd(Path("."), "carryover", "--json"),
-                    capture_output=True)
+            carry_ledger._ledger_run(Path(private_dir()))
 
     def test_the_outer_command_stops_with_one_line_and_exit_130(self):
         code = (f"import sys; sys.path.insert(0, {str(_paths.TESTS)!r})\n"
                 "from pathlib import Path\n"
                 "from _run_patch import patch_run\n"
                 "from taxjson.bin import taxjson_run as R\n"
-                "from taxjson.cli.common import _self_cmd\n"
-                "from taxjson.pipeline.dispatch import run_cmd\n"
-                "calls = []\n"
+                "from taxjson.cli import carry_ledger\n"
+                "def interrupted(*_a, **_kw):\n"
+                "    raise KeyboardInterrupt\n"
+                "carry_ledger._carryover_main = interrupted\n"
                 "def fake():\n"
-                "    calls.append(1)\n"
-                "    if len(calls) > 1:\n"
-                "        raise KeyboardInterrupt\n"
-                "    run_cmd(_self_cmd(Path('.'), 'carryover', '--json'),\n"
-                "            capture_output=True)\n"
+                "    carry_ledger._ledger_run(Path('.'))\n"
                 "    print('carried on after the interrupt')\n"
                 "patch_run('_main', fake).start()\n"
                 "R.main()\n")
         r = subprocess.run([sys.executable, "-c", code], capture_output=True,
-                           text=True, stdin=subprocess.DEVNULL)
+                           text=True, stdin=subprocess.DEVNULL, cwd=private_dir())
         self.assertEqual(r.returncode, 130, r.stderr)
         self.assertNotIn("carried on", r.stdout)
         self.assertEqual(r.stderr.count("interrupted"), 1, r.stderr)
         self.assertNotIn("Traceback", r.stderr)
-
 
 if __name__ == "__main__":
     unittest.main()

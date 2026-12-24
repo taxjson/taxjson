@@ -41,7 +41,7 @@ def _audit_books(parsed, books, *, country="canada", year="2025",
                               req=GainsRequest(country=country,
                                                year=int(year),
                                                taxable=True,
-                                               phantom_hint=False))
+                                               phantom_hint=False), unconverged='caller')
         (p / "check.json").write_text(json.dumps(
             {"transactions": saved["transactions"]}, default=str))
         return _audit(["--country", country, "--year", year,

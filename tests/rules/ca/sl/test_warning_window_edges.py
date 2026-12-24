@@ -97,7 +97,7 @@ class TestPartialTaintWarningWindowEdge(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()):
                 res = run_gains(copy.deepcopy(book), [], [], req=GainsRequest(
                     country="canada", year=2026, taxable=True,
-                    incomplete_history=ph))
+                    incomplete_history=ph), unconverged='caller')
         return [w for w in res.get("superficial_loss_warnings") or []
                 if w.get("acquisition_date") == rebuy_date]
 

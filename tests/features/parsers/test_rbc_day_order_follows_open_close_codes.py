@@ -465,6 +465,35 @@ class TestTheDayOrder(_OrderSaid, unittest.TestCase):
         self.assertEqual(trades, [(3.0, "C"), (-3.0, "O")])
         self.assertNotIn("open/close order", err)
 
+    def test_a_series_rbc_describes_two_ways_is_one_series(self):
+        # TJ-5757: RBC re-describes a contract over time (one code, two
+        # descriptions) and the code map keeps the first, so the 2024
+        # purchase backs the 2025 sale: the sale listed below the day's
+        # purchase stays first, with no ATTENTION. Read by the rows' own
+        # text, the later rows were another series with nothing held
+        # (TJ-5767's run of rbc_direct, #44): the purchase moved before
+        # the sale, and an ATTENTION named a symbol the books do not hold.
+        old = "CALL .QRL   06/18/27    38 QRL TELECOM INC"
+        new = "CALL .QRL.B   06/18/27    38 QRL TELECOM INC"
+
+        def trade(date, settle, activity, qty, px, value, desc):
+            return row(date, activity, "8ZZZZZ1", "", qty, px, value, "CAD",
+                       desc, settle=settle, acct=A1)
+        d24, d25 = ("December 9, 2024", "December 10, 2024"), \
+            ("December 8, 2025", "December 9, 2025")
+        txs, err, _ = parse_files({
+            "rbc_2024.csv": trade(*d24, "Buy", "4", "2.80", "-1130.70",
+                                  f"{old} DA OPEN CONTRACT"),
+            "rbc_2025.csv": trade(*d25, "Buy", "4", "6.00", "-2410.70",
+                                  f"{new} DA OPEN CONTRACT")
+            + trade(*d25, "Sell", "-4", "5.10", "2029.30",
+                    f"{new} CA CLOSE CONTRACT")}, header=HDR)
+        self.assertEqual({t["symbol"] for t in txs}, {"QRL270618C00038000.TO"})
+        self.assertEqual(_times(txs, "QRL270618C00038000.TO", "2025-12-08"),
+                         [("09:30:00", -4.0, "C"), ("09:30:01", 4.0, "O")])
+        self.assertNotIn("open/close order", err)
+        self.assertNotIn("ATTENTION", err)
+
     def test_a_series_ended_by_an_assignment(self):
         txs, err, _ = parse_files(
             {"a.csv": _interest(DEC) + _assigned("June 20, 2025", 3)

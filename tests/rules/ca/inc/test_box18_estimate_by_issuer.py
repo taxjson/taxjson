@@ -15,6 +15,8 @@ from pathlib import Path
 from tax_rules import rule
 from taxjson.rules import ids as R
 from _style import CapturedWidth
+from _support.ca_box18_split import write_split
+from _support.suite_projects import append_capital_gains_dividends as _cgd
 
 
 # Captured output (TAXJSON_WIDTH=0, as scripts/ci.sh runs the suite):
@@ -49,16 +51,6 @@ def _t(action, date, sym, qty=0.0, net=0.0, cur="CAD", **kw):
     return d
 
 
-def _cgd(root, *entries):
-    """[[capital_gains_dividends]] entries (symbol, account) for 2025,
-    amount "all", appended to taxjson.toml."""
-    with (root / "taxjson.toml").open("a") as f:
-        for sym, acct in entries:
-            f.write(f'\n[[capital_gains_dividends]]\nsymbol = "{sym}"\n'
-                    f'year = 2025\namount = "all"\n'
-                    + (f'account = "{acct}"\n' if acct else ""))
-
-
 # ------------------------------------------------------------- A2-1593
 class TestBox18EstimateByIssuer(unittest.TestCase):
     """_box18_into_estimate moves a mapped T5 box 18 amount out of the
@@ -70,7 +62,8 @@ class TestBox18EstimateByIssuer(unittest.TestCase):
 
     @rule(R.CA_INC_06)
     def test_each_issuer_leaves_its_own_bucket(self):
-        from taxjson.cli import summaries as cli_summaries
+        from taxjson.cli import common as cli_common
+        from taxjson.cli import estimate_inputs as cli_estimate_inputs
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             (root / "taxjson.toml").write_text(
@@ -84,9 +77,12 @@ class TestBox18EstimateByIssuer(unittest.TestCase):
             _doc(root / "work" / "margin_raw.json", rows)
             _doc(root / "work" / "margin_base.json", rows)
             _cgd(root, ("ZZS.TO", ""), ("ZZF.US", ""))
+            write_split(root)       # the run's split, the one the estimate reads
             est = {"div_ca": 500.0, "div_foreign": 300.0}
             fb = {"margin": 300.0}
-            cli_summaries._box18_into_estimate(root, est, ["margin"], 2025, fb)
+            cli_estimate_inputs._box18_into_estimate(
+                root, est, ["margin"], 2025, fb,
+                split=cli_common._box18_split(root, refuse=False))
         self.assertAlmostEqual(est["div_ca"], 400.0)
         self.assertAlmostEqual(est["div_foreign"], 270.0)
         self.assertAlmostEqual(fb["margin"], 270.0)

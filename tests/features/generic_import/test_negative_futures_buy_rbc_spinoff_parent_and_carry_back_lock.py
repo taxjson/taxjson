@@ -7,8 +7,6 @@ Formerly: test_fix_audit_1022
 """
 import contextlib
 import io
-import json
-import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,6 +14,7 @@ from unittest import mock
 
 from tax_rules import rule
 from taxjson.rules import ids as R
+from _support.cli_captured_runs import handed
 
 ACCT = '99900001'
 
@@ -105,9 +104,13 @@ class TestCarryBackLeavesTheLock(unittest.TestCase):
         ledger = {"rows": [{"year": 2023, "carried_back": 0.0},
                            {"year": 2024, "carried_back": 990.10}]}
 
-        def fake(argv, capture_output=False, **_k):
-            doc = ledger if "carryover" in argv else {"estimate": est}
-            return subprocess.CompletedProcess(argv, 0, json.dumps(doc), "")
+        def fake(root, **_k):
+            # The estimate is a function call (TJ-5915).
+            return handed({"estimate": est})
+
+        def fake_ledger(root, **_k):
+            # The ledger is a function call (TJ-5639).
+            return handed(ledger)
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             (root / "taxjson.toml").write_text(
@@ -115,7 +118,8 @@ class TestCarryBackLeavesTheLock(unittest.TestCase):
                 'province = "ON"\n[accounts.margin]\ntype = "taxable"\n'
                 '[carryover]\nclaimed = { 2023 = 990.10 }\n')
             cfg = pipeline_config.load_config(root)
-            with mock.patch("taxjson.pipeline.dispatch.run_cmd", fake):
+            with mock.patch("taxjson.cli.estimate._estimate_run", fake), \
+                    mock.patch("taxjson.cli.carry_ledger._ledger_run", fake_ledger):
                 block = cli_file._carryforwards_for_lock(root, cfg)
         ncl = block["net_capital_loss"]
         self.assertAlmostEqual(ncl["carried_back"], 990.10, places=2)
@@ -156,7 +160,7 @@ def _native_gain(txs, country):
     with contextlib.redirect_stderr(io.StringIO()), \
             contextlib.redirect_stdout(io.StringIO()):
         res = run_gains(rows, (), (), GainsRequest(
-            country=country, taxable=True, phantom_hint=False))
+            country=country, taxable=True, phantom_hint=False), unconverged='caller')
     return sum(t["gain"] for t in res["transactions"] if "gain" in t)
 
 

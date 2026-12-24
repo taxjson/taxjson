@@ -25,7 +25,9 @@ from tax_rules.dual import (SRC, cli, cli_both, gains_both, projects_both,
                             tx)
 from taxjson.rules import ids as R
 import _paths
+from _support.ca_box18_split import write_split
 from _support.filing_run_record import record_full_run
+from _support.cli_inproc import inproc
 
 REPO_ROOT = _paths.REPO
 
@@ -38,6 +40,18 @@ _GAINS = {"summary": {"year": "2025", "total_gain": 100.0},
                "term": "LONG_TERM", "commission": 0.0, "fee": 0.0}],
           "inventory": [], "wash_sales": []}
 _GAINS_FILE = {"work/margin_gains.json": json.dumps(_GAINS)}
+# The books with the dividend _CA_ONLY_TABLES' [[capital_gains_dividends]]
+# entry names: a Canadian `tjs sum` applies it (its CG-DIV column, TJ-5651),
+# and an entry that matches no dividend stops it, as it stops `tjs run`.
+_LFE_DIV = {"id": "LFE-1", "action": "DIVIDEND", "symbol": "LFE.TO",
+            "date": "2025-06-16", "date_settle": "2025-06-16", "currency": "CAD"}
+_LFE_BOOKS = {
+    "work/margin_gains.json": json.dumps(
+        {**_GAINS, "transactions": _GAINS["transactions"]
+         + [{**_LFE_DIV, "dividend": 10.0}]}),
+    **{f"work/margin_{b}.json": json.dumps(
+        {"transactions": [{**_LFE_DIV, "gross_amount": 10.0}]})
+       for b in ("raw", "base")}}
 
 
 def _module(mod, *args):
@@ -221,8 +235,11 @@ class TestSettingOwnership(unittest.TestCase):
                 extra = ({} if val is None else
                          {key: json.loads(val.replace("true", "true"))})
                 tail = _CA_ONLY_TABLES.get(key, "")
-                p = projects_both(td, files=_GAINS_FILE, tail=tail,
-                                  canada=extra, usa=extra)
+                p = projects_both(td, tail=tail, canada=extra, usa=extra,
+                                  files=(_LFE_BOOKS if key == "[capital_gains_dividends]"
+                                         else _GAINS_FILE))
+                if key == "[capital_gains_dividends]":
+                    write_split(p["canada"])    # (the run's box 18 split, as sum reads it)
                 record_full_run(p["canada"])    # (sum: books a full run recorded)
                 r = cli_both(p, "sum", "--json")
                 self.assertNotEqual(r["usa"].returncode, 0)
@@ -419,29 +436,20 @@ class TestCommandOwnership(unittest.TestCase):
             self.assertIn("AAA.US", us.stdout)
 
     def test_every_owned_command_is_a_real_command(self):
-        from taxjson.cli import main as cli_main
         import argparse
+        from unittest import mock
         seen = set()
-        orig = argparse.ArgumentParser.parse_args
-        orig_known = argparse.ArgumentParser.parse_known_args
 
         def grab(self, args=None, namespace=None):
             for a in self._actions:
                 if isinstance(a, argparse._SubParsersAction):
                     seen.update(a.choices)
             raise SystemExit(0)
-        argparse.ArgumentParser.parse_args = grab
-        argparse.ArgumentParser.parse_known_args = grab   # main's call
-        try:
-            argv = sys.argv
-            sys.argv = ["taxjson", "tax-logic"]
-            with self.assertRaises(SystemExit):
-                with redirect_stderr(io.StringIO()):
-                    cli_main.main()
-        finally:
-            argparse.ArgumentParser.parse_args = orig
-            argparse.ArgumentParser.parse_known_args = orig_known
-            sys.argv = argv
+        # main's call is parse_known_args; the parser is read, nothing runs.
+        with mock.patch.object(argparse.ArgumentParser, "parse_args", grab), \
+                mock.patch.object(argparse.ArgumentParser, "parse_known_args", grab):
+            code, _out, _err = inproc(".", "tax-logic")
+        self.assertEqual(code, 0)
         for key in C.COMMAND_COUNTRY:
             self.assertIn(key.partition(":")[0], seen, key)
 

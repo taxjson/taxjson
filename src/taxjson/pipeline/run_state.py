@@ -5,10 +5,10 @@ reads and any of them rebinds has to be reached through this module:
 `run_state.current_cmd`, never `from ...run_state import current_cmd`.
 
 `RunState` is what one `tjs run` keeps in memory between its stages, and what a
-command has already warned about. A command another one runs in this process
-gets a copy (`nested_command`), so what it says does not count as said for its
-caller, whose user may never see it (its stderr can be dropped), unless the caller
-shows it (`relayed_nested`).
+command has already warned about. A command another one builds on, run in this
+process, gets a copy (`nested_command`), so what it says does not count as said for
+its caller, whose user may never see it (its stderr can be dropped), unless the
+caller shows it (`relayed`, with the marks kept with that command's result).
 """
 import contextlib
 import copy
@@ -25,8 +25,8 @@ current_cmd = ""
 # Essentials first): shared helpers print a warning's detail lines only
 # then; the default view shows its headline.
 current_details = False
-# True while `main` is on the stack: a `main` called then is a command another
-# one runs in this process (dispatch.run_cmd).
+# True while `main` is on the stack: `main` refuses a call then (a command
+# another builds on is a function call, never a second `main`: TJ-5931).
 in_main = False
 # The project's taxjson.toml, set by the run: an implicit input of every
 # needs_rebuild call.
@@ -104,6 +104,34 @@ class RunState:
     # A full `tjs run` (no --account): what the last run built and this one
     # does not, it sweeps (pipeline/stage_table `sweep_vanished`, TJ-4265).
     full_run: bool = False
+    # What was at the last run's list's place as this run began is no list a
+    # run writes (pipeline/stage_table `list_rejected`): the run is no first
+    # run, whatever its passes write there (`commit_run`, TJ-6185).
+    list_rejected: bool = False
+    # Why this run kept an earlier run's rates after its refresh failed
+    # (pipeline/stages `_rates_build`): written in its list (pipeline/
+    # stage_table `commit_run`, lib/report_model RATES_KEPT_FIELD, TJ-6184).
+    rates_kept: Optional[str] = None
+    # The rows of the books this run built dated after the last published
+    # rate (pipeline/run `_say_rates_after_published`): written in its list
+    # (lib/report_model RATES_LATE_FIELD, TJ-6213); None: none.
+    rates_late: Optional[Dict[str, Any]] = None
+    # An older taxjson's files the first run that lists moved to work/kept/
+    # (pipeline/stage_table `commit_run`, TJ-6194), each (where it was,
+    # where it went or None, why it could not be moved or None): the run
+    # says them.
+    older_files: List[Tuple[str, Optional[str], Optional[str]]] = field(default_factory=list)
+    # work/ as the run began holds a stage's records and no note of a file
+    # taxjson wrote (lib/records `older_records`): an older taxjson's. Its
+    # run summary goes by its name, as that taxjson's did, if it reads as
+    # one (pipeline/run `_drop_unwritten`, TJ-6194).
+    older_work: bool = False
+    # taxjson.toml names T5 box 18 capital-gains dividends
+    # ([[capital_gains_dividends]]): the run splits them once every
+    # account's books are built (the stage table's box18 row), and the
+    # summaries that read the split are rendered after it
+    # (run._run_box18, TJ-5651).
+    box18: bool = False
     # The accounts whose wash-adjusted gains this run built or kept as
     # current (stages._wash_preferred_gains reads it).
     wash_current: Set[str] = field(default_factory=set)
@@ -139,8 +167,16 @@ class RunState:
 current = RunState()
 
 
-# What the last nested command's state came to, for `relayed_nested`.
-_last_nested: Optional[RunState] = None
+@dataclass
+class NestedMarks:
+    """What a nested command said once (`nested_command`'s, filled when it
+    returns): its run state, whose sets hold its marks, and lib/once's
+    (`once.nested`). Kept with its result (pipeline/dispatch `Captured`
+    `said`, cli/estimate `EstimateRun` `said`) for `relayed` when its caller
+    shows what it said: close-year's estimate, relayed after the ledger ran,
+    adopted the ledger's marks, never shown, and not its own (TJ-5950)."""
+    state: Optional[RunState] = None
+    once: List[Set[Any]] = field(default_factory=list)
 
 
 def begin_run(*, full: bool = False) -> None:
@@ -171,30 +207,36 @@ def config_warnings_for(root: Path) -> None:
 
 
 @contextlib.contextmanager
-def nested_command() -> Iterator[None]:
-    """For a command another one runs in this process (`main`, nested): it
-    starts knowing what its caller said, so it doesn't repeat that into a stderr
-    its caller may show, and what it says is forgotten when it returns."""
-    global current, _last_nested
+def nested_command() -> Iterator[NestedMarks]:
+    """For a command another one builds on, run in this process (cli/
+    carry_ledger `_ledger_run`, cli/estimate `_estimate_run`, cli/plan
+    `_harvest_run`): it starts knowing what its caller said, so it doesn't
+    repeat that into a stderr its caller may show, and what it says is
+    forgotten when it returns, kept in the marks this yields (filled then)
+    for `relayed`."""
+    global current
     outer = current
     current = RunState(**{f.name: copy.copy(getattr(outer, f.name))
                           for f in fields(RunState)})
+    marks = NestedMarks()
     try:
-        with once.nested():
-            yield
+        with once.nested() as said:
+            marks.once = said
+            yield marks
     finally:
-        _last_nested = current
+        marks.state = current
         current = outer
 
 
-def relayed_nested() -> None:
-    """The caller showed the last nested command's stderr to the person: what
-    it said is said, so a later command in the chain doesn't say it again."""
-    global _last_nested
-    if _last_nested is not None:
+def relayed(marks: Optional[NestedMarks]) -> None:
+    """The caller showed a nested command's stderr to the person: what it
+    said (`marks`, its `nested_command`'s) is said, so a later command in the
+    chain doesn't say it again. None: nothing is adopted."""
+    if marks is None:
+        return
+    if marks.state is not None:
         for f in fields(RunState):
             mine = getattr(current, f.name)
             if isinstance(mine, set):
-                mine.update(getattr(_last_nested, f.name))
-        _last_nested = None
-    once.adopt_nested()
+                mine.update(getattr(marks.state, f.name))
+    once.adopt(marks.once)

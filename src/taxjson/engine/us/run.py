@@ -5,7 +5,7 @@ Moved from lib/core.py (PLAN step 10).
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple
 
 from taxjson.model.transaction import TaxTransaction
@@ -113,6 +113,24 @@ class _RepIndex:
         return live
 
 
+@dataclass(slots=True)
+class _SplitWord:
+    """What the US walk's word of a SPLIT that meets no lots reads (engine/us/walk
+    `_us_split_word`, backlog TJ-5970): the taxable book's SPLIT rows as given, before the
+    dedupe keeps one copy of a split (`given`: engine/split_word `splits_given`, filled by
+    `compute_gains`; the compensation planner's silent walk leaves it empty); the walk's
+    taxable SPLIT rows that met lots (`met`: root, listing, date, ratio, where it renames
+    to, the person's line or not, its place in `all_events`), which a later row of the same
+    split on another listing reads (`_us_same_split_met`); the taxable rows' ids (`taxable`,
+    built at the walk's first SPLIT row, `_us_taxable_ids`); and whether the book is one
+    taxable account's own of several whose pass across the accounts says the word
+    (`pooled_elsewhere`, `compute_gains`'; TJ-5973's rule): this walk then says none."""
+    given: List[Tuple[str, str, str, float, str, bool]] = field(default_factory=list)
+    met: List[Tuple[str, str, str, float, str, bool, int]] = field(default_factory=list)
+    taxable: Optional[Set[Optional[str]]] = None
+    pooled_elsewhere: bool = False
+
+
 @dataclass(frozen=True, slots=True, repr=False, eq=False)
 class _USRun:
     """What the US engine binds before its walk over the taxable rows: the
@@ -164,6 +182,8 @@ class _USRun:
     _untimed_loss_groups: Set[Tuple[str, str, str]]
     _us_dust_dropped: List[Tuple[str, float]]
     _ye_next: Optional[TaxTransaction]
+    # The empty split's word's state (`_SplitWord`, backlog TJ-5970).
+    _split_word: _SplitWord
     all_events: List[TaxTransaction]
     cost_timeline: Optional[str]
     detect_wash_sales: bool

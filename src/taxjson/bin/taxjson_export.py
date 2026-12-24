@@ -29,6 +29,7 @@ from taxjson.lib.json_input import InputFileError, read_json_doc
 from taxjson.model.result import Holding
 from taxjson.model import money as M
 from taxjson.lib import out as _out
+from taxjson.lib.exit_codes import EXIT_INPUT
 
 PROG = "taxjson-export"
 
@@ -39,7 +40,7 @@ def _die(msg: str) -> None:
     rename never happens) and fails the stage, instead of publishing an
     empty or partial snapshot at exit 0 (audit R1-291, S030-19)."""
     cli_diag.error(PROG, msg)
-    sys.exit(2)
+    sys.exit(EXIT_INPUT)
 
 
 def _read_json(path, **kw):
@@ -674,7 +675,7 @@ def _resolve_underlying(root_sym: str, held_stock) -> str:
     stock line matches the root (same rule the engine's assignment
     resolver uses), that line is the underlying; otherwise the root
     spelling stays."""
-    from taxjson.engine.assign import _split_underlying
+    from taxjson.engine.readers import split_underlying as _split_underlying
     from taxjson.lib.option_symbols import root_matches_stock
     if root_sym in held_stock:
         return root_sym

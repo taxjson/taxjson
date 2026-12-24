@@ -19,7 +19,9 @@ from datetime import date
 from pathlib import Path
 
 from taxjson.lib import checklist as cl
+from taxjson.lib.sum_lines import errors_line
 from tax_rules import rule
+from _support.filing_checklist_docs import form_export_doc
 from taxjson.rules import ids as R
 import _paths
 
@@ -137,8 +139,12 @@ class TestBooksStateGuards(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             _gains(root, "margin", [], year=2026)
-            ctx = _ctx(root, table={"audit": (0, "pipeline tie-out 2 tied, "
-                                              "0 MISMATCHED, 2 not found", "")})
+            # (`tjs audit --json` with 2 dispositions not found, which would
+            # read as stale books: the guard answers first.)
+            not_found = json.dumps({"schema_version": 1, "failed": False, "events": [
+                {"id": f"g{i}", "tie_out": {"records": n, "ties": t}}
+                for i, (n, t) in enumerate(((1, True), (1, True), (0, None), (0, None)))]})
+            ctx = _ctx(root, table={"audit": (0, not_found, "")})
             for fn in (cl.d_audit, cl.d_form_export):
                 r = fn(ctx)
                 self.assertEqual(r.status, "blocked", fn.__name__)
@@ -210,7 +216,7 @@ class TestBaseBooksReadInFull(unittest.TestCase):
             root = Path(td)
             (root / "reports").mkdir()
             s = root / "reports" / "margin.sum"
-            s.write_text("validation: 3 error(s)\n")
+            s.write_text(errors_line(3, 3) + "\n")
             s.chmod(0)
             try:
                 r = cl.d_run_clean(_ctx(root, cfg={
@@ -223,43 +229,33 @@ class TestBaseBooksReadInFull(unittest.TestCase):
 
 
 class TestMissingHistoryRows(unittest.TestCase):
-    """S067-10: every AFFECTS row counts, whatever its spelling."""
+    """S067-10: every AFFECTS row counts, whatever its spelling. The step
+    reads `tjs find-missing-history --json` (TJ-5694): each row of every
+    AFFECTS section is one `affects` item, a $0-cost section's too, and the
+    rows of the other sections (NOT relevant) are in none."""
 
-    OUT = """
-## Truncated history - positions go short (missing a buy): 3 pair(s)
-   3 affect tax year 2025; 0 do not.
-
-AFFECTS 2025 - missing basis distorts this year's gain; fix before filing:
-------------------------------------------------------------
-Symbol                   Account    Cur     PeakShort FirstNeg ...
-------------------------------------------------------------
-BRK/B                    margin     USD      10.0000 2025-03-01            1        100.00
-btc                      coins      ?         1.0000 2025-03-01            1        100.00
-XUSDT                    coins      USDT      1.0000 2025-03-01            1        100.00
-
-NOT relevant to 2025 - short only from other-year sales:
-------------------------------------------------------------
-OLD.TO                   margin     CAD      10.0000 2023-03-01            0          0.00
-"""
+    @staticmethod
+    def _doc(*affects):
+        return json.dumps({"schema_version": 1, "year": 2025, "accounts": None,
+                           "affects": [{"symbol": s, "account": a, "section": k, "why": None}
+                                       for s, a, k in affects],
+                           "remove": [], "stale": [], "replaced": [], "not_checked": []})
 
     def test_all_rows_count(self):
+        out = self._doc(("BRK/B", "margin", "truncated"), ("btc", "coins", "truncated"),
+                        ("XUSDT", "coins", "truncated"))
         with tempfile.TemporaryDirectory() as td:
             r = cl.d_missing_history(_ctx(Path(td), {
-                "find-missing-history": (0, self.OUT, "")}))
+                "find-missing-history": (0, out, "")}))
         self.assertEqual(r.status, "attention")
         self.assertTrue(r.detail.startswith("3 position(s)"), r.detail)
         self.assertIn("BRK/B (margin)", r.detail)
         self.assertNotIn("OLD.TO", r.detail)
 
-    def test_zero_cost_section_detail_lines_are_not_rows(self):
-        out = ("\nAFFECTS 2025 - sold this year against a $0 basis; the gain "
-               "is overstated by the missing basis:\n" + "-" * 20 + "\n"
-               "Symbol   Account Cur ZeroQty\n" + "-" * 20 + "\n"
-               "NEW.TO   margin  CAD 10.0 2025-01-02 1 100.00 corp action\n"
-               "    └ spun off from OLD\n")
+    def test_a_zero_cost_row_counts_once(self):
         with tempfile.TemporaryDirectory() as td:
             r = cl.d_missing_history(_ctx(Path(td), {
-                "find-missing-history": (0, out, "")}))
+                "find-missing-history": (0, self._doc(("NEW.TO", "margin", "zero_cost")), "")}))
         self.assertTrue(r.detail.startswith("1 position(s)"), r.detail)
 
 
@@ -288,7 +284,7 @@ class TestFormExportRounding(unittest.TestCase):
                     "cost": 100.0, "gain": 100.004, "date": "2025-03-03",
                     "date_settle": "2025-03-04", "account": "margin"}
                    for i in range(100)]
-        rep = build_schedule3(entries, 2025)
+        rep = form_export_doc(**build_schedule3(entries, 2025))
         self.assertEqual(rep["totals"]["gain_all"], 10000.0)
         self.assertAlmostEqual(rep["gain_unrounded"], 10000.4, places=6)
         summ = {"accounts": [{"account": "margin", "realized": 10000.40}],

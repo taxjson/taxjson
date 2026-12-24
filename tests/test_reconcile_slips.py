@@ -178,10 +178,11 @@ class TestCli(unittest.TestCase):
             rep = json.loads(out.getvalue())
             self.assertEqual(rep["counts"]["ok"], 1)
 
-    def test_json_carries_its_number_and_a_nan_is_null(self):
-        # The --json contract (lib/json_contract): its schema_version, and
-        # a non-finite figure written as null, never a bare NaN token
-        # (not JSON). The NaN here is made up: a reconciled row's proceeds.
+    def test_json_a_nan_figure_is_refused(self):
+        # The --json contract (lib/json_contract): a non-finite figure is
+        # refused, exit 2, nothing written, the document and the key named
+        # (the owner's decision of 2026-12-10, backlog TJ-5889: it was null).
+        # The NaN here is made up: a reconciled row's proceeds.
         from unittest import mock
         from taxjson.bin import taxjson_reconcile_slips as RS
         real = RS.reconcile
@@ -193,14 +194,23 @@ class TestCli(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             g = write_gains(td, [sell()])
             s = write_slip(td, "symbol,proceeds\nAAPL,12000\n")
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(RS, "reconcile", with_nan), redirect_stdout(out), \
+                    redirect_stderr(err), self.assertRaises(SystemExit) as cm:
+                main([str(s), "--gains", str(g), "--country", "canada", "--json"])
+        self.assertEqual((cm.exception.code, out.getvalue()), (2, ""))
+        self.assertIn("refusing to write `tjs reconcile-slips --json`: a non-finite figure "
+                      "(NaN or an infinity) at rows[0].proceeds", err.getvalue())
+        # The same document with its figure finite: written whole, its number first.
+        with tempfile.TemporaryDirectory() as td:
+            g = write_gains(td, [sell()])
+            s = write_slip(td, "symbol,proceeds\nAAPL,12000\n")
             out = io.StringIO()
-            with mock.patch.object(RS, "reconcile", with_nan), redirect_stdout(out):
+            with redirect_stdout(out):
                 rc = main([str(s), "--gains", str(g), "--country", "canada", "--json"])
         self.assertEqual(rc, 0)
-        self.assertNotIn("NaN", out.getvalue())
         rep = json.loads(out.getvalue())
         self.assertEqual(rep["schema_version"], SCHEMAS["reconcile-slips"])
-        self.assertIsNone(rep["rows"][0]["proceeds"])
         self.assertEqual(rep["counts"]["ok"], 1)
 
     def test_missing_slip_file(self):

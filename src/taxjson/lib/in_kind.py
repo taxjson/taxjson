@@ -712,19 +712,31 @@ def _line_value(ln: Dict[str, Any], leg: Leg, other: Optional[Leg]):
     return line_total_problem(ln, size) or total
 
 
+def _stated_price(ln: Dict[str, Any]) -> float:
+    """An INKIND line's price, 0 when it states none that reads."""
+    try:
+        return float(ln.get("price") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def total_judged(ln: Dict[str, Any]) -> bool:
+    """An option's INKIND line that states a price and a total, whose
+    agreement `line_total_problem` judges at a contract size."""
+    from taxjson.lib.option_symbols import is_option_symbol
+    return bool(ln.get("total_stated")) and _stated_price(ln) > 0 \
+        and is_option_symbol(str(ln.get("symbol") or ""))
+
+
 def line_total_problem(ln: Dict[str, Any], *sizes: float) -> str:
     """Why an option's INKIND line is refused: it states a price and a
     total that agree at none of `sizes` (default: the size the symbol's
     own rule gives, a ticker.map MULT line, else the standard 100); ""
     for any other line (backlog TJ-1163)."""
-    from taxjson.lib.option_symbols import is_option_symbol
     sym = str(ln.get("symbol") or "")
-    try:
-        px = float(ln.get("price") or 0.0)
-    except (TypeError, ValueError):
-        px = 0.0
-    if not ln.get("total_stated") or px <= 0 or not is_option_symbol(sym):
+    if not total_judged(ln):
         return ""
+    px = _stated_price(ln)
     total = float(ln["total"])
     qty = abs(float(ln["quantity"]))
     size = 0.0

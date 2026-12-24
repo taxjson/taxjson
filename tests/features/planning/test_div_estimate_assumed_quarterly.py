@@ -663,8 +663,7 @@ class TestTheTextAndTheJson(unittest.TestCase):
         self.assertNotIn("typical gap", text)
 
     def test_a_narrow_terminal(self):
-        # (72: a width the suite sets elsewhere; test_extract_support caps
-        # how many constants one variable takes across the tests)
+        # (72: a width the suite sets elsewhere)
         with mock.patch.dict(os.environ, {"TAXJSON_WIDTH": "72"}):
             text = DE.render(_doc()).text()
             full = DE.render(_doc(), details=True).text()

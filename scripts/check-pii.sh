@@ -70,7 +70,7 @@
 # or `pii-ok:` — the bare word inside other text does not count.
 set -uo pipefail
 PWD0="$PWD"
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 2
 DENY="${TAXJSON_PII_DENYLIST:-$HOME/.config/taxjson/pii-denylist}"
 ALLOW_EMAILS='noreply@anthropic\.com|noreply@github\.com|users\.noreply\.github\.com|@example\.(com|org|net)|ckscijdtest@gmail\.com'
 # Real binaries: the only files the scan may skip. Everything else is
@@ -78,7 +78,7 @@ ALLOW_EMAILS='noreply@anthropic\.com|noreply@github\.com|users\.noreply\.github\
 # the file "binary" and skip it), and a NUL byte in it — a UTF-16 export
 # whatever its extension (.tsv, .log, .ofx) — fails closed.
 BIN_EXT='pdf|png|jpe?g|gif|ico|webp|bmp|tiff?|svgz|xlsx|xlsm|xls|docx|doc|pptx|odt|ods|zip|gz|tgz|bz2|xz|7z|whl|woff2?|ttf|otf|eot|mp3|mp4|mov|pyc'
-is_bin() { printf '%s\n' "$1" | grep -qiE "\.($BIN_EXT)\$"; }
+is_bin() { grep -qiE "\.($BIN_EXT)\$" <<<"$1"; }
 
 AMOUNTS="${TAXJSON_PII_AMOUNTS:-$HOME/.config/taxjson/pii-amounts}"
 
@@ -339,7 +339,7 @@ main()
 mode=tree
 MSG=0        # --message: --text plus the money-amount check (A2-1384)
 case "${1:-}" in
-  --diff) mode=diff; shift ;; --text) mode=text; shift ;;
+  --diff) mode='diff'; shift ;; --text) mode=text; shift ;;
   --message) mode=text; MSG=1; shift ;;
   --identity) mode=identity; shift ;;
   --collect-amounts)
@@ -413,7 +413,7 @@ is_date8() {
     if (m == 2 && (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0))) L[2] = 29
     exit (d <= L[m]) ? 0 : 1 }'
 }
-fail() { hits=$((hits + 1)); echo "!! $1"; [ -n "${2:-}" ] && printf '%s\n' "$2" | head -20 | sed 's/^/   /'; }
+fail() { hits=$((hits + 1)); echo "!! $1"; [ -n "${2:-}" ] && printf '%s\n' "$2" | sed -n '1,20s/^/   /p'; }
 # Masking never interprets the pattern (no delimiter/dialect issues): any
 # 5+ char token that could be an id, name or address becomes <masked>.
 # Non-ASCII bytes print as '?' (a Latin-1 hit line must not garble the report).
@@ -453,16 +453,16 @@ load_deny_pats() {   # the denylist's valid patterns, loosened as the scan uses 
   while IFS= read -r pat || [ -n "$pat" ]; do
     pat="${pat%$'\r'}"; pat="${pat#$'\xef\xbb\xbf'}"
     case "$pat" in ''|'#'*) continue ;; esac
-    printf '' | grep -qE -e "$pat" -- - 2>/dev/null; [ $? -eq 2 ] && continue
+    grep -qE -e "$pat" </dev/null 2>/dev/null; [ $? -eq 2 ] && continue
     loose="$(printf '%s\n' "$pat" | loosen)"
-    printf '' | grep -qE -e "$loose" -- - 2>/dev/null; [ $? -eq 2 ] && loose="$pat"
+    grep -qE -e "$loose" </dev/null 2>/dev/null; [ $? -eq 2 ] && loose="$pat"
     DENY_PATS+=("$loose")
   done < "$DENY"
 }
 part_hit() {   # part_hit TEXT PATTERN [EXEMPT]: 0 when PATTERN matches TEXT once EXEMPT is removed, or cannot be applied
   local t="$1" rc
   [ -z "${3:-}" ] || t="$(printf '%s\n' "$t" | sed -E "s#$3##g")"
-  printf '%s\n' "$t" | grep -aiqE -e "$2" 2>/dev/null; rc=$?
+  grep -aiqE -e "$2" <<<"$t" 2>/dev/null; rc=$?
   [ "$rc" -ne 1 ]
 }
 hide_part() {   # hide_part TEXT [PATTERN [EXEMPT]]: 0 when this path part must not be shown
@@ -477,6 +477,7 @@ hide_loc() {   # hide_loc PATH [PATTERN [EXEMPT]]: PATH with every part hide_par
   local p="$1" out="" c
   local -a parts
   if [ -n "${HOME:-}" ] && [ "$HOME" != / ]; then
+    # shellcheck disable=SC2088 # (a literal ~ on purpose: the path is shown as ~/..., not expanded)
     case "$p" in "$HOME"/*) p="~/${p#"$HOME"/}" ;; esac
   fi
   IFS=/ read -ra parts <<< "$p"
@@ -506,7 +507,7 @@ mask_hit() {   # mask_hit [PATTERN [EXEMPT]]
         printf '%s:%s:%s\n' "$(hide_loc "$loc" "${1:-}" "${2:-}")" "$num" "$(printf '%s\n' "$txt" | mask)"
         ;;
       *)
-        if [[ "$line" =~ ^((added|text|identity)\ line\ [0-9]+):\ ?(.*)$ ]]; then
+        if [[ "$line" =~ ^((added|text|identity)\ line\ [0123456789]+):\ ?(.*)$ ]]; then
           printf '%s: %s\n' "${BASH_REMATCH[1]}" "$(printf '%s\n' "${BASH_REMATCH[3]}" | mask)"
         else
           printf '%s\n' "$line" | mask
@@ -529,7 +530,7 @@ fig_loc() {
         printf '%s:%s\n' "$(hide_loc "${line%"$SEP"*}")" "$num"
         ;;
       *)
-        if [[ "$line" =~ ^(message|text)\ line\ [0-9]+$ ]]; then printf '%s\n' "$line"
+        if [[ "$line" =~ ^(message|text)\ line\ [0123456789]+$ ]]; then printf '%s\n' "$line"
         else printf '%s\n' "$line" | mask; fi
         ;;
     esac
@@ -619,6 +620,7 @@ RAW=""
 if [ "$mode" != tree ]; then
   RAWF="$(mktemp)"; trap 'rm -f "$RAWF"' EXIT
   cat > "$RAWF"
+  # shellcheck disable=SC2094 # (tr reads the file and cmp reads it again: neither writes it)
   if [ "$mode" = text ] && ! LC_ALL=C tr -d '\0' < "$RAWF" | cmp -s - "$RAWF"; then
     fail "commit message contains NUL bytes"
   fi
@@ -721,7 +723,7 @@ if [ "$mode" = diff ]; then
   # calls binary is a UTF-16 (or NUL-stuffed) export and must not slip
   # through unscanned.
   b="$(printf '%s\n' "$RAW" | sed -nE 's#^Binary files .* and (b/)?(.*) differ$#\2#p' | grep -viE "\.($BIN_EXT)$" || true)"
-  [ -z "$b" ] || fail "non-binary file(s) git treats as binary (UTF-16?) — cannot be scanned; convert to UTF-8" "$(printf '%s\n' "$b" | head -20 | hide_paths)"
+  [ -z "$b" ] || fail "non-binary file(s) git treats as binary (UTF-16?) — cannot be scanned; convert to UTF-8" "$(printf '%s\n' "$b" | sed -n 1,20p | hide_paths)"
   scan() { printf '%s\n' "$INPUT" | grep -anE $CI -e "$1" | sed -E 's/^([0-9]+):/added line \1: /'; }
 elif [ "$mode" = text ] || [ "$mode" = identity ]; then
   INPUT="$(tr -d '\0' < "$RAWF")"
@@ -770,7 +772,7 @@ else
       SCANLIST="$SCANLIST
 $(cd "$XT" && find . -type f | sed "s#^\./#$XT/#")"
     else
-      fail "binary file(s) present but no python3 to extract their text — cannot be scanned" "$(printf '%s\n' "$BINLIST" | head -20 | hide_paths)"
+      fail "binary file(s) present but no python3 to extract their text — cannot be scanned" "$(printf '%s\n' "$BINLIST" | sed -n 1,20p | hide_paths)"
     fi
   fi
   scan() {   # NUL-delimited names so spaces/quotes cannot split or abort;
@@ -793,7 +795,7 @@ still_hit() {   # still_hit PATTERN EXEMPT-REGEX  (lines on stdin)
   local line
   while IFS= read -r line; do
     [ -n "$line" ] || continue
-    printf '%s\n' "$line" | sed -E "s#$2##g" | grep -aqE $CI -e "$1" && printf '%s\n' "$line"
+    grep -aqE $CI -e "$1" <<<"$(sed -E "s#$2##g" <<<"$line")" && printf '%s\n' "$line"
   done
   return 0
 }
@@ -941,15 +943,15 @@ report() {   # report LABEL PATTERN [EXEMPT-REGEX [FILTER]]
   # -a throughout: a hit line with a stray non-UTF-8 byte must stay a
   # line, not collapse into grep's "binary file matches".
   out="$(scan "$2" 2>&1 | grep -avE -e "$PII_OK")"
-  if printf '%s\n' "$out" | grep -aq '^grep: '; then
-    fail "scanner error while checking: $1" "$(printf '%s\n' "$out" | grep -a '^grep: ' | head -3)"
+  if grep -aq '^grep: ' <<<"$out"; then
+    fail "scanner error while checking: $1" "$(printf '%s\n' "$out" | grep -a '^grep: ' | sed -n 1,3p)"
     out="$(printf '%s\n' "$out" | grep -av '^grep: ')"
   fi
   [ -n "${3:-}" ] && out="$(printf '%s\n' "$out" | still_hit "$2" "$3")"
   [ -n "${4:-}" ] && out="$(printf '%s\n' "$out" | "$4")"
   [ -n "$out" ] || return 0
   # fail() shows twenty lines: only those are located and masked.
-  out="$(printf '%s\n' "$out" | head -20)"
+  out="$(printf '%s\n' "$out" | sed -n 1,20p)"
   [ "$mode" != diff ] || out="$(printf '%s\n' "$out" | locate_added)"
   # A denylist hit IS the private string (names have no digit for mask()
   # to catch): show where, never what.
@@ -1005,7 +1007,9 @@ locate_added() {
 # ---- NUL bytes in any non-binary file (UTF-16 exports read as binary) --
 if [ "$mode" = tree ]; then
   while IFS= read -r f; do
+    # shellcheck disable=SC2015 # (continue unless both hold: meant)
     [ -n "$f" ] && [ -f "$f" ] || continue
+    # shellcheck disable=SC2094 # (tr reads the file and cmp reads it again: neither writes it)
     if LC_ALL=C tr -d '\0' < "$f" | cmp -s - "$f"; then :; else
       fail "text file contains NUL bytes (UTF-16? cannot be scanned): $(printf '%s\n' "$f" | hide_paths)"; fi
   done <<< "$SCANLIST"
@@ -1023,7 +1027,7 @@ if [ -n "$NAMES" ]; then
   done <<< "$NAMES"
   # Located as every other hit is (hide_loc): only the parts that would
   # themselves be refused are masked.
-  [ -z "$n" ] || fail "file NAME carries an account-id shape (IB names downloads after the account)" "$(printf '%s' "$n" | sort -u | head -20 | hide_paths)"
+  [ -z "$n" ] || fail "file NAME carries an account-id shape (IB names downloads after the account)" "$(printf '%s' "$n" | sort -u | sed -n 1,20p | hide_paths)"
 fi
 
 if [ "$mode" != identity ]; then
@@ -1100,6 +1104,7 @@ fi
 # MARKED=1 (diff mode): each line starts with '+' (an added row, the only
 # kind reported) or ' ' (context, or the file's header row from the
 # working tree — a hunk rarely carries the header).
+# shellcheck disable=SC2016 # (an awk program: awk reads its own $ fields)
 ACCT_AWK='
   function cells(line,   n, i, c, q, cur) {
     n = 0; q = 0; cur = ""
@@ -1164,7 +1169,7 @@ elif [ "$mode" = diff ]; then
   }
   acct_out="$(acct_diff | grep -avE -e "$PII_OK")"
 fi
-[ -z "$acct_out" ] || fail "8-9 digit account number under an Account column" "$(printf '%s\n' "$acct_out" | head -20 | mask_hit)"
+[ -z "$acct_out" ] || fail "8-9 digit account number under an Account column" "$(printf '%s\n' "$acct_out" | sed -n 1,20p | mask_hit)"
 
 # Show where a denylisted name is, never what: every path component the
 # pattern matches is hidden (and the whole path when no single one does).
@@ -1175,7 +1180,7 @@ hide_parts() {   # hide_parts PATTERN  (paths on stdin)
     out=""; hid=0
     IFS=/ read -ra parts <<< "$f"
     for c in "${parts[@]}"; do
-      if [ -n "$c" ] && printf '%s\n' "$c" | grep -qiE -e "$1"; then c="<name hidden>"; hid=1; fi
+      if [ -n "$c" ] && grep -qiE -e "$1" <<<"$c"; then c="<name hidden>"; hid=1; fi
       out="$out/$c"
     done
     [ "$hid" -eq 1 ] && printf '%s\n' "${out#/}" || printf '%s\n' "<path hidden>"
@@ -1198,6 +1203,7 @@ deny_utf8() {
 # one that exists but cannot be read, fails the scan: passing on the
 # generic patterns alone would drop the guard without a word.
 DENYSHOW="$(printf '%s' "$DENY" | sed "s#^$HOME#~#")"
+# shellcheck disable=SC2094 # (in its NUL-bytes branch tr reads the denylist and cmp reads it again: neither writes it)
 if [ -e "$DENY" ] && [ ! -r "$DENY" ]; then
   fail "private denylist $DENYSHOW exists but cannot be read — fix its permissions"
   denynote="denylist unreadable"
@@ -1223,17 +1229,17 @@ elif [ -r "$DENY" ]; then
     # pattern would make it unmatchable (A2-0044/A2-0458).
     pat="${pat#"$BOM"}"
     case "$pat" in ''|'#'*) continue ;; esac
-    printf '' | grep -qE -e "$pat" -- - 2>/dev/null; rc=$?
+    grep -qE -e "$pat" </dev/null 2>/dev/null; rc=$?
     if [ "$rc" -eq 2 ]; then fail "denylist line is not a valid extended regex (that guard is DISABLED until fixed): $(printf '%s' "$pat" | mask)"; continue; fi
     loose="$(printf '%s\n' "$pat" | loosen)"
-    printf '' | grep -qE -e "$loose" -- - 2>/dev/null
+    grep -qE -e "$loose" </dev/null 2>/dev/null
     [ $? -eq 2 ] && loose="$pat"          # never trade a guard for a variant
     CI="-i"
     if [ "$mode" = identity ]; then
       report "private denylist match in a commit/tag IDENTITY (author, committer or tagger)" "$loose" ''
     else
       report "private denylist match" "$loose" ''
-      if [ -n "$NAMES" ] && printf '%s\n' "$NAMES" | grep -qiE -e "$loose"; then
+      if [ -n "$NAMES" ] && grep -qiE -e "$loose" <<<"$NAMES"; then
         fail "file NAME matches the private denylist" "$(printf '%s\n' "$NAMES" | grep -iE -e "$loose" | hide_parts "$loose" | sort -u)"
       fi
     fi
@@ -1275,7 +1281,7 @@ else
     # Location only: the path (XT mirror shown as the binary's own path)
     # and line number — never the line, which holds the figure. The path
     # as every other hit shows it (hide_loc).
-    fail "$FIGMSG" "$(printf '%s\n' "$fig_out" | head -20 \
+    fail "$FIGMSG" "$(printf '%s\n' "$fig_out" | sed -n 1,20p \
       | sed "s#^${XT:-/nonexistent}/\(.*\)$SEP#\1 (embedded text)$SEP#" | fig_loc)"
   fi
   denynote="$denynote; figure list: $AMTSHOW"

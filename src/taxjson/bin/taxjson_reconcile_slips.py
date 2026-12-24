@@ -58,7 +58,6 @@ from taxjson.lib.out import exit_text
 from taxjson.lib.stage_msg import emit_line
 import argparse
 import csv
-import json
 import re
 import sys
 from pathlib import Path
@@ -79,6 +78,8 @@ from taxjson.lib.slip_symbols import (
     slip_symbol,
     split_listing,
 )
+from taxjson.lib.json_contract import Said, with_said
+from taxjson.lib.exit_codes import EXIT_FAILURE, EXIT_INPUT, EXIT_OK
 
 
 # The slip wording each country's run prints (re-audit A2-0423, A2-0744,
@@ -952,21 +953,21 @@ def render(rep: Dict[str, Any], tolerance: float,
     return "\n".join(lines)
 
 
-def _dump_json(rep: Dict[str, Any]) -> None:
-    """The `--json` document on stdout: its schema_version (lib/
-    json_contract), a non-finite figure as null as every `--json` writes
-    it (out.clean_json; a bare NaN token is not JSON: REVIEW #41)."""
-    from taxjson.lib import out as _out
-    from taxjson.lib.json_contract import versioned
-    json.dump(_out.clean_json(versioned(rep, "reconcile-slips")), sys.stdout,
-              indent=2, sort_keys=True)
+def _dump_json(rep: Dict[str, Any], args: argparse.Namespace) -> None:
+    """The `--json` document on stdout, through the one writer (lib/
+    json_out `json_out`): its schema_version (lib/json_contract), the
+    command's `books_state` when `tjs reconcile-slips` runs it, a non-finite
+    figure as null (a bare NaN token is not JSON: REVIEW #41)."""
+    from taxjson.lib.json_contract import said_by
+    from taxjson.lib.json_out import SORTED, json_out
+    json_out(rep, schema="reconcile-slips", said=said_by(args), form=SORTED)
 
 
 # Guarded here as well as by the console script: `tjs reconcile-slips`
 # calls this main directly, and an unreadable ticker.map was a traceback
 # there while `taxjson-reconcile-slips` printed one line (A2-0161).
 @guard_main("taxjson-reconcile-slips")
-def main(argv: Optional[List[str]] = None) -> int:
+def main(argv: Optional[List[str]] = None, *, said: Optional[Said] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="taxjson-reconcile-slips", description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1014,7 +1015,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                              "renamed the way the books were (SAMPLK -> SAMPLJ, "
                              "SAMPLD -> SAMPLD.B). The `tjs reconcile-slips` "
                              "wrapper passes it automatically.")
-    args = parser.parse_args(argv)
+    args = with_said(parser.parse_args(argv), said)
 
     from taxjson.lib import out as _out
     for sp in args.slip_csv:
@@ -1030,17 +1031,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                                    "CSV there (docs/filing.md); with no "
                                    "slip to reconcile, mark the step done: "
                                    "`tjs checklist --done t5008`."],
-                          code=2)
+                          code=EXIT_INPUT)
             _out.fail(f"no such file: {sp}", prog="tjs reconcile-slips",
-                      code=2)
+                      code=EXIT_INPUT)
         if not sp.is_file():
             # A directory raised IsADirectoryError (S036-09).
             _out.fail(f"{sp} is not a file", prog="tjs reconcile-slips",
-                      code=2)
+                      code=EXIT_INPUT)
     for p in args.gains:
         if not p.exists():
             _out.fail(f"no such file: {p}", prog="tjs reconcile-slips",
-                      details=["Run `tjs run` first."], code=2)
+                      details=["Run `tjs run` first."], code=EXIT_INPUT)
 
     # One slip per broker is the norm (R1-207): each file on its own
     # reported every other broker's sales as MISSING_FROM_SLIP.
@@ -1076,7 +1077,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                           cost=sub["cost"])
     except SlipRefused as e:
         print(e.code, file=sys.stderr)
-        return 2
+        return EXIT_INPUT
     from taxjson.lib.json_input import InputFileError
     try:
         # Every gains file in the slips' currency first: numbers in
@@ -1087,11 +1088,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     except InputFileError as e:
         # One line naming the gains file, not a traceback (S079-11).
         emit_line(f"taxjson-reconcile-slips: error: {e}", file=sys.stderr)
-        return 2
+        return EXIT_INPUT
     except ComputedCurrencyRefused as e:
         emit_line(f"taxjson-reconcile-slips: error: {e.code}",
                   file=sys.stderr)
-        return 2
+        return EXIT_INPUT
     rep = reconcile(slip, computed, args.tolerance, args.country)
     if dropped_rows:
         # Unreadable rows mean the slip was NOT fully reconciled —
@@ -1101,8 +1102,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         rep["unreadable_rows"] = dropped_rows
     d = _out.Doc(exact=True, width_=0, live=True)  # each line written where its print() was
     if args.json:
-        _dump_json(rep)
-        d.blank()
+        _dump_json(rep, args)
     else:
         d.line(render_brief(rep, args.tolerance, args.country)
                if args.brief else render(rep, args.tolerance, args.country))
@@ -1114,7 +1114,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         elif dropped_rows:
             from taxjson.lib.out import act
             d.line(act(f"NOT RECONCILED: {dropped_rows} slip row(s) had an unreadable cell (warnings above)"))
-    return 0 if rep["clean"] else 1
+    return EXIT_OK if rep["clean"] else EXIT_FAILURE
 
 
 if __name__ == "__main__":

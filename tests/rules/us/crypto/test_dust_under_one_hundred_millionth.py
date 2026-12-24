@@ -42,7 +42,7 @@ def _gains_one(country, book, sheltered=(), **req):
     with contextlib.redirect_stderr(err):
         res = run_gains(list(book), list(sheltered), [],
                         req=GainsRequest(country=country, taxable=True,
-                                         **dict(dict(year=2025), **req)))
+                                         **dict(dict(year=2025), **req)), unconverged='caller')
     res["_stderr"] = err.getvalue()
     return res
 

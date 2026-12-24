@@ -371,7 +371,8 @@ class TestCorpViewsPins(unittest.TestCase):
             (root / "work" / "margin_base.json").write_text(
                 json.dumps({"transactions": rows}))
             out = corp_views.splits(
-                root, {"accounts": {"margin": {"type": "taxable"}}})
+                root, {"settings": {"country": "canada"},
+                       "accounts": {"margin": {"type": "taxable"}}})
         self.assertEqual([(s["date"], s["held_before"], s["held_after"])
                           for s in out],
                          [("2025-03-03", 100.0, 200.0),

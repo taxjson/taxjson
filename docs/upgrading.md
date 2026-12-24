@@ -219,6 +219,1452 @@ In each project you keep working in (each year folder):
 Newest first. Each says what changed and what to do. Releases not listed
 needed nothing.
 
+### v5.0.0
+
+Canada: `tjs estimate` reads a TAX row in the year the books count its payment's income in (TJ-6182). A Canadian trust's distribution of a December record date paid in January: its tax moves from the pay year's estimate to the record year's; the estimate's foreign tax, its 15% cap and its tax (and `tjs sum`'s, `tjs amt`'s, `tjs instalments`' and `tjs plot-tax`'s that read it) can move in both years. Run `tjs run`, then the estimate of each year again.
+
+A `.sum`'s INCOME SUMMARY counts each dividend and payment in lieu at its gains file's figure (TJ-6138): its GROSS DIV, PIL, NET INCOME, SUBTOTAL and TOTAL NET INCOME can move by up to a cent a row where a converted dividend lies near a half cent, to the figure of the ticker table above it, `tjs sum` and the year's lock. `work/<account>_report.json`'s `income` `ticker_stats` give those figures (four places). No filing figure moves.
+
+US: a project whose books leave a basis adjustment unapplied ("unapplied basis adjustment: … the row was NOT applied") in the pass filed (the gains pass across accounts where it ran, else the account's own pass) now reads not ready (TJ-6125): `tjs sum` says "1 conservation problem in the books", `tjs sum --json`'s and `tjs form-export --json`'s `readiness.complete` is false with the issue in `issues`, `tjs form-export` prints the form (exit 0) with a `! ` line saying it, and the checklist's form-export step asks for the issue's fix, where all read ready. Re-date the row before the sale, or report the sale's adjustment by hand (docs/troubleshooting.md: "was NOT applied (an unapplied basis adjustment)"), then `tjs run`. A sheltered account's row, and a row only an account's own pass leaves unapplied that the pass across accounts, the one filed, applies, move no filing figure: `readiness.advisories` gains `{"kind": "unapplied-adjustment", "detail", "fix"}` (in `tjs sum --json` and `tjs estimate --json`; `tjs form-export --json` carries the own-pass kind only, as it reads the taxable accounts), `complete` unchanged; a script that reads `advisories` by `kind` meets a new kind. No figure moves.
+
+`tjs form-export` says in its text each problem its `--json` reads not complete on (a conservation problem, an option assignment's premium in no gain, a dividend compensation on a short not settled), as `tjs sum` does: a `! ` line each, where the form was printed with no word (not `--form txf`, which writes its file without them). `tjs form-export --json` is unchanged.
+
+RBC Direct: a dividend booked at an assumed 15% withholding is said in the views that did not say it yet (TJ-6179, TJ-6180, TJ-6181, TJ-6228). Two figures of `tjs div-estimate` move (it reads only the books, so a re-run of `tjs div-estimate` shows them; nothing is filed from it):
+- a payer whose history it reads only from such payments projects its withholding at 15% exactly, where it read the ratio of the rounded figures (0.150021): its projected withholding can move by a cent;
+- a payer whose history holds a reversal and the payment it reverses leaves both out, as every income view does: its rate, its last payment a share and its projection are read from the payments left, where the day's legs were netted (a payment reversed and paid again the same day read 0.1213 a share for a payment of 1.0625, and a withholding rate of neither payment: 58.8% for one a WITHHOLD line gives at 20%).
+
+For `--json` readers, every key is added (schema_version stays):
+- `tjs div-estimate --json`: each row's `withholding_rate_assumed` (true when the rate is read from a payment whose gross and tax were inferred) and `assumed_withholding` (the pay dates of the history's payments so inferred; `[]` when none);
+- `tjs plot-tax --json`: each month's row's `assumed_withholding` (`[{"account", "symbol", "date", "action", "income"}]`, the gains files' entries the month table counts in the month; `[]` when none) and `year_assumed_withholding` (the entries it counts in no month of the year, in the YEAR line only: a trust's distribution of a December record date paid in January; `[]` when none);
+- `tjs amt --json`: `assumed_withholding` (the estimate's readiness advisories of that kind, a line per account; `[]` when none);
+- `tjs sum --json` and `tjs estimate --json`: `assumed_withholding_sheltered` (the sheltered accounts' payments the totals of all accounts add, `[{"account", "action", "date", "income", "symbol"}]`; `[]` when none); `tjs divs-sum --json` and `tjs dil-sum --json`: `assumed_withholding_sheltered` (the shape of the view's own `assumed_withholding`; `[]` when none); `readiness` does not read them;
+- `taxjson-sum-income --json`: `assumed_withholding` (the `tjs divs-sum --json` shape); `taxjson-sum-gains --json`: `assumed_withholding` (the gains entries' shape, `account` the `--account` given or ""); `work/<account>_report.json`: both, in `income` and in `gains`;
+- `tjs years --json`: each year's `totals.assumed_withholding`, the lock's record: `[]` for none, `null` for a lock closed before the record (every lock an earlier taxjson wrote: unknown, never "none"; `tjs close-year` again records it); a record that is not a list of such entries is the lock's damage, the year's `problem` naming the reason, and `tjs check-filed` says it;
+- `tjs t1135 --json`: a property's `assumed_withholding` is false where its only such payment and its reversal cancel.
+
+`tjs close-year` writes `assumed_withholding` in every lock (`[]` for none).
+
+A gains file whose dividend row has no `dividend` (or payment in lieu no `pil`), missing or null, stops `taxjson-sum-income --gains` with one line naming the row (exit 2), where it was read as 0.00; inside `tjs run` the account's `work/<account>_report.json` is not written and the run warns "could not write <account>_report.json: …" with that line, and goes on. A file the run wrote always has the figure; run `tjs run` again (TJ-6138).
+
+`tjs clean` stops where it removed (TJ-4973): a file a stage of `tjs run` writes in `work/` or `reports/` (a book, a report) goes only when the record the run keeps of it in `work/.deps/` holds its bytes; when any such file was changed since the run, has no record, is a link, a folder, a pipe or cannot be read, `tjs clean` removes nothing, names each file and why, and exits 2. So does anything in `work/.deps/` that is not one of the run's records (a file of yours, a `.tt` file, a `.bump` an older taxjson left). After a run stopped by Ctrl-C, for elections or under `--strict`, only `work/to_base.csv` is named (TJ-6188); after a run killed (`kill`, a power cut), a file it was writing may be named too: finish a `tjs run` online, then `tjs clean`; any other file: move or save it outside `work/` and `reports/`, then `tjs clean` again. A file saved over by hand while `tjs run` runs is one changed since the run (TJ-6209): `tjs clean` names it, and the filing commands refuse the gains book of an account with no wash pass saved over that way, until a run writes it anew. A conversion of an input name of 222 letters or more has no record: `tjs clean` names it after every run until you move it out. A project an older taxjson ran has no records: `tjs run` writes the records of what it builds; a view built on demand (`work/<account>_gains_all.json`) is built again, with its record, by its command (`tjs winners all`). From a year folder it reads the settings of the year folders beside it too, and stops when one names a file it would remove; from anywhere, a setting naming a file of the export it would remove stops it; a folder holding the years that cannot be listed, a year folder that is a link or cannot be looked into (the folder holding the years skipped such a year), and a year folder reached through a link stop it as well. `tjs clean --json` (schema_version stays) and `tjs clean --dry-run` refuse the same way: the `Error:` on stderr, nothing on stdout, exit 2; a script that reads the `--json` document finds none. A completed `tjs run`'s files all go, as before. A setting that names no path it can check (a date or a number among an account's `holdings` files, a NUL in a path) and a `taxjson.toml` that is no regular file stop it too, with one line naming the key. `tjs run` is unchanged: `work/.deps/` stays taxjson's records' folder (keep nothing of yours in it: `tjs clean` names what is not a record). No figure moves. `tjs clean`'s refusal reads differently: "cannot show that N files are as `tjs run` wrote them: nothing was removed", then a `path:  why` line per file (each was `- path: why`; one too long for a line: its path, then its why), then one line on what to do; a script that read those lines reads the new ones.
+
+`tjs clean` removes every file of `work/` and `reports/` it names as taxjson's only while its record holds its bytes, a stage's or not, and an export's copy or the comparison's copy of the reports only by the hashes their records hold (TJ-6186). Before the first `tjs run` of this release it refuses what an older taxjson wrote with no record of its bytes (exit 2, nothing removed): the checklist's verdicts, the record of what the books were built from, the stamps, a stage's notes and the export's copies ("no record says `tjs run` wrote it"), and `work/compare/prev/` ("no record of the copies `tjs run` made there"). Run `tjs run` first: it notes every file it writes or finds unchanged, writes the export's record with each copy's hash and takes the comparison's copy again. A file another command writes (`tjs checklist --run`'s verdicts) is noted when that command writes it again; until then `tjs clean` names it: run the command, or move the file out. A temporary file, an older taxjson's file in `work/` (`.code_fingerprint`, `.wash_inputs.json` ...) and a retired watchlist in `reports/exports/` are no longer removed by `tjs clean`: it leaves them and names them in one line; delete them yourself.
+
+The exports folder (`exports_dir`): the export's record an older taxjson wrote holds no hashes (TJ-6193), so no record shows whether a copy was edited since. The first `tjs run` of this release moves to `work/kept/` every copy that record lists and that does not hold the bytes this run writes there (the holdings and the radar, which carry the time they were made, and any copy you edited; the README and the radar's report stay), from an exports folder on another file system too, and says so in one line ("moved 3 copies an older taxjson's export wrote in ../exports/ to work/kept/ (its record holds no hash, so an edit since cannot be told): ../exports/margin_holdings.toml, ...; this run's are written in their place"; `tjs run --details`: where each went), then writes its own: delete those in `work/kept/` unless one held an edit of yours. Until that run, `tjs clean` refuses the copies ("no record says `tjs run` wrote it"). A folder at a copy's name is kept and named; the export no longer fails on it.
+
+A run moves to `work/kept/`, and names, what it removed before with no record to show taxjson wrote it (TJ-6194): on the first run of this release that writes its list, an older taxjson's files (`work/.deps/*.bump`, `.wash_inputs.json`, `.missing_history_applied`, `.phantoms_applied`, `.project_maps_applied`, `.code_fingerprint`); the watchlists a run before v0.20 left in `reports/exports/` (`*_SA.csv`, `*_FG.csv`, `*_TV.txt`); `reports/fx_cash.rpt` the run does not write, and `reports/run_summary.json` it writes again, when no record vouches for them (the summary an older taxjson wrote is replaced by the first run of this release, as it was: nothing moved; after a first run that was `tjs run --account` or that stopped, Ctrl-C, for elections or under `--strict`, the next run moves it to `work/kept/` and says so, as it does one in a `work/` with no records); a parse's transfer evidence and notes, and the notes beside an account's books, with no record of their own, when the export or the account leaves. So does `tjs run` with a `work/to_base.csv` that no record of taxjson's holds (a file of yours, one copied in, a project v0.41.0 or older ran, a `work/.deps/` removed or damaged, the run's own file edited since, a link) before it writes the rates anew (TJ-6212), where it wrote over it; until that run, the filing commands read a link at that name as no file the last run wrote (exit 1, kind `rates-changed`, where they read the record through the link). taxjson deletes nothing in `work/kept/`: delete what you do not need. A file at `work/.code_fingerprint` after that first run is no longer deleted by every run: the run leaves it, as `tjs clean` does.
+
+`tjs init` writes `[accounts.crypto]` commented out (TJ-6230). In a project with no crypto account, `tjs format` now adds those three commented lines below the note on more accounts, so `tjs format --check` and the checklist's format step say taxjson.toml is not laid out: `tjs format --write` once. A project whose crypto account `tjs init` wrote live and that holds no exchange export is refused by every filing command, as before (TJ-6002): delete the table.
+
+RBC Direct: a dividend row marked `NON-RES TAX WITHHELD` (the export gives only the net) is now said to be booked at an assumed 15% withholding, by `tjs run` and by the filing reports that show its figure (TJ-5548). No figure moves. Only a statement that gives each payment's gross and tax confirms the rate; in Canada `tjs slip-audit` checks the year's totals, in the US compare them with Form 1099-DIV or Form 1042-S. taxjson has no way yet to book the real figures. For `--json` readers, every key below is added (schema_version stays):
+- both countries: the books' DIVIDEND, DIVIDEND_IN_LIEU and TAX rows of such a payment carry `withholding_basis = "assumed"` (the key is absent on other rows), and so do the same rows of `tjs divs --json`, `tjs dil --json` and `tjs events --json` and the gains files' income entries;
+- both countries: the `readiness` of `tjs sum --json` and of `tjs estimate --json` carries `advisories` only when there is one: `[{"kind": "assumed-withholding", "detail", "fix"}]`, one per account, the `fix` the country's (Canada's names `tjs slip-audit`, the US's Form 1099-DIV or Form 1042-S); `complete` does not change for it (a complete readiness says every row is in a total, not that the inputs or the foreign tax are right);
+- Canada only, the `estimate` block of `tjs estimate --json` and of `tjs sum --json` (when an estimate is requested, for example with `--other-income 50000 --province ON`): `foreign_tax_rows_inferred` (always; true when the tax counted from the TAX rows draws on rows inferred from a net, per security and account, after the 15% caps, at calculation precision, an inferred reversal that lowers the count included) and `foreign_withholding_inferred` (always; true when any TAX row read for the year was inferred, counted or not); when one was read, `ftc_source` no longer says "actual", says whether any of the tax counted is inferred, and `notes` gains one giving their net. The US estimate has neither key;
+- `tjs divs-sum --json` and `tjs dil-sum --json`: `assumed_withholding` (always; `[]` when none), the taxable payments whose dividend the view shows, each `{"account", "symbol", "date" (paid), "income_date", "tax_date", "currency" (the payment's own), "net", "gross", "tax" (as the parser booked them), "rate" (0.15), "source" (the export)}`;
+- `tjs slip-audit --json`: `assumed_withholding` (new; `[]` when none), the year's payments by their income or tax year, the same shape plus `"action"` (the income row's, `DIVIDEND` or `DIVIDEND_IN_LIEU`) and `"category"` (the one the books book the income in; its slip boxes are the audit's);
+- `tjs t1135 --json`: each property gains `assumed_withholding` (true when its income holds such a payment);
+- the year's lock (`filed/YYYY.json`) of a year with such a payment gains `assumed_withholding`, `[{"account", "symbol", "date", "action", "income"}]`, where `date` is the income date the books count it in (December 31 for a listed RIC's January dividend counted the year before) and `income` the gross in the base currency.
+A books file in `work/` or a gains file whose row holds another value in `withholding_basis` stops each command that reads it (exit 2), `tjs fx-cash`, `tjs sum`, `tjs estimate`, `taxjson-diff` and `tjs close-year` (nothing written) included: run `tjs run` again. `tjs close-year` now exits 2, not 1, when the estimate it computes the carry-forwards with stops on an input it cannot read, as `tjs amt` and `tjs instalments` do.
+
+RBC Direct, with `fx_cash_ledger = "v2"`: the FX-on-cash ledger now says where such a payment's inferred tax is spent from foreign cash, and that the FX gain on it and the cost carried into the next year rest on the rate (TJ-6178). No figure moves but one: a lock that begins with a byte order mark is read by the next year as `tjs check-filed` reads it. Before, the next year's ledger v2 refused such a lock (NOT COMPUTED, no reportable figure, no close recorded); now its figures are those of the same lock without the mark. The income views are unchanged, and `reliable` stays true where the ledger reconciles. A ledger that does not compute (a statement that does not reconcile, say) still lists the year's payments, names its problems, and says that nothing is carried. For `--json` readers, every key below is added (schema_version stays):
+- `tjs fx-cash --ledger v2 --json`: `assumed_withholding` (always; `[]` when none), the payments the year's figures rest on, each a marked TAX leg the ledger walked, as its row gives it: `{"account", "book", "symbol", "date", "income_date", "tax_date", "currency", "action", "tax", "rate", "source", "id"}` (`date` the day the cash came; `income_date` and `tax_date` the dates `tjs divs-sum` counts its income and its tax in; `action` `DIVIDEND` or `DIVIDEND_IN_LIEU`, what the tax was withheld on; `tax` the inferred tax in the payment's currency, negative for a reversal, whose tax comes back, 0.00 where it rounds to zero (the payment's gross alone moved the cash); `id` the row's, or, where the books give none or two rows share one, its export and its place among that export's marked TAX rows, `"rbc.csv #2"`), plus `"fx_gain"` (the FX gain on its own spend in the year, in the base currency; null where the year spent none: a reversal, a zero tax, a payment the opening carried), `"in_gain"` (true: the year's gain rests on it, through a disposal or a debt repaid; a kept withdrawal only takes cost out), `"opening"` (true: the prior year's close carried it in the opening cost), `"closing"` (true: the close carries it on; never on a ledger that does not compute, whose close `tjs close-year` does not record), and `"pool"`, `"debt"` and `"transit"` (what its cost is in: the currency's units, the book's debt, units in transit between your own accounts); for a payment the opening carried on a debt, `book` is the book that opens owing it; an `opening` entry taken from such a close gains `assumed_withholding: true`; `close` gains `assumed_withholding` (only when there is one), each payment's fields with `"pool"` and `"debt"` (for a debt, `book` is the book that owes it); the income views' own `assumed_withholding` (`tjs divs-sum --json`, `tjs slip-audit --json`) is unchanged;
+- `tjs fx-cash --ledger v2 --events --json`: the event of the spend gains `withholding_basis = "assumed"`; `tjs fx-cash --ledger v1 --events --json` (the default ledger) too (`tjs fx-cash --ledger v1 --json` has no events);
+- in Canada, `tjs sum --json` and `tjs estimate --json`: `filing.fx_cash.assumed_withholding` where `filing.fx_cash` is the ledger v2's (the same list); a US project's `filing.fx_cash` is null;
+- the year's lock (`filed/YYYY.json`): `fx_cash_v2.assumed_withholding`, the close's list, so the next year's opening says it. A list that is null, a payment short of a field, or one resting on what the close does not hold makes the lock damaged: `tjs check-filed` says so and the next year's ledger computes nothing, naming the record to restore or re-close. The next year's ledger reads the record as `tjs check-filed` does, so a key written twice anywhere in it now stops the next year too, and a lock that begins with a byte order mark is read by the next year as `tjs check-filed` reads it.
+
+A year closed by an earlier release has no such list: its next year's `tjs fx-cash` says nothing about the payments its opening cost rests on. To record them, re-close that year with this release (`tjs close-year --force` in its project, after `tjs check-filed` there reports no drift). Then check which lock the next year reads: its own `filed/<year-1>.json`, or the file its `[settings] prior_year_record` names. Where that is a copy, refresh it from the re-closed lock (or point `prior_year_record` at the re-closed lock itself), and `tjs run` in the next year's project.
+
+RBC Direct: a ticker.map `WITHHOLD SYMBOL PERCENT [since=YYYY-MM-DD]` line books a net-only dividend at the payer's rate instead of the assumed 15% (TJ-6176); a `.tt` line keeps the assumed rate's mark, `withholding=assumed_15%` (TJ-6177). Nothing moves until you add a line: with one, that symbol's payments move to the payer's figures (net 80 at 20%: gross 94.12 -> 100.00, foreign tax 14.12 -> 20.00), and with them the income, the foreign tax credit, `tjs slip-audit`'s comparison and the FX-on-cash figures; `WITHHOLD SYMBOL 15` keeps the figures and quiets the warning. Write the symbol the warning names (the one `tjs divs` shows, unless a dated rename or a TOBASE line moves the payment later); `tjs run` names a line it cannot apply and the symbol to write. A year already closed keeps what its lock recorded until it is closed again. For `--json` readers (schema_version stays):
+- the books' rows, and the rows of `tjs divs --json`, `tjs dil --json` and `tjs events --json`: both rows of every net-only payment carry `withholding_symbol` (the symbol a WITHHOLD line is read under), a reversal that took its payment's rate `withholding_reverses` (that payment's date); those of a payment a WITHHOLD line applied to carry `withholding_basis = "stated"` (a second value beside `"assumed"`; a reader that refused any value but `"assumed"` must take it), `withholding_rate` (the line's rate as a fraction, 0.2 for 20; 0 for 0) and `withholding_line` (`"ticker.map:1: WITHHOLD ZZQX.US 20"`, as it read when the run applied it); each key is absent on every other row;
+- the gains files' (`work/<account>_gains.json`) marked income entries carry `withholding_symbol`, a reversal's `withholding_reverses` and, on a reversal and the payment it reverses, `withholding_pair` (the id of the other), each only where it applies;
+- an assumed dividend's `net_amount` is its export's net (two on one day, or a reversal and a re-post on one day, were moved by a fraction of a cent or more); `gross_amount` and the TAX rows are unchanged;
+- `tjs slip-audit --json`: `stated_withholding`, only when a stated payment's income or tax is of the year, each entry `assumed_withholding`'s keys (`rate` the line's) plus `line`, the line the rows record;
+- a stated payment is in no `assumed_withholding` list (`tjs divs-sum --json`, `tjs dil-sum --json`, `tjs slip-audit --json`, `tjs fx-cash --ledger v2 --json`, `tjs sum --json`, `tjs estimate --json`, the lock), and the `readiness` advisory is not said for it; a reversal and the payment it reverses, both of the year, are in none of these lists but `tjs fx-cash`'s, assumed or not, from one export or two, on one day or two (with no WITHHOLD line too: the run's warning, `tjs sum`, `tjs estimate` and `tjs close-year` count two payments fewer for each such pair, and a lock written now holds neither); from `.tt` lines both are listed;
+- the lock's `assumed_withholding` entries name an interlisted payment a TOBASE line converts by the listing the export gives (the warning's), not the base one.
+
+`.tt` files: `taxjson-convert-tt` and `tjs events` now end the DIVIDEND, DIVIDEND_IN_LIEU and TAX lines of an assumed payment with `withholding=assumed_15%`. A file converted, or lines copied from `tjs events`, before this release have no mark and read as the payer's own figures, with no warning: convert the books again (or add the mark to those lines) to keep it, or, where the payer's statement gives the payment's gross and tax, write those with no mark. A line that carries the mark with figures you edited is refused until the mark is deleted, and so is a marked dividend copied without its TAX line (`tjs divs` shows no TAX rows: copy the `tjs events` lines).
+
+In Canada, Schedule 3 adds its figures exactly before the cent (TJ-5334, TJ-5056): PROCEEDS and GAIN are each the figure as taxjson holds it (the exact sum of the gains file's figures, which hold four places) cut half up, never half up from a native amount times its rate, so a figure whose parts add to an exact half cent moves up a cent where a float sum had cut it down: a sale held as 818.6139 net and a 1.4911 commission, PROCEEDS 820.10 -> 820.11; a security sold for gains of 0.1, 0.7 and 0.005, GAIN 0.80 -> 0.81, with its line and the RETURN row; an account's realized gain of 0.805, 0.80 -> 0.81 in `tjs sum`, `tjs estimate`, the `.sum` report (its TOTAL row and its asset block), `tjs audit` and the lock; a `.sum` security row whose gains add to -42.525, TOTAL_GAIN -42.52 -> -42.53 and TOTAL_COST a cent with it; losses of 0.10, 0.70 and 0.005 in three years carry forward as 0.81, 0.80 -> 0.81, and what a claim leaves of a carried loss on an exact half cent moves up a cent (50.025 less a claim of 49.99: 0.03 -> 0.04); an ALLOWLOSS line's would-be denial is its sale's, cut once, as `tjs sum` says it (0.04 -> 0.03). The ACB, the row's residual, takes a cent where the cuts leave one (653.40 -> 653.41 in the first example), but on a sale it is never below 0.00: OUTLAYS gives what it lacks (a fully denied sale whose commission of 1.25 is over its price of 1.00: ACB -0.25 -> 0.00, OUTLAYS 1.25 -> 1.00), and a row with nothing left to give keeps its GAIN and says the cells do not foot (a gain of 1.005 on proceeds of 1.004: GAIN 1.00 -> 1.01; `tjs gains-base --json` (schema_version stays) says it in each row's new `unfooted`). The books are refused until they are rebuilt (the books in work/ were built by another taxjson): before upgrading, keep `tjs form-export --json > before.json` (and the lock, `filed/`); after upgrading, run `tjs run`, then compare `tjs form-export --json` with it. `tjs check-filed` does not show every move: it compares each account's Schedule 3 lines and realized figures with the lock and reports one that moved by more than a cent (`margin: form line 13200 filed … -> now …`). It cannot see the combined line of the return, whose rows add a security's sales across accounts before the cut: two accounts whose lines each moved a cent can move the return's line by two cents while check-filed says OK, and an account's line can be reported when the return's line did not move. The kept export against the new one shows what the return moves; what to do about a return already filed is for the CRA's guidance or a tax professional.
+
+In Canada, `tjs sum --json`, `tjs form-export --json` and
+`tjs gains-cra --json` read one more kind of line into their `readiness`
+(TJ-6086): a row the gains pass across accounts, the one filed, says "hits
+an EMPTY pool" (or leaves as stranded basis) and no account's own pass
+does, each own pass's line taking one alike of that pass's. Books that
+read ready can now read `complete: false`, with one `conservation` issue a
+symbol naming whose row it is and what to check, `tjs sum` then saying "1
+conservation problem in the books" and the checklist's form-export step
+asking for attention with that fix; a view of one account
+(`tjs gains-cra <account> --json`) reads the rows of every account of that
+pass. Such a row: a `[[distributions]]` row on a ticker only another
+account's rename retired (the run warned "<account>'s count leaves out …":
+add the `.tt` line it gives), a sale in one account of units another
+holds, a broker's cost row between two accounts' copies of one rename,
+merger or split, or on a ticker only another account's export renames or
+merges, a crypto token renamed in one exchange's export.
+docs/troubleshooting.md, "in no account's own pass", says what to check.
+No figure moves.
+
+Questrade: a split read against a holding whose trade is in two overlapping downloads written otherwise (its Symbol with and without the listing, `ZZQ` and `ZZQ.TO`), or that holds two trades whose descriptions differ only in spacing (TJ-6097): the split is read on the side the books hold. A forward split booked as a reverse split on a short (`SPLIT` 0.8 for a 6-for-5) is booked `SPLIT` 1.2, so the shares held after it rise (40 to 60 in the example) at the same total cost, and the gain on a later sale moves with the cost per share. A false "looks renamed" ATTENTION for such a holding stops.
+
+A crypto account's wash-adjusted gains file that the last full run wrote and that was then removed is refused by `tjs sum`, `tjs estimate`, `tjs form-export`, `tjs carryover`, `tjs close-year` and the other commands that refuse stale books (exit 1), as an equity account's is, where they served the account's plain gains (TJ-6089). The views say it (`books_state` kind `stale-gains`) and `tjs checklist --run --only run-clean` exits 1 where it exited 0. With the run's record (`work/.deps/run.json`) removed or damaged, every book is refused as one no run lists (TJ-6185, below). No figure moves in a project whose last full run's files are in place. Run `tjs run` (no `--account`) and the command again.
+
+`tjs run` stops (exit 2, where it warned and exited 0) when a refresh of the rates fails and `work/to_base.csv` is not the file a completed run wrote: its record (`work/.deps/to_base.csv.json`) does not hold its bytes as a completed run's (an older taxjson's file, a file of yours, a rate edited by hand, a stopped run's file) (TJ-6184). The error names the file; run `tjs run` again online: it moves the file to `work/kept/` and writes the rates anew (TJ-6212). A file a run that stopped wrote is said as that ("... is noted only by a `tjs run` that did not complete"), and a run online writes over it. A file that passes is kept, whole, as before, with the same warning, but the filing commands now refuse the books (exit 1, where they exited 0; kind `rates-not-refreshed`) until a run refreshes the rates: run online, no settings change needed. The run no longer records a kept file as one it wrote (TJ-6188), and `tjs clean` refuses (exit 2, nothing removed) a rates file no completed run's record holds, a first run's that stopped included (where it removed it as the run's): run `tjs run` online, then `tjs clean`. A project whose last run completed online sees no change.
+
+`tjs run` asks for the rates again whenever `work/to_base.csv` lacks the source's own rate for the last day the books need one (TJ-6213: the project year's last day, or today while that year runs, or a later date in its exports), where it reused a file up to 3 days old: a row dated after the day of the last run converts at the rate the source published for it, so such a figure can move (an 18.00 USD dividend paid 2026-12-23 read 24.30, at the Bank's 2026-12-22 rate, until a run after the Bank published 1.4000). Online, a project of the year still running fetches more often, at most once an hour: on a weekday until the Bank publishes the day's rate (about 16:30 Toronto time), on a Bank holiday, and on every weekday for a currency Yahoo Finance gives (a day's rate is final the next day). A past year's project whose rates are published through its year asks nothing, unless its exports hold a later date. Offline, or after a download that failed, the rate cache's answer ends before the file, which the run keeps as it is and says so ("note: kept work/to_base.csv: the refresh gave less (...)"), where it wrote the shorter answer over it. A row dated today before the source publishes, or a trade settling after today, converts at the last published rate, as before, but the books no longer read clean meanwhile: see the next paragraph. The row for today of a Yahoo Finance pair now names the day its rate is from (a seventh column), as a Bank fill does.
+
+The books read as not clean while a row is dated after the last rate its source has published (TJ-6213; the owner's decision of 2026-12-23), where they read clean: such a row (a dividend paid today before the Bank publishes, about 16:30 Toronto time; a trade settling after today) still converts at that rate, but the figure is provisional. `tjs run` warns in one line ("warning: 1 row dated after 2026-12-23, the last published USD->CAD rate, converted at it"; `tjs run --details` lists the rows), `tjs checklist --run` and the views say the same, and the filing commands, `tjs close-year` (`--force` too), `tjs amt` and `tjs instalments` refuse the books until a `tjs run` online after the source publishes the day's rate. `tjs sum` and `tjs estimate` refuse them only once the project's tax year has ended; while it runs they answer with the line as a warning, exit 0 (the owner's decision of 2026-12-23): for a project of the year still running, `tjs sum` after a trade gives its figures, provisional until the evening's run. A script reading `tjs sum --json` or `tjs estimate --json` tells such an answer by exit 0 with `books_state` not clean (kind `rates-not-published`). Only the rows whose figures land in the project's year (`[settings] year`, as the gains file them: Canada's settlement date, the US's trade date, income by its income date) or an earlier one count: filing last year while still trading, a row of this year refuses nothing, and the run says it in a line of its own ("... converted at it (not 2025's)"). A sheltered account's row refuses nothing (no filed figure reads it): the run says it in a line ending "(sheltered: in no filed figure)". When the rates end on a weekend or a holiday, the line names the day the source published ("converted at the last published USD->CAD rate, 2027-01-08's"). A script that reads `books_state`, or `tjs checklist --json`'s run-clean `problems`, meets the new kind `rates-not-published`.
+
+The filing commands, where they reach their books check (`tjs sum`, `tjs estimate`, `tjs amt`, `tjs instalments`, `tjs gains-base`, `tjs gains-cra`, `tjs form-export`, `tjs t1135`, `tjs carryover`, `tjs handoff`, `tjs close-year`, `--force` too, and `tjs check-filed` for a year with a lock), refuse (exit 1, where they exited 0) a book in work/ that the last `tjs run`'s list (`work/.deps/run.json`) does not name as its account's, or any book of an account the last run skipped for no input (kind `unlisted-books`), a `work/to_base.csv` that is not the file the last run wrote and converted the books at (kind `rates-changed`), and rates a run kept after its refresh failed (kind `rates-not-refreshed`) (TJ-6185, TJ-6184). A work/ folder with no list (a taxjson that kept none, the list removed, a link, or one at odds with the checks beside it) refuses every book until one full `tjs run` (no `--account`) writes it; a full run clears it in a project whose every account has its export. Books of an account whose folder is now empty, or of an account taken out of taxjson.toml, stay refused until you put the export (or the table) back or move the books out of work/: figures that counted them are no longer served. A gains file named `_gains.json` is read by no command (`tjs gains-base` counted it). For scripts: an account's .tt file named `gains.tt` (its conversion `work/margin_tt_gains.json`) is no account's book any more, so `tjs gains-base --json` exits 0 with its gain (it exited 2 on an account `margin_tt`), `tjs stats --json` (schema_version stays), `tjs win-rates --json` (schema_version stays) and `tjs list --date DATE --json` (schema_version stays) exit 0 with their document (they exited 1 with none), and `tjs sum --json` and `tjs estimate --json` lose that account's row and the `subtotals.untyped` key it brought. `tjs checklist --run --only run-clean` exits 1 where it exited 0, its next step the problems' own cures; the views' `books_state` reads not clean with the three new kinds (added under the same schema, as docs/settings.md allows; `tjs list --json` (schema_version stays) and every other view's document: no key moves); `orphan-books` no longer names an account whose books are `unlisted-books`. The run's check of the filed years reads a year as not checked while such a book of any account is there (with `--strict` the run fails), and a run keeps a crypto account's wash file its record does not vouch for (it is refused, not removed, and no reader of the run's books reads it: the radar, the covered-call and LEAPS reports, the closing summary, the solver's check and the views (`tjs list`, `tjs stats`, `tjs win-rates`, `tjs winners`, `tjs wash-sales`, `tjs sanity`, `tjs audit`: TJ-6219) read the plain gains, so the run's exit, the views' figures and `reports/run_summary.json` are as without it; every full run says to move it out of work/, not to run again: TJ-6220).
+
+The dividends `[[capital_gains_dividends]]` entries name whole (`"all"`, or an amount of at least their total) are box 18 in whole cents of the base currency, the year's total over the taxable accounts rounded once (TJ-6106). After `tjs run`, `tjs sum`'s CG-DIV, DIVIDEND and TOTAL, an account's `.sum` and the close-year lock can move by a cent an account: two accounts' USD 10.01 at 1.35 read 13.52 and 13.51 (27.03), where each read 13.51 (27.02) in `tjs sum`, the estimate's totals and close-year's `Box 18:` line. The estimate's own figure and `tjs carryover`'s slip gains do not move: they rounded the year once already. The estimate's taxable capital gain (`taxable_gain`), half the year's gain, can move by a cent where the year's box 18 is an odd number of cents: its half lands on the half cent, which the estimate's float sum rounds either way (13.51 -> 13.52 for 27.03, 13.51 -> 13.50 for 27.01; backlog TJ-6139). Such a dividend counts in its account's gross at its part, so the gross can move by a cent (13.5135, shown 13.51, now 13.52), and the account's DIVIDEND (the gross less box 18) is its other dividends. In its own currency it stays its amount (`tjs divs-sum`). `work/box18.json`'s rows carry `whole` (an added key; schema_version 1 stays); its base-currency `box18` is whole cents (13.52, not 13.5135). A year locked before the upgrade records each account's box 18 and gross as it rounded them; each is within a cent of the new figure, which `tjs check-filed` reads as no drift. A `.sum`'s INCOME SUMMARY, which adds the base book's dividends at six places, can now read a cent under its ticker table where the two agreed before: a USD 10.04 dividend named whole beside an ordinary USD 0.94 at 1.3457 reads 14.77 there, where it read 14.78, beside 14.78 in the ticker table, `tjs sum` and the lock (backlog TJ-6138).
+
+An IB account whose combined statement of two broker accounts holds a
+commission refund naming no account, where the two accounts' alike fills
+are each in the account's own statement, books the refund once on a
+re-run (TJ-6041): it is a FEE row again, outside the
+trades' cost, where it came off both fills. Each of the two purchases' cost
+(ACB) rises by the refund (a sale's proceeds fall by it), so a later gain
+on them falls, or a loss grows, by up to twice the refund; the refund is in
+the fees, and in the FX-on-cash ledger on its own date, as one row. The
+run's note says "matches 2 trade(s) in the account's statements".
+
+An IB account whose statements hold two alike fills (the same second,
+symbol, quantity and price) in one statement and one copy of them in an
+overlapping one, with a commission refund naming them, books the refund
+as one FEE row on a re-run (TJ-6096). Where a purchase was booked once
+more, the holding falls by its units and its cost (30 shares costing
+302.00 become 20 costing 202.00 in the changelog's example), and a later
+sale's gain or loss moves with them; where the refund came off one of the
+two purchases, that purchase's cost rises by it and the refund is in the
+fees, as one row.
+
+An IB account whose overlapping statements hold one fill at two detail
+levels, one statement exported at the Order level and the other at the
+Trade (execution) level (TJ-6042): the fill is booked once on a re-run, at
+its Order row, where its execution rows were booked beside it. Its units
+and cost come out once (in the changelog's example 10 shares costing
+101.00, where 20 costing 202.00 were booked), so the holdings, a later
+sale's gain or loss and the superficial-loss checks move with them; a
+cancellation (`Ca`) of the fill in both statements is applied once (16
+shares become 8 in the changelog's example). Where the execution rows do
+not match the other statement's Order rows exactly (other units bought or
+sold, other proceeds or fees, a cancellation applied to the execution rows
+alone, the rows of a combined statement naming no account, or a
+commission refund naming an execution row), `tjs run` now stops (exit 1),
+naming the two statements: export both again at one detail level (Order).
+
+An IB statement that lists a fill at both detail levels (Order rows and
+the execution-level Trade rows under them) whose execution rows are not
+its Order rows exactly, the units, proceeds and fees of the buys and of
+the sells, now stops `tjs run` (exit 1), naming the statement and the day
+(TJ-6088). It was read when the day's net units agreed, so a same-day
+round trip beside Order rows of the day's net (a stock's round trip and
+another execution beside an Order row of that execution; a conversion's
+round trip beside an Order row of 0) was lost: its gain or loss, or a
+currency conversion's FX-on-cash gain or loss, was missing.
+Export the statement again at one detail level (Order); the re-run books
+the round trip.
+
+Canada: a sale in fills now denies what the same sale in one row denies,
+and every replacement takes its own part of a denial however small
+(TJ-6101, TJ-6102; tax-logic CA-SL-08, CA-SL-09, CA-SL-10). Re-run
+`tjs run`. A sale in several fills, with a replacement so small that each
+fill's share of it was at the holding's zero (a millionth of a share),
+now denies what one row denies: 2 shares sold in two fills of 1 at a loss
+of 50000 each and 0.000002 bought back go from 0.00 to 0.10 denied, the
+replacement's ACB from 0.10 to 0.20. After a split, replacement fills
+each above the zero of their own units now take the denial as one fill of
+their units does, where the run stopped (for a coin, the denial was added
+to no ACB); so do a coin's small fills beside a large replacement.
+Accounts that each keep a millionth of a share or less of the
+replacements at day 30 now take their own parts, where the run stopped
+or, for a sale in fills, nothing was denied: 0.0000008 kept in the
+taxable account and 0.0000008 in an RRSP give 0.04 added to the taxable
+ACB and 0.04 lost for good. A registered account's small part is now lost
+for good where it was added to the taxable ACB: 0.000014 bought in the
+taxable account and 0.000006 in an RRSP after a 10-for-1 split move 0.03
+from the taxable ACB (0.17 to 0.14) to lost for good. Replacement fills
+each at or under the zero of their own units still count for nothing
+(TJ-6141): 0.000002 bought back in two fills of 0.000001 denies nothing,
+where one fill denies 0.10. Only books whose replacements are a few
+millionths of a share (for a coin, a tiny fraction of the units sold)
+move, and a cent only where such units carry it.
+
+The gains files' `loss_overrides` records now keep an `ALLOWLOSS` sale's
+units whole (TJ-6108): a sale's `qty` (it was cut to nine places:
+0.000012346 for 0.0000123456), `fill_of` and each `settle_apart` sale's
+units (cut to four: 15.6667 for 15.66671, 0 for 0.0000358023).
+`tjs sum --json` `filing_positions` `qty` reads the same way. Nothing to
+do: `tjs run` writes them.
+
+Canada: the superficial-loss rule now treats the fills of one trade day
+that settle on different days as separate sales, each with its own 30-day
+window counted from its own settlement date (TJ-5995, tax-logic CA-SL-08).
+Fills that settle on the same day are one sale, as before. Re-run `tjs
+run`: a year with such a sale can move either way. A fill that was drawn
+on a purchase in another fill's window only is now drawn on its own
+window's purchases: in the changelog's example, a loss of 150.00 moves
+from denied for good to added to the rebuy's ACB (500.00 to 650.00). One
+purchase inside both fills' windows now backs each fill (CA-SL-08: one
+held unit may back two sales' denials). 50 units rebought on 2025-02-20
+after the two 50-unit fills denied 50.00 + 75.00 (ACB 375.00); they now
+deny 100.00 + 150.00 (ACB 500.00). Take three fills, two settling together
+and one two days later, with 60 units rebought in the last one's window
+only: the last fill's denial goes from 60.00 to 150.00 (ACB 360.00 to
+450.00). The gain on the return and the replacement's ACB move by the same
+amount. Only Canadian books with fills of one trade day settling on
+different days move. Fills of one trade day normally settle together, so
+this is rare in a broker's export (a corrected or re-booked fill, or a
+`.tt` row with a settlement date of its own). An `ALLOWLOSS` line on such
+a sale now names none, or two, and the run stops:
+- A line dated with the trade date and the sale's total units, as
+  docs/settings.md said to write, named the whole sale. Now it names none.
+  The message lists the fills' sales by their settlement dates, with each
+  one's denied amount: "the 100 units of XYZ.TO sold 2025-02-06 in account
+  margin are 2 sales that settle on different days: one line per denied
+  sale, dated its settlement date (2025-02-07: 50 units, 100.00 denied;
+  2025-02-10: 50 units, 150.00 denied)". A sale whose window holds no
+  purchase reads "no denied loss" there and takes no line.
+- A line dated with the trade date and no units also named the whole sale.
+  It now names two sales when both fills are denied ("names 2 denied sales
+  of ..."); the message gives the line that names each alone, here each
+  dated its settlement date. When only one is denied, it names that one
+  and applies to it.
+
+Write one line per denied sale, each dated with that sale's settlement
+date. A line dated one fill's settlement date now names that fill's sale
+(it stopped the run before). In a US project, an `ALLOWLOSS` line on a
+same-day sale whose fills settle on different days reads them the same
+way; the US wash-sale figures do not move.
+
+Canada, crypto: a superficial loss whose replacement was bought in fills
+of about a billionth of a unit or less (a split repurchase, a dust sweep)
+is now added to those fills' ACB (TJ-5997). It was denied and placed on no
+replacement, so the later sale's gain was higher by the denied part: in
+the changelog's example the year's total gain moves from -49.80 to -49.90
+(the later sale's gain from 0.10 to 0.00). Re-run `tjs run`; nothing else
+to do. For shares the allocation's zero is now a millionth of a share, as
+the denial's is. A rest under it goes to the next replacement that can
+take it, as before, or else to the last one taken; nothing moves that a
+return shows. If the run stops with "the superficial loss of the ... sale
+settling ... (...) denies ... but its replacements take ...", that is a
+taxjson bug: report it with that line (docs/troubleshooting.md). `tjs
+wash-radar` reads such coin fills as backing a loss sale today, where it
+said CLEAR. A purchase counts toward the denial only above both zeros, the
+one for the units sold and its own (TJ-6048): a coin fill under the first
+read a denial of a few millionths of a cent placed on no replacement; no
+cent moves.
+
+US: `tjs wash-radar` reads a buy of 1e-8 units or less as backing no loss
+sale, as the US engine does (TJ-6047): such a sale reads CLEAR where it
+read EXITABLE (a taxable account's buy) or CAUTION (an IRA's). No figure
+moves.
+
+A command chain with a later part that is not a command with only its own
+options (`tjs events -- 30d`, `tjs events -- sum --bogus`, `tjs events --
+sum -h`: "'30d' is not a valid command in this chain — nothing was
+executed") now exits 2, a usage error, as `tjs 30d` does, with or without
+`--json`; it exited 1. Nothing is run, as before. `tjs t1135` with a
+ticker.map that is neither a file, a link nor a folder (a named pipe)
+exits 2 too, where it exited 1. A script that tests for exit 1 there tests
+for 2 (TJ-6005).
+
+A `.tt` BUYSELL of fewer than 1e-9 units is now said, or refused (TJ-6007).
+A coin line of such a size (5e-10 units) is still booked as written in
+Canada, so no figure moves. It is now a `Warning:` on every run, and a
+line you wrote stops `tjs run --strict` and leaves the books not clean
+(`tt-dust` in `books_state` and the checklist's run-clean step): fold it
+into a fill of the same day, its units and its total added to that
+line's (no cent moves), or remove it; in the US, enter the trade with its
+real units. The network fee `tjs crypto-sends`
+writes for a send that arrived short by less than 1e-9 units is said
+with the send it comes from and stops nothing. A share line of such a
+size, which was booked with no word, now stops the run (exit 1): correct
+the quantity or delete the line. In a US project such a coin line was,
+and is, left out of the lots; the run now says so on the console, and
+`tjs check-tt` lists it as a line the run does not book. `tjs check-tt`
+reports the coin line as a warning and the share line as an error (exit
+1), where it said every line parsed.
+
+A `[[capital_gains_dividends]]` entry whose amount is shared by several
+dividends is now split in whole cents (TJ-5993). That is an entry naming
+no account, over each taxable account's dividends, or one account's
+several dividends. After `tjs run`, a cent can move between accounts:
+25.01 over two accounts gives 12.51 and 12.50, where each said 12.50. `tjs
+sum`'s CG-DIV and DIVIDEND totals now equal the entry and the gross less
+the entry (25.01 and 174.99, where they said 25.00 and 175.00). The
+accounts are given their cents first and each account's dividends then
+share them, so an account moves by a cent at most, however many dividends
+it has. `work/box18.json` keeps its schema (`schema_version` 1); each
+row's `box18` is now whole cents of the row's currency (12.51, not
+12.505). A year locked before the upgrade keeps each account's box 18 as
+it rounded it (12.50 and 12.50). `tjs check-filed` reads a cent or less as
+no drift, so the lock still matches, with the one exception below. An
+entry in USD is split in whole US cents. Its CAD figures are its exact
+shares at each dividend's own rate. Their total is rounded once, so each
+entry's CAD total is as before (25.01 USD at 1.35: 33.76). With two or
+more such entries in a year, the year's CAD total is the sum of each
+entry's rounded total and can be a cent from before: 0.04 USD and 0.24 USD
+at 1.35 over two accounts give 0.05 + 0.32 = 0.37, where 0.38 was shown.
+Each entry's total is shared over the accounts and their dividends as the
+US cents are, so each account stays within a cent of what a lock made
+before recorded (0.19 and 0.18, where each read 0.19).
+
+The exception: an account whose dividends of the symbol net to nothing in
+the entry's currency (a dividend reversed in full) now takes none of the
+entry. Before, it took the difference the rates of its two rows made: 0.25
+CAD for 500.00 USD paid at 1.4312 and reversed at 1.3907, with an entry of
+2.00 USD shared with 160.00 USD of other dividends. The year's CAD total
+falls by as much (3.13 -> 2.88). On a year locked before, `tjs
+check-filed` names that account's box 18 as drift (0.25 -> 0.00): amend
+the return, or refresh the lock with `tjs close-year`. An entry in CAD
+does not move here, as the two rows cancel.
+
+A split, rename or merger at one ratio that two accounts report on two
+dates is applied on the earlier date, in Canada and the US (TJ-5991): a
+registered or affiliated account's export (or `.tt` line) dating it before
+the taxable account's copy, or two taxable accounts dating it differently.
+A rename or merger, at one ratio or at several, is applied on a taxable
+account's later row where an account trades the old ticker up to it before
+its own rename row (a trade on or after an account's own rename row stays
+that account's late row, booked as a RENAME line's `late=` says: a
+separate security while undeclared); where the accounts trade both tickers
+between, the earlier date stands and the run says so. What a re-run can
+move:
+- a taxable trade of the security between the two dates is counted in
+  post-split shares once: before, a purchase there was split again. The
+  gain moves (in the case of an independent review (2026-12-12), selling
+  all 100: 183.33 becomes 100.00 and the 20 shares left go); with shares
+  left, the account's quantity and cost in its gains file, `tjs list` and
+  the year-end holdings move to the pool's (selling 50 of them: 70 at
+  291.67 becomes 50 at 250.00, and the gain 91.67 becomes 50.00); `tjs
+  list --date` on a day from the earlier copy's date on follows the pool
+  too (on 2025-04-01 in that case, 120 at 500.00 becomes 100 at 500.00;
+  on 2025-02-04, 60 at 500.00 becomes 100 at 500.00);
+- two taxable accounts dating one split differently, the later one trading
+  between the dates: the pool already took the earlier date; the later
+  account's quantity and cost in its gains file and `tjs list` move to its
+  share of the pool, and the run's "blended … per-account split accounts
+  for" warning goes (margin's copy 2025-02-03, cash's 2025-02-05, cash
+  buying 20 on 2025-02-04: cash's 50 at 250.00 becomes 30 at 150.00,
+  beside margin's 80 at 400.00, the pool's 110 at 550.00);
+- two taxable accounts dating one rename differently, the later one buying
+  the old ticker between: the purchase stayed under the old ticker in the
+  pool, and the run warned twice ("blended ZZQ.TO holds 10 but the
+  per-account split accounts for only 0", "blended ZZR.TO holds 20 but …
+  30"); every share is now renamed on the later row's date. The pool's
+  holdings move (20 ZZR.TO at 200.00 and 10 ZZQ.TO at 100.00 become 30
+  ZZR.TO at 300.00) and the warnings go; `tjs list` stays (margin 25
+  ZZR.TO at 250.00); where every share is sold, the gain moves (90.00 with
+  10 shares short becomes 110.00). A merger at several ratios, folded into
+  one row, moves the same way (cash 5 to 5 on 2025-02-03, margin 60 to 63
+  on 2025-02-05 with 20 bought on 2025-02-04, 34 sold: the gain 82.47
+  becomes 133.00, the pool's 13 ZZR.TO at 124.47 and 20 ZZQ.TO at 100.00
+  become 34 ZZR.TO at 275.00, and the two warnings go). A run that stopped
+  because such a purchase, executed before the earlier row, settled after
+  it ("the RENAME-split dated … falls between the … execution and …
+  settlement") computes (selling every share: 110.00);
+- two taxable accounts dating one rename differently and trading both
+  tickers between (the later one buying the old ticker, the other selling
+  the new): the pool stays on the earlier date, as before; the later
+  account's quantity and cost in its wash-adjusted gains file and `tjs
+  list` move to its share of the pool (margin's 25 ZZR.TO at 250.00
+  becomes 15 ZZR.TO at 150.00 and 10 ZZQ.TO at 100.00), and the run's two
+  "blended … per-account split accounts for" warnings give way to one
+  ATTENTION line naming both rows;
+- a superficial loss whose 30-day window ends between the two dates: the
+  earlier copy brings the event inside the window, and a denial can appear.
+  A loss of 500.00 on 100 ZZR.TO sold on 2025-01-04, beside 40 ZZQ.TO held
+  in the taxable account and 20 in an RRSP, whose exchange to ZZR.TO the
+  taxable copy dates 2025-02-05 (day 32) and the RRSP's 2025-02-03 (day
+  30): allowed in full before; now 300.00 of it is denied (60 shares), of
+  which 100.00 for good, the loss is 200.00 and the 40 ZZR.TO cost 600.00.
+  The other way, an account buying the old ticker between, before its own
+  later row, takes the event to that row and a denial can go: the same
+  loss beside 40 ZZQ.TO in margin and 5 in cash, cash's exchange row dated
+  2025-02-03 (day 30) and margin's 2025-02-05 (day 32), margin buying one
+  ZZQ.TO on 2025-02-04: 225.00 denied (45 shares) before, none now (the
+  loss is 500.00).
+- the walks of an account's own rows that run after the gains follow the
+  moment applied (TJ-6029): `tjs t1135`'s cost amounts of a Canadian
+  issuer's shares held with a custodian outside Canada (the account's
+  share of the pool, from its units each day: margin's copy 2025-02-05,
+  another taxable account's 2025-02-03, margin buying 20 on 2025-02-04
+  and selling 50 on 2025-05-01, the maximum cost 600.00 becomes 500.00
+  and its date, `max_total_date`, 2025-02-05 becomes 2025-02-04; the
+  year-end cost 350.00 becomes 250.00; with two taxable accounts dating
+  it differently this was already off on the last release). A rename
+  booked so by two accounts held with a custodian outside Canada, both
+  tickers traded between, moves the same way: a maximum total of 450.00
+  on 2025-01-01 and year-end costs of 0.00, 17.89 and 152.11 become
+  550.00 on 2025-02-04 and 100.00, 20.00 and 150.00, `tjs list`'s. Where
+  only the date moves, `max_total_date` moves alone. The wash radar's
+  TAXABLE count (70 becomes 50, or 90 becomes 70 over the two taxable
+  accounts; `tjs sell-check`'s advisory names the count: "of your 120
+  shares" becomes 100). `tjs splits`' held before and after (60 -> 120
+  becomes 40 -> 80, with a line naming the date applied, and a "booked
+  on two dates" note naming it too); its flags follow the new holdings
+  (a 1-for-2 consolidation, 5 of 40 shares sold between the copies: 35
+  -> 17.5 and `FRACTION`, "1 split(s) need attention", become 40 -> 20
+  and none). `tjs spinoffs`' shares held now. In a US project a split is
+  taken at its clock time, as the US engine takes it: stamped 20:25 with
+  20 bought that morning, `tjs splits`' held 40 -> 80 becomes 60 -> 120,
+  in a project of one account too; and of two taxable accounts' copies
+  of one date stamped 00:00 and 20:25, the second account by name buying
+  20 that morning, the copy the engine walks (the first account's by
+  name) sets the time for both: stamped 00:00, the radar's 90 becomes
+  70; stamped 20:25, `tjs splits`' 40 -> 80 becomes 60 -> 120 and the
+  radar's 70 becomes 90 (a line says "applied at <time>"). `tjs sanity`
+  still compares a statement dated on or after the date the run applied
+  the split, up to the books' end, with the account's own copy; where
+  the statement shows the engine's figure, it says so in place of the
+  `tjs opening` or `tjs audit` advice. A `[[distributions]]` row's
+  record-date count follows the moment applied too (TJ-6029), and is
+  what the gains run across accounts holds (and below, TJ-6058,
+  TJ-6061). TJ-6029's book, 0.10 a share on 2025-06-30:
+  "70 sh x 0.1/sh", 7.00, becomes "50 sh x 0.1/sh", 5.00, and margin's
+  cost in that pass 257.00 becomes 255.00 (two taxable accounts, cash's
+  copy first: the same for margin; cash's 2.00 stays). The count can go
+  up too: a record date between the two copies now counts the split (on
+  2025-02-04, "60 sh", 6.00, becomes "100 sh", 10.00). A sale after the
+  record date moves its gain by the adjustment's change, so a closed
+  year can read `filed <year> DRIFTED vs <year>.json` on the next `tjs
+  run`, and `tjs check-filed` exits 1 (margin's realized 44.00 becomes
+  45.00, form line 13200 too): the filed figure was computed on the old
+  count, the run's on the shares the pool held. Check the drift; then
+  amend the return or re-close the year (`tjs close-year --force` in its
+  project). With the year's last sale before the record date, the
+  year-end cost moves and the lock stays OK (it compares the realized
+  gain). A rename two accounts date differently, the record date between
+  them: the ADJUST can change ticker, to the new one with its ATTENTION
+  line ("the taxable accounts trade both … between: applied on …") gone,
+  the cost it adds no longer lost to the pool (4.00 on ZZQ.TO, costs
+  50.06 and 150.17, becomes 4.00 on ZZR.TO, costs 50.50 and 151.50), or
+  to the old one where the run applies the rename on the later date; the
+  date the run applies the rename on can move with it (`split_dates`).
+  In a US project the count takes a day by the clock, as the US engine
+  does (US-DATE-13): a split stamped 20:25 scales that morning's
+  purchase, where every split came before the day's trades (one account,
+  its evening split and a purchase that morning, a `.tt` line or an
+  export with no settle date: "50 sh x 0.1/sh", 5.00, becomes "70 sh x
+  0.1/sh", 7.00), and another account's copy of the same date stamped
+  otherwise is counted at the moment the engine applies it. With
+  `[[distributions]]` in taxjson.toml, `tjs run` merges every taxable
+  equity account before it applies any account's distributions: the
+  console shows each account's merge under its header, then the rest of
+  its steps under its header again ("==> margin  (taxable,
+  [[distributions]] and gains)"). Each merge is kept as
+  `work/.<account>_merged.json`, and `work/<account>_base.json`'s record
+  (work/.deps) names every taxable equity account's merged book and
+  `work/sheltered_base.json`: the record shows what the count was sized
+  with. `tjs run --account` sizes on the other accounts' merged books
+  and `work/sheltered_base.json` as the last run left them (no
+  registered book where no registered account is configured), and says
+  so where it can matter ("single-account run (margin): its
+  [[distributions]] were sized with the books of cash as the last run
+  left them"). A split only another taxable account's books report is
+  counted too (TJ-6058, below); a rename only they report is not (nor a
+  split the account's own rows hold none of on the record date), and a
+  warning names it, with the `.tt` line to add at the other account's
+  date and time ("[[distributions]] ZZR.TO 2025-06-30: margin's count
+  leaves out cash's rename ZZQ.TO -> ZZR.TO of 2025-02-02").
+  `taxjson-apply-distributions` run by hand takes `--book`
+  (another taxable account's book, repeated), `--sheltered` and
+  `--per-account-basis`, which `tjs run` passes, with `--country`;
+  without them it sizes on the account's own book alone, as before.
+The note "booked on two dates … applied ONCE, on" names the date applied
+(a taxable account's own later row's, for a rename kept on it). Where
+every copy carries the same date, nothing moves. Where the earliest copy
+is a taxable account's, the pool moves only for a rename or merger an
+account still trades under the old ticker after it, before its own later
+row (the third item); another taxable account's holdings can move (the
+second and the fourth).
+
+`work/.blend_gains_wash.json` gains a top-level key, `split_dates`, where
+a taxable account's split row is applied on a date that account's own rows
+would not give it, or in a US project a time (the US engine takes a day by
+the clock), or in a Canadian project a time a trade settling after that
+day reads (TJ-6061): {the row's id: {"date": the date applied, "time": its clock
+time}}, the moment the engine applied the event at (the kept copy's date
+and time); the key is absent otherwise (an account whose earliest copy is
+on the date applied, in a US project at its time, needs none, so one
+account's own copies of a split or rename write no key).
+`taxjson-split-gains` and `tjs list --date` read it, so each account's
+holdings walk the split on that date. In a project only the blended pass's
+document carries it (an account's own pass reads that account's books
+alone); `taxjson-gains` run by hand over several accounts' books writes it
+too. Nothing else in these files changes.
+
+A `[[distributions]]` row's record-date count now counts a split that only
+another taxable account's export reports, in Canada and the US, and in a
+US project one that only a registered account's export reports, at the
+moment the gains run across accounts applies it (TJ-6058). cash, 10 ZZQ.TO
+bought on 2024-10-01 and no split row, beside margin's 2:1 split of
+2025-02-05, 0.10 a share on 2025-06-30: "10 sh x 0.1/sh", 1.00, becomes
+"20 sh x 0.1/sh", 2.00, and the costs in the pass across accounts, cash
+101.80 and margin 407.20, become 102.00 and 408.00 (the pool's 509.00
+becomes 510.00; `tjs list`, `tjs list --date` and `tjs roc` follow). A US
+project, margin holding 10 ZZQ, selling 4 after a 2:1 split only its IRA's
+export reports: "6 sh", 0.60, becomes "16 sh", 1.60, and margin's lots
+80.60 become 81.60. A rename only another account reports moves nothing,
+nor a split where the account's own rows hold none of the security on the
+record date (it sold the shares it held before the split, or more): each is said,
+as before, with the `.tt` line to add. In Canada, of two taxable copies of
+one split on one date at different times with a purchase that day settling
+later, the count, `tjs list --date`, `tjs roc` and each account's share of
+the pool now take the purchase as the engine does, on the time of the copy
+it keeps (the first taxable account's by name; TJ-6061): margin's "36 sh x
+0.1/sh", 3.60, becomes "30 sh x 0.1/sh", 3.00, its cost in the pass 188.00
+becomes 156.33 and cash's 125.33 becomes 125.07 (the pool's 282.00 becomes
+281.40), `tjs list --date`'s 36 becomes 30, the run's "blended ZZQ.TO
+holds 54 but the per-account split accounts for 60 — 6 MORE than the pool"
+warning goes, and a new line says both readings ("warning: ATTENTION:
+split: ZZQ.TO x2 is booked on 2025-02-03 at 00:00:00 (cash) and at
+20:25:00 (margin): applied ONCE, at 00:00:00 (the copy kept)", with the
+trade and its units at each time): compare the trade's account's statement
+(backlog TJ-6082). A sale after the record date moves its gain by the
+adjustment's change, so a closed year can read `filed <year> DRIFTED vs
+<year>.json` on the next `tjs run`, and `tjs check-filed` exits 1: check
+the drift, then amend the return or re-close the year (`tjs close-year
+--force` in its project). A Canadian gains file's `split_dates`
+(work/.blend_gains_wash.json) now also names such a copy, at the kept
+copy's date and time, where a taxable trade executed between the two times
+settles after the day. `work/<account>_base.json` gains a metadata key,
+`distribution_splits_from`, the accounts whose split its count added
+(absent where none; the merged `work/.blend_base.json` carries it under
+its sources), and `tjs run --account` names those accounts' books of the
+last run ("single-account run (cash): its [[distributions]] were sized
+with the books of margin as the last run left them"), where it said
+nothing when the account's own books hold no split.
+
+`tjs t1135`: on a day a Canadian share held with a custodian outside
+Canada splits, the custody row's maximum cost can rise or fall where the
+account trades the share that day or a purchase of it settles then. It
+rises where the account buys and sells after the split: 40 shares split
+2-for-1, then 30 bought at 2.00 and 100 sold that day, gave 400.00 (on the
+year's first day) where 460.00 (on the split's day) is right. It falls
+where the day's end overstated a step: 40 shares split 2-for-1 and 20
+bought at 1.00 that day, beside another taxable account's 10, gave 500.00
+where 433.33 is right; with that account's purchase settling on the
+split's day, 600.00 where 442.86 is right; the account's own purchase of
+20 traded on 2025-01-31 and settling on the split's day, 2025-02-03, in
+place of the day's purchase, 520.00 where 445.71 is right. A later copy of
+the split from a second source (TWO-SOURCES) on a day the account trades
+moves it too: copies of 2025-02-03 and 2025-02-05, the account buying 30
+at 2.00 and selling 100 on 2025-02-05 beside another taxable account's 10,
+400.00 becomes 473.85. Each step of the day is now placed beside the split
+(of the copy the engine walked, CA-DATE-14, CA-CORP-12). The year-end cost
+does not move. Re-run `tjs run`, then `tjs t1135`.
+
+In Canada, a merger whose accounts received different ratios, with a
+registered or affiliated account's row dated before the taxable account's,
+now renames the taxable pool (TJ-5990). Where the sale of the new shares
+showed a gain of 0.00 and the run warned "blended <OLD> holds … but the
+per-account split accounts for only 0", a re-run moves the cost to the new
+shares and books their sale against it: the gain moves (0.00 becomes
+104.00 in the review's case) and the two warnings are gone. A run that
+stopped with "… contain no exchange row" for such a merger computes now,
+and so does one that stopped because a taxable purchase settled between
+the two rows' dates (the taxable account's own date is kept then).
+
+In Canada, the shares a registered or affiliated account received in such
+a merger count at its own ratio in the superficial-loss rule (TJ-5996).
+A loss whose window holds the merger can move its denied units, its denied
+amount, the part lost for good and the loss itself: up where the account's
+own ratio is above the holdings-weighted one (it received more than was
+counted), down where it is below. For example, taxable 3 to 3 beside
+registered 60 to 63, after a loss of 500.00 on 100 shares: 315.00 denied
+becomes 330.00, of it 300.00 lost for good becomes 315.00, and the loss
+185.00 becomes 170.00; registered 12 to 12 beside taxable 40 to 42: 273.00
+becomes 270.00, 63.00 becomes 60.00 and the loss 227.00 becomes 230.00.
+The taxable pool's ratio does not move. This paragraph's change does not
+touch a merger at one ratio in every account, or any split.
+
+In Canada, the same holds for such a merger written without an exchange election (`.tt` SPLIT lines with a new ticker), and a registered or affiliated account's own row of the merger now says whether it exchanged its shares (TJ-6030). A loss whose window holds the merger can move its denied units, its denied amount, the part lost for good and the loss itself. Registered 12 to 12 beside taxable 40 to 42, the 12 old shares bought in the window, then a loss of 22.00 on the 42 new shares: 12.6 denied units become 12, 6.60 lost for good becomes 6.29 and the loss 15.40 becomes 15.71. Where the registered account's row elects the exchange (`sheltered_default`) and the taxable account's names none, the shares it received inside a loss's window now replace: a loss of 500.00 on 100 shares, allowed in full, becomes 440.00, with 60.00 lost for good. The other way round, a loss before the merger whose window holds the registered account's purchase of the old shares, exchanged before day 30, is no longer denied, as with both rows elected: 10 denied units and 50.00 lost for good become none, and the loss 0.00 becomes 50.00. A registered or affiliated account that held the old shares of such a merger with no row of its own still counts them at the pool's ratio (12.48 at 1.04; docs/limits.md): where a loss's window reads them, add the account's row as a `.tt` SPLIT line at the ratio its broker delivered, then `tjs run`. The taxable pool's ratio does not move.
+
+In Canada, a merger whose accounts received different ratios weighs its ratio on the holdings as the pool books them (TJ-6087): a split on its earliest copy's date, a trade settling after a split in post-split shares, an earlier such merger at each account's own ratio. Where a split's copies are dated apart with a trade between, a trade settles across a split before the merger, or an earlier merger's rows are dated apart, a re-run moves the ratio, the shares the pool receives and the gains and holdings after it: 1321.94 with 0.4 shares left becomes 1320.00 with none, 552.50 with 0.375 short becomes 560.00, 599.56 becomes 600.00 in the review's cases. The US engine's symbol-wide lots move alike (the engine API only: `tjs run` takes per-account lots for the US, and no US figure it files moves). A run whose pool's delivery differs from the accounts' own positions now warns on the console ("warning: ATTENTION: merger: <OLD> to <NEW> on <date>: the pool receives …"), naming the cause it sees: an account also short of the shares (report the sales of the new ticker after it by hand), or weights that count units the walk does not book (check each account's rows of the old ticker before the merger against its statement).
+
+In Canada, after a merger whose accounts received different ratios, a sale with the broker's close mark (an IB sale coded C) sells the account's own delivery (TJ-6098): where an account sold its whole delivery so marked, the gain and the holdings left move (564.29 with 0.461538 shares and 4.29 of cost left becomes 560.00 and nothing in the review's case; through `tjs run`, 430.77 with 0.461538 left and 12 shares "at an unknown cost, NOT in `tjs sum`" become 435.56 and 124.44).
+
+In Canada, after a move of your own between two taxable accounts, the sender's trades made by the move's date that settle after it (a purchase, a sale, shares by an option's assignment) are read before the move, as when they settle on their trade date (TJ-6152). Where a later sale or purchase in the sender or the receiver carries the broker's close or open mark (an IB row coded C, C;O or O), or the sender also holds a short with the open mark, re-run `tjs run`: the gain and its date, the shares left short and the sales reported by hand can move (92.00 with 12 short becomes 236.00 and nothing, 330.64 with 12 left becomes 224.00, 174.00 with 5 short becomes 234.00 in the changelog's cases), and a merger at different ratios after such a move no longer warns that the books are off when they are not. Books with no such move, or none of whose marked rows read the sender's position after it, do not move. Two cases still read the sender's or the receiver's position as the settlement dates leave it: a trade of another account dated after the move that settles before the sender's, and the receiver's own trade made before the move that settles after it.
+
+An IB account where a later statement's commission refund names two fills
+alike in second, symbol, quantity and price, held by one statement, books
+the refund once on a re-run (TJ-5992): it is a FEE row again, outside the
+trades' cost, where it came off both fills. Each of the two purchases' cost
+(ACB) rises by the refund (a sale's proceeds fall by it), so a later gain on
+them falls, or a loss grows, by up to twice the refund; the refund is in the
+fees, and in the FX-on-cash ledger on its own date, as one row. The run's
+note says "matches 2 trade(s) in the account's statements".
+
+An IB statement whose Forex conversions are at the Trade (execution) level
+while another category (a stock) has Order rows (TJ-5999): its conversions
+enter the FX-on-cash ledger on a re-run. `tjs cash` lists their `FXCONV`
+events, and `tjs fx-cash --ledger v2` and `reports/fx_cash.rpt`
+(`fx_cash_gains = true`) show their gain or loss where they showed none, so
+the year's foreign-exchange gain and the foreign cash balances move with
+them. That holds with no Cash Report section in the statement too. Such a
+statement whose conversions did not net to nothing in each currency stopped
+`tjs run` with "parsed rows do not reconcile with IB's own Cash Report"
+(exit 1); it is read now. The other way round, a statement whose Cash Report
+leaves out such an execution-level conversion, which was read, now stops
+with that error (exit 1): export it again. The cash events are now the
+conversions the parse books (TJ-4451): one whose Asset Category is padded (a
+space before `Forex`) enters the ledger where it was left out, and the Order
+row of a fill under a Trades Header row whose tags are padded, which the
+parse leaves UNBOOKED (said in the run), leaves it: book it by hand.
+
+Questrade: a split read against a holding with two alike fills of one day,
+one in each of two overlapping downloads, told apart only by their clock,
+settlement date, price or booked net (TJ-5998): the split is read on the
+side the books hold. A forward split booked as a reverse split on a short
+(`SPLIT` 0.8 for a 6-for-5) is booked `SPLIT` 1.2, so the shares held after
+it rise (40 to 60 in the example) at the same total cost, and the gain on a
+later sale moves with the cost per share. A false "looks renamed" ATTENTION
+for such a holding stops.
+
+No figure moves in a project whose last full run read its inputs undisturbed: a re-run writes the same books,
+reports and JSON documents. What changes is which books the commands that refuse stale books accept (`tjs sum`,
+`tjs estimate`, `tjs amt`, `tjs instalments`, `tjs cash`, `tjs gains-base`, `tjs gains-cra`, `tjs form-export`,
+`tjs t1135`, `tjs carryover`, `tjs handoff`, `tjs check-filed`, `tjs close-year`, and find-missing-history's
+`--write-missing-history` and `--write-purchases`):
+
+- An elections file, a crypto send decision (`sends.json`), a `crypto_sends.tt` or taxjson.toml saved while a full
+  `tjs run` was working, other than by the run itself, now makes the run warn "N input(s) changed while this run
+  read them", and those commands refuse (exit 1, "inputs changed since the last full run (edited while that run
+  read it: ...)") until the next full run. Before, such a save was recorded as what the books were built from and
+  the earlier figures were served at exit 0 (TJ-5994).
+- An input edited while a run read it stays stale until the next full run, even put back as it was, also for the
+  write flags when it is a file they write themselves (TJ-6001).
+- A wash file in work/ copied over or restored since the last full run is refused (TJ-6000).
+- A taxable account with an activity export or a `.tt` in `inputs/<account>/` and no gains file in work/ is
+  refused by those commands, as `tjs form-export` refused it (TJ-6002): `tjs sum` exits 1 where it left the
+  account's gains out at exit 0, and `tjs carryover` exits 1 where it exited 0 with `books_state` clean (its
+  figure was whole: it reads the base books).
+- A taxable account whose folder holds nothing a run builds books from (a positions report only, files the run
+  does not read, or nothing) is refused by `tjs sum`, `tjs form-export`, `tjs gains-cra`, `tjs t1135`, `tjs
+  close-year` and `tjs carryover` in one sentence naming the cure (its activity export for the year, one with no
+  rows if it had no trades, or a `.tt`; or its table taken out of taxjson.toml), and the views list it (kind
+  `no-activity-input`) (TJ-6002). Exit codes that move: with a positions report only, `tjs sum` 0 to 1, `tjs
+  carryover` 2 to 1 and `tjs cash` 1 to 0 (with the warning and `books_state` not clean), while `tjs form-export`,
+  `tjs gains-cra`, `tjs t1135` and `tjs close-year` stay at 1 in the new words; with an empty folder all six
+  commands 0 to 1 (`tjs close-year` locked the year without the account), and the views' `books_state` clean to
+  not clean. A project from `tjs init` whose taxable `crypto` account (or any other) keeps a folder with no export
+  (its README only) is refused until it has an export or its `[accounts.NAME]` table is removed; the message names
+  the table. A registered account with only a positions report is listed as `unreported`, as before. Where such an
+  account is the only taxable one, `tjs carryover`, `tjs form-export`, `tjs gains-cra` and `tjs close-year` give
+  that sentence in place of "no taxable account has inputs" or "no taxable gains files in work/" (exit 1 as
+  before). `tjs audit` beside another taxable account's books exits 0 where it exited 1 for an account with a
+  positions report only ("not audited — no books for bbb"), its warning naming the account. Where the account is
+  the only taxable one, `tjs cash` and `tjs audit` warn in that sentence and still exit 1, finding no taxable
+  books ("no native transaction files in work", "no computed books in work/").
+- A full run removes the books a run that stopped or failed wrote for an account whose export was then taken out,
+  its table kept or taken out too, as it removes a completed run's (TJ-6038): figures that counted them move (`tjs
+  sum`, `tjs form-export` and `tjs carryover` without the account's sales; a crypto account's from an export no
+  longer in inputs/ were counted), or the commands refuse the account as one with no input (TJ-6002), and `tjs
+  close-year` no longer files them. The run's "STILL EXIST" warning about them is gone, and so, for an account
+  whose table was taken out, is "work/ carries artifacts for account(s) not in taxjson.toml" (`orphan-books` in
+  the views until that run).
+- The plain gains file of an account with no wash pass (a crypto account) that is not the file the last run wrote
+  is refused, and `tjs close-year --force` never locks it (TJ-6038).
+- An elections file or crypto send decision saved from another shell while a stage of the run that may write it is
+  running (`tjs elections --set` while the corporate-action prompt waits, `tjs crypto-sends --set` while any
+  crypto account's crypto-sends stage runs) makes the run warn and those commands refuse, as a save at any other
+  time of the run does (TJ-6035).
+
+`tjs cash` refuses only through its cash events' check, so for a gains file that is missing or not the last full
+run's (TJ-6002, TJ-6000, TJ-6038, a stale wash file: TJ-6003) it warns and exits 0 with `books_state` not clean,
+as the views do: it reads no gains file. `tjs checklist`'s run-clean step reads attention, not done, for a stale
+or replaced wash file (TJ-6003) and for each case above, so `tjs checklist --run --only run-clean` exits 1 where
+it exited 0.
+
+In each case run `tjs run` (no `--account`) and the command again; for an account with nothing a run builds books
+from, first save its export or delete its table, as the refusal says. No key of any command's JSON document and no
+`schema_version` moves. `books_state.problems` has three new kinds (added under the same schema, as
+docs/settings.md allows: a script that meets a kind it does not know treats the books as not clean):
+`no-activity-input` and `no-gains-file` (TJ-6002), and `stale-gains`, which a view's document now lists where its
+warning named a stale wash file and the document read clean (TJ-6003), and so does the warning of every command
+that checks its books, some where they said nothing before (`tjs audit` of a wash file edited by hand now says it
+is not the file the last wash pass wrote, beside its error naming the damaged row); a script that reads only
+`books_state.clean` sees `false` there now. A taxable account with no gains file or no activity input is no longer
+listed as `unreported` or `unblended` beside it (a registered or affiliated account with a positions report only
+stays `unreported`, as before). `tjs sum` reads the gains file in place of a report in work/ that is not the file
+the last run wrote, so its figures are `tjs form-export`'s (TJ-6051); the refusal's text adds the label "edited
+while that run read it", and the run's warning reads "The books may hold either version, so they are recorded as
+stale until the next full run, even with the file put back: run `tjs run` again."
+
+A US split that scales no lots, because its listing held none in any
+taxable account when it applied (long or short), is said now (TJ-5970), in
+the Canadian engine's words: `Warning: Split: <SYMBOL>: the SPLIT of
+<ratio> scales no units: none held on <date>`, once: with several taxable
+accounts by the full `tjs run`'s pass across them (not by `tjs run
+--account`), with one by its own pass; crypto accounts each by their own,
+or by the pass across them once a move of coins joins them. No figure
+moves and `tjs run --strict` does not stop on it; where `tjs list` shows a
+holding at its count before the split, `tjs run --details` says what to
+do. In both countries a hand `.tt` line is named by its file and line in
+that warning and in Canada's marked-cover warning (`hand.tt:3`, was
+`hand.tt`; TJ-5971), and a split row renaming to another security than
+your same-day `.tt` line renames to is said where it was not (TJ-6006).
+The captured `.diag` and `.sum` text moves with them; no figure, exit code
+or JSON document does.
+
+In `tjs sum --json`, `tjs estimate --json` and `tjs gains-base --json`,
+every money cell of the FOR THE RETURN rows is now a float, never written
+as `-0.0`, and so is every Form 8949 part total there
+(`filing.parts_8949`) and in `tjs form-export --json` (`part_I_totals`,
+`part_II_totals`, `groups[].totals`) (TJ-5932).
+`filing.totals.permanently_denied` and `filing.totals.denied_contribution`
+in a year with no taxable sale, a US project's Form 8949 columns
+(`proceeds`, `cost`, `adjustment`, `gain` of `filing.totals` and of each
+`filing.accounts` row) with no sale, and form-export's totals of a part
+with no row were the integer `0`; a US column or part total whose lines
+add to a float a hair below zero was `-0.0`. Each is `0.0` now. No value
+changes and no `schema_version` moves (each is a JSON number either way):
+a script that tested a cell's type, or the sign of a zero, now reads one
+form. A lock close-year writes from then on records such a Form 8949 line
+as `0.0` where it recorded `-0.0`; every reader adds and compares it by
+value.
+
+A Questrade commission refund (an `ADJ` rebate naming a symbol) that
+taxjson netted into a purchase can be UNBOOKED after the upgrade
+(TJ-5944). That happens where the account's exports also hold a Buy or
+Sell of the same listing under a cash Activity Type (Deposits, Withdrawals
+or Contributions) that names it another way: for example a Buy of SYN.TO
+under Trades, a Buy of bare `SYN` in USD under Trades, and a Buy of bare
+`SYN` in CAD under Deposits, which is booked as SYN.TO. taxjson read that
+last row as a trade of SYN.US, so the refund had one trade of SYN.TO to go
+to. It is now a trade of the listing it is booked on, so the refund has
+two: `Warning: UNBOOKED: [row=...] ... tied to no one trade: 2 trades of
+SYN.TO on or before its date could be the one it refunds — NOT booked.`
+Until you book it, the purchase's cost keeps the whole commission, so it
+is higher by the refund. Book it with the `.tt` line the UNBOOKED line
+names, ending with its `row=` key, against the trade the rebate is for.
+`tjs run --strict` stops on the line until then.
+
+A Canadian split that scales no units, because its listing held none when
+it applied (long or short), is said now (TJ-5945, TJ-5946): `Warning:
+Split: <SYMBOL>: the SPLIT of <ratio> scales no units: none held on
+<date>`, once, where the pool is: with several taxable accounts of a kind
+(equity, or crypto) by the full `tjs run`'s pass across them (not by `tjs
+run --account`), with one of its kind, or a registered account, by its own
+pass. No figure moves and `tjs run --strict` does not stop on it. Where
+`tjs list` shows the holding at its count before the split, `tjs run
+--details` says what to do: the units' purchase is missing (`tjs
+find-missing-history`), or, where another listing of the ticker holds
+units and books no split of its own, the split may be of those units (book
+it there too, as a `.tt` SPLIT line on the split's own day). A hand SPLIT
+line goes on the split's own day: one off it with a trade of its listing
+between it and the broker's row no longer takes the warning away.
+
+An RBC Direct or Questrade account whose exports hold a trade rebate under
+a cash activity (RBC: `ADJ - ACCOUNT ADJUSTMENT CAF - TRADE REBATES`;
+Questrade: an `ADJ` row under Deposits, Withdrawals or Contributions whose
+description starts with `TRADE REBATE` or `COMMISSION REBATE`) reads it as
+a commission refund now, where it was a deposit taxjson said nothing of.
+Three things can follow, and `tjs run` shows which:
+
+- **`tjs run` stops** when a `.tt` file holds a `CASHMOVE` line you added
+  for such a rebate (the FX-on-cash ledger v2 asked for one while the row
+  was a deposit): `Error: N .tt CASHMOVE line(s) declare a deposit or a
+  withdrawal for a row that is a commission refund`, with each line's file
+  and line number. The line no longer declares anything and would add the
+  rebate's cash a second time, so the run stops on it whatever its amount,
+  its year and the ledger setting. Delete each line named and run again;
+  nothing replaces it. Do this first. The run stops once each account's
+  books are rebuilt: `tjs gains` already shows the new reading (below),
+  while `tjs sum`, `tjs cash` and `tjs fx-cash` refuse until a full run
+  goes through.
+- **A figure moves** when the row names its trade: the security it names
+  has exactly one trade in its broker account, in the account's exports,
+  on or before its date, and that trade is a purchase or a sale with a
+  commission at least the refund, in the refund's currency. A trade that
+  two overlapping downloads hold is one trade, however each writes its
+  symbol; any other row of the security that books shares or carries a
+  commission (an assignment's leg, a reinvested dividend, a transfer)
+  counts as a trade too, and then nothing is netted. That trade's
+  commission is lower by the refund: a purchase's cost, and so the gain of
+  the sales from that pool, or a sale's proceeds, changes by the refund at
+  the rate of the day the books order the trade on (its settlement date in
+  a Canadian project), and `tjs fees` shows the lower commission. The
+  account's `.diag` has the note "a commission refund of … is booked
+  against the trade its row names". Before, a row that named a symbol was
+  an UNBOOKED line ("an UNCLASSIFIED row that moves cash", or Questrade's
+  "not an action the parser knows"); that line goes.
+- **A new `Warning: UNBOOKED:` line** for every other such row, the usual
+  RBC row with no symbol among them: "a commission refund (a trade rebate)
+  tied to no one trade: …". `tjs run --strict` stops on it, and the
+  checklist's run-clean step and `tjs close-year` count it, until you book
+  it: one `.tt` line on the symbol of the trade it refunds, `ADJUST <date>
+  <time> <SYMBOL> <CUR> -<refund> row=<key>`, minus the refund in the
+  refund's currency (the run stops on a keyed line of another action,
+  amount, sign or currency, and says how to book a rebate that refunds
+  several trades). The run's advice names the date for the project's
+  country: a purchase's line takes the purchase's settlement date in a
+  Canadian project, under either `tax_date`, and its trade date in a US
+  one, at a time after the purchase's, never the rebate's day. In Canada
+  the refund then takes the purchase's rate, as a rebate that names its
+  trade does (docs/troubleshooting.md has the entry). No gain moves until
+  you do; the cost of that security is then lower by the refund. `tjs
+  fees` still shows that trade's commission in full.
+
+In a project that uses the FX-on-cash ledger v2 (`fx_cash_ledger = "v2"`)
+the rebate's cash event changes too: it was a deposit the ledger asked you
+to declare ("nothing says what it was"); it is now a credit at the day's
+rate that needs no line, and a row booked against its trade moves no cash
+of its own (the trade's row carries the refund; `tjs fx-cash --ledger v2
+--cash-events` lists the row as `PARKED`). Once the `CASHMOVE` line is
+gone the ledger's figures are the same as they were with a `CASHMOVE …
+spot` declaration. `tjs cash --json` rows and the `cash_events` of `tjs
+fx-cash --cash-events --json` carry a new key on such an entry, `"refund"`
+(`"booked"` or `"unbooked"`); no other key changes.
+
+A filed year whose trade takes a rebate is recomputed with the refund:
+`tjs check-filed` (After an upgrade, step 4) compares it with what you
+filed.
+
+In a project that writes `reports/fx_cash.rpt` from the ledger v2
+(`fx_cash_gains = true` and `fx_cash_ledger = "v2"`) and opens the year
+from a prior year's close (`filed/<year-1>.json`, or the record
+`prior_year_record` names, closed under the ledger v2), the books read
+once as older than the inputs after the upgrade: "inputs changed since the
+last full run (added: filed/ (prior year's foreign-cash close))",
+on the checklist's run-clean step, and `tjs sum`, `tjs fx-cash`,
+`tjs t1135` and the other commands that refuse stale books stop with it
+(exit 1). Run `tjs run`, as after any upgrade. The run now records the
+prior year's close among what the books were built from: closing the
+prior year again with another cash close, or pointing `prior_year_record`
+at a record with another close, makes the books stale until the next
+`tjs run`, where `reports/fx_cash.rpt` kept the old opening pool with no
+word. No figure of the books moves; the report's figures move only where
+the prior year's close had changed since the last run (it then agrees
+with `tjs fx-cash --ledger v2` again).
+
+`tjs find-missing-history --json` is new (`schema_version` 1): the rows
+the report asks you to fix, for one tax year. It exits 2 without a tax
+year (`--year`, or `year` in taxjson.toml) and with
+`--write-missing-history` or `--write-purchases`. `tjs checklist` now
+judges its audit step from `tjs audit --json` and its missing-history
+step from that document; the verdicts are as before, but for an audit
+with no gains file to tie its dispositions to, which said done with 0
+tied and now needs attention ("N disposition(s) not found in the gains
+file"): run `tjs run`, then `tjs checklist --run`.
+
+A run may show new `Warning: UNBOOKED:` lines, and `tjs run --strict`,
+the checklist's run-clean step and `tjs close-year` then count them. Rows
+that carry money or shares and that taxjson left out with at most a
+"skipped N unclassified row(s)" count, or as quiet non-events, are now
+named one by one, each with its key: an Interactive Brokers Fees row with
+no date, a Transfers row of an asset category with no branch (a bond, a
+fund) or with no symbol that moves units, a tender or cash-takeover row
+with a positive quantity, a Corporate Actions row of cash on no quantity,
+a `Ca` cancellation whose original is in none of the account's
+statements, a row with a date or a symbol taken for a subtotal because a
+cell was blank, a Data row with no Header row, a row under a row type IB
+does not write; a Kraken Earn reward smaller than its fee and a pair of
+cash priced in a coin; a Questrade deposit, withdrawal or chain leg with a
+Commission or a Gross Amount; a Webull row of an action other than BUY or
+SELL whose currency cell is blank or not USD or CAD; and, for every
+broker, any row a branch of the parser skipped while one of its quantity,
+amount or fee cells was not 0 ("the parser took the row for …"). No figure
+moves until you book a row: the rows were not in the books before either.
+For each line, read the row on the statement and book it in a `.tt` file
+with its key (`row=<key>`; docs/troubleshooting.md, the entry that quotes
+the line), after which it is counted no longer. One refusal is new: a
+Webull row with a blank Action Code and a blank or third currency that has
+a date, or a symbol with a quantity, price or proceeds, stops the parse (it
+was a quiet non-event; the same row in USD or CAD already stopped it, and
+the message now names the cells that made it a trade's row). A Webull
+footer, total or page line (no date and no symbol) is a non-event, as
+before. One warning is gone: the Interactive Brokers line "skipped N IB
+Fees row(s) with no date and no 'for Mmm YYYY' hint (total: …)"; each such
+row has its UNBOOKED line. One warning is new and is not counted by
+`--strict`: `Warning: ATTENTION: <file>: line N: … 'MKT - MARK TO
+MARKET': a mark-to-market cash journal is in neither the books nor the
+account's cash events`, for an RBC Direct mark-to-market journal that
+carries cash (check it against the statement; what taxjson should do
+with it is not decided).
+
+For a parser of your own (a class on `BaseBrokerage`): define
+`money_of(row)`. A parse whose `classify` or `build` answers
+`Outcome.skip` or `Outcome.nonevent` without it stops with a `TypeError`
+that names the method, and `tjs parser-check` reports it whether or not
+the fixture has a skipped row. A row object the parser's `read` returns
+needs its export line as `line` and its cells as `cells`
+(`parsers.protocol` `Row`): the template names an UNBOOKED row by them,
+and a row that carries money and has neither is a `TypeError` too. A
+non-event that carries money by design says why:
+`Outcome.nonevent(label, money_ok="…")` (CONTRIBUTING.md, "Adding a
+brokerage parser"). `count_skip` and `count_nonevent` now take a
+required `money_ok` (why the rows may carry money and stay out of the
+books), and a `recount` that moves rows to a skip, a non-event or a
+reported row needs one on that Outcome: without it the parse stops with
+a `TypeError` naming the call. An `Outcome.reported` answer stands when
+your parser wrote that row's line first (`self.unbooked(...)`, or
+`self.unbooked_key(...)` for a line of its own) or gives
+`money_ok="…"`; otherwise the template asks `money_of` (a `TypeError`
+without it) and writes a row that carries money as UNBOOKED itself.
+
+With `[[capital_gains_dividends]]` entries, run `tjs run` once after the
+upgrade: every command that shows T5 box 18 now reads the split the last
+full run wrote (`work/box18.json`), and a file an older taxjson wrote has
+no `native` key, so it is stale books until the run writes it again
+(`tjs sum`, the estimate, `tjs carryover`, `tjs close-year` and the other
+commands that refuse stale books exit 1; `tjs divs-sum`, `tjs plot-tax`,
+`tjs slip-audit` and the other views warn and show no box 18 part). The
+same holds for a `work/box18.json` that is missing, or edited or damaged
+since the run wrote it. No figure moves on books a full run built. `tjs
+divs-sum` with an entry that matches no dividend (taxjson.toml edited
+since the run) no longer stops with exit 1 naming the entry: it warns
+that the books are stale and reads the run's split, and `tjs run` names
+the entry. `tjs slip-audit` leaves an audited account whose native book
+(`work/<account>_raw.json`) is missing or cannot be read beside its base
+book uncompared, and says so (exit 1, "a: no readable work/a_raw.json —
+run `tjs run`"); `tjs run` builds it again. Without entries nothing
+changes.
+
+The `--json` of every command that checks the books it reads carries
+`books_state`: the views, planning commands and checks that warn of stale
+books (`tjs gains`, `tjs list`, `tjs sell-check`, `tjs harvest`,
+`tjs audit`, `tjs sanity` and the others), and the filing-facing commands
+that refuse them (`tjs sum`, `tjs estimate`, `tjs amt`,
+`tjs instalments`, `tjs cash`, `tjs gains-base`, `tjs gains-cra`,
+`tjs form-export`, `tjs t1135`, `tjs carryover`, `tjs handoff`), with
+`tjs slip-audit --import-cra` and `tjs update-tobase-map`: each output of
+these commands that reads the books. It is `{"clean": true, "problems": []}`, or
+`"clean": false` with the problems the warning on stderr lists, in its
+words. A script that uses a figure from these documents checks
+`books_state.clean` first (an added key, `schema_version` unchanged; a
+reader that refuses a key it does not know must allow this one). Nothing
+else of the documents, and no exit code, changes: a command that refuses
+stale books still prints nothing over them.
+
+`tjs slip-audit --import-cra --write` refuses books older than the inputs
+when it has a slip to add (exit 1, nothing written; it exited 0 and added
+the slips it had placed from them): run `tjs run`, then import again.
+Each problem of `books_state.problems` is an object now, `{"kind",
+"text"}`, with `"year"` where the books of several years are read (`tjs
+update-tobase-map` in the folder holding them; its text no longer starts
+"2024: ") and `"project"`, the folder, where several projects' are, none
+a year folder (`tjs check-tt` on files of two projects): `kind` is one of
+a closed set (`src/taxjson/lib/run_problems.py`
+names each: `inputs-changed`, `no-full-run`, `built-by-other-code`,
+`run-stopped`, `validation-errors` and the rest), `text` the warning's
+line, word for word. A script that read the problems as text reads
+`p["text"]`, and one that told them apart by their words reads `p["kind"]`.
+`books_state` is new since v4.0.2, so no `schema_version` moves for it.
+`tjs sum --json` and `tjs estimate --json` no longer give
+`run_state_problems` (a list of texts in v4.0.2): the same problems are
+their `books_state.problems`, and each is a `run-state` issue of their
+`readiness`. It is removed in their move to `schema_version` 2 in this
+release (the box 18 dividend, above), the owner's decision of 2026-12-09:
+a script that read it reads `books_state.problems` (`p["kind"]`,
+`p["text"]`). Each `run-state` issue of `readiness` (`tjs sum`, `tjs estimate`, `tjs
+form-export --json`) names its problem's kind in `problem` (an added key).
+A record of the last full run that cannot be read is its own kind,
+`record-unreadable` (it was told as `inputs-changed`), and its own text:
+"work/.inputs_fingerprint.json cannot be read (...)", where it was
+"inputs changed since the last full run (work/... cannot be read ...)".
+The refusals of books older than the inputs say each problem in the words
+the warning and `books_state` use: "inputs changed since the last full run
+(changed: ...)" where they said "the books in work/ are older than the
+inputs (changed: ...)", and after a `tjs run --account` with inputs changed
+since, the change and "the last `tjs run` did not finish a full run ..." on
+two lines (they were one). A script that matched the old words matches the
+new ones, or better reads `books_state`. Each problem of `books_state` of
+two projects whose folders name the same year (`tjs check-tt` on a file of
+each) has `project`, its folder, not `year`. `tjs checklist --json` gives
+the run-clean step's `problems` (`null` when it judged nothing: not
+checked, or no reports yet; `[]` when none), and `tjs years --json` each
+year's `changed_kind`: added keys.
+
+`tjs update-tobase-map --json` is `schema_version` 2: before any run (no
+books in `work/`, whatever a holdings file lists, or after a run with no
+input) `changes_books` and
+`added_in_books` are `null`, not `[]`, beside a new `books_built: false`,
+and the text says the books are not built where it said nothing with a
+tobase.map there. Read `books_built` before either list. Over several
+years `books_built` is `null` when some years' books are built and others'
+not: the lists are then the built years', and `books_not_built` names the
+others; `books_unread` names a book it could not read (added keys; both
+`[]` when there is none to name). `books_built` is new since v4.0.2, so its
+`null` moves no number.
+
+`tjs compare --save NAME` records the books' state in the snapshot it keeps,
+as `tjs snapshot` does; `tjs compare --list --json` gives each snapshot's
+`books_clean` (`null` when it recorded none: the run's own `prev`, the
+reports as filed, a snapshot an older taxjson took), and `tjs compare
+--json` the snapshot's recorded state as `books_before`, with a warning on
+stderr when it was not clean (added keys; `schema_version` stays 1).
+With `work/` removed by hand and the reports left, every command that checks
+its books (the views, the planning commands and the checks, `tjs snapshot`,
+`tjs compare`, `tjs check-tt`, `tjs update-tobase-map` ...) now warns that no
+full run recorded them and says `"clean": false` in `books_state`, where it
+read no books to judge and said clean; `tjs snapshot` records that state. No
+exit code changes. `tjs run` builds the books again.
+
+`tjs ticker-map --suggest --write` refuses books older than the inputs
+(exit 1, nothing written; it appended the last run's suggestions under the
+warning): run `tjs run`, then write again. A change of `ticker.map`
+itself, by hand or by an earlier `--write`, does not count: the suggestions
+are matched against the map as it is now.
+
+`tjs snapshot` checks the books before it copies them: on books that are
+not the clean result of the current inputs it prints the warning, copies
+them all the same (a backup is never refused), and records their state in
+the copy's `snapshot.json` and in `--json`, both under `books_state` (added
+keys; `schema_version` stays 1).
+
+`tjs slip-audit --import-cra` places no slip while the books of an account
+a slip can go to cannot be read (a damaged or unreadable
+`work/<account>_base.json` or native book): each slip is listed as not
+placed, the account under "Books not read", and `--json` gains
+`books_not_read` (an added key), and `--write` is refused, exit 1, nothing
+written (with an account named, only its books count; an account whose
+folder holds no input has none to read); it read such an account as one
+with no books and placed the slip elsewhere. Run `tjs run`, then import
+again.
+`tjs check-tt` checks the books of the project whose files it reads, as
+it sizes an option's `INKIND` line by the transfer rows of the last run's
+parse: `tjs check-tt --json` carries `books_state` (an added key), and a
+line the state bears on says it in its own warning (one that agrees, at
+the parse's size or at the contract's own where the parse states none,
+while its export is unread is a new warning, exit 0).
+Whether the run read an export that states a contract size is judged by
+its content, no longer by file times (the last full run's record, else the
+parse's own stamp of the export; a record that cannot be read reads none
+as read): an export replaced by a copy with an older
+time and other content now makes such a line a warning (exit 0) until
+`tjs run` reads it (it was judged at the old size), and one only touched
+an error (exit 1) where the size says so, as `tjs run` refuses it (it was
+a warning). An export the last run read that is gone from the inputs
+(removed, renamed, or a file the run now skips) makes such a line a
+warning too (exit 0) until `tjs run`, where it was judged at the size that
+export stated: a line right at the contract's own size was an error (exit
+1), and one agreeing at the removed export's size was `ok` with no word.
+`tjs format-map` warns of stale books when it advises a `.tt`
+`JOURNAL` line for a legacy `JOURNAL` line of ticker.map, which reads the
+last run's holdings.
+`tjs update-tobase-map` warns of stale books, naming the year of each
+problem, and `tjs format-map` when it moves a dated `RENAME` line; neither
+refuses, nor stops on another year's or the other country's books. `tjs
+run --strict` stops on merged books with no validation verdict. Run-clean, the views' warning, `books_state` and `tjs
+close-year` now count a crypto account's failed validation, an export
+named with a space that parsed to no row, and a report with no validation
+verdict ("no validation verdict in reports/<account>.sum"): books they
+called clean before may now read as not clean, and `tjs close-year`
+refuses them without `--force`. Fix what the run named, then `tjs run`.
+
+The `--json` of `tjs divs-sum`, `tjs plot-tax` and `tjs slip-audit`
+carries `box18_split`, which says whether the view took the box 18 split
+the last `tjs run` wrote (`{"applied": true, "why": null}`) or shows no
+box 18 part, and why (`"applied": false`): a script that sums dividends
+from these documents checks `box18_split.applied` (an added key,
+`schema_version` unchanged). After any `tjs run --account` in a project
+with `[[capital_gains_dividends]]` entries the three views show no box 18
+part until a full `tjs run` (`"why": "partial"`), and `work/box18.json`
+of such a run, or of one stopped at corp-action elections, gains
+`left_out`, `elections_pending` and `account_run` (added keys, its
+`schema_version` unchanged; a full run's file has none of them).
+`tjs elections --pending --json` always carries `wrong_country` (`[]`
+for none, where the key was left out: a reader that checks the
+document's keys exactly needs it added). Only on a build of the
+unreleased tree from before this change (no release wrote such a file):
+a `work/box18.json` that a `tjs run --account` wrote there does not say
+an account run wrote it, and when that run left no entry out it reads as
+a whole split until the next `tjs run`.
+
+`tjs estimate` (its default view) builds its block from the summary's
+figures: a refusal inside the estimate block (an `[instalments]` table it
+cannot use) leaves the block's lines so far on stdout, no longer `tjs
+sum`'s tables before them. With stdout a terminal, stderr redirected
+(`2>file`) and `TAXJSON_WIDTH` unset, its stderr messages wrap at 120
+columns, the width of a redirected stream, where they wrapped at the
+terminal's. With the streams merged (`2>&1`), a stderr warning the block
+gives (the carry-back's) lands where it is given, among the block's
+lines, not before all of stdout. `tjs sanity --json` gains the key
+`incomplete` (the counts its INCOMPLETE line says), in both its documents,
+and `work/box18.json` gains `native`: added keys, their `schema_version`
+unchanged (a reader that checks a document's keys exactly needs them
+added). `tjs checklist` reads its sanity and elections steps from those
+commands' JSON documents and exit codes, and its filed-lock step from
+`tjs check-filed`'s exit code and the record it writes of how it ended;
+its verdicts are as before, but when check-filed exits 1 and could write
+no record (a full disk, a read-only `work/`): the filed-lock step then
+needs attention, where an `error:` line in check-filed's text made it
+blocked.
+
+`taxjson-apply-distributions`, run by hand, now needs `--country canada`
+or `--country usa` on a book that holds a stock dividend row that adds
+units: without it the tool exits 2 ("a stock dividend row needs the
+project's country"), where it read the book the Canadian way. `tjs run`
+always passes the project's country: nothing changes for a project.
+
+On a damaged versions folder some readings change; no tax figure moves,
+and nothing is asked of you otherwise. A copy whose marker
+(`.taxjson-pinned`) is not exactly one line and its newline is not
+installed: if its checkout is still at its tag, `tjs versions` lists it
+as `broken` and `tjs install vX.Y.Z` builds it again in place (`tjs
+uninstall vX.Y.Z` also takes it). A copy that is `foreign` (a marker
+naming another release, a folder that is a link, a marker whose checkout
+is not at the tag) is left alone by `tjs install`, `tjs install
+--rebuild` and `tjs uninstall`: move it out of the versions folder by
+hand, then run `tjs install vX.Y.Z`. A recorded manager whose checkout
+moved, was modified or lost its tag is refused (exit 2, "Nothing was
+run."): do what the refusal names (see the troubleshooting entry). The
+first `tjs install`, `tjs default` or `tjs upgrade` writes every installed
+copy's shims and launchers again (shim-api 6, launcher-api 3).
+
+Every `Warning: UNBOOKED: …` line now starts with the row's key,
+`[row=FILE:LINE:HASH]`, and the Coinbase, Kraken, generic-importer and IB
+corporate-action ones are one line per row instead of a count per file. A
+row you booked by hand in a `.tt` file stays UNBOOKED until the booking line
+ends with that key (`row=questrade_demo.csv:8:2af44b49bdb12f7a`, its hash
+16 hex digits; in double quotes when the file's name holds a space, a `#`
+or a quote); `tjs run --strict`, the checklist's run-clean step and `tjs
+close-year` then stop counting it. The line books that row alone, and its
+copy in an overlapping export of the same broker account (said on the
+console): the same cells in another broker account's export, or the same
+undated row on another year's statement, need a line of their own. Where
+two exports of one broker account share too few booked rows to be read as
+copies, the other row stays UNBOOKED with a line under it naming the booked
+row: remove the older export or its overlap if it is the same row
+downloaded twice, or book it with its own line (an ATTENTION line on every
+run then asks you to be sure).
+`tjs run` stops with exit 1 on a key that names no UNBOOKED row (the row
+changed or is gone: use the key its line now prints, or remove the `row=`)
+and on two lines booking one row. No figure moves; `--json` is unchanged; a
+script that matched `N row(s)` in the old text now sees one line per row.
+
+The UNBOOKED lines the run writes after the parse (a Questrade
+distribution chain, an RBC spin-off's cash in lieu no sale books, a
+crypto send with no fair value) now carry a key too, and a `.tt` line
+ending with it books them. Every UNBOOKED line gives the row's facts
+right after the key (`[row=questrade_demo.csv:8:2af44b49bdb12f7a] 2024-06-03
+action 'ZZX' carries 125.00 CAD …`): the `<file> line N:` prefix is gone
+(the key holds the file and line), and what to do comes once per file as
+`note: book by hand (<file>): …`. A script that reads the console or
+`work/*.diag` should read the key from `[row=…]` and treat the note as
+advice, not a problem. A crypto-sends line with no key still starts
+`<account>: crypto sends:`. A Kraken ledger row with an amount and a fee
+is one line naming both. The transfer sidecar of a Kraken or Coinbase
+account (`work/<account>_<broker>_transfers.json`) gains a `row_key` on
+each row. No figure moves; `--json` and the exit codes are unchanged.
+
+With `[[capital_gains_dividends]]` entries (Canada), the first `tjs run`
+writes the T5 box 18 part of each named dividend into the `.sum` reports
+(`of which T5 box 18`; the gross dividend does not move), and `tjs sum`
+shows it in a new CG-DIV column, out of DIVIDEND: each account's DIVIDEND
+drops by its box 18 amount and TOTAL does not move. `tjs sum --json` and
+`tjs estimate --json` are now `schema_version` 2, because their `dividend`
+changes meaning: it drops by that amount and a new `capital_gains_dividends`
+key carries it (a script that read `dividend` as the broker's gross adds the
+two; one that checks for `schema_version` 1 refuses both documents until it
+is updated; without entries only the number changes). `tjs close-year`'s
+Income and `tjs years`' (`--json` `totals.income`) leave the box 18 out
+too, and `tjs years --json` is now `schema_version` 3 for the same
+reason: a year's `totals.income` is the net of the box 18 its lock
+records, given beside it as `totals.capital_gains_dividends` (`null` for
+a lock that records none, closed before or without entries: its `income`
+stays the gross), so one document can hold both meanings and the new key
+says which (a script that read `income` as the gross adds the two; one
+that checks for `schema_version` 2 refuses the document until it is
+updated; without entries `capital_gains_dividends` is `null` and nothing
+else changes); and a lock closed now records each account's under
+`capital_gains_dividends` beside its gross `dividend` (an added key; the
+lock's `schema_version` does not move), which `tjs check-filed` compares;
+a year closed before keeps its lock as it is (its income the gross, no box
+18 compared: close it again with `tjs close-year --force` only if you want
+it checked). Editing an entry now makes the books stale until `tjs run`,
+and an entry the run cannot apply stops `tjs run` (exit 1), where only the
+views refused it; one whose symbol no input names stops a full run right
+after the exports are read, before any book is built. For an account
+renamed into the other kind (equity to crypto, or back) under the same
+name, the views (`tjs sum`'s CG-DIV, the estimate, `tjs divs-sum`,
+`tjs carryover`, `tjs close-year`, `tjs slip-audit`) now read the book of
+the account's kind, as the run does, not one the other kind left in
+`work/`: their box 18 figures may move to the `.sum` files' (and so may
+the rows `tjs option-yield`, `tjs div-estimate`, `tjs gains-cra` and
+`tjs fx-cash` read). Without entries nothing changes.
+
+`tjs carryover` and `tjs t1135` now exit 1, nothing on stdout, where the
+superficial-loss solver does not converge on their own walk of the
+engine (they printed figures; t1135 passed the engine's warning on);
+`tjs close-year` (no lock) and `tjs handoff` exit 1 where their year-end
+walk does not converge; `tjs check-filed` exits 2 for a year whose
+recompute does not converge, as for a recompute that failed, and the run's
+filed-year check says the year could not be checked. `tjs audit`,
+`tjs wash-sales --explain` and the views that build full-history books
+warn and go on. `reports/run_summary.json` gains `solver_not_converged`
+(a list of account names, `[]` on a clean run; a reader that checks the
+file's keys exactly needs it added). `taxjson-audit` and `taxjson-explain`
+gain `--registered-book`. No known book reaches the cap and no figure
+moves.
+
+In a project whose last `tjs run` had no input at all (every account's
+folder empty), `tjs estimate`, `tjs instalments`, `tjs plot-tax` and
+`tjs amt` now stop with exit 1 instead of exit 2, saying "the last run had
+no input: …" (`amt`: "could not compute the estimate it builds on", with
+that text under it); `tjs slip-audit`, `tjs close-year` and `tjs ticker-map
+--suggest` keep exit 1 with that message. `tjs carryover` exits 2 (an
+account with no base book) where an entry of `[[capital_gains_dividends]]`
+for that account's dividends gave exit 1. The refusal of books a `tjs run
+--account` or a stopped run left now says "the last `tjs run` did not
+finish a full run" instead of "no full `tjs run` recorded what the books in
+work/ were built from" (exit 1 as before); `tjs checklist --json`'s handoff
+step gives the error as its `detail` and the fix as its `do`. `tjs
+ticker-map --suggest` warns on stderr over stale books and refuses books of
+the other country (exit 1, was 0). No figure moves; `--json` on stdout is
+unchanged.
+
+`tjs carryover` now refuses books older than the inputs, as `tjs sum` does
+(exit 1, nothing on stdout, `--json` included), until a full `tjs run`; a
+taxable account with inputs and no base book stops it with exit 2 every
+time, and `--json` no longer gives `missing_books`: the document is
+`schema_version` 3 (a script that checks for 2 refuses it until it is
+updated; one that read `missing_books` reads the exit code instead; the
+rest of the document is unchanged). With no
+`work/.inputs_fingerprint.json` at all (books an older taxjson left), the
+views warn "no full `tjs run` recorded what the books in work/ were built
+from" (exit codes and `--json` unchanged) and the checklist's run-clean
+step needs attention; one `tjs run` clears both.
+
+`tjs handoff` now refuses books older than the inputs with exit 1 and nothing
+on stdout (`--json` included), as `tjs sum` and `tjs carryover` do; it printed
+its report under the banner (exit 0), or exited 2 with `carry_unchecked` when
+a `[carryover] claimed` entry needed the ledger. find-missing-history's
+`--write-missing-history` and `--write-purchases` refuse (exit 1, nothing
+written) books no full run recorded. `tjs tips` prints the run-state banner
+on stderr; its figures, `--json` and exit codes are unchanged.
+
+`tjs checklist --run` may say attention on inputs-frozen where it said
+done: an RBC Direct export with no "Date Range" line no longer proves a
+quiet January. Re-export through January 31 with the range stated, or
+accept it with `tjs checklist --done inputs-frozen --force`. The first
+`tjs install`, `tjs default` or `tjs upgrade` writes every installed
+copy's launcher scripts again (a line per copy).
+
+`tjs run` now exits 1, with an `Error:` naming the account, when Canada's
+superficial-loss solver did not converge on its books, with or without
+`--strict`; the filing commands refuse those books (exit 1) and `tjs close-year`
+refuses them with `--force` too. No known book reaches it and no figure moves; a
+script or cron job that read exit 0 as done now sees 1 on such books
+(docs/troubleshooting.md, "the superficial-loss solver did not converge").
+
+The first `tjs run` after the upgrade removes what an earlier run left
+outside the stage table and this run does not write: `reports/fx_cash.rpt`
+when `fx_cash_gains` is off (said once: "removed reports/fx_cash.rpt, an
+earlier run's"), and the exports of a run whose export fails part-way
+(a file of yours in the exports folder stays). `reports/run_summary.json`
+is written again by every full run. No figure moves; the exit codes and
+`--json` are unchanged. A project whose `source_currencies` are all its
+base currency gets a record for its empty `work/to_base.csv` (the first
+run writes it once).
+
+A re-run may show new `Warning: UNBOOKED: …` lines (a Questrade dividend, fee, interest or reinvestment row with a Net Amount of 0 and a Gross Amount or Commission; an IB Trades row of an asset category taxjson cannot book that has no Proceeds but units or a commission; an RBC row of an unknown activity with a Value beside an Amount of 0; a Coinbase row of an unknown type with cash and no quantity) and new `Warning: <file>: skipped N unclassified row(s)` lines (rows of an action or section no branch reads, which the run noted only in `work/*.diag` before). No figure moves: those rows were left out of the books before and still are. `tjs run --strict` now stops on each UNBOOKED row: book it in a `.tt` file (troubleshooting: "A row that carries cash was left out of the books with no console line"). The unclassified line alone does not stop `--strict`.
+
+`tjs audit` and `tjs wash-sales --explain` now prepare the books exactly as
+`tjs run` does. In most projects nothing they print changes. Two kinds of
+books are different, both in a taxable account whose books hold TRANSFER
+rows (broker rows kept with `transfers = true`, or TRANSFER lines of a
+`.tt` file):
+
+- A book the run accepts. Custody moves of one security that each cancel
+  out, with a trade of it between them, each transfer row 35 days or less
+  after the one before and more than 45 days from the first to the last:
+  the run nets them; the views booked the rows as sales and purchases.
+  `tjs audit` showed dispositions on the transfer-out dates, "is MISSING
+  from the check file(s)", "in-scope totals do not tie" and exit 1. Its
+  figures move to the run's: it now shows the books' dispositions and
+  gains and exits 0 (`tjs audit --json`: `failed`, `total_gain`, `events`;
+  `schema_version` stays 1), and the checklist's audit step is done.
+  Nothing to do: the books were not affected.
+- A book the run refuses. `tjs run` stops with "TRANSFER is not allowed in
+  taxable accounts" and writes no figure for the account. The views walked
+  the partial books and showed a gain, a loss or a denial of their own at
+  exit 0. They now refuse the book ("the book holds N TRANSFER row(s) …
+  TRANSFER is not allowed in a taxable account's book: `tjs run` stops on
+  it"): `tjs audit` exits 1 where it exited 0 (the run's code for it, and
+  `tjs wash-sales --explain`'s: one code for the views' refusal), prints no
+  table, and says
+  "not audited — <account>: the audit stopped at the error above" (`tjs
+  audit --json`: `failed` true, `events` empty, the account under
+  `not_audited` with the reason `stopped`); `tjs wash-sales --explain`
+  exits 1 where it exited 0 and explains nothing; the checklist's audit
+  step shows the message. Fix the rows as `tjs run`'s error says, and run
+  again. `tjs audit --account NAME` stops the same way for a row left in
+  another taxable account of the pool, also after a `tjs run --account
+  NAME` that finished: the full `tjs run` stops on that book. A script
+  that read a view's exit code or figures for such an account read figures
+  the run never wrote.
+
+A view's note about a taxable book's netted TRANSFER rows reads as the
+run's: "(net-zero, no intervening sell)", where a view said "(net-zero
+custody moves)". No figure of the books moves.
+
+The stand-alone tools `taxjson-audit` and `taxjson-explain`, run by hand,
+read the book they are given as a taxable account's. `--registered-book`
+is new in this release (v4.0.2 and earlier do not have it): it says the
+book is a registered account's (a TFSA's, an RRSP's, an IRA's, or
+`work/sheltered_base.json`). Without it a book left with TRANSFER rows is
+now refused (exit 1 from both tools, the message
+naming the flag), where it was walked with the rows rewritten: add
+`--registered-book` to a command line that gives such a book. `--no-wash`
+is not the flag for it: `taxjson-explain --help` said so until now.
+
+`tjs wash-sales NAME --explain` exits 2 for `sheltered`, which is never an
+account (`work/sheltered_base.json` is the registered accounts' combined
+book), and for one other NAME that is not in `[accounts]` though `work/`
+has a book of that name: such a book was traced as a taxable account's, at
+exit 0. A list of accounts that names `sheltered` exits 1.
+
+No `--json` document holds a figure JSON cannot hold (NaN, an infinity)
+any more, and the wash radar's `--json-out` file
+(`reports/wash_radar_<account>.json`) neither: the command stops, exit 2,
+writes nothing, and names the document and the figure's key path ("refusing
+to write `tjs tips --json`: a non-finite figure (NaN or an infinity) at
+rows[0].gain, which JSON cannot hold — it comes from a damaged input or a
+bug in taxjson; nothing was written"). The views wrote null there; `tjs
+checklist`, `tjs tips`, `tjs elections --pending`, `tjs find-missing-history`,
+`tjs versions`, `tjs default`, `tjs compare-versions`, `tjs channels` and the
+radar's file wrote a bare `NaN` token, which is not JSON; the filing
+documents refused already. A script that read null or `NaN` as "no figure"
+gets exit 2 and the line instead: find the damaged input it names (`tjs
+checklist --run`, `tjs sanity`) and run `tjs run`, or report the bug.
+`tjs run` writes the radar's file at its wash-radar step: such a figure there
+stops the run at that step, exit 1 ("stopped at the taxjson-wash-radar step
+for account margin: refusing to write --json-out ...: a non-finite figure
+... at <key path>"), and the filing commands then refuse the books, which no
+full run recorded, until the input the figure comes from is fixed and `tjs
+run` finishes. A radar file an older taxjson wrote with a `NaN` in it is
+refused by `tjs harvest`, naming it, until a run that finishes writes it
+again (the owner's decision of 2026-12-10).
+
+Exit codes: `taxjson-ccd-gains` and `taxjson-leaps-gains` reading stdin that
+is not UTF-8, empty or not valid JSON exit 2, the table's code for an input
+that cannot be read (they exited 1), and `python -m taxjson.bin._entry` with
+no tool exits 2, a usage error (it exited 1). A script that told these apart
+by 1 reads 2 (the owner's decision of 2026-12-10).
+
+A Questrade stock split can book at another ratio after a re-run.
+Questrade states a split as the shares received on the shares held, and
+taxjson reads from the account's position whether the holding is long or
+short (a short's split debits shares). That position read some rows
+otherwise than the books: it left out a Buy or Sell row whose Activity Type
+is not `Trades`, a TF6 row whose Activity Type is not `Transfers` (and
+counted one on another currency's listing than the account's), and a row
+of no known Action whose description says ASSIGNMENT or EXERCISE and that
+carries cash; and it read a spin-off's or rights distribution's rows (DIS
+rows that say SPINOFF, RTS DIST or RIGHTS DIST) one by one, by their
+description, which names the parent: a leg with no ticker of its own
+counted on the parent, and a chain whose placeholder has no Symbol netted
+to nothing. A holding partly sold before the split then read on the wrong
+side: 100 received in a spin-off, 40 sold, then `STK SPLIT ON 60 SHS` with
+Quantity 30 booked `SPLIT 0.5` where it is 1.5. Run `tjs run`: the split's
+ratio, the share count after it and the gains on later sales change (`tjs
+events` shows the SPLIT row). The position is still the exports' rows: a
+holding they do not hold whole (its purchase in a `.tt` line or in an
+export not in the folder, a spin-off chain you booked by hand, trades under
+a symbol a ticker.map line folds) read short in the same way, and its split
+was booked inverted. Where the exports' rows net a short of another size
+than the shares the split is on, or a spin-off chain whose booking taxjson
+cannot place (two securities under one chain, legs of two broker accounts)
+could turn the side, the split is now `UNBOOKED`, its warning naming both
+ratios, and `tjs run --strict` stops on it: enter it by hand as a `.tt`
+SPLIT line at the ratio of the holding's side, ending with the row= key the
+warning names. So is the split of a real short the exports do not hold
+whole (part of it sold short in a `.tt` line or in an export not in the
+folder), which was booked right: its share count and `tjs run --strict`'s
+exit code change until the SPLIT line is entered by hand or the missing
+export is added. A later split of a holding you book by hand is refused so
+too, and booked by hand too. A child whose listing its parent decides is
+counted where the corporate-action stage books it, and its split booked.
+
+A Questrade spin-off or rights leg is read by one rule now, by the parser
+and by the corporate-action stage: a row of Action DIS, in any case, whose
+description names the chain and no split or stock dividend, whatever its
+Activity Type. What a re-run changes:
+
+- A leg whose Action cell is `dis` (lower case), or whose Activity Type is
+  `Trades`, `Transfers`, `Other` or `FX conversion`, is booked as the
+  spin-off: its shares were in no holding (`dis`), or under Trades or
+  Transfers the parent "traded under several listings" and an s.86.1
+  election left the cost it moves in both the parent and the child (the
+  parent's cost falls by it now), or under Transfers the leg was booked a
+  second time as a transfer. The run asks the spin-off's election when it
+  has none (`tjs elections`).
+  A leg under Trades or Transfers gives the spin-off a new election id (the
+  parent's ticker where its SEC# code was: `20250203-zzq-yys-4acc` for
+  `20250203-k000001-yys-4acc`); an election saved under the old id is
+  carried over to the new one by the next `tjs run` (inputs/<account>/
+  elections.json is rewritten) and is not asked again. Its saved summary
+  keeps the old words, so the run's FILING REQUIRED reminder still names the
+  SEC# code (`K000001 → YYS.US`) until the election is set again.
+- A row of a chain's words under Action `DIV`, and a chain with no Symbol at
+  all (its placeholder alone), are `UNBOOKED` with their row key, and `tjs
+  run --strict` stops: the first was announced as the stage's and booked by
+  no one, the second was a warning in work/*.diag alone. Book the shares by
+  hand in a `.tt` file, the line ending with the row= key the warning names.
+  A later split of those shares in the export is then `UNBOOKED` too (the
+  export's rows do not hold the shares you booked): book it by hand as well.
+- A row whose words say a split or a stock dividend beside the chain's
+  (`… SPINOFF ETF STK DIV ON 100 SHS`) is the parser's split or stock
+  dividend alone: it was booked again by the stage as a spin-off.
+- A leg with shares and cash on one row under an Activity Type other than
+  Dividends stops the parse ("carries both a quantity … and cash"), as it
+  did under Dividends; it was `UNBOOKED`. Split it into a share row at Net
+  Amount 0.00 and a cash row. A leg with a blank Quantity moves nothing and
+  is skipped, as before.
+
+A Questrade row of Action `FXT`, or of Activity Type `FX conversion`, whose
+Quantity is not 0 and that is no spin-off or rights leg ran quietly, as an
+FX conversion's non-event: what it moves was in no holding, and `tjs run
+--strict` passed. It is now `UNBOOKED` with its row key ("an FX conversion
+row, and an FX conversion moves cash, not units — its units NOT booked (its
+cash is still read as the conversion's, for `tjs fx-cash`)"), and `tjs run
+--strict` stops on it: book the units it moves by hand in a `.tt` file, the
+line ending with the row= key the warning names (its cash is read already).
+A later split of that holding in the export is then `UNBOOKED` too: book it
+by hand as well. No figure moves. A conversion row's Quantity that is not a
+number now stops the parse, naming the line, where it stopped only the
+account's FX-on-cash ledger: fix the cell in the export.
+
+`tjs carryover`'s hidden `--filed-net` and `--on-books` are gone (exit 2, an unrecognized argument): they were close-year's and the estimate's hand-off, now an argument of the ledger they call (TJ-5639); a script that passed one drops it (`tjs carryover` shows a filed year's row as its lock records it), or runs `taxjson-carryover`, which keeps both.
+
+`tjs estimate`'s hidden `--federal-only` is gone (exit 2, an unrecognized argument): it was close-year's hand-off to the estimate, now an argument of the estimate close-year calls (TJ-5915). `tjs close-year` still records federal-only carry-forwards, and says so, when the project has no province or one taxjson does not model. There is no federal-only `tjs estimate`: a script that passed the flag drops it, and the estimate refuses such a project as it did without the flag (the lock's `carryforwards` are close-year's federal-only figures).
+
+`tjs sum --json`'s RETURN row (`filing.totals`, carried by `tjs estimate --json` and `tjs gains-base --json` too) is the computation `tjs gains-cra --json`'s `totals` read (TJ-5911): its Schedule 3 columns are always floats, `0.0` where a year with no taxable sale printed `0` and where lines that add to zero printed `-0.0`. No figure moves; a script that tested the type or the sign of a zero sees `0.0`.
+
+A damaged taxable gains file behind FOR THE RETURN stops `tjs sum`, `tjs estimate` and `tjs gains-cra` (exit 2, as before) with the fix said once (TJ-5912): "The FOR THE RETURN block cannot leave a taxable account out.", and "Re-run `tjs run` to rebuild it." after it only when the reader's message does not say it already. Nothing to do: `tjs run` rebuilds the file.
+
+With exports shared by every year, `tjs fetch`'s note of its downloads and `tjs find-missing-history --write-purchases`'s note of its drafts are the one note of a file written there (TJ-5914): on stderr (both were on stdout), naming the file and each filed year it does not reach. A fetcher of your own hands each file it writes under the request's `inputs` to `request.shared_write(path)` for that note (docs: `src/taxjson/lib/fetchers.py`); one that does not says nothing of the shared folder. A `tjs fetch --dry-run` writes nothing, so it says no note; its "would add" and "would write" lines name the shared folder (", in the exports folder every year's project shares: ../inputs/<account>/<file>").
+
+A Questrade BRW row naming JOURNAL with units whose words are not "<NAME> JOURNAL POSITION TO|FROM <CUR>" gets an ATTENTION on the console and in the account's `.sum` (TJ-5904): it is booked as before, a transfer leg of its own line, and no figure moves. Check that the export holds the journal's other leg (re-export the day), or book the move in a `.tt` file; when it does hold it, `tjs run` joins the two lines by their transfer journal and says so.
+
+An account's holdings and its `[[distributions]]` record-date count now
+count each of two splits of one security within a week that only another
+taxable account of the pool reports, in Canada and the US (TJ-6100): a split
+that keeps its ticker is one event by its ratio too, as the engines take it.
+Two accounts holding 10 ZZQ.TO, one reporting a 1-for-2 reverse split on
+2025-02-03 and a 2-for-1 split on 2025-02-04, 1.00 a share on 2025-06-30:
+the other account's ADJUST, 5.00, becomes 10.00, its holding 5 at 53.75
+becomes 10 at 110.00 and the first account's 10 at 107.50 becomes 10 at
+110.00 (the pool's 215.00 becomes 220.00; `tjs list`, `tjs list --date` and
+`tjs roc` follow). A sale after the record date moves its gain by the sold
+shares' part of the change (the other account selling 10 of the pool's 20:
+2.50 of the 5.00). In a US project, the same books in ZZQ: the other
+account's ADJUST, 5.00, becomes 10.00 and its lots, 10 at 105.00, become 10
+at 110.00 (a sale of them carries all of it). Run `tjs run`.
+
+`tjs list --date` now counts a stock dividend posted on a short as the run
+booked it, as `tjs list` does (TJ-6103): 60 at 264.00 on a date after a
+covered short's row becomes 50 at 220.00, and a short that received the row
+while open shows 110 short at 500.00 where it showed 90 at 409.09. The books
+do not change: the figure needs no `tjs run`, though `tjs list --date` asks
+for one where the books in `work/` were built by another taxjson, as after
+any upgrade.
+
 ### v4.0.2
 
 After upgrading (as after any upgrade or `tjs use`), the views over books the
@@ -325,8 +1771,11 @@ changes for a machine that has taxjson:
 - **A versions folder belongs to one repository.** A run with
   `TAXJSON_REPO` naming another is refused (it used to be refused only
   while the mirror was there); the text names the two ways on.
-- **The install line needs the installer to stay small** (one argument
-  of `bash`, 131,072 bytes on Linux): it does; nothing to do.
+- **The installer runs as a file.** The install line's wrapper on
+  taxjson.com used to hand the whole installer to `bash` as one
+  argument (131,072 bytes at most on Linux), so the installer had to
+  stay small; the wrapper now writes it to a private temporary folder
+  and runs it from there, as `tjs upgrade` does. Nothing to do.
 
 Two more changes to the installer:
 
@@ -2486,7 +3935,7 @@ too; the checklist's fx-cash step says the ledger v2 line is left out and why. T
 were), and a run's parse reads each taxable export's cash events once more (one `.cash` file per
 account and broker in work/). There is no switch to read the exports anyway: a ledger from
 exports newer than the books could disagree with them
-([troubleshooting](troubleshooting.md#the-books-in-work-are-older-than-the-inputs-from-tjs-cash-or-fx-cash-no-cash-events-recorded-from-tjs-t1135-or-tjs-sum)).
+([troubleshooting](troubleshooting.md#inputs-changed-since-the-last-full-run-an-older-release-the-books-in-work-are-older-than-the-inputs-from-tjs-cash-or-fx-cash-no-cash-events-recorded-from-tjs-t1135-or-tjs-sum)).
 
 **`tjs close-year` is all or nothing.** Its three writes (the inputs frozen into the year's
 own `inputs/`, taxjson.toml rewritten to read them; the reports as filed in
@@ -2777,7 +4226,7 @@ shares more than a week before the rename is no longer denied by OLD's shares th
 brings into NEW. Re-run such a book after the upgrade: the loss is allowed in its own year
 and the later sale realizes its paid cost alone, so the figures of both years can change;
 `tjs wash-sales --explain` shows what the denial pass took as the replacement
-([troubleshooting](troubleshooting.md#canada-a-loss-on-a-ticker-later-renamed-or-merged-into-another-is-denied-as-superficial-by-shares-of-the-target-bought-before-the-rename)).
+([troubleshooting](troubleshooting-history.md#canada-a-loss-on-a-ticker-later-renamed-or-merged-into-another-is-denied-as-superficial-by-shares-of-the-target-bought-before-the-rename)).
 
 **Canada: each account's written options are its own position.** An option series had one
 pool across your taxable accounts, so a contract bought in one account closed the same series
@@ -2802,7 +4251,7 @@ is booked as bought contracts leaving the account whose row is negative in every
 (Questrade's rows gave a written one), and a move reads the sender's trades dated before it
 first, whatever their settlement: the figures of such books move too. Re-run `tjs run`; on a closed
 year `tjs check-filed` can show the change as drift
-([troubleshooting](troubleshooting.md#canada-an-option-bought-in-one-account-closes-the-same-series-written-in-another-a-write-in-one-account-sells-the-contract-another-account-holds)).
+([troubleshooting](troubleshooting-history.md#canada-an-option-bought-in-one-account-closes-the-same-series-written-in-another-a-write-in-one-account-sells-the-contract-another-account-holds)).
 
 **A denied loss beside a marked short of the same stock (Canada).** When a loss was denied
 as superficial, its replacement was a holding the symbol had not opened yet when the denial
@@ -2815,7 +4264,7 @@ after the upgrade: the denied amount is in the replacement's ACB and comes back 
 sold, and the cover's gain or loss is the short's own, so the figures of both years can
 change. A book with no marked short, or whose replacement's pool was open when the loss was
 denied, is unchanged
-([troubleshooting](troubleshooting.md#canada-a-loss-denied-as-superficial-comes-back-in-the-year-a-marked-short-of-the-same-stock-was-covered-not-when-the-replacement-shares-were-sold)).
+([troubleshooting](troubleshooting-history.md#canada-a-loss-denied-as-superficial-comes-back-in-the-year-a-marked-short-of-the-same-stock-was-covered-not-when-the-replacement-shares-were-sold)).
 
 **A cost adjustment entered beside another account's marked short (Canada).** When an
 ADJUST (a `.tt` line, a stock dividend's declared amount, a fund's `[[distributions]]` entry)
@@ -2828,7 +4277,7 @@ hits an empty pool, as for any adjustment dated when no shares are held: re-date
 shares it belongs to if that is not what you meant) and the cover's gain or loss is the
 short's own, so both figures change. An ADJUST in the account that holds the short is
 unchanged
-([troubleshooting](troubleshooting.md#canada-a-cost-adjustment-entered-in-one-account-is-booked-as-a-short-sellers-compensation-payment-on-a-marked-short-in-another-account)).
+([troubleshooting](troubleshooting-history.md#canada-a-cost-adjustment-entered-in-one-account-is-booked-as-a-short-sellers-compensation-payment-on-a-marked-short-in-another-account)).
 
 **A denied loss whose rebuy was sold again inside the window (Canada).** When a loss was
 denied as superficial, the first purchase after the sale (shares, or a call on them) was sold
@@ -2849,7 +4298,7 @@ its own gain or loss, or its own smaller loss, and the total denied falls by the
 while the ACB of the shares held is the same. The two years' total is unchanged; a gain can move
 from one year to the other (a round trip inside the window that showed 0 now shows its gain, and
 the later sale a larger loss). A book whose rebuy was held through day 30 is unchanged
-([troubleshooting](troubleshooting.md#canada-a-loss-denied-as-superficial-comes-back-on-the-rebuy-sold-again-inside-the-window-which-is-listed-as-a-second-superficial-loss-instead-of-on-the-shares-held-at-day-30)).
+([troubleshooting](troubleshooting-history.md#canada-a-loss-denied-as-superficial-comes-back-on-the-rebuy-sold-again-inside-the-window-which-is-listed-as-a-second-superficial-loss-instead-of-on-the-shares-held-at-day-30)).
 
 **A sale filled in parts, replaced in a taxable and a registered account (Canada).** When one
 sale was filled at different prices (one account, one day) and its replacement shares were held
@@ -2863,7 +4312,7 @@ ACB and the amount lost for good can both change; the sale's moment in that orde
 losing fill. A sale with one fill is unchanged; one in fills with two replacements and a sale
 between them moves a little in taxable accounts too (each fill takes its units' share of both
 replacements), across a year end when the replacements straddle it
-([troubleshooting](troubleshooting.md#canada-a-sale-in-two-fills-replaced-in-a-taxable-account-and-a-registered-one-defers-more-or-less-of-its-loss-depending-on-which-fill-the-export-lists-first)).
+([troubleshooting](troubleshooting-history.md#canada-a-sale-in-two-fills-replaced-in-a-taxable-account-and-a-registered-one-defers-more-or-less-of-its-loss-depending-on-which-fill-the-export-lists-first)).
 
 **Two puts assigned at one moment, delivered in two rows (Canada).** When two put assignments
 at one moment delivered their shares in two marked rows with a sale between them, or in two rows
@@ -2871,7 +4320,7 @@ of unequal size, one put's premium could lower the cost of the shares the other 
 and a delivery could carry no premium at all. Re-run such a book after the upgrade: each premium
 lowers the cost of its own assignment's shares, so the sale between the deliveries and the ACB
 of the shares held change (their total does not). A single assignment's delivery is unchanged
-([troubleshooting](troubleshooting.md#canada-two-puts-assigned-at-one-moment-deliver-their-shares-in-two-rows-and-the-premium-of-one-put-lowers-the-cost-of-the-shares-the-other-delivered-a-delivery-row-with-no-premium-at-all)).
+([troubleshooting](troubleshooting-history.md#canada-two-puts-assigned-at-one-moment-deliver-their-shares-in-two-rows-and-the-premium-of-one-put-lowers-the-cost-of-the-shares-the-other-delivered-a-delivery-row-with-no-premium-at-all)).
 In the same book, a delivery row that is the delivered quantity of neither put (two rows of
 150 for a 2-contract and a 1-contract put), or of both (two 1-contract puts delivered as two
 100-share rows), belonged to the put whose row was nearer: it is now theirs pro rata by
@@ -2887,14 +4336,14 @@ it was the row nearest its option row, so a sale between the rows moves by the p
 difference when the export listed another row nearer. Unchanged: puts at different strikes,
 an exercise beside an assignment, a plain purchase at the strike listed before its option row,
 and a US project
-([troubleshooting](troubleshooting.md#canada-two-same-strike-puts-assigned-at-one-moment-share-a-delivery-and-the-sale-between-the-deliveries-or-the-acb-held-changes-when-the-two-option-rows-are-listed-the-other-way-round)).
+([troubleshooting](troubleshooting-history.md#canada-two-same-strike-puts-assigned-at-one-moment-share-a-delivery-and-the-sale-between-the-deliveries-or-the-acb-held-changes-when-the-two-option-rows-are-listed-the-other-way-round)).
 
 **An assigned option's row was walked twice (Canada).** When an option's stock leg is dated
 before the option's ASSIGN row and that leg's loss was a superficial loss, the solver's later
 passes walked the option row twice: the inventory showed the option still open, and the
 gains could be off by the phantom close. Re-run such a book after the upgrade: the inventory
 is flat, and the figures of that year can change. Other books are unchanged
-([troubleshooting](troubleshooting.md#the-inventory-shows-an-assigned-option-still-open-quantity-1-or--1-when-its-stock-legs-loss-was-a-superficial-loss)).
+([troubleshooting](troubleshooting-history.md#the-inventory-shows-an-assigned-option-still-open-quantity-1-or--1-when-its-stock-legs-loss-was-a-superficial-loss)).
 
 - A Canadian loss where one of your accounts (taxable, registered or affiliated) holds a call
   on the shares as an opening balance (an `OPENING` line) dated the day of a split on the
@@ -2996,7 +4445,7 @@ with `tjs sanity` against the broker's positions. A year you closed from such a 
 the doubled trade: `tjs check-filed` lists what moved; what to do about a filed return is a
 question for the CRA's or the IRS's guidance and a tax professional. Nothing changes for a
 file with no such pair
-([troubleshooting](troubleshooting.md#tjs-run-questrade-warning-margin-questrade_2025csv-lines-12-and-14-differ-only-by-a-blank-symbol-probably-one-trade-fetched-twice-the-account-shows-twice-the-option-contracts-it-holds)).
+([troubleshooting](troubleshooting-history.md#tjs-run-questrade-warning-margin-questrade_2025csv-lines-12-and-14-differ-only-by-a-blank-symbol-probably-one-trade-fetched-twice-the-account-shows-twice-the-option-contracts-it-holds)).
 
 **An `EXTRACT` symbol in lower case, or on a Canadian venue other than `.TO`, joins the
 broker's pool.** An `EXTRACT` line's symbol (after the second `|`) was kept as typed, so
@@ -3025,7 +4474,7 @@ after the re-run; no saved decision is kept by row id: the corporate-action elec
 (`sends.json`) by its exchange, time, coin (in upper case) and quantity, an `ALLOWLOSS` line
 by its date and symbol (read upper case). A year already filed with such a line: `tjs
 check-filed` lists what moved
-([troubleshooting](troubleshooting.md#a-security-shows-twice-once-in-lower-case-zyabto-beside-zyabto-and-a-loss-sold-from-one-is-allowed-although-the-other-was-bought-back-within-30-days)).
+([troubleshooting](troubleshooting-history.md#a-security-shows-twice-once-in-lower-case-zyabto-beside-zyabto-and-a-loss-sold-from-one-is-allowed-although-the-other-was-bought-back-within-30-days)).
 
 **A ticker.map line naming a Canadian listing on another venue names the books' `ROOT.TO`.**
 A `QUOTE`, `T1135`, `SIMILAR`, `GLOBAL`, `TOBASE`, `JOURNAL`, `RENAME`, `DISTINCT` or `DELETE`
@@ -3151,7 +4600,7 @@ can move it by a cent on any Python: where the exact total is a half cent (it ro
 and on 3.10 or 3.11, which added the costs differently. When two days' totals are exactly
 equal, the date of the maximum is the first of them. Each symbol's maximum and year-end costs
 round half up too, so one at an exact half cent moves up a cent, and with it its country's
-total; a threshold's answer moves only for a maximum within a half cent of it ([troubleshooting](troubleshooting.md#tjs-t1135-the-years-maximum-total-cost-differs-by-a-cent-on-python-310-or-311-from-312s)).
+total; a threshold's answer moves only for a maximum within a half cent of it ([troubleshooting](troubleshooting-history.md#tjs-t1135-the-years-maximum-total-cost-differs-by-a-cent-on-python-310-or-311-from-312s)).
 
 #### US
 
@@ -3164,7 +4613,7 @@ Form 8949 `filing_position`, `tjs audit` and `tjs wash-sales --explain` show the
 per-row figure, and the US `tjs wash-radar` the fill's figure once instead of once per lot. A
 lot of the sale that gained carries no note now, so those commands show one note fewer for it.
 No gain, basis or total moves
-([troubleshooting](troubleshooting.md#us-tjs-wash-radar-the-figure-the-rule-would-disallow-gives-for-a-sale-an-allowloss-line-claims-is-twice-what-tjs-run-says)).
+([troubleshooting](troubleshooting-history.md#us-tjs-wash-radar-the-figure-the-rule-would-disallow-gives-for-a-sale-an-allowloss-line-claims-is-twice-what-tjs-run-says)).
 
 - US projects with two or more taxable accounts: run `tjs run` again if
   one account sold a security at a loss and another had bought it in the
@@ -3300,7 +4749,7 @@ state:
 - `tjs estimate --json` leaves out `losses_carried_back` and `losses_carried_forward`, and adds
   `carry_back_unknown`;
 - `tjs handoff` can exit 2, with `carry_unchecked` in its `--json`, where it reported a mismatch;
-- `tjs carryover --json` has `missing_books` when it left a book out.
+- `tjs carryover --json` has `missing_books` when it left a book out (gone in the release after v4.0.2: a missing base book stops carryover, exit 2).
 
 **`--json` money is printed exactly.** A money figure in a `--json` output that printed a
 float's binary error (80.72999999999999) is its exact decimal (80.73): a total is the exact
@@ -3351,7 +4800,7 @@ made for a year end inside such an interval lists the short beside the symbol
 (`year_end_shorts`) instead of as it; a year closed before the upgrade holds it in `year_end`,
 and `tjs handoff` matches that against the short the opening now holds beside, reporting only
 a changed quantity or cost. No figure moves
-([troubleshooting](troubleshooting.md#canada-while-a-marked-short-of-a-stock-is-open-the-cost-timeline-shows-the-short-as-the-stocks-own-row-and-a-loss-denied-as-superficial-that-waits-for-its-replacement-has-no-row)).
+([troubleshooting](troubleshooting-history.md#canada-while-a-marked-short-of-a-stock-is-open-the-cost-timeline-shows-the-short-as-the-stocks-own-row-and-a-loss-denied-as-superficial-that-waits-for-its-replacement-has-no-row)).
 
 **Fewer repeated warnings from the superficial-loss solver.** The Canadian engine no longer
 re-walks the whole book on every pass of its superficial-loss solver; a pass walks on from
@@ -3388,7 +4837,7 @@ ASSIGN` and `ATTENTION: ... states no shares per warrant`. Nothing to do.
   can be there. If you booked the coin with `.tt` BUYSELL lines to clear the old difference,
   the books carry it as a position and sanity compares it as before; the Kraken and Coinbase
   parsers already count the coin as US-dollar cash, so such lines hold it a second time:
-  [troubleshooting](troubleshooting.md#tjs-sanity-canada-a-usd-stablecoin-row-of-a-crypto-snapshot-symbol--usdckr-asset_type--crypto-is-missing_in_taxjson-and-never-clears-with--1-with-fewer-shares-usdc-bought-before-your-data-step-5b--tjs-opening-crypto-file).)
+  [troubleshooting](troubleshooting-history.md#tjs-sanity-canada-a-usd-stablecoin-row-of-a-crypto-snapshot-symbol--usdckr-asset_type--crypto-is-missing_in_taxjson-and-never-clears-with--1-with-fewer-shares-usdc-bought-before-your-data-step-5b--tjs-opening-crypto-file).)
 
 ### v0.41.0
 
@@ -6574,8 +8023,11 @@ The notes of v0.39.0, v0.40.0 and v0.41.0, which were listed under no heading.
 ## Problems an upgrade fixes
 
 A message you see on an older release may be a bug a later release fixed.
-Search [troubleshooting.md](troubleshooting.md) for it: every known
-problem is there, and an entry whose **Fixed in** is newer than
+Search both [troubleshooting.md](troubleshooting.md) and
+[troubleshooting-history.md](troubleshooting-history.md) for it
+(`grep -n 'text' docs/troubleshooting*.md`): every known problem is in one
+of them (a bug an upgrade to the stable release or an older one fixes is
+whole in the second, its title alone in the first), and an entry whose **Fixed in** is newer than
 `tjs --version` is fixed by upgrading. The list below is the older form
 of that record and stops at v0.28.0: check `tjs --version` against it;
 if the fix is newer, upgrade first.

@@ -110,7 +110,7 @@ def _declarations(events: List[Dict[str, Any]], lines: List[Dict[str, Any]],
         if yr == str(year):
             for ln in lns:
                 ln["matched"] = True                # refused: not walked
-            hit = lns[0].get("parked") or {}
+            hit = lns[0].get("parked") or lns[0].get("refund") or {}
             problems.append(_p(
                 "parked" if kind == "parked" else "declared",
                 text + (f": {CE.parked_fix(lns[0])}" if kind == "parked" else ""),
@@ -138,7 +138,8 @@ def _earlier_year(kind: str, n: int, text: str, yr: str, year: int, carried: boo
     one = n == 1
     the, it, is_ = ("the line", "it", "is") if one else ("the lines", "them", "are")
     does = "does" if one else "do"
-    fix = ("Removing", "removing") if kind == "parked" else ("Correcting", "correcting")
+    fix = (("Removing", "removing") if kind in ("parked", "refund")
+           else ("Correcting", "correcting"))
     after = "and each year after it " if int(yr) < year - 1 else ""
     return (f"{text}. {the.capitalize()} {is_} of {yr}, which is not walked here" + (
         f", so {it if one else 'they'} {does} not stop {year}; the pool {year} opens with "
@@ -280,6 +281,11 @@ def close_problem(close: Any, year: Any) -> Optional[str]:
                 if not isinstance(v, dict) or not _finite(v.get("units")):
                     return (f"fx_cash_v2.early_out.{book}.{cur} has no "
                             f"finite units")
+    # The payments at an assumed withholding rate its cost rests on, as
+    # the next year's carry checks them (backlog TJ-6178).
+    bad = _assumed_close_problem(close)
+    if bad:
+        return f"fx_cash_v2.{bad}"
     return None
 
 
@@ -905,12 +911,300 @@ def _refund_legs(row: Dict[str, Any], legs: List[Tuple]) -> List[Tuple]:
     return out + [(cur, a, None, (d, d, "")) for d, a in refunds]
 
 
+def _assumed_key(row: Dict[str, Any]) -> int:
+    """The walk's key of a books row whose gross and tax were inferred at
+    an assumed withholding rate (lib/assumed_withholding), 0 for any
+    other: the row itself (`id`), which _Evidence joins to its payment,
+    so a row with no id field joins as well (backlog TJ-6178)."""
+    from taxjson.lib.assumed_withholding import is_assumed
+    return id(row) if is_assumed(row) else 0
+
+
+def _event_mark(o: Dict[str, Any]) -> Dict[str, Any]:
+    """The mark an event of the op `o` carries, as its books row does
+    (lib/assumed_withholding `event_mark`), with the row's key under
+    `_assumed` (_assumed_withholding reads it and takes it out)."""
+    if not o.get("assumed"):
+        return {}
+    from taxjson.model.transaction import WITHHOLDING_ASSUMED
+    return {"withholding_basis": WITHHOLDING_ASSUMED, "_assumed": o["assumed"]}
+
+
+def _zero_tax_receipts(native: List[Dict[str, Any]],
+                       legs: Dict[int, Dict[str, Any]]) -> Dict[int, int]:
+    """{the walk's key of a gross leg: its TAX leg's} for each marked TAX
+    leg whose tax rounds to zero (backlog TJ-6178): it moves no cash, its
+    payment's gross does (a receipt; a reversal's disposal), so _Evidence
+    walks that gross leg as the payment. The income views' own pairing
+    names it (lib/assumed_withholding `payments`, by the rows' ids; a row
+    without an id, or sharing one, is not named)."""
+    from taxjson.lib import assumed_withholding as AW
+    if not any(abs(t.get("net_amount") or 0.0) < _EPS for t in legs.values()):
+        return {}
+    ids: Dict[str, List[Dict[str, Any]]] = {}
+    for r in native:
+        if r.get("id") and AW.is_assumed(r):
+            ids.setdefault(str(r["id"]), []).append(r)
+    out: Dict[int, int] = {}
+    for pay in AW.payments(native):
+        t, d = ids.get(pay["tax_id"]) or [], ids.get(pay["id"]) or []
+        if len(t) == len(d) == 1 and id(t[0]) in legs and abs(
+                t[0].get("net_amount") or 0.0) < _EPS:
+            out[id(d[0])] = id(t[0])
+    return out
+
+
+def _assumed_close_problem(close: Any) -> Optional[str]:
+    """What is wrong with a close's `assumed_withholding` (backlog
+    TJ-6178), else None, for both its readers: `close_problem` (`tjs
+    check-filed`, every reader of the lock) and the next year's carry
+    (_Evidence). No key: a close written before the list (none). Any
+    present value is checked whole: a list of payments
+    (lib/assumed_withholding `payment_problem`), each resting on what the
+    close holds: `pool`, units of its currency in a book or in transit;
+    `debt`, its book owing that currency."""
+    if not isinstance(close, dict) or "assumed_withholding" not in close:
+        return None
+    from taxjson.lib.assumed_withholding import payment_problem
+    v = close["assumed_withholding"]
+    if not isinstance(v, list):
+        return f"assumed_withholding is {v!r}, not a list of payments"
+    books = close.get("books") if isinstance(close.get("books"), dict) else {}
+
+    def units(table: Any, cur: str) -> float:
+        x = table.get(cur) if isinstance(table, dict) else None
+        return float(x["units"]) if isinstance(x, dict) and _finite(x.get("units")) else 0.0
+    held = {str(c).upper() for t in list(books.values()) + [close.get("transit")]
+            if isinstance(t, dict) for c in t if units(t, c) > _EPS}
+    for i, e in enumerate(v):
+        bad = payment_problem(e)
+        if bad:
+            return f"assumed_withholding[{i}] {bad}"
+        cur = e["currency"].upper()
+        if e["pool"] and cur not in held:
+            return (f"assumed_withholding[{i}] rests on the {cur} units, and the "
+                    f"close holds none")
+        if e["debt"] and not units(books.get(e["book"]), cur) < -_EPS:
+            return (f"assumed_withholding[{i}] rests on {e['book']}'s {cur} debt, and "
+                    f"the close records none")
+    return None
+
+
+class _Evidence:
+    """build's record of the marked TAX legs, whose tax the books inferred
+    at an assumed withholding rate (lib/assumed_withholding), and of what
+    of the year's cash they moved (backlog TJ-6178).
+
+    Each leg is one payment, found by the row itself (the op's `assumed`,
+    `_assumed_key`): never joined to its dividend row, so a leg needs no
+    partner and none is refused; a leg whose tax rounds to zero, which
+    moves no cash, is walked as its payment's gross leg (`alias`,
+    `_zero_tax_receipts`). After each op the walk takes (`after`): a TAX
+    leg that changed a pool (`pool`, a currency's units and their cost,
+    in transit too) or a debt (`owed`, a book's in a currency) adds its
+    key to that pool's or that debt's set; a disposal from a pool, or a
+    debt repaid (fewer units), puts what the set holds in `in_gain` (the
+    year's gain rests on it; a leg's own spend too), and a kept
+    withdrawal, which only takes cost out, does not; a pool that has
+    reached zero units, or a debt repaid, empties its set. The prior year's close seeds
+    them (`carry`'s list, checked whole first: `_assumed_close_problem`):
+    a payment on the units where an opening took units of its currency
+    from the close (a book's, above zero, or in transit); on a debt, where
+    the book that owed it opens owing it again (a CASHOPEN line in its
+    place, or a zero row, takes nothing). Each opening so taken is marked
+    (`marks`); `took[j]`: what of the opening the carried payment j rests
+    on (`pool`, `debt`, `transit`) and, for a debt, the book that opens
+    owing it (`book`: the opening's, the account's book this year)."""
+
+    def __init__(self, native: List[Dict[str, Any]], pool: Dict[str, List[float]],
+                 owed: Dict[Tuple[str, str], List[float]],
+                 opening: Dict[Tuple[str, str], Dict[str, Any]],
+                 transit_in: Dict[str, Dict[str, float]], carry: Optional[Dict[str, Any]],
+                 problems: List[Dict[str, Any]], year: int) -> None:
+        from taxjson.lib import assumed_withholding as AW
+        self.native, self.pool, self.owed = native, pool, owed
+        self.legs = {id(r): r for r in native if AW.is_tax_leg(r)}
+        self.alias = _zero_tax_receipts(native, self.legs)
+        # {leg key: the book its op walked}, in the walk's order; ("pool",
+        # cur) or ("debt", book, cur) -> {("p", leg key) | ("c", carried j)}.
+        self.walked: Dict[int, str] = {}
+        self.sets: Dict[Tuple[str, ...], set] = {}
+        self.in_gain: set = set()
+        self.carried: List[Dict[str, Any]] = []
+        self.took: List[Dict[str, Any]] = []
+        self.marks: set = set()
+        self._was = self._state()
+        if not carry or carry.get("problem") or "assumed_withholding" not in carry:
+            return
+        bad = _assumed_close_problem(carry)
+        if bad:
+            cy = carry.get("year")
+            rec = carry.get("record") or f"filed/{cy}.json"
+            problems.append(_p("carry", f"close of {cy}: its {bad} — the prior-year record "
+                               f"is damaged: restore {rec} from git or re-close {cy} with "
+                               f"this ledger", f"{year}-01-01"))
+            return
+        for e in carry["assumed_withholding"]:
+            cur, j = e["currency"].upper(), ("c", len(self.carried))
+            mine = [k for k, o in opening.items() if e["pool"] and o.get("carried_from")
+                    and k[1] == cur and float(o["units"]) > _EPS]
+            moving = bool(e["pool"]) and float(
+                (transit_in or {}).get(cur, {}).get("units", 0.0)) > _EPS
+            owing = [k for k, o in opening.items() if e["debt"] and k[1] == cur
+                     and o.get("carried_from") == e["book"] and float(o["units"]) < -_EPS]
+            if mine or moving:
+                self.sets.setdefault(("pool", cur), set()).add(j)
+            for k in owing:
+                self.sets.setdefault(("debt",) + k, set()).add(j)
+            if mine or moving or owing:
+                self.marks.update(mine + owing)
+                self.carried.append(e)
+                self.took.append({"pool": bool(mine or moving), "debt": bool(owing),
+                                  "transit": moving, "book": owing[0][0] if owing else ""})
+
+    def _state(self) -> Tuple[Dict[str, Tuple[float, float]],
+                              Dict[Tuple[str, str], Tuple[float, float]]]:
+        return ({c: (p[0], p[1]) for c, p in self.pool.items()},
+                {k: (d[0], d[1]) for k, d in self.owed.items()})
+
+    def after(self, o: Dict[str, Any], record_op: Callable[[Dict[str, Any]], None]) -> None:
+        """The walk's step after op `o` (build's `record_op` first)."""
+        record_op(o)
+        now = self._state()
+        rid = o.get("assumed") or 0
+        rid = self.alias.get(rid, rid)
+        mine = rid in self.legs
+        if mine:
+            self.walked.setdefault(rid, o["book"])
+        # A kept withdrawal (declared, or an undeclared one's reading)
+        # takes units out at their cost: no disposal, no gain on them.
+        kept = (o.get("kind") == "move" and (o.get("amount") or 0.0) < 0
+                and (o.get("decl") or {"how": "kept"}).get("how") == "kept")
+        for pos, (n, w) in enumerate(zip(now, self._was)):
+            for k in set(n) | set(w):
+                if n.get(k) == w.get(k):
+                    continue
+                name = ("pool", k) if pos == 0 else ("debt",) + tuple(k)
+                # Fewer units: a disposal from the pool, a debt repaid —
+                # a gain, resting on what the set held before it (and on
+                # the leg itself, its own spend).
+                if n.get(k, (0.0, 0.0))[0] < w.get(k, (0.0, 0.0))[0] - _EPS and (
+                        pos or not kept):
+                    self.in_gain |= self.sets.get(name, set()) | ({("p", rid)} if mine else set())
+                if mine:
+                    self.sets.setdefault(name, set()).add(("p", rid))
+        for name in list(self.sets):
+            left = (now[0].get(name[1]) if name[0] == "pool" else now[1].get(name[1:]))
+            if left is None or left[0] <= _EPS:
+                del self.sets[name]
+        self._was = now
+
+
+def _assumed_withholding(doc: Dict[str, Any], ev: _Evidence,
+                         income_rules: Any = None) -> Dict[str, Any]:
+    """`doc` (build's) with the marked TAX legs its figures rest on
+    (lib/assumed_withholding; backlog TJ-6178): their tax, inferred at an
+    assumed rate, was spent from the cash or came back, so the year's FX
+    gain and the cost the close carries follow from the rate. Nothing it
+    computed moves.
+
+    `assumed_withholding` (always a list, FX_KEYS): the payments the prior
+    year's close carried (`opening` true; _Evidence; one on a debt named
+    by the book that opens owing it), then each TAX leg the year walked,
+    as its row gives it (`tax_entry`; one whose tax rounds to zero too,
+    walked as its payment's gross), dated as the income views date it
+    (`income_rules`: their own `payments`' dates where its id names it,
+    a trust's record date its dividend leg gives among them, else
+    IncomeRules `withholding_dates` over the account's whole books, as
+    `tjs divs-sum` does; the day its cash moved without them), `fx_gain`
+    the gain of its own spend (null where no tax was spent), `id` its
+    row's (where the books give none, or two legs share one, its export
+    and its place among that export's marked TAX legs: `rbc.csv #2`).
+    The close lists them (`close.assumed_withholding`,
+    CLOSE_KEYS, only when there is one) while its pool or debt still holds
+    them, and only where the ledger computed: `tjs close-year` records
+    no other close. Each opening taken from such a close is marked
+    `assumed_withholding` true."""
+    from taxjson.lib import assumed_withholding as AW
+    gains: Dict[int, List[float]] = {}
+    for e in doc["events"]:
+        rid = e.pop("_assumed", None)
+        if rid:
+            gains.setdefault(rid, []).append(e["gain"])
+    # (Its keys name the account: all the books at once, as per account.)
+    wh = income_rules.withholding_dates(ev.native) if income_rules is not None else {}
+    seen: Dict[str, int] = {}
+    for t in ev.legs.values():
+        seen[str(t.get("id") or "")] = seen.get(str(t.get("id") or ""), 0) + 1
+    dated = {p["tax_id"]: (p["income_date"], p["tax_date"]) for p in (AW.payments(
+        ev.native, income_date=income_rules.income_date, tax_date=lambda r: wh.get(id(r)))
+        if income_rules is not None else []) if p["tax_id"] and seen.get(p["tax_id"]) == 1}
+    ref: Dict[int, str] = {}
+    at_src: Dict[str, int] = {}
+    for rid, t in ev.legs.items():
+        src = str(t.get("source") or "")
+        at_src[src] = at_src.get(src, 0) + 1
+        i = str(t.get("id") or "")
+        ref[rid] = i if i and seen[i] == 1 else f"{src or '-'} #{at_src[src]}"
+    # Carried on while the close records what it rests on (the check its
+    # list is held to: _assumed_close_problem).
+    close, kept = doc["close"], {}
+    rec = [(b, c, float(v["units"])) for b, curs in close["books"].items()
+           for c, v in curs.items()]
+    moving = {c for c, v in (close.get("transit") or {}).items() if float(v["units"]) > _EPS}
+    held = {c for _b, c, u in rec if u > _EPS} | moving
+    owing = {(b, c) for b, c, u in rec if u < -_EPS}
+    for name, keys in sorted(ev.sets.items()) if doc["status"] == "computed" else ():
+        on = name[0] == "pool" and name[1] in held or name[0] == "debt" and name[1:] in owing
+        for k in keys if on else ():
+            flags = kept.setdefault(k, {"pool": False, "debt": False, "transit": False})
+            flags[name[0]] = True
+            if name[0] == "pool":
+                flags["transit"] = name[1] in moving
+            else:
+                flags["book"] = name[1]
+    out: List[Dict[str, Any]] = []
+    closing: List[Dict[str, Any]] = []
+
+    def put(base: Dict[str, Any], k: Tuple[str, int], fx_gain: Optional[float],
+            took: Optional[Dict[str, bool]]) -> None:
+        f = kept.get(k)
+        at = took if took is not None else (f or {})
+        out.append(dict(base, fx_gain=fx_gain, in_gain=k in ev.in_gain,
+                        opening=took is not None, closing=f is not None,
+                        **{x: bool(at.get(x)) for x in ("pool", "debt", "transit")}))
+        if f is not None:
+            closing.append(dict(base, pool=f["pool"], debt=f["debt"],
+                                book=f.get("book", base["book"])))
+    for j, e in enumerate(ev.carried):
+        put(dict({x: e[x] for x in AW.TAX_KEYS}, book=ev.took[j]["book"] or e["book"]),
+            ("c", j), None, ev.took[j])
+    # A zero tax the walk never met (its gross not named): the row's book.
+    zero = [(rid, t["_book"]) for rid, t in ev.legs.items() if rid not in ev.walked
+            and abs(t.get("net_amount") or 0.0) < _EPS and t.get("_book")
+            and str(t.get("currency") or "").upper() != doc["currency"]
+            and str(t.get("date_settle") or t.get("date") or "")[:4] == str(doc["year"])]
+    for rid, book in list(ev.walked.items()) + zero:
+        t = ev.legs[rid]
+        when = wh.get(id(t)) or (income_rules.income_date(t) if income_rules else "")
+        idate, tdate = dated.get(str(t.get("id") or ""), (when, when))
+        spent = gains.get(rid)
+        put(dict(AW.tax_entry(t, book=book, income_date=idate, tax_date=tdate), id=ref[rid]),
+            ("p", rid), M.shown(math.fsum(spent), 2) + 0.0 if spent else None, None)
+    for k in sorted(ev.marks):
+        doc["opening"][f"{k[0]} {k[1]}"]["assumed_withholding"] = True
+    if closing:
+        close["assumed_withholding"] = closing
+    doc["assumed_withholding"] = out
+    return doc
+
+
 def build(native: List[Dict[str, Any]], cash: Dict[str, Any], base: str,
           year: int, rate_of: RateOf, *, country: str,
           carry: Optional[Dict[str, Any]] = None,
           inflow_spot: bool = False,
           holdings: bool = False,
-          holdings_basis: str = "settle") -> Dict[str, Any]:
+          holdings_basis: str = "settle", income_rules: Any = None) -> Dict[str, Any]:
     """The v2 ledger of `year`. `native`: the taxable accounts' native
     rows, each with `_book` (lib/cash_events.Books.for_file; None when
     no book can be told). `cash`: lib/cash_events.collect's result.
@@ -919,7 +1213,7 @@ def build(native: List[Dict[str, Any]], cash: Dict[str, Any], base: str,
     "problem" text when the record exists but could not be read:
     pipeline/run._fx_cash_carry) — checked, never trusted
     (_carry_openings). `inflow_spot`: [settings] fx_cash_inflow_cost
-    = "spot" (an undeclared inflow costs the day's rate).
+    = "spot" (an undeclared inflow costs the day's rate). `income_rules`: _assumed_withholding's.
 
     `holdings` (`tjs t1135`, tax-logic CA-RPT-20) adds the doc's
     `holdings`: {"foreign": [{"book", "currency", "points": [[date,
@@ -1065,7 +1359,7 @@ def build(native: List[Dict[str, Any]], cash: Dict[str, Any], base: str,
             op(kind="flow", sd=sd, td=td, time=tm,
                clockless=str(row.get("action") or "").upper()
                in _NO_CLOCK_ACTIONS,
-               book=book, currency=cur, amount=float(amt), cost=cost,
+               book=book, currency=cur, amount=float(amt), cost=cost, assumed=_assumed_key(row),
                desc=f"{row.get('action')} {row.get('symbol') or ''}"
                     .strip(), where=str(row.get("source") or ""))
     if redated:
@@ -1509,7 +1803,7 @@ def build(native: List[Dict[str, Any]], cash: Dict[str, Any], base: str,
             gain_events.append({"date": o["sd"], "book": o["book"],
                                 "currency": cur, "units": M.shown(x, 2),
                                 "rate": r, "gain": M.shown(g, 2),
-                                "what": o.get("desc", "")})
+                                "what": o.get("desc", ""), **_event_mark(o)})
         elif mode == "own":
             # Not a disposition: the units leave this account, not the
             # pool. Put back what the covered part released; the
@@ -1835,13 +2129,13 @@ def build(native: List[Dict[str, Any]], cash: Dict[str, Any], base: str,
                 out_.append(v)
         return out_
 
-    i = 0
+    i, evid = 0, _Evidence(native, pool, owed, opening, transit_in, carry, problems, year)
     walked: Optional[Dict[str, Any]] = None
     while i < len(walk):
         if _waits(i):
             continue
         if walked is not None:
-            record_op(walked)       # its state, before the next event
+            evid.after(walked, record_op)   # its state, before the next event
         o = walked = walk[i]
         i += 1
         if o["kind"] == "check":
@@ -2002,7 +2296,7 @@ def build(native: List[Dict[str, Any]], cash: Dict[str, Any], base: str,
         if r is not None:
             inflow(o, cur, amt, amt * r)
     if walked is not None:
-        record_op(walked)
+        evid.after(walked, record_op)
 
     for (book, cur), units in sorted(early_missing.items()):
         problems.append(_p(
@@ -2241,7 +2535,7 @@ def build(native: List[Dict[str, Any]], cash: Dict[str, Any], base: str,
     if close_early:
         # Own moves whose arrival came first, across the close (TJ-1076).
         doc["close"]["early_out"] = close_early
-    return doc
+    return _assumed_withholding(doc, evid, income_rules)
 
 
 def _transit_where(moves: List[Dict[str, Any]], cur: str, units: float,
@@ -2461,9 +2755,17 @@ def headline(doc: Dict[str, Any], verdict: Optional[Dict[str, Any]]
                 + (f", first: {first}" if first else "")
                 + "; no reportable figure")
     rep = (verdict or {}).get("reportable")
+    # The payments at an assumed withholding rate the figure rests on
+    # (`in_gain`), or, where none of the year's gain does, those the cost
+    # of its cash rests on (_assumed_withholding; backlog TJ-6178).
+    aw = doc.get("assumed_withholding") or []
+    gain = [e for e in aw if e.get("in_gain")]
+    from taxjson.lib.assumed_withholding import head, noun
     return (f"FX on foreign cash, ledger {LABEL}: computed for {y} — net "
             f"{M.shown(doc['net_gain'], 2):,.2f} {doc['currency']}"
             + (f", reportable {M.shown(rep, 2):,.2f}" if rep is not None else "")
+            + (f", resting on {head(len(gain), noun(gain))}" if gain else
+               f"; the cost of its cash rests on {head(len(aw), noun(aw))}" if aw else "")
             + "; review it before using it")
 
 
@@ -2539,6 +2841,7 @@ def render(doc: Dict[str, Any], verdict: Optional[Dict[str, Any]],
             lines.append("")
             lines += out.wrap(f"UNITS IN / OUT: units of each currency; "
                               f"the gains in {base}. {verdict['note']}", w)
+    lines += _assumed_lines(doc, w)         # (TJ-6178)
     if doc.get("opening"):
         lines.append("")
         lines.append("OPENING")
@@ -2547,6 +2850,7 @@ def render(doc: Dict[str, Any], verdict: Optional[Dict[str, Any]],
             [[k, fmt_money(v["units"]), fmt_money(v["cost"]), v["source"]]
              for k, v in doc["opening"].items()],
             aligns=["<", ">", ">", "<"], width_=w)
+        lines += _assumed_lines(doc, w, carried=True)
     if doc.get("reconciliation"):
         lines.append("")
         lines.append("RECONCILIATION (statement vs ledger, trade-date "
@@ -2613,6 +2917,79 @@ def render(doc: Dict[str, Any], verdict: Optional[Dict[str, Any]],
         else:
             lines.append("None read from the exports or .tt lines.")
     return "\n".join(lines)
+
+
+def _assumed_lines(doc: Dict[str, Any], w: int, carried: bool = False) -> List[str]:
+    """render: the payments at an assumed withholding rate the figures
+    rest on (`assumed_withholding`; backlog TJ-6178), a table row each:
+    the year's TAX legs, each tax as its cash moved (spent; a reversal's
+    negative: it came back), the gain on its spend and whether the close
+    carries it on (only a computed ledger's close is recorded); or,
+    `carried`, those the prior year's close carried (under OPENING), by
+    what of the opening their cost is in (COST OF: a currency's units, in
+    the books and in transit that hold them; a book's debt). What each
+    was withheld on where the list holds both kinds (KIND), the row's id
+    where two rows would otherwise read alike (ROW)."""
+    from taxjson.lib import out
+    from taxjson.lib import assumed_withholding as AW
+    from taxjson.lib.report_fmt import fmt_money
+    es = [e for e in doc.get("assumed_withholding") or [] if bool(e.get("opening")) == carried]
+    if not es:
+        return []
+    base, nxt = doc["currency"], int(doc["year"]) + 1
+    done = doc["status"] == "computed"
+    kind = len({e.get("action") for e in es}) > 1
+    ref = any(", row " in n for n in AW.payment_names(es))
+    head = (["KIND"] if kind else []) + ["TAX"] + (["ROW"] if ref else [])
+
+    def row(e: Dict[str, Any]) -> List[str]:
+        return ([e["date"], e.get("book") or "-", e["symbol"], e["currency"]]
+                + ([AW.KIND_WORDS.get(e.get("action"), "-")] if kind else [])
+                + [fmt_money(e["tax"])] + ([e.get("id") or "-"] if ref else []))
+    nxt_says = (f"IN {nxt}: the close carries its cost on" if done else
+                f"IN {nxt}: none — the ledger is not computed, so no close is recorded and "
+                f"nothing is carried into {nxt}")
+    if carried:
+        groups: Dict[str, List[Dict[str, Any]]] = {}
+        for e in es:
+            cur = e["currency"]
+            if e.get("pool"):
+                at = [k.rsplit(" ", 1)[0] for k, v in (doc.get("opening") or {}).items()
+                      if v.get("assumed_withholding") and k.endswith(f" {cur}")
+                      and float(v["units"]) > _EPS] + (["in transit"] if e.get("transit") else [])
+                groups.setdefault(f"{cur} units ({', '.join(at)})", []).append(e)
+            if e.get("debt"):
+                groups.setdefault(f"{e['book']} {cur} debt", []).append(e)
+        lines = [""] + out.wrap(
+            f"The opening cost rests on {AW.head(len(es), AW.noun(es))} that the close of "
+            f"{nxt - 2} carried (tax inferred from the net; COST OF: what of the opening it "
+            f"rests on; {nxt_says}):", w)
+        return lines + out.fit_table(
+            ["COST OF", "DATE", "BOOK", "SYMBOL", "CUR"] + head + [f"IN {nxt}"],
+            [[g] + row(e) + ["yes" if e.get("closing") else "-"]
+             for g, xs in groups.items() for e in xs],
+            aligns=["<"] * (5 + kind) + [">"] + ["<"] * (1 + ref), width_=w, key=0)
+    lines = ["", f"ASSUMED WITHHOLDING — {AW.head(len(es), AW.noun(es))}"]
+    lines += out.wrap("TAX: the tax inferred from the net, as its cash moved: spent (a "
+                      "reversal's negative: it came back"
+                      + ("; 0.00: none spent, the payment's gross alone moved the cash"
+                         if any(not e["tax"] for e in es) else "")
+                      + "); GAIN ON TAX: the gain on that spend "
+                      f"(- where none was); {nxt_says}.", w)
+    lines += out.fit_table(
+        ["DATE", "BOOK", "SYMBOL", "CUR"] + head + [f"GAIN ON TAX {base}", f"IN {nxt}"],
+        [row(e) + ["-" if e.get("fx_gain") is None else fmt_money(e["fx_gain"]),
+                   "yes" if e.get("closing") else "-"] for e in es],
+        aligns=["<"] * (4 + kind) + [">"] + ["<"] * ref + [">", "<"], width_=w, key=0)
+    gain = any(e.get("in_gain") for e in doc["assumed_withholding"])
+    curs = sorted({str(e["currency"]) for e in doc["close"].get("assumed_withholding") or []})
+    what = " and ".join((["The FX gain"] if gain else [])
+                        + ([f"the {' and '.join(curs)} cost carried into {nxt}"] if curs else []))
+    if what:
+        lines += out.wrap(f"{what[0].upper()}{what[1:]} {'rest' if gain and curs else 'rests'} "
+                          f"on the rate, right only where the payer withheld {AW.RATE_TEXT}. "
+                          f"{AW.CONFIRMS} {AW.GIVE_RATE}", w)
+    return lines
 
 
 def _detail(e: Dict[str, Any]) -> str:

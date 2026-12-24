@@ -27,7 +27,9 @@ from taxjson.lib import out as _out
 from taxjson.lib.json_input import InputFileError, read_json_doc
 from taxjson.lib.report_model import load_report_json
 from taxjson.model import money as M
-from taxjson.lib.income_summary import _AMOUNT_KEYS, capitalized_pil_shares, summarize_income
+from taxjson.lib.income_summary import (_AMOUNT_KEYS, capitalized_pil_shares, gains_income,
+                                        summarize_income)
+from taxjson.lib.exit_codes import EXIT_INPUT
 
 
 PROG = "taxjson-sum-income"
@@ -193,7 +195,7 @@ def format_report(data: Dict[str, Any], sort_by: str = 'ticker') -> str:
                 key=lambda t: (-get_sort_value(t, currency, sort_by), t)
             )
 
-        totals = {'div': 0.0, 'pil': 0.0, 'tax': 0.0, 'net': 0.0}
+        totals = {'div': 0.0, 'pil': 0.0, 'tax': 0.0, 'net': 0.0, 'box18': 0.0}
 
         for ticker in sorted_tickers:
             stats = ticker_stats[ticker][currency]
@@ -217,6 +219,9 @@ def format_report(data: Dict[str, Any], sort_by: str = 'ticker') -> str:
                 f"{M.shown(tax, 2):17,.2f}" +
                 f"{M.shown(net, 2):17,.2f}"
             )
+            if stats.get('box18'):
+                totals['box18'] += stats['box18']
+                lines.append(_box18_line(stats['box18']))
 
         interest = interest_totals.get(currency, 0)
         grand_total = totals['net'] + interest
@@ -229,6 +234,8 @@ def format_report(data: Dict[str, Any], sort_by: str = 'ticker') -> str:
             f"{M.shown(totals['tax'], 2):17,.2f}" +
             f"{M.shown(totals['net'], 2):17,.2f}"
         )
+        if totals['box18']:
+            lines.append(_box18_line(totals['box18']))
         lines.append(
             "CASH INTEREST".ljust(26) +
             "".rjust(17) +
@@ -263,8 +270,21 @@ def format_report(data: Dict[str, Any], sort_by: str = 'ticker') -> str:
             "".rjust(17) +
             f"{M.shown(grand_total, 2):17,.2f}"
         )
-    
+        if totals['box18']:
+            lines.append("  (of which T5 box 18: capital-gains dividends, Schedule 3 line "
+                         "17400 — in GROSS DIV as paid, taxed as capital gains)")
+    # The payments whose gross and tax the book inferred at an assumed
+    # withholding rate: the totals above hold them (TJ-6180).
+    from taxjson.lib.assumed_withholding import summary_note
+    lines.extend(summary_note(data.get('assumed_withholding') or []))
     return "\n".join(lines)
+
+
+def _box18_line(box18: float) -> str:
+    """The line under a ticker's (or the SUBTOTAL's) row saying how much
+    of its GROSS DIV is T5 box 18 capital-gains dividends
+    ([[capital_gains_dividends]], TJ-5651): the figure under GROSS DIV."""
+    return "  of which T5 box 18".ljust(26) + f"{M.shown(box18, 2):17,.2f}"
 
 
 @guard_main("taxjson-sum-income")
@@ -292,9 +312,10 @@ def main():
     )
     parser.add_argument(
         "--gains", metavar="FILE", default=None,
-        help="The book's gains file: dividend compensation it put into a "
-             "cover's cost (§263(h)) is left out of the PIL column and "
-             "shown on its own line")
+        help="The book's gains file: its dividends and payments in lieu "
+             "are counted at its figures (those of the ticker table), and "
+             "dividend compensation it put into a cover's cost (§263(h)) is "
+             "left out of the PIL column and shown on its own line")
     parser.add_argument(
         "files",
         nargs="*",
@@ -315,8 +336,16 @@ def main():
     parser.add_argument("--ric-january-dividend", action="append",
                         default=None, metavar="\"SYMBOL [YYYY-01-DD]\"",
                         help="USA: see taxjson-gains")
+    parser.add_argument("--box18", metavar="FILE", default=None,
+                        help="The run's T5 box 18 split (work/box18.json, from "
+                             "[[capital_gains_dividends]]): how much of each of "
+                             "--account's dividends is box 18, shown under it")
+    parser.add_argument("--account", metavar="NAME", default=None,
+                        help="The account whose dividends --box18 reads")
 
     args = parser.parse_args()
+    from taxjson.bin.taxjson_sum_gains import box18_arg
+    box18 = box18_arg(parser, args, PROG)
     rules = None
     if args.country:
         refuse_foreign_flags(args, "taxjson-sum-income")
@@ -340,12 +369,17 @@ def main():
     try:
         for fp in (file_paths or [None]):
             all_txs.extend(load_income_data(fp))
-        capitalized = (capitalized_pil_shares(read_json_doc(
-            Path(args.gains), require_key="transactions")["transactions"], args.gains)
-            if args.gains else None)
+        gains_rows = (read_json_doc(Path(args.gains), require_key="transactions")["transactions"]
+                      if args.gains else None)
+        capitalized = (capitalized_pil_shares(gains_rows, args.gains)
+                       if gains_rows is not None else None)
+        # The dividends at the gains file's figures, as the ticker table
+        # above it and every other view read them (TJ-6138).
+        gains = (gains_income(gains_rows, args.gains, all_txs)
+                 if gains_rows is not None else None)
     except InputFileError as e:
         cli_diag.error(PROG, str(e))
-        sys.exit(2)
+        sys.exit(EXIT_INPUT)
     for i, tx in enumerate(all_txs):
         # Wrong-shape rows were a TypeError traceback (S051-11).
         if not isinstance(tx, dict) or not isinstance(
@@ -353,8 +387,8 @@ def main():
                 (str, type(None))):
             cli_diag.error(PROG, f"row {i}: expected an object with a "
                                  f"string 'date', got {tx!r:.80}")
-            sys.exit(2)
-    report_data = summarize_income(all_txs, args.year, rules, capitalized)
+            sys.exit(EXIT_INPUT)
+    report_data = summarize_income(all_txs, args.year, rules, capitalized, box18, gains=gains)
     if report_data['missing_amount']:
         bad = report_data['missing_amount']
         first = bad[0]
@@ -363,15 +397,13 @@ def main():
                              f"or null), e.g. {first.get('action')} "
                              f"{first.get('symbol')} {first.get('date')} — "
                              f"they would be booked as $0; fix the book")
-        sys.exit(2)
+        sys.exit(EXIT_INPUT)
 
     # A live exact Doc: the report written where the print() was.
     d = _out.Doc(exact=True, width_=0, live=True)
     if args.json:
-        from taxjson.lib.json_contract import versioned
-        from taxjson.lib.json_input import filing_json_text
-        d.line(filing_json_text(versioned(report_data, "taxjson-sum-income"), indent=2,
-                                sort_keys=True))
+        from taxjson.lib.json_out import SORTED, json_out
+        json_out(report_data, schema="taxjson-sum-income", said=None, form=SORTED)
         return
     d.line(format_report(report_data, args.sort_by))
 

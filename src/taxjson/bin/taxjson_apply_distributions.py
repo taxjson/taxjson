@@ -47,6 +47,7 @@ when the project has one) the record-date balance includes the
 missing-history openings the gains stage will synthesize, so a position
 bought before the data gets the right share count.
 """
+from taxjson.lib.exit_codes import EXIT_INPUT, EXIT_OK
 from taxjson.project.toml_io import parse_toml
 from taxjson.lib.out import exit_text
 from taxjson.lib.stage_msg import emit_line
@@ -55,7 +56,7 @@ import datetime as _dt
 import json
 import sys
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 from taxjson.lib.cli_diag import guard_main
 from taxjson.lib import cli_diag
@@ -65,6 +66,9 @@ from taxjson.lib.unit_balance import DATE_BASES, balance_on
 
 
 PROG = "taxjson-apply-distributions"
+# The book metadata key naming the accounts whose split the record-date
+# count added and counted (`_splits_counted`; backlog TJ-6058).
+SPLITS_COUNTED_FROM = "distribution_splits_from"
 
 
 def load_rows(config_path: Path) -> List[Tuple[str, str, float]]:
@@ -293,10 +297,294 @@ def _snapshot_on(txs: List[dict], symbol: str, date: str) -> bool:
                and str(t.get("date") or "")[:10] == date[:10] for t in txs)
 
 
+class UnreadableRow(ValueError):
+    """A row of a book `split_dates_beside` reads that the engine cannot
+    read (lib/tx_load `coerce_transaction_row`)."""
+
+
+class Beside(NamedTuple):
+    """The books the gains run across accounts reads beside the account's
+    (`--book`, `--sheltered`), and how it keeps its lots
+    (`--per-account-basis`): a split another book reports is dated in the
+    record-date count as that run dates it (`split_dates_beside`)."""
+    books: List[List[dict]]
+    sheltered: List[dict]
+    per_account_basis: bool = False
+
+
+def sized(txs: List[dict], phantoms, country: Optional[str],
+          beside: Optional[Beside] = None, account: str = "") -> List[dict]:
+    """The rows an account's record-date balances are counted on: its book
+    as the gains run walks it (lib/stock_dividend_cover `presized`), with
+    the splits only a book beside it reports (`splits_lacked`), each split
+    placed at the moment the gains run across accounts applies it, its
+    date and time (corporate_timeline `at_split_dates`,
+    `split_dates_beside`). `account`: the account's name (default: its
+    rows')."""
+    from taxjson.lib.corporate_timeline import at_split_dates
+    from taxjson.lib.stock_dividend_cover import presized
+    sizing, _no_shares = presized(txs, phantoms, country, PROG)
+    lacked = splits_lacked(sizing, beside, country, account)
+    return at_split_dates(sizing + lacked,
+                          split_dates_beside(sizing, beside, phantoms, country, lacked)) or []
+
+
+def _split_rows_beside(beside: Beside, country: Optional[str]) -> List[dict]:
+    """The SPLIT rows of the books `beside` an account's whose splits reach
+    its holdings in the gains run across accounts: another taxable
+    account's (CA-CORP-12 / US-CORP-13), and a registered account's where
+    the country's engine applies those to the taxable holdings too
+    (TaxRules `sheltered_splits_reach_taxable`: the US's, TJ-5480; in
+    Canada a registered account's split leaves the taxable pool as it is,
+    TJ-1022, but for a taxable trade lagging across it, backlog TJ-6083). A
+    registered account's split and no country: CountryRequired."""
+    rows = [t for b in beside.books for t in b if t.get("action") == "SPLIT"]
+    shel = [t for t in beside.sheltered if t.get("action") == "SPLIT"]
+    if not shel:
+        return rows
+    from taxjson.lib.stock_dividend_cover import CountryRequired
+    if country is None:
+        raise CountryRequired("whether a registered account's split reaches the "
+                              "taxable holdings is the country's engine's to say, "
+                              "and no country was given")
+    from taxjson.engine.by_country import get_tax_rules
+    return rows + (shel if get_tax_rules(country).sheltered_splits_reach_taxable else [])
+
+
+def _keeps_ticker(t: dict) -> bool:
+    """A split that keeps its ticker (no rename to another)."""
+    from taxjson.lib.corporate_timeline import normalize_symbol_new
+    return not normalize_symbol_new(str(t.get("symbol") or ""), t.get("symbol_new"))
+
+
+def splits_lacked(sizing: List[dict], beside: Optional[Beside],
+                  country: Optional[str] = None, account: str = "") -> List[dict]:
+    """The splits that keep their ticker which a book `beside` this one
+    reports (`_split_rows_beside`) and this account's (`sizing`) does not,
+    each event once, at its earliest copy, under this account's name and
+    that copy's id, `pool_split_of` naming the account that reports it
+    (lib/positions_check `pool_splits`, as the walks after the run add
+    them): the gains run across accounts applies one split to every
+    account's shares (CA-CORP-12 / US-CORP-13), and a count of the
+    account's own rows left the split out (backlog TJ-6058: 10 shares
+    counted where the pass held 20). A rename is not added: the account's
+    own gains pass, which reads its books alone, would hold the count's
+    row on a ticker it never reaches (TJ-6033); it is said
+    (`_say_renames_only_beside`). [] with no such book beside it."""
+    if beside is None or not (beside.books or beside.sheltered):
+        return []
+    from taxjson.lib.positions_check import pool_splits
+    me = account or next((str(t.get("account")) for t in sizing if t.get("account")), "")
+    return pool_splits([t for t in sizing if t.get("action") == "SPLIT" and _keeps_ticker(t)]
+                       + [t for t in _split_rows_beside(beside, country) if _keeps_ticker(t)],
+                       me)
+
+
+def _say_renames_only_beside(key: str, via: str, sym: str, date: str, account: str,
+                             sizing: List[dict], beside: Optional[Beside],
+                             country: Optional[str], date_basis: str, clock: bool) -> None:
+    """A warning for each rename of `sym` (or into it) up to the record
+    date that a book beside this one reports (`_split_rows_beside`) and
+    this account's book does not (lib/positions_check `pool_splits`),
+    where this account held the old ticker on its day, or the day before,
+    or executed a trade of it before the rename's moment that settles after
+    its date (`_lagged_across`): the gains run across accounts applies it
+    to every account's shares, but the record-date count walks the
+    account's own rows and does not add it (`splits_lacked`), so it leaves
+    it out (backlog TJ-6058). The detail gives the `.tt` line to add, at
+    the other account's date and time, which the account's own gains
+    pass then reads too."""
+    if beside is None or not (beside.books or beside.sheltered):
+        return
+    from taxjson.lib.corporate_timeline import normalize_symbol_new
+    from taxjson.lib.positions_check import pool_splits
+    from taxjson.lib.tt_format import size_text
+    me = account or next((str(t.get("account")) for t in sizing if t.get("account")), "")
+    rows = [t for t in sizing if t.get("action") == "SPLIT"] + _split_rows_beside(beside, country)
+    for r in pool_splits(rows, me):
+        old, day = str(r.get("symbol") or ""), str(r.get("date") or "")
+        new = normalize_symbol_new(old, r.get("symbol_new"))
+        if not new or sym not in (old, new) or not day or day > date \
+                or not _bears_on(sizing, old, r, date_basis, clock):
+            continue
+        ratio = float(r.get("quantity") or 0.0)
+        _say_left_out(key, via, date, me, r, f"rename {old} -> {new}"
+                      + (f" (x{size_text(ratio)})" if ratio not in (0.0, 1.0) else ""),
+                      "and the count walks its own rows; the gains run across accounts "
+                      "applies it to every account's shares")
+
+
+def _say_left_out(key: str, via: str, date: str, who: str, r: dict, what: str,
+                  why: str) -> None:
+    """The record-date count's warning of a split or rename `r` that only
+    another account's book reports (its `pool_split_of`) and the count
+    leaves out (backlog TJ-6058), `why` it does, and the `.tt` line that
+    gives the account's own books a copy, at that account's date and time."""
+    from taxjson.lib.corporate_timeline import normalize_symbol_new
+    old, day = str(r.get("symbol") or ""), str(r.get("date") or "")
+    new = normalize_symbol_new(old, r.get("symbol_new")) or old
+    who, other = who or "this account", r.get("pool_split_of")
+    # The ratio whole, as the copy reads it (lib/tt_format `size_text`, the
+    # `.tt` writer's number): one cut to six digits was a second split once
+    # added (backlog TJ-6107).
+    from taxjson.lib.tt_format import size_text
+    line = (f"SPLIT {day[:10]} {r.get('time') or '00:00:00'} {old} {new} "
+            f"{size_text(float(r.get('quantity') or 0.0))}")
+    cli_diag.warn(PROG, f"[[distributions]] {key}{via} {date}: {who}'s count leaves out "
+                        f"{other}'s {what} of {day}",
+                  details=[f"{who}'s book has no copy of it, {why}. If it reached {who}'s, "
+                           f"add it to {who}'s inputs as a .tt line at {other}'s date and "
+                           f"time: {line}"])
+
+
+def _said_left_out(key: str, via: str, sym: str, date: str, account: str, bal: float,
+                   counted: List[dict], txs: List[dict], sizing: List[dict],
+                   beside: Optional[Beside], phantoms, country: Optional[str],
+                   date_basis: str, clock: bool) -> bool:
+    """Says what the record-date count of `sym` on `date` leaves out, and
+    whether the account's row goes with it: a rename only a book beside it
+    reports (`_say_renames_only_beside`), and the splits it counts that the
+    account's book lacks (`counted`, `_splits_counted`) where the count
+    holds shares (`bal`) and the account's own rows, walked alone as its own
+    gains pass walks its books (lib/stock_dividend_cover `presized`), hold
+    none on the record date (sold, or short): that pass would hold the row
+    on an empty holding (a conservation problem in Canada, an unapplied
+    basis adjustment in the US), so no row is written and each split is
+    said with the `.tt` line to add, as a rename is (backlog TJ-6058). A
+    holding the own rows keep takes the counted row."""
+    _say_renames_only_beside(key, via, sym, date, account, sizing, beside, country,
+                             date_basis, clock)
+    if bal <= 1e-9 or not counted:
+        return False
+    from taxjson.lib.stock_dividend_cover import presized
+    if balance_on(presized(txs, phantoms, country, PROG)[0], sym, date, date_basis,
+                  clock=clock) > 1e-9:
+        return False
+    from taxjson.lib.tt_format import size_text
+    for r in counted:
+        old, ratio = str(r.get("symbol") or ""), float(r.get("quantity") or 0.0)
+        _say_left_out(key, via, date, account or str(r.get("account") or ""), r,
+                      f"x{size_text(ratio)} split" + (f" of {old}" if old != sym else ""),
+                      f"and its own rows hold no {sym} on {date} without it: its own gains "
+                      f"pass, which reads its books alone, would hold the count's row on an "
+                      f"empty holding, so the row is not written")
+    return True
+
+
+def _bears_on(sizing: List[dict], symbol: str, split: dict, date_basis: str,
+              clock: bool) -> bool:
+    """Whether a `split` of `symbol` reaches the account's shares in
+    `sizing`: held on its day or the day before, or a trade of it executed
+    before its moment that settles after its date (`_lagged_across`)."""
+    day = str(split.get("date") or "")[:10]
+    before = (_dt.date.fromisoformat(day) - _dt.timedelta(days=1)).isoformat()
+    return max(balance_on(sizing, symbol, before, date_basis, clock=clock),
+               balance_on(sizing, symbol, day, date_basis, clock=clock)) > 1e-9 \
+        or _lagged_across(sizing, symbol, split)
+
+
+def _lagged_across(sizing: List[dict], symbol: str, split: dict) -> bool:
+    """Whether a trade of `symbol` in `sizing` was executed before the
+    `split`'s moment and settles after its date: the shares it buys or
+    sells are the split's (lib/unit_balance `_settle_lag_factors`' test)
+    though the account's settled balance holds none on the split's day
+    (backlog TJ-6058)."""
+    moment = (str(split.get("date") or "")[:10], str(split.get("time") or "00:00:00"))
+    return any(t.get("action") in ("BUYSELL", "ASSIGN") and t.get("symbol") == symbol
+               and (str(t.get("date") or "")[:10], str(t.get("time") or "00:00:00")) < moment
+               and moment[0] < str(t.get("date_settle") or "")[:10]
+               for t in sizing)
+
+
+def _splits_counted(sizing: List[dict], sym: str, date: str, date_basis: str,
+                    clock: bool) -> List[dict]:
+    """The splits `splits_lacked` added to `sizing` that reach the shares
+    counted for `sym` on the record date `date`: one dated by then, of
+    `sym` or of a ticker the account's book renames into it
+    (`resolve_live_symbol`), that reaches the account's shares
+    (`_bears_on`). Their accounts (`pool_split_of`) are kept in the book's
+    metadata (SPLITS_COUNTED_FROM, `_record_counted`) for `tjs run
+    --account` to name (pipeline/stages `_say_books_of_the_last_run`)."""
+    out: List[dict] = []
+    for r in sizing:
+        old, day = str(r.get("symbol") or ""), str(r.get("date") or "")[:10]
+        if r.get("pool_split_of") is None or r.get("action") != "SPLIT" or not day or day > date:
+            continue
+        if (old == sym or resolve_live_symbol(sizing, old, date) == sym) \
+                and _bears_on(sizing, old, r, date_basis, clock):
+            out.append(r)
+    return out
+
+
+def split_dates_beside(sizing: List[dict], beside: Optional[Beside], phantoms,
+                       country: Optional[str], lacked: Sequence[dict] = ()
+                       ) -> Dict[str, Dict[str, str]]:
+    """{id of a SPLIT row of `sizing`, or of one it lacks (`lacked`,
+    `splits_lacked`: another account's copy): {"date", "time"}, the moment
+    the gains run across accounts applies its event at} for each it places
+    otherwise: the engine's own preamble over the account's book and the books `beside`
+    it (engine/splits `applied_split_dates`; CA-CORP-12 / US-CORP-13), each
+    sized as `presized` sizes the account's, its missing-history openings
+    in. A split another account's copy dates earlier (in the US, a copy
+    of the same date stamped earlier; in Canada, where a trade settling
+    later reads its time, TJ-6061) is applied there, as the run applies
+    it (backlog TJ-6029: sized on the account's own later date, the count
+    held the shares bought in between twice). With no book
+    beside it, or no split in the account's book or lacked, nothing moves. With
+    books beside it and no country, CountryRequired: a split is dated by
+    the country's engine, never by a default one."""
+    if beside is None or not (beside.books or beside.sheltered) \
+            or not any(t.get("action") == "SPLIT" for t in list(sizing) + list(lacked)):
+        return {}
+    from taxjson.lib.stock_dividend_cover import CountryRequired, presized
+    if country is None:
+        raise CountryRequired("the splits of the books beside it are dated by "
+                              "the country's engine, and no country was given")
+    from taxjson.engine.splits import applied_split_dates
+    from taxjson.lib.tx_load import coerce_transaction_row
+
+    def typed(rows: List[dict]) -> list:
+        try:
+            return [coerce_transaction_row(t, i, PROG) for i, t in enumerate(rows)]
+        except ValueError as e:
+            raise UnreadableRow(str(e)) from e
+    taxable = typed(sizing) + [t for b in beside.books
+                               for t in typed(presized(b, phantoms, country, PROG)[0])]
+    sheltered = typed(presized(beside.sheltered, phantoms, country, PROG,
+                               registered=True)[0]) if beside.sheltered else []
+    from taxjson.engine.by_country import get_tax_rules
+    return applied_split_dates(get_tax_rules(country), taxable, sheltered, [],
+                               per_account_basis=beside.per_account_basis)
+
+
+def _by_clock(country: Optional[str]) -> bool:
+    """Whether the record-date count takes a day in the order of the
+    country's engine by the clock: the US engine's (US-DATE-13, a split at
+    its stamp), not Canada's (CA-DATE-14, a split at the open); with no
+    country, as before (backlog TJ-6029)."""
+    from taxjson.lib.country import engine_sort_profile
+    return country is not None and engine_sort_profile(country) == "us_main"
+
+
+def _held_on(sizing: List[dict], sym: str, date: str, date_basis: str,
+             clock: bool) -> Tuple[str, float]:
+    """(the ticker that holds `sym`'s shares on the record date `date`,
+    following the book's renames, their count: lib/unit_balance
+    `balance_on`)."""
+    live = resolve_live_symbol(sizing, sym, date)
+    # A key that still holds shares under its own name on the record
+    # date is that holding — a ticker reused after its rename (OLDTKR
+    # bought again after OLDTKR -> NEWTKR) is not the renamed pool (audit
+    # A2-0074).
+    if live != sym and balance_on(sizing, sym, date, date_basis, clock=clock) > 1e-9:
+        live = sym
+    return live, balance_on(sizing, live, date, date_basis, clock=clock)
+
+
 def apply_distributions(doc: dict, map_rows, account: str,
-                        date_basis: str = "settle",
-                        phantoms=None, renames=None,
-                        country: Optional[str] = None) -> Tuple[dict, int]:
+                        date_basis: str = "settle", phantoms=None, renames=None,
+                        country: Optional[str] = None,
+                        beside: Optional[Beside] = None) -> Tuple[dict, int]:
     """`phantoms` — the (symbol, account) set of the .tt OPENING cost=unknown lines
     (the parameter keeps its pre-rename name). The record-date balance
     must include the missing-history openings the gains stage
@@ -306,19 +594,21 @@ def apply_distributions(doc: dict, map_rows, account: str,
     `renames` — the ticker.map renames the base book went through
     (GLOBAL + TOBASE + JOURNAL): a key naming the broker's listing is
     mapped the same way before the lookup (audit S025-22: a key the
-    holdings report shows was skipped as "no shares held")."""
+    holdings report shows was skipped as "no shares held").
+
+    `beside` — the books the gains run across accounts reads (`sized`, `_record_counted`)."""
     txs = doc.get("transactions", [])
     # Regenerate, never accumulate: drop rows this tool added before.
-    txs = [t for t in txs
-           if not str(t.get("id") or "").startswith("DIST-")]
+    txs = [t for t in txs if not str(t.get("id") or "").startswith("DIST-")]
     # Sized on the book the gains run will walk (its missing-history
     # openings first), less a stock dividend row that books no shares:
     # decided on that book, checked against the run's answer after it
-    # (pipeline/stages `_say_presize_disagreements`; TJ-5282).
-    from taxjson.lib.stock_dividend_cover import presized
-    sizing, _no_shares = presized(txs, phantoms, country, PROG)
+    # (pipeline/stages `_say_presize_disagreements`; TJ-5282) (`sized`).
+    sizing = sized(txs, phantoms, country, beside, account)
+    clock = _by_clock(country)
     applied = 0
     used_ids: set = set()
+    counted_from: Set[str] = set()
     for key, date, per_share in map_rows:
         if per_share == 0:
             # A 0 is a placeholder (the fund has not published yet), not
@@ -334,17 +624,13 @@ def apply_distributions(doc: dict, map_rows, account: str,
         if renames:
             from taxjson.lib.ticker_map_rules import map_symbol
             sym = map_symbol(sym, renames)
-        live = resolve_live_symbol(sizing, sym, date)
-        # A key that still holds shares under its own name on the record
-        # date is that holding — a ticker reused after its rename (OLDTKR
-        # bought again after OLDTKR -> NEWTKR) is not the renamed pool (audit
-        # A2-0074).
-        if live != sym and balance_on(sizing, sym, date,
-                                      date_basis) > 1e-9:
-            live = sym
-        sym = live
+        sym, bal = _held_on(sizing, sym, date, date_basis, clock)
         via = f" (as {sym})" if sym != key else ""
-        bal = balance_on(sizing, sym, date, date_basis)
+        counted = _splits_counted(sizing, sym, date, date_basis, clock)
+        counted_from |= {str(r.get("pool_split_of")) for r in counted}
+        if _said_left_out(key, via, sym, date, account, bal, counted, txs, sizing, beside,
+                          phantoms, country, date_basis, clock):
+            continue
         if bal <= 1e-9:
             snap = _snapshot_after(txs, sym, date)
             if snap and per_share < 0:
@@ -442,7 +728,20 @@ def apply_distributions(doc: dict, map_rows, account: str,
                   f"{_cost} adjustment.{income}", file=sys.stderr)
         applied += 1
     doc["transactions"] = txs
+    _record_counted(doc, counted_from)
     return doc, applied
+
+
+def _record_counted(doc: dict, accounts: Set[str]) -> None:
+    """The accounts whose split the record-date count added and counted
+    (`_splits_counted`), kept in the book's metadata
+    (SPLITS_COUNTED_FROM) for `tjs run --account` to name; no key with
+    none (regenerated, never accumulated)."""
+    meta = doc.get("metadata")
+    if isinstance(meta, dict):
+        meta.pop(SPLITS_COUNTED_FROM, None)
+    if accounts and isinstance(doc.setdefault("metadata", {}), dict):
+        doc["metadata"][SPLITS_COUNTED_FROM] = sorted(accounts)
 
 
 @guard_main("taxjson-apply-distributions")
@@ -468,10 +767,13 @@ def main(argv=None) -> int:
                          "trade (a manual override).")
     ap.add_argument("--country", type=country_arg, default=None,
                     metavar="{canada,ca,usa,us}",
-                    help="Only words the output: the book row's "
+                    help="Words the output: the book row's "
                          "description and the note (ACB and the T3/T5 "
                          "slip for canada, basis and Form 1099-DIV for "
-                         "usa, neutral 'cost' without it); `tjs "
+                         "usa, neutral 'cost' without it). Required "
+                         "when the book holds a stock dividend: the "
+                         "shares a distribution is sized on follow the "
+                         "country's reading of such a row. `tjs "
                          "run` passes it.")
     ap.add_argument("--ticker-map", type=Path, default=None,
                     metavar="TICKER_MAP",
@@ -486,16 +788,17 @@ def main(argv=None) -> int:
                          "balance with the missing-history openings the "
                          "gains stage will synthesize (`tjs run` "
                          "passes it).")
+    _add_beside_args(ap)
     args = ap.parse_args(argv)
 
     if args.ticker_map is not None and not args.ticker_map.exists():
         # A named input that does not exist is refused, not silently
         # skipped (re-audit A2-1436; reconcile-slips' twin refuses too).
         cli_diag.error(PROG, f"no such file: --ticker-map {args.ticker_map}")
-        return 2
+        return EXIT_INPUT
     if not args.config.is_file():
         cli_diag.error(PROG, f"no such config file: {args.config}")
-        return 2
+        return EXIT_INPUT
     from taxjson.lib.json_input import InputFileError, read_work_doc
     try:
         # A bare-array book is accepted, as load_transactions does
@@ -504,7 +807,7 @@ def main(argv=None) -> int:
         doc = read_work_doc(args.base_json)
     except InputFileError as e:
         cli_diag.error(PROG, f"could not read {e}")
-        return 2
+        return EXIT_INPUT
 
     book_accounts = sorted({str(t.get("account"))
                             for t in doc.get("transactions", [])
@@ -517,7 +820,7 @@ def main(argv=None) -> int:
         cli_diag.error(PROG, f"--account {args.account!r} is not an "
                              f"account of {args.base_json.name} (its rows "
                              f"carry {', '.join(map(repr, book_accounts))})")
-        return 2
+        return EXIT_INPUT
     if len(book_accounts) > 1:
         # One book is one account's (`tjs run` passes each taxable
         # account's own): the record-date balance summed every account's
@@ -528,7 +831,7 @@ def main(argv=None) -> int:
                              f"({', '.join(map(repr, book_accounts))}): "
                              f"size each account's own book (`tjs "
                              f"run` does), one file per account")
-        return 2
+        return EXIT_INPUT
     account = args.account or next(
         (t.get("account") for t in doc.get("transactions", [])
          if t.get("account")), "")
@@ -540,24 +843,41 @@ def main(argv=None) -> int:
         except (OSError, ValueError) as e:
             cli_diag.error(PROG, f"could not read "
                                  f"{args.incomplete_history}: {e}")
-            return 2
+            return EXIT_INPUT
     renames = None
     if args.ticker_map is not None and args.ticker_map.exists():
         from taxjson.lib.ticker_map_rules import merge_renames
-        from taxjson.lib.map_file import _parse_map_file
-        tmap, problems, _notes = _parse_map_file(args.ticker_map)
+        from taxjson.lib.map_file import parse_map_file
+        tmap, problems, _notes = parse_map_file(args.ticker_map)
         if problems:
             # A malformed or contradictory line's rule is dropped: the
             # distribution's symbol then names no holding and the book
             # was rewritten with no adjustment, at exit 0 (backlog
             # TJ-5044). `tjs run` refuses the same map up front.
             _say_map_problems(args.ticker_map, problems)
-            return 2
+            return EXIT_INPUT
         renames = merge_renames(tmap, to_base=True)
-    doc, applied = apply_distributions(doc, load_rows(args.config), account,
-                                       args.date_basis, phantoms=phantoms,
-                                       renames=renames,
-                                       country=args.country)
+    beside = _read_beside(args, account)
+    if isinstance(beside, int):
+        return beside
+    from taxjson.lib.stock_dividend_cover import CountryRequired
+    try:
+        doc, applied = apply_distributions(doc, load_rows(args.config), account,
+                                           args.date_basis, phantoms=phantoms,
+                                           renames=renames,
+                                           country=args.country, beside=beside)
+    except UnreadableRow as e:
+        # A row the engine cannot read (lib/tx_load), in this book or one
+        # beside it: the gains run refuses it too.
+        cli_diag.error(PROG, f"cannot date the splits beside {args.base_json.name}: {e}")
+        return EXIT_INPUT
+    except CountryRequired as e:
+        # The record-date balance is sized around a stock dividend row as
+        # the project's country reads it: none given read as Canada
+        # (backlog TJ-5677). `tjs run` always passes it.
+        cli_diag.error(PROG, f"{args.base_json}: {e}",
+                       details=["Pass --country canada or --country usa."])
+        return EXIT_INPUT
 
     from taxjson.lib.safe_write import write_atomic
     write_atomic(args.base_json,
@@ -568,12 +888,66 @@ def main(argv=None) -> int:
     emit_line(f"{PROG}: note: {applied} [[distributions]] adjustment(s) "
               f"applied" + (f" to {account}'s books" if account else ""),
               file=sys.stderr)
-    return 0
+    return EXIT_OK
+
+
+def _add_beside_args(ap: argparse.ArgumentParser) -> None:
+    """The options naming the books the gains run across accounts reads
+    beside this one (`Beside`)."""
+    ap.add_argument("--book", type=Path, action="append", default=[],
+                    metavar="BOOK",
+                    help="another taxable account's book the gains run "
+                         "across accounts reads beside this one (repeat "
+                         "for each): a split it reports dates the "
+                         "record-date count as that run does, and one "
+                         "only it reports is counted (a rename only it "
+                         "reports is said) (`tjs run` passes every other "
+                         "taxable equity account's merged books). Needs "
+                         "--country.")
+    ap.add_argument("--sheltered", type=Path, default=None, metavar="BOOK",
+                    help="the registered accounts' book that run reads, "
+                         "for the same: in a US project a split only it "
+                         "reports is counted too (`tjs run` passes it). "
+                         "Needs --country.")
+    ap.add_argument("--per-account-basis", action="store_true",
+                    help="that run keeps its lots per account (`tjs run` "
+                         "passes it for a US project).")
+
+
+def _read_beside(args: argparse.Namespace, account: str):
+    """The books --book and --sheltered name (`Beside`), None with neither,
+    or the exit code of a refusal: no --country to date their splits by (a
+    split is dated by the country's engine), a file that does not read, or
+    a --book holding this account's rows (they would count its shares
+    twice)."""
+    if not args.book and args.sheltered is None:
+        return None
+    if args.country is None:
+        cli_diag.error(PROG, "--book and --sheltered need --country")
+        return EXIT_INPUT
+    from taxjson.lib.json_input import InputFileError, read_work_doc
+    books: List[List[dict]] = []
+    sheltered: List[dict] = []
+    for path in list(args.book) + ([args.sheltered] if args.sheltered is not None else []):
+        try:
+            rows = read_work_doc(path).get("transactions", [])
+        except InputFileError as e:
+            cli_diag.error(PROG, f"could not read {e}")
+            return EXIT_INPUT
+        if path is args.sheltered:
+            sheltered = rows
+            continue
+        if account and any(t.get("account") == account for t in rows):
+            cli_diag.error(PROG, f"--book {path.name} holds rows of {account!r}, the "
+                                 f"account sized: pass the other accounts' books")
+            return EXIT_INPUT
+        books.append(rows)
+    return Beside(books, sheltered, args.per_account_basis)
 
 
 def _say_map_problems(ticker_map: Path, problems: List[str]) -> None:
     """The refusal of a --ticker-map with problems (lib/map_file
-    `_parse_map_file`), headed by the files they are in: the map given,
+    `parse_map_file`), headed by the files they are in: the map given,
     and the tobase.map a project's ticker.map is read with (its lines'
     problems start `tobase.map:`), as `tjs run` names them (pipeline/run
     `_refuse_map_problems`, backlog TJ-0125)."""

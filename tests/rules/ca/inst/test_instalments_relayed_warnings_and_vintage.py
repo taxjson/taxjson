@@ -58,7 +58,27 @@ class TestInstalmentsCaveats(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout)
         said = " ".join(r.stderr.split())
         self.assertIn("could not compute the estimate it builds on", said)
-        self.assertIn("older than the inputs (changed: taxjson.toml)", said)
+        self.assertIn("inputs changed since the last full run (changed: taxjson.toml)", said)
+
+    def test_the_estimate_is_a_call_not_a_nested_command(self):
+        """TJ-5915: amt and instalments read the estimate through a function
+        call (cli/estimate `_estimate_doc`), never a nested `tjs estimate
+        --json` run as a tool, and carry its figures."""
+        from unittest import mock
+        from _support.cli_inproc import inproc
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _tt_project(root, instalments=True)
+            self.assertEqual(_cli(root, "run", "--no-input").returncode, 0)
+            est = json.loads(_cli(root, "estimate", "--json").stdout)["estimate"]
+            with mock.patch("taxjson.pipeline.dispatch.run_cmd",
+                            side_effect=AssertionError("a nested command")):
+                amt = inproc(root, "amt", "--json")
+                inst = inproc(root, "instalments", "--json")
+        self.assertEqual(amt[0], 0, amt[2])
+        self.assertEqual(inst[0], 0, inst[2])
+        self.assertEqual(json.loads(amt[1])["estimated_tax_with_amt"], est["estimated_tax_with_amt"])
+        self.assertEqual(json.loads(inst[1])["vintage"], est["vintage"])
 
     def test_vintage_note_for_an_old_year(self):
         """S043-16: a 2023 schedule says it used later tables."""

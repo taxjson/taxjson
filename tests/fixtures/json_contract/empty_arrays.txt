@@ -1,0 +1,235 @@
+# The --json arrays every golden view and fixture project step prints empty
+# (tests/test_json_contract.py, 6): the keys of their items are recorded by
+# none. A line is <output><TAB><path>. Kept by hand: add an array that a change
+# makes always empty on purpose, and take one out (then record its paths:
+# TAXJSON_UPDATE_GOLDEN=json-paths) once a view or a step prints an item of it.
+align	accounts_only_here
+align	accounts_only_there
+align	keys
+align	map_only_here
+align	map_only_there
+align	tobase_only_here
+align	tobase_only_there
+align --write	accounts_only_here
+align --write	accounts_only_there
+align --write	files
+align --write	keys
+align --write	keys_not_changed
+align --write	keys_set
+align --write	map_lines_added
+align --write	map_lines_skipped
+align --write	map_only_here
+align --write	map_only_there
+align --write	tobase_only_here
+align --write	tobase_only_there
+align --write	warnings
+amt	assumed_withholding
+amt	books_state.problems
+audit	coverage_failures
+audit	events[].failures
+audit	events[].tie_out.mismatched
+audit	events[].warnings
+audit	not_audited
+audit	pool_other_rows.mismatched
+audit	pool_trades.mismatched
+audit	pool_trades.untraced_rows
+audit	reconciliation_failures
+carryover	books_state.problems
+carryover	rows[].carryback_candidates
+cash	books_state.problems
+cash	problems
+ccd-sum	books_state.problems
+check-tt	problems
+checklist	stale
+clean	skipped
+compare	accounts
+compare	books_state.problems
+compare	inputs.added
+compare	inputs.changed
+compare	inputs.removed
+compare	partial_before
+compare	partial_now
+compare	reports.added
+compare	reports.changed
+compare	reports.removed
+compare --delete	books_state.problems
+compare --list	books_state.problems
+crypto-sends	accounts.{*}.arrival_ids
+crypto-sends	accounts.{*}.arrival_orphans
+crypto-sends	accounts.{*}.arrivals
+crypto-sends	accounts.{*}.cross_account_moves
+crypto-sends	accounts.{*}.network_fees
+crypto-sends	accounts.{*}.orphans
+crypto-sends	accounts.{*}.overridden
+crypto-sends	accounts.{*}.repeated_hour
+dil	rows
+dil-sum	assumed_withholding
+dil-sum	assumed_withholding_sheltered
+dil-sum	sheltered_included
+div-estimate	no_fx
+div-estimate	rows[].assumed_withholding
+divs-sum	assumed_withholding
+divs-sum	assumed_withholding_sheltered
+edge-cases	books_state.problems
+edge-cases	calls_in_windows
+edge-cases	missing_books
+edge-cases	renamed_late
+edge-cases	window_edges
+edge-cases	year_boundary.crypto_midnight
+edge-cases	year_boundary.last_days
+edge-cases	year_boundary.loss_windows
+edge-cases	year_boundary.option_expiries
+edge-cases	year_boundary.straddles
+estimate	assumed_withholding_sheltered
+estimate	estimate.foreign_withholding_unpaired.accounts
+estimate	instalments.remaining_dates
+estimate	no_purchase_in_totals
+fees-sum	books_state.problems
+fees-sum	meta.skipped_files
+fees-sum	meta.zero_fee_brokers
+find-missing-history	held
+find-missing-history	remove
+find-missing-history	replaced
+form-export	books_state.problems
+form-export	manual_reporting_required[].replacement_lot_ids
+form-export	part_II
+form-export	section_1256
+fx-cash	books_state.problems
+fx-cash --ledger v2	assumed_withholding
+fx-cash --ledger v2	books_state.problems
+fx-cash --ledger v2	notes
+fx-cash --ledger v2	warnings
+gains	rows[].replacement_lot_ids
+gains-base	books_state.problems
+gains-cra	books_state.problems
+gains-cra	manual_reporting_required[].replacement_lot_ids
+handoff	books_state.problems
+handoff	boundary
+handoff	carry
+handoff	double
+handoff	missed
+handoff	partial
+handoff	positions
+handoff	timing
+instalments	assumed_zero
+instalments	books_state.problems
+instalments	remaining_dates
+instalments	vintage_notes
+journals	journals
+leaps	rows[].replacement_lot_ids
+leaps-sum	books_state.problems
+list	books_state.problems
+option-boundary	books_state.problems
+option-boundary	filed_years
+option-boundary	missing_books
+option-yield	books_state.problems
+option-yield	parts[].currency_mismatch
+option-yield	rows[].currency_mismatch
+option-yield	totals.{*}.currency_mismatch
+option-yield	underlyings
+option-yield	unmatched_underlyings
+plot-tax	rows[].assumed_withholding
+plot-tax	year_assumed_withholding
+rebuy	cleared
+rebuy	rows[].also
+rebuy	rows[].denied_closed
+rebuy	rows[].final
+rebuy	rows[].similar
+renames	late
+renames	renames
+renames	suggested
+renames	undated
+renames	unused
+roc	rows
+roc-sum	other_adjustments
+roc-sum	sheltered_included
+sanity	accounts_not_checked
+sanity	cost.accounts_not_compared
+sanity	groups[].fractions_awaiting_cash_in_lieu
+sanity	groups[].matched_via_underlying
+sanity	income_share_mismatches
+sanity	notes
+slip-audit	accounts[].groups[].buckets[].split_by_t3
+slip-audit	accounts[].groups[].payments.amount_differs
+slip-audit	accounts[].groups[].payments.currency_differs
+slip-audit	accounts[].groups[].payments.missing_from_books
+slip-audit	accounts[].groups[].payments.missing_from_slip
+slip-audit	accounts[].groups[].payments.other_year
+slip-audit	accounts[].groups[].record_year
+slip-audit	assumed_withholding
+slip-audit	t5008
+snapshot	books_state.problems
+snapshot	links_leaving
+snapshot	partial_accounts
+spinoffs	books_state.problems
+spinoffs	spinoffs[].cash_in_lieu_parts
+spinoffs	spinoffs[].flags
+spinoffs	stale
+splits	splits
+staking	rewards[].notes
+staking-sum	rewards[].notes
+stats	books_state.problems
+stats	sheltered_accounts
+sum	assumed_withholding_sheltered
+sum	filing.fx_cash.assumed_withholding
+sum	filing.fx_cash.problems
+sum	no_purchase_in_totals
+t1135	books_state.problems
+t1135	cash_not_counted
+t1135	category_review_symbols
+t1135	classification_conflicts
+t1135	classification_unknown_cost_symbols
+t1135	classification_unresolved_symbols
+t1135	country_review
+t1135	country_review_symbols
+t1135	expired_options_held
+t1135	futures_symbols
+t1135	gains_not_given
+t1135	listing_overruled_symbols
+t1135	unused_overrides
+taxjson-sum-gains	assumed_withholding
+taxjson-sum-income	assumed_withholding
+taxjson-sum-income	missing_amount
+ticker-map --suggest	covered
+ticker-map --suggest	map_gap_unread
+ticker-map --suggest	skipped
+ticker-map --suggest	suggestions
+ticker-map --suggest	unused
+ticker-map --suggest	unused_unread
+ticker-map --suggest	verify
+tips	unscanned
+trades-sum	books_state.problems
+transfers	symbol_codes
+update-tobase-map	added
+update-tobase-map	added_in_books
+update-tobase-map	books_state.problems
+update-tobase-map	books_unread
+update-tobase-map	changes_books
+update-tobase-map	edited
+update-tobase-map	edited_replaces
+update-tobase-map	ended
+update-tobase-map	not_tobase_lines
+update-tobase-map	opted_out
+update-tobase-map	removed_by_you
+update-tobase-map	retracted
+update-tobase-map	retracted_but_edited
+update-tobase-map	ticker_changed
+update-tobase-map	ticker_map_decides
+update-tobase-map	unknown_figi
+wash-radar	sections[].rows[].notes
+wash-radar	similar
+wash-sales	books_state.problems
+wash-sales	manual_check_flags
+win-rates	sheltered_accounts
+win-rates	symbols
+win-rates	unmatched_symbols
+years	years[].shared_exports_changed
+years	years[].shared_not_compared
+years	years[].totals.assumed_withholding
+years --diff	accounts_only_here
+years --diff	accounts_only_there
+years --diff	keys
+years --diff	map_only_here
+years --diff	map_only_there
+years --diff	tobase_only_here
+years --diff	tobase_only_there

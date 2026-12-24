@@ -21,8 +21,10 @@ import json
 import sys
 from pathlib import Path
 
+from taxjson.lib.assumed_withholding import WithholdingBasisError
 from taxjson.lib.cli_diag import guard_main
 from taxjson.lib.tt_format import json_to_tt_lines, tt_to_json
+from taxjson.lib.exit_codes import EXIT_FAILURE, EXIT_INPUT
 
 
 def _write_atomic(path: Path, text: str) -> None:
@@ -41,13 +43,19 @@ def main():
         # exit 2, as docs/commands.md's exit table gives it (backlog
         # TJ-5154; lib/tx_load names the file in the message).
         emit_line(f"taxjson-convert-tt: error: {exc}", file=sys.stderr)
-        sys.exit(2)
+        sys.exit(EXIT_INPUT)
+    except WithholdingBasisError as exc:
+        # A book row whose withholding_basis is another word: an input
+        # error, exit 2, as every reader gives it (backlog TJ-5548); a
+        # malformed .tt line below keeps its 1.
+        emit_line(f"taxjson-convert-tt: error: {exc}", file=sys.stderr)
+        sys.exit(EXIT_INPUT)
     except ValueError as exc:
         # Malformed .tt lines raise deliberately-loud ValueErrors;
         # surface them as clean CLI errors, not tracebacks
         # (2026-09 audit).
         emit_line(f"taxjson-convert-tt: error: {exc}", file=sys.stderr)
-        sys.exit(1)
+        sys.exit(EXIT_FAILURE)
 
 
 def _main():
@@ -98,7 +106,7 @@ def _main():
     if not input_path.exists():
         emit_line(f"taxjson-convert-tt: error: input file not found: {input_path}",
                   file=sys.stderr)
-        sys.exit(2)                 # a missing input (A2-0164)
+        sys.exit(EXIT_INPUT)                 # a missing input (A2-0164)
 
     suffix = input_path.suffix.lower()
     if suffix == '.json':
@@ -115,7 +123,7 @@ def _main():
             except CountryError as e:
                 emit_line(f"taxjson-convert-tt: error: taxjson.toml: {e}",
                           file=sys.stderr)
-                sys.exit(2)
+                sys.exit(EXIT_INPUT)
         if date_basis is None:
             # The rows as every tool reads a book (a BOM, `#` comments:
             # lib/tx_load), as json_to_tt_lines reads them (backlog
@@ -136,7 +144,7 @@ def _main():
                           "taxjson.toml beside the input to read tax_date "
                           "from.",
                           file=sys.stderr)
-                sys.exit(2)
+                sys.exit(EXIT_INPUT)
             date_basis = 'settle'       # every row has one date: moot
         # Every line first, then one write: a row that fails half-way
         # used to leave a partial file — and truncate whatever the

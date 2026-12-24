@@ -6,6 +6,7 @@
   "no_purchase": [],
   "no_purchase_in_sum": [],
   "schema_version": 1,
+  "solver_not_converged": [],
   "transfer_in_book_value": [],
   "transfer_in_no_cost": [],
   "unbacked_covers": [],

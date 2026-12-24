@@ -1,4 +1,8 @@
 {
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "reports": 26,
   "saved": "base",
   "schema_version": 1,

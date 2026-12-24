@@ -22,6 +22,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from taxjson.lib.exit_codes import EXIT_INPUT
 from taxjson.lib import cli_diag
 
 
@@ -142,12 +143,19 @@ def check_row_types(rows, path, key: str = "transactions", only=None,
     date is not a string or a numeric field is not a finite number;
     with `only`, the rows it is true of (a reader's own, at their index
     in the list: backlog TJ-2992), and with `fields` those fields alone
-    (the ones it reads: TJ-2998)."""
+    (the ones it reads: TJ-2998). A row's `withholding_basis` (and a
+    stated row's `withholding_rate`) is checked whatever `fields` holds,
+    by the one reader of it (lib/assumed_withholding `stated_rate`):
+    another value would drop the word that a dividend's gross and tax
+    are inferred from whichever report reads the row
+    (WithholdingBasisError, exit 2; backlog TJ-5548, TJ-6176)."""
+    from taxjson.lib.assumed_withholding import stated_rate
     str_fields = _STR_FIELDS if fields is None else [f for f in _STR_FIELDS if f in fields]
     num_fields = _NUM_FIELDS if fields is None else [f for f in _NUM_FIELDS if f in fields]
     for i, r in enumerate(rows or []):
         if not isinstance(r, dict) or (only is not None and not only(r)):
             continue
+        stated_rate(r, f'{path}: "{key}" row {i} ({r.get("symbol") or "?"})')
         for f in str_fields:
             v = r.get(f)
             if v is not None and not isinstance(v, str):
@@ -357,7 +365,7 @@ def require_object_lists(doc: Dict[str, Any], path, keys=None, *,
                                  f"objects{_bad_row(rows)}")
 
 
-def load_json_doc_or_exit(prog: str, path, *, exit_code: int = 2,
+def load_json_doc_or_exit(prog: str, path, *, exit_code: int = EXIT_INPUT,
                           **kw) -> Dict[str, Any]:
     """:func:`read_json_doc`, or print ``<prog>: error: ...`` and exit."""
     try:
@@ -368,7 +376,7 @@ def load_json_doc_or_exit(prog: str, path, *, exit_code: int = 2,
 
 
 def rows_or_exit(prog: str, doc: Dict[str, Any], path, key: str,
-                 *, exit_code: int = 2) -> list:
+                 *, exit_code: int = EXIT_INPUT) -> list:
     """``doc[key]`` as a list of objects, or a one-line refusal. A
     document without ``key`` is refused too: read as an empty list, a
     {"Transactions": [...]} book gave an empty report at exit 0 (issue
@@ -386,7 +394,7 @@ def rows_or_exit(prog: str, doc: Dict[str, Any], path, key: str,
     return rows
 
 
-def load_transactions_or_exit(prog: str, path, *, exit_code: int = 2):
+def load_transactions_or_exit(prog: str, path, *, exit_code: int = EXIT_INPUT):
     """``tx_load.load_transactions(path)``, or a one-line
     ``<prog>: error: <file>: ...`` and exit — its refusals (a missing
     file, bad JSON, a row the coercion funnel rejects) were tracebacks
@@ -473,9 +481,11 @@ def read_work_doc(path) -> Dict[str, Any]:
 
 
 class NonFiniteOutputError(cli_diag.InputContentError):
-    """A filing result holds NaN or an infinity. ``str(err)`` names where.
-    A ValueError (via InputContentError), so a guard_main-wrapped tool
-    reports it in one line with exit 2."""
+    """A document or a filing result holds NaN or an infinity, which JSON
+    cannot hold: refused, nothing written. ``str(err)`` names what and where.
+    A ValueError (via InputContentError), so a guard_main-wrapped tool and
+    every command report it in one line with exit 2 (lib/exit_codes
+    EXIT_INPUT: an output that cannot be written)."""
 
 
 def _non_finite_at(obj: Any, where: str = "") -> Optional[str]:
@@ -508,6 +518,31 @@ def filing_json_text(obj: Any, **kw: Any) -> str:
             f"{hit}: a filing figure must be a real number — the input it "
             f"was computed from is damaged")
     return json.dumps(obj, allow_nan=False, **kw)
+
+
+def finite_json_text(obj: Any, what: str, **kw: Any) -> str:
+    """``json.dumps(obj, allow_nan=False, **kw)`` for the document `what`
+    (its name, as the refusal says it), refusing a NaN or an infinity with a
+    NonFiniteOutputError that names the document and the figure's key path:
+    the one rule of every `--json` document and the files the one writer
+    writes (lib/json_out `json_out`; the owner's decision of 2026-12-10,
+    backlog TJ-5889: some wrote null, some json.dumps' bare `NaN`, which is
+    not JSON, and the filing documents refused). No taxjson figure is
+    non-finite on purpose: it comes from a damaged input or a bug."""
+    refuse_non_finite(obj, what)
+    return json.dumps(obj, allow_nan=False, **kw)
+
+
+def refuse_non_finite(obj: Any, what: str) -> None:
+    """`finite_json_text`'s refusal of a NaN or an infinity in the document
+    `what`, on its own: for a document handed over as an object, never
+    written (lib/json_out `json_value`, TJ-5921), the same rule and words."""
+    hit = _non_finite_at(obj)
+    if hit:
+        raise NonFiniteOutputError(
+            f"refusing to write {what}: a non-finite figure (NaN or an infinity) at "
+            f"{hit}, which JSON cannot hold — it comes from a damaged input or a bug "
+            f"in taxjson; nothing was written")
 
 
 def dump_filing_json(obj: Any, fp, **kw: Any) -> None:

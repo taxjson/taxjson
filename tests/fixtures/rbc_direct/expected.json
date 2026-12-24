@@ -509,7 +509,8 @@
   "quantity": 0.0,
   "symbol": "SAMPLX.US",
   "time": "09:30:00",
-  "type": "tax"
+  "type": "tax",
+  "withholding_basis": "assumed"
  },
  {
   "account": "RBC",
@@ -524,7 +525,8 @@
   "quantity": 100.0,
   "symbol": "SAMPLX.US",
   "time": "09:30:00",
-  "type": "dividend"
+  "type": "dividend",
+  "withholding_basis": "assumed"
  },
  {
   "account": "RBC",

@@ -321,6 +321,11 @@ class TestLockedYearRowAddsUp(unittest.TestCase):
         del cl["section_1256_short_term"], cl["section_1256_long_term"]
         cl["st_closing"], cl["lt_closing"] = 302.0, 0.0
         self.lock.write_text(json.dumps(doc))
+        # The lock is an input of 2026's books: carryover, as the estimate,
+        # reads books a full run built from it (TJ-5617, TJ-4347); the class's
+        # are rebuilt from the lock put back (that cleanup was registered
+        # first: it runs last).
+        _ok(_cli(self.top / "2026", "run", "--no-input"))
         row, _r = self._row()
         self.assertTrue(row["section_1256_unsplit"])
         self.assertEqual((row["net_st"], row["net_lt"]), (-302.0, 0.0))
@@ -333,10 +338,6 @@ class TestLockedYearRowAddsUp(unittest.TestCase):
         self.assertIn("2025's close-year lock was closed before taxjson "
                       "split §1256 P/L as Form 6781 does", full)
         self.assertIn("Close 2025 again with --force in its project.", full)
-        # The lock is an input of 2026's books: the estimate reads books a
-        # full run built from it (TJ-4347); the class's are rebuilt from the
-        # lock put back (that cleanup was registered first: it runs last).
-        _ok(_cli(self.top / "2026", "run", "--no-input"))
         est = _said(_ok(_cli(self.top / "2026", "estimate", "--details")))
         self.assertIn("was closed before taxjson split §1256 P/L as Form "
                       "6781 does: its carryover counts its -402.00 of §1256 "
@@ -381,7 +382,7 @@ def _us_gains(book):
     with contextlib.redirect_stderr(err):
         res = run_gains(list(book), [], [],
                         req=GainsRequest(country="usa", taxable=True,
-                                         year=2025))
+                                         year=2025), unconverged='caller')
     res["_stderr"] = err.getvalue()
     return res
 

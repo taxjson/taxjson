@@ -594,6 +594,13 @@ class TestClosedYearLedger(_Closed2024And2025):
         self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("took in a net capital loss its earlier year's "
                       "record no longer carries", _said(r))
+        # The books of a run that stopped are refused (TJ-5617: the ledger
+        # under a warning); a run that finishes says it once more.
+        r = _cli(top / "2025", "carryover")
+        self.assertEqual((r.returncode, r.stdout), (1, ""), r.stderr)
+        self.assertIn("Run `tjs run` first.", r.stderr)
+        r = _cli(top / "2025", "run", "--no-input")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         r = _cli(top / "2025", "carryover")
         self.assertIn("! 2025: its lock applied 100.00, more than the "
                       "90.00 carried in", r.stdout)

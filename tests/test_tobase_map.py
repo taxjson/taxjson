@@ -16,7 +16,7 @@ from tax_rules.dual import cli, projects_both
 from taxjson.rules import ids as R
 
 from taxjson.lib.ticker_map_rules import merge_renames
-from taxjson.lib.map_file import _parse_map_file
+from taxjson.lib.map_file import parse_map_file
 from taxjson.lib import tobase_map as TB
 from _support.symbols_interlisted_master import (
     REPO, F1, F2, F3, _build_module, _master, SEC, _project, _xlsx, _eq, _build_cache,
@@ -49,7 +49,7 @@ class TestShippedMaster(unittest.TestCase):
     def test_rendered_map_parses_cleanly(self):
         with tempfile.TemporaryDirectory() as td:
             root = _project(td, tobase=TB.render(TB.load_master()))
-            tm, problems, notes = _parse_map_file(root / "ticker.map")
+            tm, problems, notes = parse_map_file(root / "ticker.map")
             self.assertEqual((problems, notes), ([], []))
             self.assertTrue(tm.tobase)
             self.assertFalse(set(tm.tobase) - set(tm.generated))
@@ -117,7 +117,7 @@ class TestOverlay(unittest.TestCase):
     def test_applied_and_pooled(self):
         with tempfile.TemporaryDirectory() as td:
             root = _project(td, tobase=f"TOBASE QZAB.US QZA.TO  # master:{F1}\n")
-            tm, problems, _n = _parse_map_file(root / "ticker.map")
+            tm, problems, _n = parse_map_file(root / "ticker.map")
             self.assertEqual(problems, [])
             self.assertEqual(merge_renames(tm, True)["QZAB.US"], "QZA.TO")
             self.assertIn("QZAB.US", tm.generated)
@@ -173,7 +173,7 @@ class TestOverlay(unittest.TestCase):
     def test_bad_line_is_a_problem_naming_tobase_map(self):
         with tempfile.TemporaryDirectory() as td:
             root = _project(td, tobase="GLOBAL QZA.US QZA.TO\n")
-            _tm, problems, _n = _parse_map_file(root / "ticker.map")
+            _tm, problems, _n = parse_map_file(root / "ticker.map")
             self.assertTrue(any(p.startswith("tobase.map:1:")
                                 for p in problems), problems)
 
@@ -183,7 +183,7 @@ class TestOverlay(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = _project(td, ticker="TOBASE QZVB.US QZV.V\n"
                                        "DISTINCT QZW.US QZW.V\n")
-            tm, problems, _n = _parse_map_file(root / "ticker.map")
+            tm, problems, _n = parse_map_file(root / "ticker.map")
             self.assertEqual(problems, [])
             ren = merge_renames(tm, True)
             self.assertEqual(ren["QZV.TO"], "QZV.V")
@@ -193,7 +193,7 @@ class TestOverlay(unittest.TestCase):
         # Venture line in CAD is booked X.TO by every parser).
         with tempfile.TemporaryDirectory() as td:
             root = _project(td, ticker="TOBASE QZVB.US QZV.TO\n")
-            tm = _parse_map_file(root / "ticker.map")[0]
+            tm = parse_map_file(root / "ticker.map")[0]
             self.assertEqual(merge_renames(tm, True), {"QZVB.US": "QZV.TO"})
             self.assertEqual(tm.generated, frozenset())
 
@@ -203,7 +203,7 @@ class TestOverlay(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = _project(td, "usa", ticker="TOBASE QZVB.US QZV.V\n",
                             tobase=f"TOBASE QZAB.US QZA.TO  # master:{F1}\n")
-            tm, problems, _n = _parse_map_file(root / "ticker.map")
+            tm, problems, _n = parse_map_file(root / "ticker.map")
             self.assertEqual(problems, [])
             ren = merge_renames(tm, True)
             self.assertNotIn("QZAB.US", ren)
@@ -217,7 +217,7 @@ class TestOverlay(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = _project(td, ticker="TOBASE QZUU.US QZUU.TO\n",
                             tobase=f"TOBASE QZAB.US QZA.TO  # master:{F1}\n")
-            tm = _parse_map_file(root / "ticker.map")[0]
+            tm = parse_map_file(root / "ticker.map")[0]
             named = named_symbols(tm, lookups=True)
             self.assertIn("QZUU.US", named)
             self.assertIn("QZUU.TO", named)

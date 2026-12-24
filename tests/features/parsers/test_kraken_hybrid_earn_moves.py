@@ -813,8 +813,11 @@ class TestHybridEarnExcessIsSaid(_Dir):
         self.assertEqual(len([e for e in parser.cash_events if e["kind"] == "FLOW"]), 2)
         # A US project's USDC is a coin: its fee on the way back is said.
         _parser, _txs, err = _parse(d / "kraken_ledgers.csv", "usa")
-        self.assertIn("warning: UNBOOKED: Kraken ledger kraken_ledgers.csv: 1 row(s)", err)
-        self.assertIn("hybridearndeposit/ fee x1", err)
+        [line] = [ln for ln in err.splitlines() if ln.startswith("warning: UNBOOKED:")]
+        # Its date, type and fee first (TJ-5663).
+        self.assertRegex(line, r"^warning: UNBOOKED: \[row=kraken_ledgers\.csv:4:[0-9a-f]{16}\] "
+                               r"2026-03-10 hybridearndeposit fee 0\.25 USDC: a Kraken ledger "
+                               r"row of a type the parser does not book")
 
     def test_a_row_two_exports_hold_is_said_by_the_first(self):
         d = self._dir({"kraken_ledgers_a.csv": self.ROWS,
@@ -1399,7 +1402,7 @@ class TestHybridEarnRoundTripInTheBooks(unittest.TestCase):
         self.assertEqual([row["unsure"] for row in doc["reconciliation"]], [True, True])
         r = self._cli(root, "sum")
         self.assertIn("FX on foreign cash (line 15300), not in the rows: reportable 0.00; "
-                      "2 warnings in reports/fx_cash.rpt", r.stdout + r.stderr)
+                      "2 warnings — tjs fx-cash", r.stdout + r.stderr)
         # The second listed in the order it happened in: nothing to say,
         # and the note and the line are as they were.
         lines = rows.splitlines(True)

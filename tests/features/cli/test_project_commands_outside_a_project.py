@@ -15,49 +15,10 @@ Every fixture is SYNTHETIC: account 99900001, made-up tickers ZZ*.
 
 Formerly: test_fix_audit_1022_b
 """
-import os
-import re
-import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
-import _paths
-
-REPO = _paths.REPO
-
-
-def _tjs(root, *args, cwd=None):
-    env = dict(os.environ, PYTHONPATH=str(REPO / "src"),
-               TAXJSON_OFFLINE="1", TAXJSON_WIDTH="0")
-    argv = [sys.executable, "-m", "taxjson.bin.taxjson_run"]
-    if root is not None:
-        argv += ["-C", str(root)]
-    return subprocess.run(argv + list(args), capture_output=True,
-                          text=True, env=env, cwd=cwd,
-                          stdin=subprocess.DEVNULL, timeout=600)
-
-
-def _single(tmp, keep=("margin", "crypto")):
-    """`init --single` (Canada, 2025), its accounts cut to `keep`."""
-    root = Path(tmp) / "proj"
-    r = _tjs(None, "init", "--single", "--country", "canada", "--year",
-             "2025", str(root))
-    assert r.returncode == 0, r.stderr
-    cfg = root / "taxjson.toml"
-    text = cfg.read_text()
-    for name in ("margin", "tfsa", "rrsp", "crypto"):
-        if name in keep:
-            continue
-        text = re.sub(r"\n\[accounts\.%s\]\n(?:[^\n\[]+\n)*" % name, "\n",
-                      text)
-        d = root / "inputs" / name
-        if d.is_dir():
-            for f in d.iterdir():
-                f.unlink()
-            d.rmdir()
-    cfg.write_text(text)
-    return root
+from _support.cli_init_projects import init_single_project as _single, _tjs
 
 
 class TestOutsideAProject(unittest.TestCase):

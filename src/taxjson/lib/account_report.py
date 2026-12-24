@@ -5,16 +5,18 @@ lib/income_summary; out of lib/report_model, which the modules under
 them import (step 8 of the architecture plan: lib's import cycle)."""
 
 from datetime import datetime
-from typing import Optional
+from typing import Mapping, Optional
 
-from taxjson.lib.gain_summary import summarize_gains
-from taxjson.lib.income_summary import capitalized_pil_shares, summarize_income
+from taxjson.lib.assumed_withholding import gains_entries
+from taxjson.lib.gain_summary import add_box18, summarize_gains
+from taxjson.lib.income_summary import capitalized_pil_shares, gains_income, summarize_income
 from taxjson.model import money as M
 
 
 def build_account_report(gains_data, account: str,
                          basis: Optional[str] = None,
-                         base_transactions=None, rules=None) -> dict:
+                         base_transactions=None, rules=None,
+                         box18: Optional[Mapping[str, float]] = None) -> dict:
     """The structured dict work/<account>_report.json carries — the machine
     twin of the text reports, written by `tjs run` after the .sum stage.
 
@@ -28,6 +30,9 @@ def build_account_report(gains_data, account: str,
       income          income_summary.summarize_income(transactions, year)
       wash            {count, total_disallowed} from the gains run's
                       wash_sales records
+    `box18` ({row id: its T5 box 18 part}, the run's split: lib/
+    cg_dividends): each ticker's `box18` in gains and income beside its
+    `div`, the broker's gross (TJ-5651); none without it.
 
     ADDITIVE artifact: the .sum text pipeline is unchanged; consumers
     (`tjs sum` today; future exports) read this instead of
@@ -57,18 +62,26 @@ def build_account_report(gains_data, account: str,
         # while the stale wash file still wins resolve_gains_files.
         "basis": basis,
         "year": year,
-        "gains": summarize_gains(gains_data),
+        # Its income at an assumed withholding rate, as the gains file
+        # marks it (lib/assumed_withholding; TJ-6180); `income` lists the
+        # book's.
+        "gains": dict(add_box18(summarize_gains(gains_data), gains_data, box18),
+                      assumed_withholding=gains_entries(gains_data, account)),
         # Income comes from the BASE book: the gains file's income
         # entries carry `dividend`/`pil` fields (not gross/net_amount)
         # and no TAX/INTEREST rows at all, so summarizing them here
         # produced an all-zero income section — the machine twin
         # disagreed with its own text twin (2026-09 audit).
+        # Its dividends at the gains file's figures: one source with the
+        # gains summary beside it, `tjs sum` and the lock (TJ-6138).
         "income": summarize_income(
             (base_transactions if base_transactions is not None
              else gains_data.get("transactions", [])),
             target_year=year, rules=rules,
             capitalized=capitalized_pil_shares(
-                gains_data.get("transactions", []), f"{account}'s gains")),
+                gains_data.get("transactions", []), f"{account}'s gains"),
+            box18=box18, gains=gains_income(gains_data.get("transactions", []),
+                                            f"{account}'s gains", base_transactions)),
         "wash": {"count": len(washes),
                  "total_disallowed": M.shown(sum(_amt(w) for w in washes), 2)},
     }

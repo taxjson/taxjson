@@ -270,7 +270,8 @@ class UnknownShortProceedsTJ0906(unittest.TestCase):
         text = " ".join(render_brief(rep, 0.01, "usa").split())
         self.assertIn("1 unknown proceeds", text)
         self.assertIn("Explain or fix 1 difference(s)", text)
-        summ = _slip_mismatch_summary(rc, json.dumps(rep), "")
+        # (the document as the step's reader gives it, read once there)
+        summ = _slip_mismatch_summary(rep, rc, "")
         self.assertIn("1 with unknown short-sale proceeds", summ)
         self.assertIn("SYN.US UNKNOWN_PROCEEDS", summ)
 

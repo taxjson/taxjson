@@ -14,6 +14,7 @@ from tax_rules import rule, rule_absent
 from tax_rules.dual import cli, cli_both, projects_both
 from taxjson.rules import ids as R
 from _style import CapturedWidth
+from _support.filing_run_record import record_full_run
 
 
 # Captured output (TAXJSON_WIDTH=0, as scripts/ci.sh runs the suite):
@@ -64,6 +65,7 @@ class TestCarryoverCryptoOnly(unittest.TestCase):
         for c, root in p.items():
             (root / "work").mkdir(exist_ok=True)
             (root / "work" / "c1_base.json").write_text(files[c])
+            record_full_run(root)   # books a full run built (TJ-5617)
         return p
 
     @rule(R.US_WASH_13)
@@ -672,6 +674,25 @@ class TestOwnershipTablesComplete(unittest.TestCase):
                       "--slip-gains", "2025=10"])
         self.assertEqual(cm.exception.code, 2)
         self.assertIn("--slip-gains is Canada-only", err.getvalue())
+
+    def test_the_estimate_call_refuses_a_flag_of_the_other_country(self):
+        # TJ-5915: amt, instalments and close-year call the estimate (cli/
+        # estimate `_estimate_doc`); the dispatcher's refusal of a flag the
+        # project's country does not own is the call's too, in the words
+        # `tjs estimate --province` gets.
+        from _support.cli_inproc import inproc
+        from taxjson.cli.estimate import EstimateFailed, _estimate_doc
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "taxjson.toml").write_text(
+                '[settings]\nyear = 2025\ncountry = "usa"\nbase_currency = "USD"\n',
+                encoding="utf-8")
+            code, _out, err = inproc(root, "estimate", "--json", "--province", "ON")
+            with self.assertRaises(EstimateFailed) as cm:
+                _estimate_doc(root, province="ON")
+        self.assertEqual((cm.exception.code, code), (1, 1), err)
+        self.assertIn("--province is Canada-only", cm.exception.why)
+        self.assertIn(cm.exception.why, err)
 
     def test_check_tax_rules_checks_the_tables(self):
         import importlib.util

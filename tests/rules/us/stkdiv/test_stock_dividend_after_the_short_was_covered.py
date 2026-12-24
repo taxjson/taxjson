@@ -373,7 +373,7 @@ class TestOneDecisionForThePrePassAndTheWalk(unittest.TestCase):
         # read once before the pre-pass (the run's `stkdiv_after_cover`):
         # the result's key is its rows, the rule table names each (never
         # one without the other), and the lib function gives the same rows.
-        from taxjson.lib.stock_dividend_cover import no_share_rows
+        from taxjson.lib.stock_dividend_cover import NetPositions, no_share_rows
         for book in (_short() + [_div(ex_date='2025-03-20')],
                      _short() + [_t('b', '2025-03-28', 5, -25),
                                  _div(ex_date='2025-03-20')],
@@ -383,7 +383,8 @@ class TestOneDecisionForThePrePassAndTheWalk(unittest.TestCase):
             from taxjson.engine.rows import after_cover_record
             named = after_cover_record('d') in rules_of(r, 'd')
             self.assertEqual(named, r.get('stock_dividends_after_cover') == ['d'])
-            self.assertEqual(sorted(no_share_rows(book, entitled_lots=True)[0]),
+            self.assertEqual(sorted(no_share_rows(book, entitled_lots=True,
+                                                  positions=NetPositions)[0]),
                              r.get('stock_dividends_after_cover') or [])
             self.assertNotIn('conservation', r['_stderr'])
 

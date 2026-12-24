@@ -22,7 +22,7 @@ def _gains(country, book, sheltered=(), **req):
     with contextlib.redirect_stderr(err):
         res = run_gains(list(book), list(sheltered), [],
                         req=GainsRequest(country=country, taxable=True,
-                                         **req))
+                                         **req), unconverged='caller')
     res["_stderr"] = err.getvalue()
     return res
 

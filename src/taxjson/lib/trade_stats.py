@@ -65,7 +65,9 @@ from datetime import date as _date
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
-from taxjson.engine.assign import _make_assign_underlying_resolver
+from taxjson.engine.readers import (
+    make_assign_underlying_resolver as _make_assign_underlying_resolver,
+)
 from taxjson.lib.option_symbols import (is_option_symbol, parse_option_right, parse_option_strike,
                                         parse_option_underlying)
 from taxjson.lib.futures import is_plain_future
@@ -525,7 +527,10 @@ def _assignment_legs(credits: List[Dict[str, Any]],
     to 7 days after it, as the engine's ledger drains by proximity; none
     at all: [] — the premium stays with the option, as the engine leaves
     it undrained (2026-10-24 audit A44)."""
-    from taxjson.engine.assign import _allocate_assign_legs, _AssignCand, _series_rank
+    from taxjson.engine.readers import (
+        AssignCand as _AssignCand, allocate_assign_legs as _allocate_assign_legs,
+        series_rank as _series_rank,
+    )
     groups: Dict[Any, List[Dict[str, Any]]] = {}
     for n, cr in enumerate(credits):
         opt = cr.get("option")

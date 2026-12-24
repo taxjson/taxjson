@@ -109,7 +109,8 @@ class TestFailuresAreLoud(unittest.TestCase):
 
 
 class TestRateProvenance(unittest.TestCase):
-    HIST = {"USD": {"2026-03-02": Decimal("1.41")}}
+    # A later rate closes the span: none is taken past the last (TJ-6213).
+    HIST = {"USD": {"2026-03-02": Decimal("1.41"), "2026-03-16": Decimal("1.42")}}
 
     def test_exact_carried_default(self):
         r, k, d = rate_with_provenance("USD", "2026-03-02", self.HIST,

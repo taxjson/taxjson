@@ -2,25 +2,17 @@
 
 Shared from: test_fix_1029_r4_audit
 """
-import contextlib
-import io
 import json
 
+from _support.cli_inproc import tool_inproc
 from taxjson.bin import taxjson_audit as AUDIT
 from taxjson.model.transaction import TaxTransaction
 
 
 def _audit(argv):
     """taxjson-audit in process: (rc, the --json document, stderr)."""
-    out, err = io.StringIO(), io.StringIO()
-    rc = None
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        try:
-            rc = AUDIT.main(list(argv) + ["--json"])
-        except SystemExit as e:
-            rc = e.code
-    text = out.getvalue()
-    return rc, (json.loads(text) if text.strip() else {}), err.getvalue()
+    rc, text, err = tool_inproc(AUDIT.main, [*argv, "--json"])
+    return rc, (json.loads(text) if text.strip() else {}), err
 
 
 def _row(**kw) -> dict:

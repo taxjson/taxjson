@@ -13,8 +13,9 @@ the gate's time, on one core. This runner runs the same tests on N:
      a TestCase class with tests bound where it is not defined (in a
      second module, a helper's, or under a second name: unittest runs its
      tests there too).
-  2. RUN: each module is a separate `python -m unittest _hermetic
-     <module>` process; a module slow enough to hold up the whole run
+  2. RUN: each module is a separate process, `python -m unittest
+     _hermetic <module>` as the serial run calls it, its result also
+     recording each test it skips (_PART); a module slow enough to hold up the whole run
      (over half a process's fair share of the expected time, and over
      SPLIT_OVER seconds) runs as one process per test class.
      N processes at a time, longest first: the expected time is the one
@@ -25,10 +26,25 @@ the gate's time, on one core. This runner runs the same tests on N:
   3. CHECK: every process exited 0, and the tests run add up to the
      tests collected, part by part — a module that ran fewer tests than
      it holds (a crash in setUpModule, an import that failed) fails; the
-     total is asserted equal to the serial discovery's.
+     total is asserted equal to the serial discovery's. Every skip a part
+     reports is one the held list holds (HELD_SKIPS in the start folder,
+     `--held-skips`): a test that stops testing (a tool missing, a shallow
+     clone, an exception taken for a reason to skip) fails the run rather
+     than passing as a count in the totals line. The held skips the run
+     took are listed under the totals line, by reason, each test named:
+     what this machine did not test.
+
+Bytecode: when the caller's environment neither turns bytecode off
+(PYTHONDONTWRITEBYTECODE, a builder's run) nor puts it elsewhere
+(PYTHONPYCACHEPREFIX), every process the run starts writes its cache into
+a folder of the run's own (`bytecode_env`), none into the tree under test:
+compiled once per run, and tests/_hermetic's child guard refuses a test's
+child that would write into the tree, as it does in a builder's run
+(TJ-5960: the guard slept in the gate and in CI).
 
 Output: a line per part as it finishes, then each failing part's full
-output, the totals and the slowest 15 modules. Exit 0 only when all
+output, the slowest 15 modules, the totals, the held skips taken and any
+new skip. Exit 0 only when all
 passed. Nothing is retried: a test that fails only in parallel shares
 something it must not (a fixed temp path, a port, a file in the
 checkout) and is a bug to fix.
@@ -71,6 +87,34 @@ SLOWEST = 15
 # The environment a part must not inherit: the parent's synthetic HOME
 # (each part makes its own) and a TMPDIR shared with other parts.
 STRIP_ENV = ("TAXJSON_TEST_HOME",)
+# The skips a run may report, in the start folder: one per line,
+# `SCOPE :: REASON` (`#` starts a comment). SCOPE is a test module as a run
+# names it (dotted below the start folder), a class or a test in it, or
+# `*` (a skip a shared helper makes, wherever it is used); REASON is the
+# skip's text, each `{...}` in it standing for any text (what the test
+# formats in). Any other skip fails the run (audit N3, 2026-12-04).
+HELD_SKIPS = "skips_held.txt"
+
+# A part: `python -m unittest` as the serial run calls it (the argv, the
+# start folder first on sys.path), its result also writing each skip it
+# reports, [test id, reason], as a JSON line to the file named first.
+_PART = r"""
+import json, os, sys, unittest
+__unittest = True
+log = sys.argv.pop(1)
+_open, _dumps = open, json.dumps      # a test may patch either (mock_open in a setUp)
+sys.argv[0] = os.path.basename(sys.executable) + " -m unittest"
+if sys.path and sys.path[0] == "":
+    sys.path[0] = os.getcwd()
+class _Result(unittest.TextTestResult):
+    def addSkip(self, test, reason):
+        super().addSkip(test, reason)
+        with _open(log, "a", encoding="utf-8") as f:
+            f.write(_dumps([test.id(), str(reason)]) + "\n")
+class _Runner(unittest.TextTestRunner):
+    resultclass = _Result
+unittest.main(module=None, testRunner=_Runner)
+"""
 
 # The collecting process: the serial discovery's count, and each
 # module's count and classes. JSON on stdout.
@@ -174,9 +218,22 @@ def discover_modules(start: Path, pattern: str):
     return out
 
 
-def child_env(tmp: Path) -> dict:
+def bytecode_env(root: Path, environ=None) -> dict:
+    """What keeps the run's bytecode out of the tree under test: nothing
+    when `environ` (default: this process's) turns bytecode off or puts it
+    elsewhere already (PYTHONDONTWRITEBYTECODE, PYTHONPYCACHEPREFIX), else
+    PYTHONPYCACHEPREFIX, the run's folder `root`/pycache (the module's
+    docstring; TJ-5960)."""
+    environ = os.environ if environ is None else environ
+    if environ.get("PYTHONDONTWRITEBYTECODE") or environ.get("PYTHONPYCACHEPREFIX"):
+        return {}
+    return {"PYTHONPYCACHEPREFIX": str(root / "pycache")}
+
+
+def child_env(tmp: Path, bytecode=None) -> dict:
     """A part's environment: its own TMPDIR, an empty HOME of its own
-    (tests/_hermetic replaces it with a synthetic one at import)."""
+    (tests/_hermetic replaces it with a synthetic one at import), and
+    `bytecode`, the run's `bytecode_env`."""
     env = {k: v for k, v in os.environ.items() if k not in STRIP_ENV}
     home = tmp / "home"
     (home / ".cache").mkdir(parents=True, exist_ok=True)
@@ -189,6 +246,7 @@ def child_env(tmp: Path) -> dict:
                PYTHONUNBUFFERED="1")
     if not env["PYTHONDONTWRITEBYTECODE"]:
         del env["PYTHONDONTWRITEBYTECODE"]
+    env.update(bytecode or {})
     return env
 
 
@@ -260,16 +318,20 @@ def save_durations(path: Path, old: dict, new: dict):
 
 def select(collected: dict, names) -> tuple:
     """The collected modules the names ask for, and the names that are
-    neither: a module (`test_x`, `rules.ca.sl.test_x`) runs whole; a class
-    of one (`test_x.TestY`, as the no-extras stage names a split module's
-    classes so the mover renames them with their class) runs alone, and a
-    module whose every class is named runs whole. A class resolves only
-    where the collect could count it (one name, no load_tests)."""
+    neither: a module (`test_x`, `rules.ca.sl.test_x`) runs whole; a
+    package (`features.repo_checks`) runs every module below it (its own
+    tests too: it ran none, and passed, before); a class of one
+    (`test_x.TestY`, as the no-extras stage names a split module's
+    classes) runs alone, and a module whose every class is named runs
+    whole. A class resolves only where the collect could count it (one
+    name, no load_tests)."""
     chosen: dict = {}
     unknown = []
     for name in names:
-        if name in collected:
-            chosen[name] = None
+        below = [m for m in collected if m.startswith(name + ".")]
+        if name in collected or below:
+            for m in ([name] if name in collected else []) + below:
+                chosen[m] = None
             continue
         mod, _, cls = name.rpartition(".")
         if mod in collected and cls in collected[mod]["classes"]:
@@ -346,6 +408,138 @@ def skipped_of(text: str) -> int:
     return int(m.group(1)) if m else 0
 
 
+def reason_pattern(reason: str):
+    """A held REASON as a pattern: its text, each `{...}` any text (the
+    braces an expression holds within it included: `{{'a': 1}[k]}`); a
+    brace that never closes is text."""
+    out, i = [], 0
+    while i < len(reason):
+        if reason[i] == "{":
+            depth = 0
+            for j in range(i, len(reason)):
+                depth += {"{": 1, "}": -1}.get(reason[j], 0)
+                if not depth:
+                    out.append(".*")
+                    i = j + 1
+                    break
+            else:
+                out.append(re.escape(reason[i]))
+                i += 1
+            continue
+        out.append(re.escape(reason[i]))
+        i += 1
+    return re.compile("".join(out), re.DOTALL)
+
+
+def read_held_text(text: str, name: str = HELD_SKIPS):
+    """The held skips in TEXT, [(scope, reason, pattern)], and its lines
+    that are not `SCOPE :: REASON` (`NAME:LINE: text`)."""
+    held, bad = [], []
+    for n, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        scope, sep, reason = (s.strip() for s in line.partition(" :: "))
+        if not sep or not scope or not reason or " " in scope:
+            bad.append(f"{name}:{n}: {raw}")
+            continue
+        held.append((scope, reason, reason_pattern(reason)))
+    return held, bad
+
+
+def read_held(path: Path):
+    """read_held_text of the file PATH; a missing file holds none."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return [], []
+    return read_held_text(text, path.name)
+
+
+def skip_scope(test_id: str) -> str:
+    """The dotted name a skip is held under: a test's id, a subtest's
+    without its parameters, a class's or module's whose setUpClass or
+    setUpModule skipped (`setUpClass (mod.Class)`)."""
+    m = re.match(r"^\w+ \(([\w.]+)\)$", test_id)
+    return m.group(1) if m else test_id.split(" ", 1)[0]
+
+
+def holder(test_id: str, reason: str, held):
+    """The first held line, (scope, reason, pattern), that holds the skip:
+    its scope `*`, the test's dotted name or one above it, and its reason
+    matching; None when none does."""
+    name = skip_scope(test_id)
+    return next((line for line in held
+                 if (line[0] == "*" or name == line[0] or name.startswith(line[0] + "."))
+                 and line[2].fullmatch(reason)), None)
+
+
+def unheld(skips, held):
+    """The skips, [(test id, reason)], no held line holds."""
+    return [(test_id, reason) for test_id, reason in skips if holder(test_id, reason, held) is None]
+
+
+def held_taken(skips, held):
+    """The held skips among SKIPS by the reason the list holds them for:
+    [(held reason, [test id, ...])], the reasons in the list's order (one
+    group for a reason several lines hold, each for its own scope), the
+    tests sorted."""
+    groups = {}
+    for test_id, reason in skips:
+        line = holder(test_id, reason, held)
+        if line is not None:
+            groups.setdefault(line[1], []).append(test_id)
+    first = {}
+    for i, (_scope, reason, _pattern) in enumerate(held):
+        first.setdefault(reason, i)
+    return [(reason, sorted(groups[reason])) for reason in sorted(groups, key=first.get)]
+
+
+def report_held_skips(skips, held):
+    """Print the held skips the run took, by reason, each test named:
+    what this machine did not test (a tool or an extra missing, a clone
+    without the tags), which a count in the totals line does not say."""
+    groups = held_taken(skips, held)
+    if not groups:
+        return
+    print(f"Held skips taken ({sum(len(tests) for _r, tests in groups)}), by reason:")
+    for reason, tests in groups:
+        print(f"  {reason} ({len(tests)}):")
+        for test_id in tests:
+            print(f"    {test_id}")
+
+
+def report_new_skips(skips, held, held_path):
+    """Print each skip no held line holds (`NEW SKIP:`) and what to do;
+    return them."""
+    new = sorted(unheld(skips, held))
+    for test_id, reason in new:
+        print(f"NEW SKIP: {test_id} — {reason}")
+    if new:
+        print(f"{len(new)} skip(s) {held_path} does not hold: a test that skips here "
+              f"tests nothing; make it run, or add `SCOPE :: REASON` with why it may skip")
+    return new
+
+
+def read_skips(log: Path):
+    """The [test id, reason] pairs a part's result wrote (_PART), and why
+    the record could not be read ("" when it could; no file: no skips)."""
+    out = []
+    try:
+        lines = log.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return out, ""
+    except (OSError, UnicodeDecodeError) as e:
+        return out, f"its skips record {log} could not be read ({type(e).__name__}: {e})"
+    for line in lines:
+        try:
+            test_id, reason = json.loads(line)
+        except (ValueError, TypeError):
+            continue
+        out.append((str(test_id), str(reason)))
+    return out, ""
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(
         description="Run the unittest suite across worker processes.")
@@ -367,6 +561,9 @@ def main(argv=None) -> int:
                          f"(default {SPLIT_OVER:g}; 0 = never)")
     ap.add_argument("--timeout", type=float, default=1800.0,
                     help="seconds before one part is stopped and failed")
+    ap.add_argument("--held-skips", metavar="FILE",
+                    help=f"the skips a run may report (default: {HELD_SKIPS} in the "
+                         "start folder; any other skip fails the run)")
     ap.add_argument("-v", "--verbose", action="store_true",
                     help="a line for every part (default: failures and "
                          "a progress line every 10%%)")
@@ -377,7 +574,8 @@ def main(argv=None) -> int:
         cmd = [py, "-m", "unittest", "discover", "-s", str(start),
                "-p", a.pattern, "-q"]
         print("serial:", " ".join(cmd[1:]), flush=True)
-        return subprocess.call(cmd)
+        with tempfile.TemporaryDirectory(prefix="taxjson-par-") as tmp:
+            return subprocess.call(cmd, env=dict(os.environ, **bytecode_env(Path(tmp))))
     if a.jobs < 1:
         ap.error("--jobs must be at least 1")
     preload = PRELOAD if (start / PRELOAD / "__init__.py").is_file() else ""
@@ -396,11 +594,17 @@ def main(argv=None) -> int:
 
 
 def _run(a, py, start, preload, root, t0) -> int:
+    held_path = Path(a.held_skips) if a.held_skips else start / HELD_SKIPS
+    held, bad = read_held(held_path)
+    if bad:
+        print(f"{held_path}: not `SCOPE :: REASON`:\n  " + "\n  ".join(bad))
+        return 2
     names = discover_modules(start, a.pattern)
+    bytecode = bytecode_env(root)
     ctmp = root / "collect"
     ctmp.mkdir()
     rc, text, _ = run_proc([py, "-c", _COLLECT, str(start), a.pattern, preload],
-                           start, child_env(ctmp), a.timeout,
+                           start, child_env(ctmp, bytecode), a.timeout,
                            stdin_text=json.dumps(names))
     try:
         col = json.loads(text.strip().splitlines()[-1])
@@ -438,6 +642,9 @@ def _run(a, py, start, preload, root, t0) -> int:
         if unknown:
             print("not test modules or classes here: " + ", ".join(unknown))
             return 2
+        if not sum(m["count"] for m in mods.values()):
+            print("no tests in: " + ", ".join(a.modules))
+            return 2
     expected = sum(m["count"] for m in mods.values())
     durations_path = Path(a.durations)
     old = load_durations(durations_path)
@@ -449,6 +656,7 @@ def _run(a, py, start, preload, root, t0) -> int:
           flush=True)
 
     results = {}
+    all_skips = []
     lock = threading.Lock()
     done = [0]
     step = max(1, len(parts) // 10)
@@ -459,10 +667,12 @@ def _run(a, py, start, preload, root, t0) -> int:
             return
         tmp = root / f"p{i:04d}"
         tmp.mkdir()
-        cmd = [py, "-m", "unittest"] + ([preload] if preload else []) + [name]
-        rc, text, secs = run_proc(cmd, start, child_env(tmp), a.timeout,
+        skips_log = root / f"p{i:04d}.skips"
+        cmd = [py, "-c", _PART, str(skips_log)] + ([preload] if preload else []) + [name]
+        rc, text, secs = run_proc(cmd, start, child_env(tmp, bytecode), a.timeout,
                                   log=root / f"p{i:04d}.log")
         shutil.rmtree(tmp, ignore_errors=True)
+        skips, unread = read_skips(skips_log)
         ran, status = parse_result(text)
         if rc is None:
             why = f"TIMEOUT after {a.timeout:g}s"
@@ -470,10 +680,15 @@ def _run(a, py, start, preload, root, t0) -> int:
             why = status or f"exit {rc}"
         elif ran != want:
             why = f"ran {ran} tests, holds {want}"
+        elif skipped_of(text) != len(skips):
+            why = f"skipped {skipped_of(text)} tests, {len(skips)} of them recorded"
         else:
             why = ""
+        if unread:
+            why = f"{why}; {unread}" if why else unread
         with lock:
             results[name] = (mod, want, ran, secs, why, text)
+            all_skips.extend(skips)
             done[0] += 1
             if why or a.verbose or done[0] % step == 0 or done[0] == len(parts):
                 tag = "FAIL" if why else "ok"
@@ -512,7 +727,9 @@ def _run(a, py, start, preload, root, t0) -> int:
           + (f" ({skipped} skipped)" if skipped else "")
           + f" in {wall:.1f}s on {jobs} "
           f"processes ({cpu:.0f}s of process time, {cpu / wall:.1f}x)")
-    ok = not failed and not missing and ran_total == expected
+    report_held_skips(all_skips, held)
+    new_skips = report_new_skips(all_skips, held, held_path)
+    ok = not failed and not missing and ran_total == expected and not new_skips
     if ran_total != expected and not failed:
         print(f"COUNT MISMATCH: ran {ran_total}, collected {expected}")
     if missing:

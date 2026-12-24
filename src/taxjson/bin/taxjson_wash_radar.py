@@ -24,7 +24,7 @@ Usage:
 """
 
 import argparse
-import json
+import io
 import sys
 from dataclasses import dataclass
 from datetime import datetime
@@ -43,7 +43,8 @@ from taxjson.lib.ticker_map import is_option_ticker
 from taxjson.model.result import GainRow, gain_before_denial
 from taxjson.model import money as M
 from taxjson.lib import out as _out
-from taxjson.lib.json_contract import versioned
+from taxjson.lib.json_contract import Said, said_by, with_said
+from taxjson.lib.json_out import SORTED, json_out
 from taxjson.lib.wash_scope import (advisory_lines, advisory_parts,
                                     scope_lines, scope_more,
                                     scope_note)
@@ -53,6 +54,7 @@ from taxjson.lib.wash_scope import (advisory_lines, advisory_parts,
 from taxjson.lib.dates import (  # noqa: E402,F401
     date_time_to_epoch, date_to_epoch, epoch_to_date,
     last_trade_date_settling_by, noon_utc)
+from taxjson.lib.exit_codes import EXIT_INPUT
 
 # Ordering ladder lives in lib/corporate_timeline with every other sort
 # profile. The radar carried a private copy for years and engine ordering
@@ -234,22 +236,32 @@ def _us_engine_losses(taxable_rows, sheltered_rows, loss_overrides=()):
     import copy
     import io
     from taxjson.engine.by_country import get_tax_rules
+    from taxjson.lib.country import USA
+    from taxjson.lib.pipeline import (check_solver, engine_keywords,
+                                      engine_request)
     tax = [copy.deepcopy(t) for t in taxable_rows]
     shl = [copy.deepcopy(t) for t in sheltered_rows]
     err = io.StringIO()
+    # The run's keywords for a US taxable book (lib/pipeline
+    # `engine_request`, the one builder: the wash-sale rule on, FIFO per
+    # account by the request's own default), with the radar's own named:
+    # a what-if on the books as of its date, so the filing positions it
+    # was handed and nothing of a tax year (no year end, no traces).
+    req = engine_request(None, country=USA, taxable=True,
+                         loss_overrides=tuple(loss_overrides or ()))
     try:
         with contextlib.redirect_stderr(err):
-            res = get_tax_rules("usa").compute_gains(
-                tax, sheltered_transactions=shl, detect_wash_sales=True,
-                per_account_basis=True,
-                **({"loss_overrides": tuple(loss_overrides)}
-                   if loss_overrides else {}))
+            res = get_tax_rules(req.country).compute_gains(
+                tax, sheltered_transactions=shl, **engine_keywords(req))
     except Exception as e:                                # noqa: BLE001
         _out.fail(f"the US engine could not evaluate these books: {e}",
                  prog=_PROG,
                  details=["Fix what it names (`tjs run` stops on the "
                           "same books) before trusting any wash-sale "
                           "advice."])
+    # The radar is a view (cli/books_state): it warns (TJ-5656; the US
+    # engine has no solver today, so this says nothing).
+    check_solver(res, _PROG, refuse=False)
     out: Dict[str, dict] = {}
     # A filing position's figures per fill, from every row of it: each
     # row's note carries its own share (a sale over several lots,
@@ -417,7 +429,7 @@ def _listings_booked_under(map_path, booked) -> Dict[str, List[str]]:
         final = merge_renames(tmap, to_base=True)
     except (OSError, ValueError) as e:
         _out.error(f"--ticker-map {map_path}: {e}", prog=_PROG)
-        sys.exit(2)
+        sys.exit(EXIT_INPUT)
     from taxjson.lib.dates import listing_market_currency
     out: Dict[str, List[str]] = {}
     for frm in sorted(set(tmap.tobase) | set(tmap.journal)):
@@ -674,6 +686,16 @@ def _load_books(args: argparse.Namespace, us_mode: bool,
                 str(s).strip().upper()
                 for s in (args.corporate_distribution or ())
                 if str(s).strip()))
+    # A split the engine applied on another copy's earlier date (another
+    # account's, a registered account's: CA-CORP-12 / US-CORP-13) is
+    # walked at that moment, as the gains files record it (`split_dates`,
+    # the blended pass's for an account's filing books): the account's
+    # own copy, a day later, doubled the trades between (backlog
+    # TJ-6029).
+    from taxjson.lib.positions_check import split_dates_of
+    _split_dates: Dict[str, Dict[str, str]] = {}
+    for _g in args.gains or ():
+        _split_dates.update(split_dates_of(Path(_g)))
 
     def load_files(files, group_type):
         for f in files:
@@ -683,7 +705,7 @@ def _load_books(args: argparse.Namespace, us_mode: bool,
             _other = _other_currency(doc, rows, path, args.country)
             if _other:
                 _out.error(_other, prog=_prog)
-                sys.exit(2)
+                sys.exit(EXIT_INPUT)
             try:
                 objs = [coerce_transaction_row(
                     {k: v for k, v in t.items() if not str(k).startswith('_')},
@@ -691,8 +713,14 @@ def _load_books(args: argparse.Namespace, us_mode: bool,
                 require_trade_fields(objs)
             except ValueError as e:
                 _out.error(str(e), prog=_prog)
-                sys.exit(2)
+                sys.exit(EXIT_INPUT)
             for tx_obj in objs:
+                if (group_type == 'TAXABLE' and tx_obj.action == 'SPLIT'
+                        and str(tx_obj.id) in _split_dates):
+                    # (its moment: the US radar orders a day by the clock)
+                    _at = _split_dates[str(tx_obj.id)]
+                    tx_obj.date = tx_obj.date_settle = _at["date"]
+                    tx_obj.time = _at["time"]
                 if _income_rules is not None:
                     _rec = _income_rules.roc_record_date(tx_obj)
                     if _rec:
@@ -835,7 +863,7 @@ def _prepare_books(transactions: list, args: argparse.Namespace, us_mode: bool,
             # sys.exit(str) exited 1, the 'finding' code (A2-1435).
             _out.error(f"--incomplete-history {args.incomplete_history}: "
                       f"{e}", prog=_PROG)
-            sys.exit(2)
+            sys.exit(EXIT_INPUT)
 
         def _with_openings(rows, group):
             new_rows, _log = synthesize_openings(rows, _mh_pairs)
@@ -931,7 +959,7 @@ def _payload(args: argparse.Namespace, report: RadarReport, today_dt: datetime,
                                  _claim_state(report.by_cat.get(cat, []))),
         "rows": recs_by_cat.get(cat, []),
     } for cat in report.order + extras_j]
-    payload = versioned({
+    payload = {
         "country": args.country,
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "as_of_date": today_dt.strftime("%Y-%m-%d"),
@@ -951,7 +979,7 @@ def _payload(args: argparse.Namespace, report: RadarReport, today_dt: datetime,
                      "status": {s: report.status.get(s) for s in g
                                 if report.status.get(s)}}
                     for g in report.groups if any(report.status.get(s) for s in g)],
-    }, "wash-radar")
+    }
     return payload
 
 
@@ -1849,6 +1877,21 @@ class _Radar:
             return max(0.0, e['qty'] - self._us_used.get(e.get('tx_id') or '', 0.0))
         return max(0.0, e['qty'] - self._used.get(id(e), 0.0))
 
+    def _ev_backs(self, e, ticker, scale):
+        """An acquisition still backs a loss sale: its units left
+        (`_ev_avail`) are above the engine's zero. The US: the engine's
+        flat 1e-8 units (engine/us/terms `US_EPSILON`, a buy under it
+        backs no sale there; backlog TJ-6047). Canada: the pool's own
+        (engine/ca/denial `_sl_sale_alloc`, a millionth of a share and
+        float noise for a coin, so a coin buy of 1e-9 units backs a loss
+        sale today; backlog TJ-5997). SCALE: the position's units
+        (pool_qty_eps)."""
+        if self.us_mode:
+            from taxjson.engine.us.terms import US_EPSILON
+            return self._ev_avail(e) > US_EPSILON
+        from taxjson.lib.pool_eps import pool_qty_eps
+        return self._ev_avail(e) > pool_qty_eps(ticker, scale)
+
     def _acq_within(self, src, cls_, lo, hi):
         """The acquisitions of class `cls_` in `src` (acq_events or
         call_acq) whose epoch is in [lo, hi], in the order recorded: a
@@ -2678,13 +2721,13 @@ def _v_forward_backing(radar: _Radar, pos: _Pos, window_sec: int
         tax_evs = [e for e in radar.acq_events.get(pos.cls, [])
                    if e['holder'][0] == 'TAXABLE'
                    and e['dir'] == crit and e['epoch'] >= lo
-                   and radar._ev_avail(e) > 1e-9]
+                   and radar._ev_backs(e, pos.ticker, tax_long)]
     else:
         _cands, _caps, _cl = radar._capacity(
             pos.cls, lo, sale_ep + window_sec, float('inf'),
             share_loss=not is_option_ticker(pos.ticker))
         for k, e, f in _cands:
-            if radar._ev_avail(e) <= 1e-9:
+            if not radar._ev_backs(e, pos.ticker, tax_long):
                 continue
             if k[0] == 'call':
                 if k[1][0] == 'TAXABLE':
@@ -2734,7 +2777,7 @@ def _v_forward(radar: _Radar, pos: _Pos, vd: _Verdict, window_sec: int, _sl: str
         gone = [e for e in radar.acq_events.get(pos.cls, [])
                 if e['holder'][0] == 'SHELTERED' and e['dir'] == crit
                 and e['epoch'] >= lo and e['holder'] not in shl_back
-                and radar._ev_avail(e) > 1e-9
+                and radar._ev_backs(e, pos.ticker, tax_long)
                 and pos.long_held.get(e['holder'], 0.0) <= 1e-6]
         gone_last = max(gone, key=lambda e: e['epoch']) if gone else None
         shl_caveat = None
@@ -3328,6 +3371,25 @@ def _shown_names(args: argparse.Namespace) -> list[str]:
         for f in args.show)
 
 
+def _sidecar_text(payload: Dict[str, Any], args: argparse.Namespace) -> str:
+    """The --json-out file's text: `payload` through the one writer (lib/
+    json_out `json_out`: its schema_version, and the command's
+    `books_state` when `tjs wash-radar` runs it), SORTED: keys sorted. A
+    non-finite figure is refused, naming the file, and nothing is written
+    (the file wrote json.dumps' bare NaN, not JSON, beside the --json's
+    null: the owner's decision of 2026-12-10, backlog TJ-5889)."""
+    buf = io.StringIO()
+    json_out(payload, schema="wash-radar", said=said_by(args), form=SORTED, file=buf,
+              name=f"--json-out {args.json_out}")
+    return buf.getvalue()
+
+
+def _print_document(payload: Dict[str, Any], args: argparse.Namespace) -> None:
+    """--json: the radar's document on stdout, through the one writer (lib/
+    json_out `json_out`, SORTED: keys sorted, a non-finite figure refused)."""
+    json_out(payload, schema="wash-radar", said=said_by(args), form=SORTED)
+
+
 def _output(args: argparse.Namespace, radar: _Radar, rows: list[_RadarRow],
             today_dt: datetime, _show_paths: set[Any], orig_stdout: Any) -> None:
     """The report: the text (or the brief table) printed, the --json-out
@@ -3362,24 +3424,23 @@ def _output(args: argparse.Namespace, radar: _Radar, rows: list[_RadarRow],
                        else (e.strerror or str(e)))
                 raise OutputWriteError(
                     f"cannot write --json-out {out_path}: {why}") from None
-            write_text_atomic(out_path, json.dumps(payload, indent=2,
-                                                   sort_keys=True) + "\n")
+            write_text_atomic(out_path, _sidecar_text(payload, args))
 
     report.print()
 
     if args.json:
         # Discard the buffered text report and emit only the payload,
-        # a non-finite figure (a NaN) as null, as `_json_out` writes it
-        # (lib/out.clean_json; json.dumps wrote a bare NaN, not JSON).
+        # through the one writer (lib/json_out `json_out`: a non-finite
+        # figure refused, nothing written; TJ-5889).
         sys.stdout = orig_stdout
-        print(json.dumps(_out.clean_json(payload), indent=2, sort_keys=True))
+        _print_document(payload, args)
 
 
 @guard_main("taxjson-wash-radar")
-def main():
+def main(*, said: Optional[Said] = None) -> None:
     parser = _parser()
 
-    args = parser.parse_args()
+    args = with_said(parser.parse_args(), said)
     # --account NAME, repeatable: the label is the names joined by
     # commas ("" when none), as one --account always stamped it.
     args.account_names = list(args.account or [])
@@ -3399,7 +3460,7 @@ def main():
                 args.country, {"--option-buyback-wash": True},
                 tool="taxjson-wash-radar"):
             print(_p, file=sys.stderr)
-        sys.exit(2)
+        sys.exit(EXIT_INPUT)
 
     orig_stdout = sys.stdout
     if args.json:

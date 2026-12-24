@@ -6,9 +6,11 @@ only when its corporate election declares an exchange (ITA s.85.1(5), s.54).
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import TYPE_CHECKING, Dict, Iterable, Tuple
+from typing import TYPE_CHECKING, AbstractSet, Callable, Dict, Iterable, List, Optional, Tuple
 
-from taxjson.lib.corporate_timeline import event_sort_key
+from taxjson.lib.corporate_timeline import (
+    DELIVERED_ELECTIONS, DELIVERED_RATIOS, SplitTimeline, delivered_election, delivered_ratio,
+    event_sort_key)
 from taxjson.rules.corporate import is_share_exchange
 from taxjson.engine.ca.run_helpers import _ca_row_pool_key
 
@@ -19,6 +21,52 @@ if TYPE_CHECKING:
 
 
 _TAXABLE = '\x00taxable'
+
+
+def exchange_for(row: TaxTransaction, account: Optional[str]) -> bool:
+    """Is `row`'s event a share exchange for `account` (None: the taxable
+    pool, which reads the row's own election)? A registered or affiliated
+    account reads its own row's (`delivered_election`): its merger
+    acquires the shares it received beside a taxable row that names no
+    election (CA-SL-07; backlog TJ-6030)."""
+    return is_share_exchange(row, None if account is None
+                             else delivered_election(row, account))
+
+
+def holder_timelines(all_txs: Iterable[TaxTransaction],
+                     get_sort_date: Callable[[TaxTransaction], str],
+                     holders: AbstractSet[str]) -> Dict[str, SplitTimeline]:
+    """{account: the events as it received them}, for each of `holders` (the
+    registered and affiliated accounts; a taxable account's units are the
+    pool's, `_sl_view`) whose own row of a booked event gave another ratio
+    (DELIVERED_RATIOS) or named an election that makes it an exchange where
+    the event's row does not, or the other way round (DELIVERED_ELECTIONS):
+    its old and new shares apart where it exchanged them, its units at its
+    own ratio (CA-SL-07, "in the units actually received"; backlog
+    TJ-6030). The pool's events are the run's (`_SLIndexes.exchange_identity`,
+    or the split timeline): an account whose view is the pool's is not
+    listed."""
+    splits = [t for t in all_txs if t.action == 'SPLIT']
+    accounts = sorted({a for t in splits
+                       for a in (*(getattr(t, DELIVERED_RATIOS, None) or {}),
+                                 *(getattr(t, DELIVERED_ELECTIONS, None) or {}))} & set(holders))
+    out: Dict[str, SplitTimeline] = {}
+    for account in accounts:
+        view: List[TaxTransaction] = []
+        differs = False
+        for t in splits:
+            if exchange_for(t, account):
+                differs = differs or not is_share_exchange(t)
+                continue
+            differs = differs or is_share_exchange(t)
+            ratio = delivered_ratio(t, account)
+            if ratio != float(t.quantity or 0):
+                differs = True
+                t = replace(t, quantity=ratio)
+            view.append(t)
+        if differs:
+            out[account] = SplitTimeline.from_transactions(view, date_of=get_sort_date)
+    return out
 
 
 def _acquisition(run: _CanadaRun, source: TaxTransaction, holder: str,
@@ -77,8 +125,10 @@ def replacement_balances(run: _CanadaRun, it: _CanadaIteration) -> Dict[RowId, f
 
 Balance transitions are unchanged: taxable positions share one pool;
 registered and affiliated holders stay separate; a SPLIT moves the source
-units to its destination. The receipt is captured at that transition,
-never by a second interpretation of the book or by counting a ratio.
+units to its destination, a folded merger's at each holder's own delivered
+ratio (`delivered_ratio`), an exchange for a holder whose own row elects
+one (`exchange_for`). The receipt is captured at that transition,
+never by a second interpretation of the book.
 """
     before: Dict[RowId, float] = {}
     running: Dict[Tuple[str, str], float] = {}
@@ -108,9 +158,14 @@ never by a second interpretation of the book or by counting a ratio.
                     # and purchase move their units, this row only its holder's.
                     continue
                 old_units = running.pop(old)
-                moved = old_units * row.quantity
+                account = None if old[0] == _TAXABLE else old[0]
+                # The taxable pool at the event's ratio (a folded merger's
+                # holdings-weighted one, CA-CORP-13); another holder at its
+                # own account's delivered ratio (CA-SL-07, TJ-5996).
+                moved = old_units * (row.quantity if account is None
+                                     else delivered_ratio(row, account))
                 new = (old[0], target)
-                if run._sl_idx.trg is None and is_share_exchange(row):
+                if run._sl_idx.trg is None and exchange_for(row, account):
                     _acquisition(run, row, old[0], old_units, moved,
                                  running.get(new, 0.0), scope)
                 running[new] = running.get(new, 0.0) + moved

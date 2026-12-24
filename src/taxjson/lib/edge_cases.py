@@ -193,8 +193,10 @@ def _marked_short_view(book: "Book") -> Tuple[Dict[int, float],
     (CA-OPT-12, TJ-2735; backlog TJ-3195): the router reads the option rows
     as the engine does. All empty when no taxable row carries a mark and
     none is an option's."""
-    from taxjson.engine.ca.router import _MarkedShortRouter, _drain_move_legs, _row_part
-    from taxjson.engine.ca.own_moves import _is_lot_move
+    from taxjson.engine.ca.readers import (
+        MarkedShortRouter as _MarkedShortRouter, drain_move_legs as _drain_move_legs,
+        is_lot_move as _is_lot_move, row_part as _row_part,
+    )
     from taxjson.model.transaction import TaxTransaction
     router = _MarkedShortRouter()
     fields = TaxTransaction.__dataclass_fields__
@@ -699,8 +701,10 @@ def _assign_settlement(book: Book, acct: str, opts: List[Dict[str, Any]]
     TJ-1230); [] when none (the run warns the premium is unconsumed)."""
     import contextlib
     import io
-    from taxjson.engine.assign import (
-        _assign_delivery_shares, _make_assign_underlying_resolver, _pair_assign_legs,
+    from taxjson.engine.readers import (
+        assign_delivery_shares as _assign_delivery_shares,
+        make_assign_underlying_resolver as _make_assign_underlying_resolver,
+        pair_assign_legs as _pair_assign_legs,
     )
     from taxjson.engine.ca.walk import is_assign_premium_leg
     from taxjson.model.transaction import TaxTransaction
@@ -790,7 +794,9 @@ def _first_free_leg(opt: Any, und: str, after: List[Any],
                     left: Dict[str, float]) -> Any:
     """The trade of `und` among `after` that the unpaired assignment `opt`
     folds into, among those with shares `left` (_assign_settlement)."""
-    from taxjson.engine.assign import _assign_direction, _MARKED_LEG_MAX_LAG_DAYS
+    from taxjson.engine.readers import (
+        MARKED_LEG_MAX_LAG_DAYS as _MARKED_LEG_MAX_LAG_DAYS, assign_direction as _assign_direction,
+    )
     d = _assign_direction(opt)
     leg = None
     for x in after:

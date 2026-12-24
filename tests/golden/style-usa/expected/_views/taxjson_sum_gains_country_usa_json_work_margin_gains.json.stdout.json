@@ -1,4 +1,5 @@
 {
+  "assumed_withholding": [],
   "manual_rows": [
     {
       "account": "margin",

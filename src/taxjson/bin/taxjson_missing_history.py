@@ -47,6 +47,7 @@ import json
 import sys
 from pathlib import Path
 
+from taxjson.lib.exit_codes import EXIT_FAILURE, EXIT_INPUT, EXIT_OK
 from taxjson.project.accounts import account_of, typed_accounts
 from taxjson.lib.cli_diag import guard_main, tax_year
 from taxjson.lib.tx_load import load_transactions
@@ -61,6 +62,8 @@ from taxjson.lib.missing_history import (
 from taxjson.lib import project_layout as _PL
 from taxjson.lib.futures_prefixes import FUTURES_PREFIXES
 from taxjson.lib import out as _out
+from typing import Any, List, Optional
+from taxjson.lib.json_contract import Said, with_said
 
 # The print() calls (PLAN step 15): a message is `_out.put(S[, file=F])`
 # (`_out.put("")` is `print()`); a report line, the op of a live exact
@@ -86,20 +89,24 @@ def _diag(text, file=None):
 class _Printer:
     """The report's stdout in the house layout (docs/output-style.md):
     one blank line between blocks, never two, none first; prose wrapped
-    at the house width (lib/out)."""
+    at the house width (lib/out). `quiet` (--json): nothing printed, the
+    findings' document is stdout (_FOUND)."""
 
-    def __init__(self):
+    def __init__(self, quiet: bool = False):
         self.started = False
         self.blank = True
+        self.quiet = quiet
 
     def gap(self):
         if self.started and not self.blank:
-            _out.put("")
+            if not self.quiet:
+                _out.put("")
             self.blank = True
 
     def line(self, text=""):
-        page = _out.Doc(exact=True, width_=0, live=True)
-        page.line(text)
+        if not self.quiet:
+            page = _out.Doc(exact=True, width_=0, live=True)
+            page.line(text)
         self.started = True
         self.blank = not str(text).strip()
 
@@ -118,6 +125,24 @@ _P = _Printer()
 # --details (docs/output-style.md, Essentials first): the per-row reasoning,
 # the fix steps and the walk-through; the default view says each in a line.
 DETAILS = False
+
+# --json: the rows the report's work-to-do sections list, by section, as
+# the text prints them (`tjs find-missing-history --json`; the checklist's
+# missing-history step reads them, never the text: backlog TJ-5694).
+# `affects`: each row of an AFFECTS heading ({symbol, account, section:
+# "truncated", "cover", "earlier_cover" or "zero_cost", why: "in_kind",
+# "rename" or null}); `remove`, `stale`, `replaced`: the OPENING
+# cost=unknown lines of the REMOVE, STALE and REPLACED headings ({symbol,
+# account, where: the line's file and line, or null}); `held`: the $0-cost
+# shares still held, the HELD heading's rows ({symbol, account}). A tax
+# year only (--year): without one the report's sections are the history's,
+# which the document has no lists for, so --json refuses it.
+FOUND_KINDS = ("affects", "remove", "stale", "replaced", "held")
+_FOUND: dict = {}
+
+
+def _found(kind: str, **row) -> None:
+    _FOUND.setdefault(kind, []).append(row)
 
 # (symbol, taxable account) -> the in-kind withdrawals the run did NOT
 # book (--in-kind: work/in_kind.json): a short they explain is not a
@@ -236,6 +261,27 @@ def _entry_row(e, mh_name: str) -> str:
             + (f"  {where}" if where and where != mh_name else ""))
 
 
+def _entry_found(e, mh_name: str) -> dict:
+    """A REMOVE / STALE / REPLACED row for --json, as _entry_row prints it:
+    its symbol, account and line's place (null where the row names none)."""
+    where = str(e.file_name)
+    return {"symbol": e.symbol, "account": e.account,
+            "where": where if where and where != mh_name else None}
+
+
+def _json_report(args, unchecked) -> None:
+    """--json: the findings' document on stdout (`tjs find-missing-history
+    --json`, lib/json_contract): the year and accounts it judged, each
+    FOUND_KINDS list, and `not_checked`, the inputs and accounts it could
+    not read (INCOMPLETE, exit 1)."""
+    from taxjson.lib.json_contract import said_by
+    from taxjson.lib.json_out import SORTED, json_out
+    doc = {"year": args.year, "accounts": list(args.account) if args.account else None,
+           **{k: list(_FOUND.get(k) or []) for k in FOUND_KINDS},
+           "not_checked": list(unchecked)}
+    json_out(doc, schema="find-missing-history", said=said_by(args), form=SORTED)
+
+
 def _act(text, cmd):
     from taxjson.lib.out import act
     return act(text, cmd)
@@ -266,12 +312,20 @@ def _money(v) -> str:
     return fmt_money(v)
 
 
-def _print_section(title, rows, *, show_year_cols, year=None, sizes=None):
+def _print_section(title, rows, *, show_year_cols, year=None, sizes=None,
+                   affects=False):
     """`sizes`: (symbol, account) -> the run's applied-log entry
-    (_opening_sizes), said under each covered pair."""
+    (_opening_sizes), said under each covered pair. `affects`: an AFFECTS
+    heading's rows, each recorded for --json (_FOUND) with what makes it
+    short when that is no missing purchase (its detail line's)."""
     if not rows:
         return
     _P.heading(title)
+    for r in rows if affects else ():
+        c = r.candidate
+        _found("affects", symbol=c.symbol, account=c.account, section="truncated",
+               why="in_kind" if _in_kind_of(c) is not None
+               else "rename" if _late_of(c) is not None else None)
     if show_year_cols:
         hdr = ["Symbol", "Account", "Cur", "PeakShort", "FirstNeg",
                "InYrSales", "InYrProceeds", "Reg"]
@@ -378,10 +432,12 @@ def _opening_size_line(e) -> str:
     return out + "."
 
 
-def _print_zero_section(title, rows):
+def _print_zero_section(title, rows, affects=False):
     if not rows:
         return
     _P.heading(title)
+    for r in rows if affects else ():
+        _found("affects", symbol=r.symbol, account=r.account, section="zero_cost", why=None)
     body, details = [], []
     for r in rows:
         why = "corp action" if r.looks_corp_action else "$0 cost"
@@ -728,21 +784,20 @@ def _write_purchases(args, txs, *, country, basis, types, journal,
             "the placeholders, then rename the file to end in .tt (e.g. "
             "purchases.tt) and `tjs run`; `tjs find-missing-"
             "history` should then drop the fixed positions.")
-    if root and _PL.shared_inputs(root) and any(
-            _inside(out, _PL.inputs_dir(root)) for out in targets.values()):
-        # The exports every year's project reads (lib/project_layout).
-        _P.para(f"Note: the drafts are in {_PL.shown(_PL.inputs_dir(root), root)}"
-                f"/, the exports folder every year's project shares: "
-                f"renamed to .tt, a purchase applies to every year.")
+    if root:
+        _say_shared_drafts(root, targets.values())
     return 1 if unchecked else 0
 
 
-def _inside(path, folder) -> bool:
-    try:
-        Path(path).resolve().relative_to(Path(folder).resolve())
-        return True
-    except (ValueError, OSError):
-        return False
+def _say_shared_drafts(root, paths) -> None:
+    """For each draft in the exports every year's project reads, the one
+    note of a file written there, the filed years it does not reach named
+    (lib/project_layout `shared_write_note`; TJ-5914)."""
+    from taxjson.lib.out import emit
+    for out in paths:
+        note = _PL.shared_write_note(root, out, draft=True)
+        if note is not None:
+            emit("note", note[0], prog="taxjson-missing-history", details=note[1])
 
 
 def _mh_args(argv):
@@ -805,6 +860,10 @@ def _mh_args(argv):
     ap.add_argument("--details", action="store_true",
                     help="also print each row's reasoning, the fix steps "
                          "and the walk-through (docs/output-style.md)")
+    ap.add_argument("--json", action="store_true",
+                    help="print the findings as one JSON document, each "
+                         "work-to-do row by its section (docs/settings.md, "
+                         "`tjs find-missing-history --json`), not the report")
     ap.add_argument("--late-rename", nargs=4, action="append", default=[],
                     metavar=("ACCOUNT", "SYMBOL", "DATE", "NEW"),
                     help="a trade in SYMBOL after its rename to NEW on "
@@ -822,6 +881,10 @@ def _mh_args(argv):
                          "its --year (a project's taxjson.toml decides "
                          "otherwise)")
     args = ap.parse_args(argv)
+    if args.json and args.write_purchases is not None:
+        ap.error("--json reports; --write-purchases writes drafts: give one")
+    if args.json and not args.year:
+        ap.error("--json lists what affects one tax year: give --year YYYY")
     return args
 
 
@@ -1139,7 +1202,7 @@ def _mh_print_covers(args, covers, country=None):
             if _shares else
             "`OPENING <date> <SYMBOL> -<qty> cost=unknown`"]
            if _opts else []))
-    for title, rows in (
+    for title, rows, section in (
             ((f"AFFECTS {yr_c} - covering the short is the disposition; "
               f"its gain or loss is missing ("
               + ("the run reports the buy by hand, out of the totals, "
@@ -1154,15 +1217,19 @@ def _mh_print_covers(args, covers, country=None):
               + "; add its short sale as a .tt line"
               + (f", or {_add}:" if _add else ":"))
              if yr_c else
-             "Broker-marked covers with no short in the data:", aff),
+             "Broker-marked covers with no short in the data:", aff,
+             "cover" if yr_c else None),
             ((f"NOT relevant to {yr_c} - an earlier year's cover, "
               f"reported by hand in its own year:" if by_hand else
               f"AFFECTS {yr_c} - an earlier year's cover: the books still "
-              f"carry it as a long, in this year's costs:"), old),
-            (f"NOT relevant to {yr_c} - later covers:", oth)):
+              f"carry it as a long, in this year's costs:"), old,
+             None if by_hand else "earlier_cover"),
+            (f"NOT relevant to {yr_c} - later covers:", oth, None)):
         if not rows:
             continue
         _P.heading(title)
+        for c in rows if section else ():
+            _found("affects", symbol=c.symbol, account=c.account, section=section, why=None)
         _table(["Symbol", "Account", "Date", "Unbacked", "Cost",
                 "Marker"],
                [[c.symbol, c.account, c.date, f"{c.unbacked_qty:.4f}",
@@ -1210,6 +1277,7 @@ def _mh_print_found(args, broker_shorts, stale_pairs, mh_name, stale, complete, 
                 f"totals:")
         for e in stale:
             _P.line(_entry_row(e, mh_name))
+            _found("remove", **_entry_found(e, mh_name))
             if DETAILS:
                 _P.para(stale_entry_message(e), "    ", "    ")
 
@@ -1225,6 +1293,7 @@ def _mh_print_found(args, broker_shorts, stale_pairs, mh_name, stale, complete, 
                 f"totals at the snapshot's cost; delete it:")
         for e in replaced:
             _P.line(_entry_row(e, mh_name))
+            _found("replaced", **_entry_found(e, mh_name))
             if DETAILS:
                 _P.para(f"{e.file_name}: the opening snapshot of {e.marker} "
                         f"replaces this line as it replaces the earlier "
@@ -1242,6 +1311,7 @@ def _mh_print_found(args, broker_shorts, stale_pairs, mh_name, stale, complete, 
                 f"of the totals); delete it:")
         for e in complete:
             _P.line(_entry_row(e, mh_name))
+            _found("stale", **_entry_found(e, mh_name))
             if DETAILS:
                 _P.para(stale_entry_message(e), "    ", "    ")
 
@@ -1255,6 +1325,7 @@ def _mh_print_found(args, broker_shorts, stale_pairs, mh_name, stale, complete, 
                 f"are sold:")
         body, details = [], []
         for r in zero_held:
+            _found("held", symbol=r.symbol, account=r.account)
             why = "corp action" if r.looks_corp_action else "$0 cost"
             body.append([r.symbol, r.account, r.currency or '?',
                          f"{r.still_held_qty:.4f}", f"{r.zero_cost_qty:.4f}",
@@ -1419,7 +1490,7 @@ def _mh_truncated(txs, args, yr, types, short_rows, _walked, _covered, mh_name, 
                         "it went short; InYr: this year's sales from it.")
             _print_section(f"AFFECTS {yr} - missing basis distorts this year's "
                            "gain; fix before filing:", affects, show_year_cols=True,
-                           year=yr, sizes=_sizes)
+                           year=yr, sizes=_sizes, affects=True)
             # Pairs the missing-history file already covers (the run
             # applies them) are not work still to do (R1-339).
             _print_section(f"COVERED by {mh_name} - the run applies these "
@@ -1478,7 +1549,8 @@ def _mh_zero_section(zero_rows, types, country, yr):
         _print_zero_section(
             (f"AFFECTS {yr} - sold this year against a $0 basis; the gain is "
              "overstated by the missing basis:") if yr
-            else "Acquired at $0 cost and sold (all history):", rel)
+            else "Acquired at $0 cost and sold (all history):", rel,
+            affects=bool(yr))
         if shel:
             _print_zero_section(_sheltered_title(yr, country), shel)
         if irr:
@@ -1623,10 +1695,11 @@ def _mh_fix_steps(_ik_rows, _late_rows, _short_open, _zero_open, country, _cost)
 
 
 @guard_main("taxjson-missing-history")
-def main(argv=None):
-    args = _mh_args(argv)
-    global _P, DETAILS, _IK_W, _LATE
-    _P = _Printer()
+def main(argv: Optional[List[str]] = None, *, said: Optional[Said] = None) -> Any:
+    args = with_said(_mh_args(argv), said)
+    global _P, DETAILS, _IK_W, _LATE, _FOUND
+    _P = _Printer(quiet=args.json)
+    _FOUND = {}
     DETAILS = bool(args.details)
     _IK_W = _in_kind_withdrawals(args.in_kind) if args.in_kind else {}
     _LATE = {}
@@ -1652,7 +1725,7 @@ def main(argv=None):
         _out.put("No transactions loaded.", file=sys.stderr)
         # An input that could not be read is exit 2, not the 'finding'
         # code (A2-0164).
-        return 2 if failed else 1
+        return EXIT_INPUT if failed else EXIT_FAILURE
     if args.account:
         # An --account no row carries (a typo, the wrong case) filtered
         # every finding away and printed the all-clear (audit S035-07).
@@ -1665,10 +1738,13 @@ def main(argv=None):
                   f"in the books: {', '.join(present) or 'none'})",
                   file=sys.stderr)
             # (several named: a list refused, exit 1 as `tjs` refuses one)
-            return 2 if len(args.account) == 1 else 1
+            return EXIT_INPUT if len(args.account) == 1 else EXIT_FAILURE
     unchecked = _mh_unchecked(failed, args)
 
     def _incomplete(rc):
+        # Every report ends here: --json prints its document.
+        if args.json:
+            _json_report(args, unchecked)
         if not unchecked:
             return rc
         _P.gap()
@@ -1690,7 +1766,7 @@ def main(argv=None):
         basis = tax_date_near(args.files[0])
     except CountryError as e:
         _out.put(f"taxjson-missing-history: taxjson.toml: {e}", file=sys.stderr)
-        return 2
+        return EXIT_INPUT
     country, _cost, basis = _mh_country(args, basis)
     journal = _mh_journal(args, txs)
     txs = _mh_drop_covers(args, txs, types, country)
@@ -1726,16 +1802,16 @@ def main(argv=None):
             _P.gap()
             _P.para(_WALK_THROUGH)
         if stale or covers or complete or zero_held:
-            return _incomplete(0)
+            return _incomplete(EXIT_OK)
         if unchecked:
             _P.gap()
             _P.para(f"No missing-cost-basis issues found{scope} in the "
                     f"books that loaded.")
-            return _incomplete(0)
+            return _incomplete(EXIT_OK)
         _P.gap()
         _P.para(f"No missing-cost-basis issues found{scope}: no negative "
                 "holdings, no $0-cost corp-action shares sold, no mergers.")
-        return 0
+        return _incomplete(EXIT_OK)
 
     yr = args.year
     _ph, _walked, _logged = _mh_covered_by(args, yr, short_rows, txs, types, journal, basis,
@@ -1765,9 +1841,9 @@ def main(argv=None):
         if not DETAILS:
             _mh_fix_acts(short_rows, _covered, _ik_rows, _late_rows, _short_open, _zero_open,
                          _cost)
-            return _incomplete(0)
+            return _incomplete(EXIT_OK)
         _mh_fix_steps(_ik_rows, _late_rows, _short_open, _zero_open, country, _cost)
-    return _incomplete(0)
+    return _incomplete(EXIT_OK)
 
 
 if __name__ == "__main__":

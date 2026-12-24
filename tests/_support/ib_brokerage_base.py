@@ -38,9 +38,10 @@ class _Tmp(unittest.TestCase):
 
 class _Brokerage(_Tmp):
 
-    def _run(self, files, *extra):
+    def _parse(self, files, *extra):
+        """taxjson-brokerage over {name: text}: the finished process."""
         paths = [str(self._write(t, n)) for n, t in files.items()]
-        r = subprocess.run(
+        return subprocess.run(
             python_module_argv('taxjson.bin.taxjson_brokerage',
                                ['--brokerage', 'ib', '--country', 'canada',
                                 '--account', 'margin', '--account-type',
@@ -48,8 +49,23 @@ class _Brokerage(_Tmp):
                                 '--strict', *extra, *paths]),
             capture_output=True, text=True,
             env=dict(os.environ, TAXJSON_WIDTH='0'))
+
+    def _run(self, files, *extra):
+        r = self._parse(files, *extra)
         self.assertEqual(r.returncode, 0, r.stderr)
         return json.loads(r.stdout)['transactions'], r.stderr
+
+    def _books(self, files, *extra):
+        """The rows the run's dedup keeps (`plan_dedup`, with each
+        statement's broker accounts) of taxjson-brokerage's over `files`,
+        and its stderr."""
+        from taxjson.bin.taxjson_sort import plan_dedup
+        r = self._parse(files, *extra)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        doc = json.loads(r.stdout)
+        rows = doc['transactions']
+        plan = plan_dedup(rows, doc['metadata'].get('source_accounts'))
+        return [rows[i] for i in plan.keep], r.stderr
 
 
 def _buy(acct, when='2025-01-06, 10:00:00', qty=10, comm=-1):

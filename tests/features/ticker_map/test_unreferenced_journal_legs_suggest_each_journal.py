@@ -35,6 +35,7 @@ from pathlib import Path
 
 from _style import CapturedWidth
 from _support.transfer_registered import _TAXABLE, _cli, _project
+from _planted_rates import as_a_run_wrote
 
 _WIDTH = CapturedWidth()
 
@@ -86,6 +87,7 @@ class TestAmbiguousJournalLegs(unittest.TestCase):
                 rates.append(f"{d} 12:00:00 USD CAD 1.3 boc")
                 d += timedelta(days=1)
             (root / "work/to_base.csv").write_text("\n".join(rates) + "\n")
+            as_a_run_wrote(root / "work/to_base.csv")    # a refresh writes over it (TJ-6212)
             _cli(root, "run", "--no-input")
             return json.loads(_cli(root, "journals", "--json").stdout)
 

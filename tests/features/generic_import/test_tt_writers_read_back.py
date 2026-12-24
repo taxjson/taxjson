@@ -401,7 +401,7 @@ class TestEventsViewIncomeFacts(unittest.TestCase):
 
         def divs(book, year):
             r = run_gains(book, req=GainsRequest(country="canada",
-                                                 year=year))
+                                                 year=year), unconverged='caller')
             return {s: v["total_div"] for s, v in r["by_ticker"].items()}
         for year in (2024, 2025):
             self.assertEqual(divs([TaxTransaction(**back)], year),

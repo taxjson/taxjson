@@ -241,9 +241,9 @@ class TestCloseYearNeedsNoStandInProvince(unittest.TestCase):
         self.assertTrue(any("federal" in n.lower() and "province" in n
                             for n in fed["notes"]), fed["notes"])
 
-    def _lock_argv(self, settings_extra):
-        import subprocess
+    def _lock_inputs(self, settings_extra):
         from unittest import mock
+        from _support.cli_captured_runs import handed
         from taxjson.cli import file as cli_file
         from taxjson.pipeline import config as pipeline_config
         from taxjson.lib.tax_estimate import estimate_canada
@@ -251,32 +251,31 @@ class TestCloseYearNeedsNoStandInProvince(unittest.TestCase):
         prov = "BC" if "BC" in settings_extra else None
         r = estimate_canada(province=prov, **self._EST)
 
-        def fake(argv, capture_output=False, **_k):
-            if "estimate" not in argv:      # close-year's carryover ledger
-                return subprocess.CompletedProcess(argv, 1, "", "")
-            seen["argv"] = list(argv)
-            return subprocess.CompletedProcess(
-                argv, 0, json.dumps({"estimate": r}), "")
+        def fake(root, **inputs):
+            # The estimate is a function call, its inputs arguments (TJ-5915),
+            # its document handed over (TJ-5921).
+            seen["inputs"] = inputs
+            return handed({"estimate": r})
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             (root / "taxjson.toml").write_text(_BASE + settings_extra
                                                + _ACCT)
             cfg = pipeline_config.load_config(root)
-            with mock.patch("taxjson.pipeline.dispatch.run_cmd", fake):
+            with mock.patch("taxjson.cli.estimate._estimate_run", fake):
                 block = cli_file._carryforwards_for_lock(root, cfg)
-        return seen["argv"], block
+        return seen["inputs"], block
 
     def test_close_year_without_province_is_federal_only(self):
-        argv, block = self._lock_argv("")
-        self.assertIn("--federal-only", argv)
-        self.assertNotIn("--province", argv)
+        inputs, block = self._lock_inputs("")
+        self.assertIs(inputs["federal_only"], True)
+        self.assertIsNone(inputs["province"])
         self.assertIsNone(block["minimum_tax"]["province"])
         self.assertNotIn("recovered_provincial", block["minimum_tax"])
 
     def test_close_year_uses_the_project_province(self):
-        argv, block = self._lock_argv('province = "BC"\n')
-        self.assertNotIn("--federal-only", argv)
-        self.assertNotIn("--province", argv)       # read from [settings]
+        inputs, block = self._lock_inputs('province = "BC"\n')
+        self.assertIs(inputs["federal_only"], False)
+        self.assertIsNone(inputs["province"])       # read from [settings]
         self.assertEqual(block["minimum_tax"]["province"], "BC")
 
 

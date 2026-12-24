@@ -42,7 +42,6 @@ FORMS = {
 _ROW = "row"
 _ROW_QUOTED = re.compile(r'(?:^|(?<=\s))row="((?:[^"\\]|\\.)*)"(?=\s|$)')
 _ROW_RE = re.compile(r"^.*[^:]:[1-9]\d*$")
-_ROW_BARE = re.compile(r"^[^\s#\"'\\]+$")
 COMPLETE = "complete"
 MOVE_HOW = ("own", "kept", "spot")
 
@@ -60,10 +59,11 @@ class CashLineError(ValueError):
 def row_token(row: str) -> str:
     """`row=<file:line>` as a CASHMOVE line takes it and every message
     prints it: the row as it is, or in double quotes where the file's
-    name holds what the line's words are split at or a quote (`_ROW`)."""
-    if _ROW_BARE.match(row):
-        return f"{_ROW}={row}"
-    return _ROW + '="' + row.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    name holds what the line's words are split at or a quote (`_ROW`).
+    The one rule of every `row=` (lib/brokerages/base `row_token`: an
+    UNBOOKED row's key is written so too)."""
+    from taxjson.lib.brokerages.base import row_token as _token
+    return _token(row)
 
 
 def _take_row(line: str) -> Tuple[str, Optional[str]]:
@@ -90,6 +90,18 @@ def _line_row(quoted: Optional[str], keys: Dict[str, str], where: str,
     if quoted is not None and _ROW in keys:
         raise CashLineError(f"{where}{kw}: {_ROW}= given twice: {shown!r}")
     row = quoted if quoted is not None else keys.pop(_ROW, None)
+    from taxjson.lib.brokerages.base import legacy_row_key, row_key_parts
+    if row is not None and (row_key_parts(row) is not None or legacy_row_key(row)):
+        # An UNBOOKED row's key (FILE:LINE:HASH, backlog TJ-5652; an older
+        # taxjson's of 8 hex digits too, TJ-6004): it names a row the
+        # parse left out, which a row line books.
+        raise CashLineError(
+            f"{where}malformed {kw} line — {_ROW}={row!r} is an UNBOOKED "
+            f"row's key (<file:line:hash>): it goes on the .tt row line "
+            f"that books the row (BUYSELL, DIVIDEND, INTEREST ...); a "
+            f"{kw} line's {_ROW}= names a cash move as the ledger's "
+            f"messages name it, <file:line> (expected `{FORMS[kw]}`): "
+            f"{shown!r}")
     if row is not None and not _ROW_RE.match(row):
         raise CashLineError(
             f"{where}malformed {kw} line — {_ROW}={row!r} is not a broker's "
@@ -341,3 +353,34 @@ def flow(date: str, ccy: str, amount: float, *,
     return {"kind": "FLOW", "date": date, "settle": settle or date,
             "currency": ccy, "amount": amount, "where": where,
             "account": account, "desc": desc, "origin": "broker"}
+
+
+def refund(date: str, ccy: str, amount: float, *, booked: bool,
+           settle: Optional[str] = None, where: str = "", account: str = "",
+           desc: str = "", row: Optional[str] = None) -> Dict[str, Any]:
+    """A commission refund row under a cash activity (an RBC or Questrade
+    trade rebate: backlog TJ-5689), marked `refund`. One no trade took
+    ("unbooked") is a FLOW, cash received at the day's rate. One netted
+    into its trade ("booked") is no move of its own: a PARKED event, which
+    no ledger walks (the trade's row carries the cash,
+    `commission_refunds`). Either way the row is no deposit, and a .tt
+    CASHMOVE line written for it when it was read as one is refused by
+    name (lib/cash_events `apply_declarations`, `refund_text`). `row`: the
+    key of the UNBOOKED line of one no trade took (FILE:LINE:HASH), kept as
+    `_row`, an underscore key no listing prints: the .tt line that books
+    the row is held against this event by it (lib/cash_events
+    `unbooked_refunds`), never by the file's shown name and line, which two
+    exports can share."""
+    if booked:
+        ev = {"kind": "PARKED", "date": date, "settle": settle or date,
+              "currency": ccy, "amount": amount, "where": where,
+              "account": account, "desc": desc, "origin": "broker",
+              "text": f"{amount:+,.2f} {ccy} {desc}: netted into the trade it "
+                      f"refunds, whose row carries its cash (no move of its own)"}
+    else:
+        ev = flow(date, ccy, amount, settle=settle, where=where,
+                  account=account, desc=desc)
+    ev["refund"] = "booked" if booked else "unbooked"
+    if row and not booked:
+        ev["_row"] = row
+    return ev

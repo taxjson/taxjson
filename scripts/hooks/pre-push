@@ -18,8 +18,19 @@
 # or a fast-lane request — named channels-YYYYMMDDTHHMMSSZ, made by
 # scripts/promote.sh (docs/releasing.md, "How a release reaches the
 # public repo") — annotated, and on main (the remote's main, or the main this same push
-# sends) — and a tag is never deleted or moved. `git push --tags` once
-# published tags that were never meant to be public; scripts/release.sh
+# sends) — and a tag is never moved, nor deleted, but for a release tag the
+# public repo does not have (the remote `public`, read alone: no setting
+# points this check elsewhere; its address must be the public repository
+# publish.toml names, `public = "owner/name"` on GitHub, so a remote pointed
+# at another repository, an old mirror with release tags, stops it (backlog
+# TJ-5731); and it must list release tags, so one that reaches an empty
+# repository stops it too): deleting that one from the
+# dev repo cancels a release still waiting for the publisher, and only
+# scripts/release.sh vX.Y.Z --cancel deletes it (TAXJSON_RELEASE_CANCEL names
+# the one tag of its push), as it also records the cancel, which release.sh
+# and promote.sh read (backlog TJ-5666). A published release is never
+# deleted, and none is when the public repo cannot be read. `git push --tags`
+# once published tags that were never meant to be public; scripts/release.sh
 # pushes the one tag by name (docs/releasing.md).
 # Bypass knowingly: git push --no-verify
 set -uo pipefail
@@ -30,6 +41,50 @@ z=0000000000000000000000000000000000000000
 me="$(git config user.name || true) <$(git config user.email || true)>"
 refuse() { echo "pre-push: refusing to publish $1 — $2" >&2; exit 1; }
 input="$(cat)"
+# on_github URL SLUG: URL is the address of the GitHub repository SLUG
+# (owner/name): https, ssh or scp-like, with .git and a last / or not, in
+# any case. An address with anything more (a user name in https, a port)
+# is not taken.
+on_github() {
+  local u s
+  u="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"; s="$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')"
+  u="${u%/}"; u="${u%.git}"
+  case "$u" in
+    "https://github.com/$s"|"ssh://git@github.com/$s"|"git@github.com:$s") return 0 ;;  # pii-ok: git's SSH user, not a mailbox
+  esac
+  return 1
+}
+# delete_refused NAME URL: why deleting tag NAME (pushed to URL) is refused
+# (nothing: a release tag the public repo does not have, never published).
+delete_refused() {
+  local url tags slug u NL='
+'
+  [[ "$1" =~ ^v[0123456789]+\.[0123456789]+\.[0123456789]+$ ]] || { echo "deleting a tag — only a release tag the public repo does not have is deleted"; return; }
+  [ "${TAXJSON_RELEASE_CANCEL:-}" = "$1" ] \
+    || { echo "deleting a release tag — cancel a release with scripts/release.sh $1 --cancel, which deletes its tag and records the cancel (a tag deleted by hand leaves the version looking prepared)"; return; }
+  url="$(git remote get-url public 2>/dev/null)" \
+    || { echo "deleting a tag — a published release is never deleted, and with no remote 'public' this one cannot be told unpublished"; return; }
+  if [ "$remote" = public ] || [ "${2:-}" = "$url" ]; then
+    echo "deleting a tag on the public repo — a published release is never deleted"; return
+  fi
+  # Its address as configured (each one), before any url.<base>.insteadOf:
+  # the public repository publish.toml names (TJ-5731). Not read: a
+  # url.<base>.insteadOf rule (this repository's, or the user's or system's
+  # git config) that rewrites that address, as the tests' rules do to reach a
+  # repository of their own, still sends `git ls-remote public` elsewhere:
+  # a stray one could make a published release look unpublished.
+  slug="$(sed -n 's/^public[[:space:]]*=[[:space:]]*"\([^"]*\)"[[:space:]]*$/\1/p' "$root/publish.toml" 2>/dev/null | sed -n 1p)"
+  [ -n "$slug" ] \
+    || { echo "deleting a tag — publish.toml names no public repository (public = \"owner/name\"), so the remote 'public' cannot be told to be it, nor this one unpublished"; return; }
+  while read -r u; do
+    on_github "$u" "$slug" \
+      || { echo "deleting a tag — the remote 'public' is not the public repository publish.toml names (github.com/$slug), so this one cannot be told unpublished"; return; }
+  done <<< "$(git config --get-all remote.public.url)"
+  tags="$(git ls-remote public 'refs/tags/v*' 2>/dev/null | sed -n 's#^[0-9a-f]*[[:space:]]refs/tags/\(v[0-9][0-9.]*\)$#\1#p')" \
+    || { echo "deleting a tag — the public repo's tags could not be read, so this one cannot be told unpublished"; return; }
+  [ -n "$tags" ] || { echo "deleting a tag — the remote 'public' lists no release tag, so it is not the public repo and this one cannot be told unpublished"; return; }
+  case "$NL$tags$NL" in *"$NL$1$NL"*) echo "deleting a tag — a published release is never deleted (roll a channel back with scripts/promote.sh)" ;; esac
+}
 
 # ---- tag guard ----------------------------------------------------------
 pushed_main=""
@@ -44,10 +99,10 @@ while read -r local_ref local_sha remote_ref remote_sha; do
   name="${remote_ref#refs/tags/}"
   why=""
   if [ "$local_sha" = "$z" ]; then
-    why="deleting a tag — a published release is never deleted (roll a channel back with scripts/promote.sh)"
+    why="$(delete_refused "$name" "${2:-}")"
   elif [ -n "$remote_sha" ] && [ "$remote_sha" != "$z" ]; then
     why="moving a tag the remote already has — a published release is never moved"
-  elif ! [[ "$name" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ || "$name" =~ ^channels-[0-9]{8}T[0-9]{6}Z$ ]]; then
+  elif ! [[ "$name" =~ ^v[0123456789]+\.[0123456789]+\.[0123456789]+$ || "$name" =~ ^channels-[0123456789]{8}T[0123456789]{6}Z$ ]]; then
     why="not a release tag (vX.Y.Z) or a fast-lane tag (channels-YYYYMMDDTHHMMSSZ)"
   elif [ "$(git cat-file -t "$local_sha" 2>/dev/null)" != tag ]; then
     why="a lightweight tag — a release is an annotated tag (scripts/release.sh makes one)"

@@ -26,9 +26,9 @@ import sys
 import tempfile
 import time
 import unittest
-from pathlib import Path
 from _style import CapturedWidth
 import _paths
+from _support.tt_projects import typed_tt_project as _project
 
 
 # Captured output (TAXJSON_WIDTH=0, as scripts/ci.sh runs the suite):
@@ -54,24 +54,6 @@ def _cli(root, *args):
         [sys.executable, "-m", "taxjson.bin.taxjson_run", "-C", str(root),
          *args], cwd=REPO_ROOT, capture_output=True, text=True, env=e,
         stdin=subprocess.DEVNULL)
-
-
-def _config(year, accounts, extra=""):
-    t = (f'[settings]\nyear = {year}\ncountry = "canada"\n'
-         f'base_currency = "CAD"\nsource_currencies = []\n{extra}')
-    for n, ty in accounts:
-        t += f'[accounts.{n}]\ntype = "{ty}"\n'
-    return t
-
-
-def _project(tmp, accounts, tts, year=2024, extra=""):
-    root = Path(tmp)
-    (root / "taxjson.toml").write_text(_config(year, accounts, extra))
-    for acct, text in tts.items():
-        d = root / "inputs" / acct
-        d.mkdir(parents=True, exist_ok=True)
-        (d / f"{acct}.tt").write_text(text)
-    return root
 
 
 def _age(root, seconds=30):
@@ -156,7 +138,7 @@ class TestStaleBooksBannerEverywhere(unittest.TestCase):
             s = _cli(root, "sum")
             self.assertEqual(s.returncode, 1, s.stdout)
             self.assertEqual(s.stderr.count("not the clean result"), 0)
-            self.assertIn("older than the inputs", s.stderr)
+            self.assertIn("inputs changed since the last full run", s.stderr)
 
 
 # ---------------------------------------------------------------- A2-0685

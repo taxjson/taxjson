@@ -113,7 +113,8 @@ class TestSchedule3Amounts(unittest.TestCase):
         self.assertEqual(r["outlays"], 7.0)
         self.assertEqual(r["acb"], 7000.0)
         self.assertEqual(r["gain"], 1993.0)
-        tot = FE.filing_totals(ents, 2025)
+        from taxjson.lib.filing_figures import filing_totals
+        tot = filing_totals(ents, 2025)
         self.assertEqual((tot["proceeds"], tot["outlays"], tot["acb"]),
                          (9000.0, 7.0, 7000.0))
         self.assertEqual(rep["lines"][0]["proceeds"], 9000.0)

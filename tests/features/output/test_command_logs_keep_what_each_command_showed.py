@@ -54,7 +54,7 @@ def _env(**extra):
 # questions asked by input() itself, as before the logs.
 _UNTEED = ("import contextlib, runpy\n"
            "from taxjson.lib import command_log\n"
-           "command_log.console = lambda nested=False: contextlib.nullcontext()\n"
+           "command_log.console = lambda: contextlib.nullcontext()\n"
            "def _plain(prompt='', stream=None):\n"
            "    if stream is None:\n"
            "        return input(prompt)\n"
@@ -865,14 +865,14 @@ class TestTheBooksStayCurrent(unittest.TestCase):
         # `tjs sum` refuses books older than their inputs.
         rc, _, err = _tjs("-C", year, "sum")
         self.assertEqual(rc, 0, err.decode()[-2000:])
-        self.assertNotIn(b"older than the inputs", err)
+        self.assertNotIn(b"inputs changed since the last full run", err)
         # The check itself: an input that moves a figure is seen.
         cfg = year / "taxjson.toml"
         cfg.write_text(re.sub(r'(?m)^tax_date\s*=.*$', 'tax_date = "trade"',
                               cfg.read_text(encoding="utf-8")), encoding="utf-8")
         rc, _, err = _tjs("-C", year, "sum")
         self.assertEqual(rc, 1)
-        self.assertIn(b"older than the inputs", err)
+        self.assertIn(b"inputs changed since the last full run", err)
 
     def test_clean_keeps_logs(self):
         _, year, _ = _project()

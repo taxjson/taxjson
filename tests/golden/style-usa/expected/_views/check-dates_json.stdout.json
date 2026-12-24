@@ -1,4 +1,8 @@
 {
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "checked": 57,
   "counts": {},
   "errors": 0,

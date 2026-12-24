@@ -21,11 +21,9 @@ import unittest
 from pathlib import Path
 
 from tax_rules.dual import cli
-ACCT = "55500001"  # pii-ok
+import functools
+from _support.qt_projects import qt_margin_project
 
-_QT = ("Transaction Date,Settlement Date,Action,Symbol,Description,Quantity,"
-       "Price,Gross Amount,Commission,Net Amount,Currency,Account #,"
-       "Activity Type,Account Type\n")
 _ROWS = [
     "2025-01-15 09:30:00 AM,2025-01-16 12:00:00 AM,Buy,XAW.TO,XAW ETF,"
     "100,10.00,-1000.00,0.00,-1000.00,CAD,{a},Trades,Individual margin",
@@ -36,13 +34,8 @@ _TOML = ('[settings]\nyear = 2025\ncountry = "canada"\n'
          'base_currency = "CAD"\nsource_currencies = []\nprovince = "ON"\n\n'
          '[accounts.margin]\ntype = "taxable"\n')
 
-
-def _project(root: Path) -> Path:
-    (root / "inputs" / "margin").mkdir(parents=True)
-    (root / "inputs" / "margin" / "questrade.csv").write_text(
-        _QT + "\n".join(r.format(a=ACCT) for r in _ROWS) + "\n")
-    (root / "taxjson.toml").write_text(_TOML)
-    return root
+# (the shared builder with this module's taxjson.toml and rows)
+_project = functools.partial(qt_margin_project, toml=_TOML, rows=_ROWS)
 
 
 class TestTvExchangeMapLeftover(unittest.TestCase):

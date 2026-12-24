@@ -659,19 +659,17 @@ class TestLateRenameShort(unittest.TestCase):
     def test_checklist_step_names_the_fix(self):
         from types import SimpleNamespace
         from taxjson.lib import checklist as CL
-        out = ("AFFECTS 2025 - missing basis distorts this year's gain; "
-               "fix before filing:\n"
-               "Symbol  Account  Cur  PeakShort\n"
-               "-------------------------------\n"
-               "ZZX.TO  margin   CAD   -50.0000\n"
-               "  a trade in ZZX.TO after its rename to ZZY.TO on "
-               "2025-05-01: the broker booked\n"
-               "  the renamed shares under the old ticker.\n"
-               "QZW.TO  margin   CAD   -30.0000\n"
-               "  the in-kind withdrawal rrsp → margin of 30 on "
-               "2025-05-20 brought these\n"
-               "QZV.TO  margin   CAD   -10.0000\n"
-               "\n")
+        # find-missing-history --json, which the step reads (TJ-5694): each
+        # AFFECTS row's `why`, the detail line its text prints with --details.
+        out = json.dumps({"schema_version": 1, "year": 2025, "accounts": None,
+                          "affects": [
+                              {"symbol": "ZZX.TO", "account": "margin", "section": "truncated",
+                               "why": "rename"},
+                              {"symbol": "QZW.TO", "account": "margin", "section": "truncated",
+                               "why": "in_kind"},
+                              {"symbol": "QZV.TO", "account": "margin", "section": "truncated",
+                               "why": None}],
+                          "remove": [], "stale": [], "replaced": [], "not_checked": []})
         ctx = SimpleNamespace(sub=lambda *a, **k: (0, out, ""), year=2025)
         r = CL.d_missing_history(ctx)
         self.assertEqual(r.status, "attention")
@@ -750,6 +748,8 @@ def _xl_project(td, files, accounts):
         d += _dt.timedelta(days=1)
     (root / "work").mkdir(exist_ok=True)
     (root / "work" / "to_base.csv").write_text("\n".join(lines) + "\n")
+    from _planted_rates import as_a_run_wrote
+    as_a_run_wrote(root / "work" / "to_base.csv")   # a refresh writes over it (TJ-6212)
     return root
 
 

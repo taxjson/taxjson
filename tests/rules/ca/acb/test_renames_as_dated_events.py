@@ -146,11 +146,11 @@ class TestRadarDatedRename(unittest.TestCase):
 class TestTickerMapRenameLines(unittest.TestCase):
 
     def _parse(self, text):
-        from taxjson.lib.map_file import _parse_map_file
+        from taxjson.lib.map_file import parse_map_file
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "ticker.map"
             p.write_text(text)
-            return _parse_map_file(p)
+            return parse_map_file(p)
 
     def test_dated_and_undated(self):
         tmap, problems, _ = self._parse(

@@ -3,9 +3,8 @@ gains-cra (of Before you file). Both read the books `tjs sum` and `tjs
 form-export` read and show each disposition in the filed form's cells
 for that one sale (lib/tax_forms `disposition_cells`, `form8949_row`),
 so a sale has one set of cents in every report, and their totals are
-`tjs sum`'s RETURN row (cli/estimate `_return_figures`)."""
+`tjs sum`'s RETURN row (lib/filing_figures `return_figures`)."""
 import argparse
-import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -13,40 +12,45 @@ from taxjson.project.accounts import account_of, accounts_of
 from taxjson.project.settings import settings_of
 from taxjson.lib.cli_diag import note
 from taxjson.lib.country import is_usa
+from taxjson.lib.filing_figures import DispositionsRefused, load_dispositions
 from taxjson.lib.in_kind import in_kind_unbooked
-from taxjson.lib.out import Doc
 from taxjson.lib import out as _out
 from taxjson.model import money as M
 
+from taxjson.cli.books_checks import (
+    _refuse_books_older_than_inputs, _warn_artifact_year, _warn_run_state,
+    note_books,
+)
 from taxjson.cli.common import (
     _accounts, _base_currency, _basis_label, _gains_files_of, _gains_row_date, _ISO_DATE_RE,
-    _load_json_or_die, _refuse_books_older_than_inputs, _require_listed, _settle_basis,
+    _load_json_or_die, _require_listed, _settle_basis,
     _unanswered_covers, _uncovered_sales, _view_msg, _view_scope,
-    _warn_accounts_without_books, _warn_artifact_year, _warn_run_state, _work_read_why,
+    _warn_accounts_without_books,
     _PERIOD_HELP, _add_instrument_filters,
 )
 from taxjson.cli.file import _taxable_gains_argv
 from taxjson.cli.listings import _instrument_filter
-from taxjson.pipeline.config import load_config, load_settings
+from taxjson.pipeline.config import _country, load_config, load_settings
 from taxjson.pipeline.inputs import _base
 from taxjson.pipeline.messages import _cmd_prog, _details, _die, _die_input
-from taxjson.pipeline.sanity import _json_out
+from taxjson.lib.json_contract import said_by
+from taxjson.lib.json_out import SORTED, json_out
 from taxjson.pipeline.stages import _tax_date_basis
 
 
 def _gains_base_filing(root: Path, files: Dict[str, Path], keep: Any, sym_filter: Any,
                        names: Optional[Tuple[str, ...]], taxable_of: Dict[str, bool]
                        ) -> Tuple[Optional[Dict[str, Any]], str]:
-    """`tjs sum --json`'s filing block for these books (cli/estimate
-    `_return_figures`, the one computation: its `totals`, `lines` or
+    """`tjs sum --json`'s filing block for these books (lib/filing_figures
+    `return_figures`, the one computation: its `totals`, `lines` or
     `parts_8949`, `engine_gain_unrounded`, `engine_denied_unrounded`,
     `date_basis`) and the command that prints it (`tjs sum` with the
     accounts `names`, an ACCOUNT list's comma-joined: the same figures);
     or None and what stands there instead, when the window is not the
     project's tax year, an instrument filter narrows it or no account
     shown is taxable."""
-    from taxjson.cli.estimate import _return_figures
-    from taxjson.project.settings import settings_of
+    from taxjson.cli.estimate import _refuse_unfiled
+    from taxjson.lib.filing_figures import return_figures
     if sym_filter is not None or not (root / "taxjson.toml").is_file():
         return None, ("For the return: tjs sum, the tax year's sales of every instrument in "
                       "the taxable accounts; this view shows fewer.")
@@ -60,9 +64,13 @@ def _gains_base_filing(root: Path, files: Dict[str, Path], keep: Any, sym_filter
                       f"{'is' if len(files) == 1 else 'are'} sheltered.")
     accts = accounts_of(cfg)
     taxable = {n for n, ok in taxable_of.items() if ok}
-    (_y, is_us, date_key, _rows, line_rows, _6781, filing_total, engine_gain, _gap,
-     engine_denied, _dgap, _dl) = _return_figures(files, root, cfg, accts, taxable, {},
-                                                  False, st.year)
+    try:
+        (_y, is_us, date_key, _rows, line_rows, _6781, filing_total, engine_gain, _gap,
+         engine_denied, _dgap, _dl) = return_figures(
+            files, accts, taxable, {}, False, year=st.year, country=_country(st),
+            tax_date=_tax_date_basis(st))
+    except DispositionsRefused as e:
+        _refuse_unfiled(e, root)
     return {"command": "tjs sum" + (f" {','.join(names)}" if names else ""),
             "totals": filing_total, ("parts_8949" if is_us else "lines"): line_rows,
             "engine_gain_unrounded": engine_gain,
@@ -80,7 +88,7 @@ def cmd_gains_base(args: argparse.Namespace) -> None:
     ACCOUNT`'s: an ACCOUNT list's accounts, each with books, or exit 1).
     Books older than the inputs are refused as `tjs sum` refuses them."""
     from taxjson.cli.estimate import _refuse_sum_books
-    from taxjson.cli.common import _warn_run_state
+    from taxjson.cli.books_checks import _warn_run_state
     from taxjson.lib import gains_base as _GB
     from taxjson.lib.json_input import gains_row_kind
     from taxjson.lib.tax_forms import DIGITAL_ASSET_BOXES_FROM
@@ -99,7 +107,7 @@ def cmd_gains_base(args: argparse.Namespace) -> None:
     _refuse_sum_books(root)
     cfg = load_config(root, missing_ok=True)
     if cfg:
-        _warn_run_state(root, cfg)
+        note_books(args, _warn_run_state(root, cfg))
     if names is None:
         _warn_accounts_without_books(root, set(files), "gains-base", "books")
     accts = accounts_of(cfg)
@@ -148,10 +156,10 @@ def cmd_gains_base(args: argparse.Namespace) -> None:
     currency = _base_currency(root)
     basis = _basis_label(root, files)
     if getattr(args, "json", False):
-        _json_out(_GB.json_doc(rows, tot, currency=currency, scope=scope, basis=basis,
+        json_out(_GB.json_doc(rows, tot, currency=currency, scope=scope, basis=basis,
                                filing=filing, unknown_cost=manual, us=us,
                                account_names=names),
-                  schema="gains-base")
+                  schema="gains-base", said=said_by(args))
         return
     _out.render(_GB.render(rows, tot, currency=currency, scope=scope, basis=basis,
                            filing=filing, why=why, prefix=len(files) != 1, us=us,
@@ -159,13 +167,14 @@ def cmd_gains_base(args: argparse.Namespace) -> None:
                 details=_details(args))
 
 
-def _gains_cra_books(cache: Path, acct: str) -> Tuple[Dict[str, Dict[str, Any]],
-                                                       Dict[str, List[Dict[str, Any]]],
-                                                       Dict[str, Dict[str, Any]], str]:
+def _gains_cra_books(cache: Path, acct: str, crypto: Optional[bool] = None
+                     ) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, List[Dict[str, Any]]],
+                                Dict[str, Dict[str, Any]], str]:
     """One account's books `tjs gains-cra` reads beside its gains file,
     each by row id: the base-currency book the gains were computed from
     (the trade's currency and its dates), the native gains rows,
-    the parsed native transactions (pipeline/run `_native_tx_file`), and
+    the parsed native transactions (pipeline/run `_native_tx_file`, of the
+    account's kind `crypto`), and
     why the native gains are missing ('' when read). A file that cannot
     be read is as missing: the rows say so."""
     from taxjson.lib.json_input import read_rows_doc
@@ -186,7 +195,8 @@ def _gains_cra_books(cache: Path, acct: str) -> Tuple[Dict[str, Dict[str, Any]],
     raw: Dict[str, List[Dict[str, Any]]] = {}
     for t in raw_rows or []:
         raw.setdefault(str(t.get("id")), []).append(t)
-    native = {str(t.get("id")): t for t in by_id(_native_tx_file(cache, acct)) or []}
+    native = {str(t.get("id")): t
+              for t in by_id(_native_tx_file(cache, acct, crypto)) or []}
     why = "" if raw_rows is not None else f"no readable {acct}_raw_gains.json"
     return base, raw, native, why
 
@@ -253,11 +263,10 @@ def cmd_gains_cra(args: argparse.Namespace) -> None:
     (TJ-5337): --details, still accepted, changes nothing but its `Info:`
     line on stderr (`_gains_cra_everything`)."""
     from taxjson.bin import taxjson_form_export as _FE
+    from taxjson.cli.estimate import _refuse_unfiled
     from taxjson.lib import gains_cra as _GC
     from taxjson.lib import readiness as _RD
     from taxjson.lib.exchange_rates import load_exchange_rates
-    from taxjson.lib.json_contract import versioned
-    from taxjson.lib.json_input import dump_filing_json
     from taxjson.lib.tax_forms import mark_crypto
 
     _gains_cra_everything(args)
@@ -289,7 +298,7 @@ def cmd_gains_cra(args: argparse.Namespace) -> None:
                             + ("name." if len(names) == 1 else
                                "names (an account with no inputs has no books)."))
     _warn_artifact_year(files, year)
-    state_probs = _warn_run_state(root, cfg)
+    state_probs = note_books(args, _warn_run_state(root, cfg))
     date_key = "date" if _tax_date_basis(settings) == "trade" else "date_settle"
     rates_path = cache / "to_base.csv"
     try:
@@ -303,15 +312,16 @@ def cmd_gains_cra(args: argparse.Namespace) -> None:
     tainted = 0
     for n, p in sorted(files.items()):
         try:
-            ents, skipped = _FE.load_dispositions([p], year, date_key)
+            ents, skipped = load_dispositions([p], year, date_key)
             manual += _FE.load_manual_rows([p], year, date_key)
         except (OSError, ValueError) as e:
-            _die_input(f"{n}: could not read dispositions from {_work_read_why(p, e, root)}",
-                       "Re-run `tjs run` to rebuild it.")
+            # Its FOR THE RETURN rows are the filing figures (TJ-5911): refused
+            # as `tjs sum` refuses the file, the fix said once (TJ-5912).
+            _refuse_unfiled(DispositionsRefused(n, p, e, unreadable=True), root)
         if account_of(accts, n).crypto:
             ents = mark_crypto(ents)
         tainted += skipped
-        books = _gains_cra_books(cache, n)
+        books = _gains_cra_books(cache, n, account_of(accts, n).crypto if n in accts else None)
         natives += [_gains_cra_native(e, books, history, base_cur) for e in ents]
         entries += ents
     manual = [dict(m, cover_cost=M.shown(_FE.manual_figures(m)[1], 2),
@@ -343,8 +353,7 @@ def cmd_gains_cra(args: argparse.Namespace) -> None:
             conservation=_RD.conservation_lines(paths), in_kind_unbooked=ik,
             unconsumed_premium=_RD.unconsumed_premium_lines(paths),
             unsettled_compensation=_RD.unsettled_compensation_lines(paths))
-        dump_filing_json(versioned(doc, "gains-cra"), sys.stdout)
-        Doc(exact=True, width_=0, live=True).blank()
+        json_out(_GC.for_json(doc), schema="gains-cra", said=said_by(args), form=SORTED)
         return
     tail = _FE._not_in_rows({"not_in_rows": {"in_kind_unbooked": ik, "no_purchase": np_,
                                               "unbacked_cover": ub}})
@@ -385,7 +394,7 @@ GAINS_CRA_DETAILS = "tjs gains-cra always prints everything: --details is no lon
 
 def _gains_cra_everything(args: argparse.Namespace) -> None:
     """`tjs gains-cra` is always the long form (TJ-5337): its messages
-    whole too, as --details had them (cli/common `_brief`, the one-line
+    whole too, as --details had them (cli/books_checks `_brief`, the one-line
     switch cli/main `_brief_messages` sets), so --details changes nothing
     but its one `Info:` line on stderr (never stdout: --json stays
     clean)."""

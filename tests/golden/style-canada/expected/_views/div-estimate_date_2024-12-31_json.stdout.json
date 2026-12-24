@@ -1,5 +1,9 @@
 {
   "as_of_date": "<stamp>",
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "currency": "CAD",
   "months": 12,
   "no_fx": [],
@@ -34,6 +38,7 @@
   "rows": [
     {
       "account": "rrsp",
+      "assumed_withholding": [],
       "currency": "USD",
       "flags": [
         "single payment"
@@ -60,11 +65,13 @@
       "window_amount": 18.0,
       "window_amount_base": 24.3,
       "withholding_rate": null,
+      "withholding_rate_assumed": false,
       "withholding_rest_of_year_base": null,
       "withholding_window_base": null
     },
     {
       "account": "tfsa",
+      "assumed_withholding": [],
       "currency": "CAD",
       "flags": [
         "assumed quarterly: 1 payment(s) in the books, none contradicts it (over-projected if it pays less often, or if its only payment was a special)"
@@ -116,11 +123,13 @@
       "window_amount": 732.0,
       "window_amount_base": 732.0,
       "withholding_rate": null,
+      "withholding_rate_assumed": false,
       "withholding_rest_of_year_base": null,
       "withholding_window_base": null
     },
     {
       "account": "margin",
+      "assumed_withholding": [],
       "currency": "USD",
       "flags": [
         "single payment"
@@ -147,11 +156,13 @@
       "window_amount": 20.0,
       "window_amount_base": 27.0,
       "withholding_rate": 0.15,
+      "withholding_rate_assumed": false,
       "withholding_rest_of_year_base": 0.0,
       "withholding_window_base": 4.05
     },
     {
       "account": "tfsa",
+      "assumed_withholding": [],
       "currency": "USD",
       "flags": [
         "single payment"
@@ -178,11 +189,13 @@
       "window_amount": 10.0,
       "window_amount_base": 13.5,
       "withholding_rate": null,
+      "withholding_rate_assumed": false,
       "withholding_rest_of_year_base": null,
       "withholding_window_base": null
     },
     {
       "account": "tfsa",
+      "assumed_withholding": [],
       "currency": "CAD",
       "flags": [
         "2 expected payments not in the books"
@@ -209,11 +222,13 @@
       "window_amount": 0,
       "window_amount_base": 0.0,
       "withholding_rate": null,
+      "withholding_rate_assumed": false,
       "withholding_rest_of_year_base": null,
       "withholding_window_base": null
     },
     {
       "account": "margin",
+      "assumed_withholding": [],
       "currency": "CAD",
       "flags": [
         "single payment"
@@ -240,6 +255,7 @@
       "window_amount": 50.0,
       "window_amount_base": 50.0,
       "withholding_rate": null,
+      "withholding_rate_assumed": false,
       "withholding_rest_of_year_base": null,
       "withholding_window_base": null
     }

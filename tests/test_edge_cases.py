@@ -6,10 +6,8 @@ import unittest
 
 from taxjson.lib.dispatch import python_module_argv
 from taxjson.lib.edge_cases import analyze, render_text
-import _paths
 from _support.ca_edge_work_files import _gain, _EdgeProject
-
-SRC = _paths.REPO / "src"
+from _support.suite_child_env import child_env
 
 
 class EdgeCaseProject(_EdgeProject):
@@ -87,7 +85,7 @@ class EdgeCaseProject(_EdgeProject):
             '[settings]\nyear = 2025\ncountry = "canada"\n'
             'tax_date = "settle"\n\n[accounts.margin]\ntype = "taxable"\n\n'
             '[accounts.rrsp]\ntype = "sheltered"\n')
-        env = {"PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"}
+        env = child_env(PATH="/usr/bin:/bin")
         # A child Python without the cwd on sys.path (AGENTS.md).
         r = subprocess.run(python_module_argv(
                                "taxjson.bin.taxjson_run",

@@ -15,28 +15,24 @@ Synthetic books only: made-up tickers (ZZQ.US, ZZQ.TO), account names
 
 Formerly: test_fix_1027_reports
 """
-import contextlib
-import io
 import json
 import os
 import subprocess
-import sys
 import tempfile
 import unittest
 from datetime import date
 from pathlib import Path
-from unittest import mock
 
 from tax_rules import rule
 from taxjson.rules import ids as R
 
 from taxjson.bin import taxjson_fees as FEES
 from taxjson.cli import common as cli_common
-from taxjson.cli import main as cli_main
 from taxjson.cli import summaries as cli_summaries
 from taxjson.lib import trade_stats as TS
 from taxjson.lib.dispatch import python_module_argv
 from _run_patch import patch_run
+from _support.cli_inproc import inproc
 import _paths
 
 REPO_ROOT = _paths.REPO
@@ -83,19 +79,9 @@ def _pinned(day: date):
     return patch_run("date_cls", _Today)
 
 
-def _inproc(root: Path, *args: str):
-    """`tjs -C root ARGS` in this process: (rc, stdout, stderr)."""
-    out, err = io.StringIO(), io.StringIO()
-    with mock.patch.object(sys, "argv", ["taxjson", "-C", str(root), *args]), \
-            mock.patch.dict(os.environ, {"TAXJSON_OFFLINE": "1",
-                                         "TAXJSON_WIDTH": "0"}), \
-            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        try:
-            cli_main._main()
-            code = 0
-        except SystemExit as e:
-            code = e.code or 0
-    return code, out.getvalue(), err.getvalue()
+# What `tjs` reads in these in-process runs (_support.cli_inproc): offline,
+# output unwrapped.
+_CAPTURED = {"TAXJSON_OFFLINE": "1", "TAXJSON_WIDTH": "0"}
 
 
 # --------------------------------------------------------------- TJ-0299
@@ -285,13 +271,13 @@ class TestFeesSubCent(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = _books(tmp, [_buy(f"2025-01-0{i}", 0.004)
                                 for i in (6, 7, 8)])
-            rc, out, err = _inproc(root, "fees", "--json")
+            rc, out, err = inproc(root, "fees", "--json", env=_CAPTURED)
             self.assertEqual(rc, 0, err)
             doc = json.loads(out)
             self.assertEqual(doc["rows"], [])
             self.assertEqual(doc["totals"], {"CAD": 0.01})
             self.assertEqual(doc["unlisted_small_fees"], 3)
-            rc, out, err = _inproc(root, "fees")
+            rc, out, err = inproc(root, "fees", env=_CAPTURED)
         self.assertEqual(rc, 0, err)
         self.assertNotIn("No fees", out)
         self.assertIn("3 fee(s) (3 under half a cent, not listed); "
@@ -305,7 +291,7 @@ class TestFeesSubCent(unittest.TestCase):
                                 _buy("2025-01-07", 0.004),
                                 _buy("2025-01-08", 0.004), rebate,
                                 _buy("2025-01-09", 0.0)])
-            rc, out, err = _inproc(root, "fees", "--json")
+            rc, out, err = inproc(root, "fees", "--json", env=_CAPTURED)
             self.assertEqual(rc, 0, err)
             doc = json.loads(out)
             # 1.004 + 0.004 + 0.004 - 0.002 = 1.010; the listed row is
@@ -313,7 +299,7 @@ class TestFeesSubCent(unittest.TestCase):
             self.assertEqual([r["fee"] for r in doc["rows"]], [1.0])
             self.assertEqual(doc["totals"], {"CAD": 1.01})
             self.assertEqual(doc["unlisted_small_fees"], 3)
-            rc, out, err = _inproc(root, "fees")
+            rc, out, err = inproc(root, "fees", env=_CAPTURED)
         self.assertIn("4 fee(s) (3 under half a cent, not listed); "
                       "TOTAL FEES: 1.01 CAD", out)
         self.assertIn("1.00", out)
@@ -321,9 +307,9 @@ class TestFeesSubCent(unittest.TestCase):
     def test_no_fee_at_all_says_so(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = _books(tmp, [_buy("2025-01-06", 0.0)])
-            rc, out, err = _inproc(root, "fees")
+            rc, out, err = inproc(root, "fees", env=_CAPTURED)
             self.assertIn("No fees incurred in tax year 2025.", out)
-            rc, out, err = _inproc(root, "fees", "--json")
+            rc, out, err = inproc(root, "fees", "--json", env=_CAPTURED)
         self.assertEqual(json.loads(out)["totals"], {})
 
 
@@ -399,7 +385,7 @@ class TestWindowViewsEndToday(unittest.TestCase):
 
     def _json(self, *args):
         with _pinned(self.TODAY):
-            rc, out, err = _inproc(self.root, *args, "--json")
+            rc, out, err = inproc(self.root, *args, "--json", env=_CAPTURED)
         self.assertEqual(rc, 0, err)
         return json.loads(out)
 

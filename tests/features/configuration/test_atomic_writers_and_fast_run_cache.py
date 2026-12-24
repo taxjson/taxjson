@@ -10,6 +10,7 @@ import dis
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -22,6 +23,7 @@ from unittest import mock
 from taxjson.lib.project_layout import _GAINS_ALL_SUFFIX
 from taxjson.lib.records import record_path
 from taxjson.pipeline import run_state
+import _hermetic
 import _paths
 REPO_ROOT = _paths.REPO
 SRC = REPO_ROOT / "src"
@@ -244,6 +246,10 @@ class TestInterruptedAsTheTempOpens(unittest.TestCase):
                           (b"old\n", new) if raised else (new,), f"run {runs}")
             if mode is not None:
                 self.assertEqual(stat.S_IMODE(self.out.stat().st_mode), mode)
+            # (the Ctrl-C a write holds from its note to its rename is
+            # Python's again, wherever it was interrupted: TJ-6186)
+            self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler,
+                          f"run {runs}")
             self.out.write_bytes(b"old\n")
         self.assertGreater(runs, 50)
         self.assertEqual(_open_fds(), fds, "a descriptor left open")
@@ -371,6 +377,7 @@ class TestAViewRebuildsAfterMarketsChange(unittest.TestCase):
             env = dict(os.environ, PYTHONPATH=str(lib),
                        TAXJSON_OFFLINE="1", HOME=str(td / "home"),
                        NO_COLOR="1")
+            env[_hermetic.OTHER_TREE] = "1"     # (a copy of the tree, on purpose: TJ-5899)
             (td / "home").mkdir()
 
             def tjs(*a):

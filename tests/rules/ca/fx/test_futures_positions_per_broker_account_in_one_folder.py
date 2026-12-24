@@ -85,7 +85,7 @@ class TestFuturesBrokerAccountsInOneFolder(unittest.TestCase):
                 with contextlib.redirect_stderr(io.StringIO()):
                     r = run_gains(list(rows), [], [], GainsRequest(
                         country='canada', taxable=True, year=year,
-                        phantom_hint=False))
+                        phantom_hint=False), unconverged='caller')
                 self.assertAlmostEqual(r['summary']['total_gain'], want,
                                        places=4)
 

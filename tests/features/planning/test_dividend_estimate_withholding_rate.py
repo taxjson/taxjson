@@ -43,6 +43,7 @@ from pathlib import Path
 from taxjson.lib import div_estimate as DE
 from taxjson.lib.dispatch import python_module_argv
 import _paths
+from _support.tt_projects import margin_rows_project as _project
 
 REPO = _paths.REPO
 
@@ -60,23 +61,6 @@ def _tjs(root, *args):
     return subprocess.run(argv + list(args),
                           capture_output=True, text=True, env=env,
                           stdin=subprocess.DEVNULL, timeout=600)
-
-
-def _project(root, rows, settings="", country="canada", year=2025,
-             name="trades.tt"):
-    """A one-account project whose books are `rows` (a .tt file, or
-    another export named `name`)."""
-    root = Path(root)
-    (root / "inputs" / "margin").mkdir(parents=True)
-    base = "CAD" if country == "canada" else "USD"
-    (root / "taxjson.toml").write_text(
-        f'[settings]\nlocal_timezone = "America/Toronto"\nyear = {year}\n'
-        f'country = "{country}"\nbase_currency = "{base}"\n'
-        f'source_currencies = []\n{settings}\n'
-        f'[accounts.margin]\ntype = "taxable"\n')
-    (root / "ticker.map").write_text("")
-    (root / "inputs" / "margin" / name).write_text(rows)
-    return root
 
 
 def _row(sym, d, act, q, amount=0.0, cur="CAD", acct="margin", **kw):

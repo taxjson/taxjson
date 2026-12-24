@@ -131,19 +131,27 @@ class TestChecklistDefault(unittest.TestCase):
 
 
 class TestLongFormSubcommands(unittest.TestCase):
-    """The detectors that read a sub-command's TEXT ask for its long
-    form (--details), whatever its default view leaves out."""
+    """The detector that reads a sub-command's TEXT asks for its long form
+    (--details), whatever its default view leaves out: check-filed's, for
+    the failure it records nothing of. sanity, the pending elections, audit
+    and find-missing-history are read from their --json, never their text
+    (backlog TJ-5676, TJ-5694), and check-filed's drift from its record."""
 
     def test_text_readers_pass_details(self):
         from taxjson.cli.parser import _DETAILS_CMDS
         import inspect
         src = inspect.getsource(cl)
-        for cmd in ("sanity", "find-missing-history", "audit",
-                    "check-filed"):
-            self.assertIn(f'ctx.sub("{cmd}", LONG_FORM)', src)
-            self.assertIn(cmd, _DETAILS_CMDS)
-        self.assertIn('ctx.sub("elections", "--pending", LONG_FORM)', src)
-        self.assertIn("elections", _DETAILS_CMDS)
+        self.assertIn('ctx.sub("check-filed", LONG_FORM)', src)
+        self.assertIn("check-filed", _DETAILS_CMDS)
+        for cmd in ("find-missing-history", "audit"):
+            self.assertNotIn(f'ctx.sub("{cmd}", LONG_FORM)', src)
+            self.assertIn(f'ctx.sub("{cmd}", "--json")', src)
+        self.assertIn('ctx.sub("sanity", "--json")', src)
+        self.assertIn('ctx.sub("elections", "--pending", "--json")', src)
+        for text in ('"No pending elections"', '"DRIFTED"', 'startswith("UNCHECKED")',
+                     'startswith("INCOMPLETE")', '"pipeline tie-out', 'startswith("AFFECTS")',
+                     'startswith("REMOVE from ")', 'startswith("STALE in ")'):
+            self.assertNotIn(text, src)
 
 
 if __name__ == "__main__":

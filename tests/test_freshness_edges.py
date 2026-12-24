@@ -10,8 +10,9 @@ declaration does not name is the failure left: the record says less than the
 stage read.
 
 This runs every project golden book (tests/golden, `kind: project`) and
-VARIANTS (a book with an edit made before it runs: a missing-history line or
-an ALLOWLOSS line, which no book has), each in full, then the commands that
+VARIANTS (a book with an edit made before it runs: a missing-history line, an
+ALLOWLOSS line or a [[capital_gains_dividends]] entry, which no book has), each
+in full, then the commands that
 build on demand after a run (BUILD_ON_DEMAND), then those commands again,
 WORKERS at a time, with every file open traced:
 tests/_opentrace/sitecustomize.py, on PYTHONPATH, so no code in src/ changes.
@@ -72,7 +73,19 @@ VARIANTS = {"style-canada+opening": (
                       "OPENING 2023-12-29 GHOSTQ.TO 40 cost=unknown\n")]),
             "style-canada+allowloss": (
     "style-canada", [("inputs/margin/margin_extra.tt",
-                      'ALLOWLOSS 2024-11-01 SAMPA.TO reason="synthetic"\n')])}
+                      'ALLOWLOSS 2024-11-01 SAMPA.TO reason="synthetic"\n')]),
+            # T5 box 18 named: the run's box18 row, and the summaries reading it.
+            "style-canada+box18": (
+    "style-canada", [("taxjson.toml",
+                      '\n[[capital_gains_dividends]]\nsymbol = "SAMPA.TO"\n'
+                      'year = 2024\namount = 20.00\n')]),
+            # [[distributions]]: the merged row, and the base row applying
+            # them on every taxable equity account's merged books and the
+            # registered ones (backlog TJ-6029).
+            "style-canada+distributions": (
+    "style-canada", [("taxjson.toml",
+                      '\n[[distributions]]\nsymbol = "SAMPA.TO"\n'
+                      'record_date = 2024-12-27\nper_share = 0.10\n')])}
 WORKERS = 5
 # After the run, the commands whose files are built on demand, so their
 # call sites are judged too (cli/common.py's full-history gains).
@@ -141,11 +154,12 @@ STAMPED = (
 # taxjson frame's `module:function`, and a file is excused only when every
 # read of it is by a reader named here.
 NOT_BOOK_INPUTS = (
-    ("*", "lib/rates_window.py:earliest_in_files",
+    ("*", "lib/rates_window.py:span_in_files",
      "the rates' window (pipeline/stages `_rates_inputs`: every file of an "
      "account's folder, the slips and the positions snapshots) reads only the "
-     "earliest date written in each, so the fetched rates reach back that far; "
-     "the books take a rate by each row's own date"),
+     "earliest and the latest date written in each, so the fetched rates reach "
+     "back that far and are asked for again only while they end before the last "
+     "day the books need (TJ-6213); the books take a rate by each row's own date"),
     ("holdings/*", "lib/positions_reports.py:_decode",
      "a broker's positions report saved in holdings/ (rbc-options' Holdings "
      "Exports): no book figure comes from it. The run reads it to tell it is one "

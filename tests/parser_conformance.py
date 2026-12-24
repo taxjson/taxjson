@@ -18,7 +18,9 @@ A parser passes conformance when, against its committed synthetic fixture
     same under each country and under none, and the same under every
     basis but in the fields its `BASIS_INPUTS` names;
   * every row and cash event is of a kind, and the folder's fixture.toml
-    claims the kinds they have (`kinds`, `cash_kinds`): one of each.
+    claims the kinds they have (`kinds`, `cash_kinds`): one of each;
+  * no row that carries money or shares (the parser's `money_of`) is
+    answered a skip or a non-event without a reason (the money rule).
 
 Regenerate goldens after an INTENTIONAL parser-behavior change with:
 
@@ -35,6 +37,7 @@ import os
 
 from taxjson.parsers.conformance import (accounting_findings,
                                          determinism_findings,
+                                         lacks_money_of, money_findings,
                                          golden_findings, parse_fixture,
                                          read_fixture_meta, schema_findings,
     country_findings, detection_findings, fixture_parser_id,
@@ -132,6 +135,15 @@ class ParserConformance:
         # is claimed with it (the kit asks no more of a folder of your own).
         self.assertEqual(set(meta["kinds"]), {row_kind(t, parser.expiry_rows) for t in txs})
         self.assertEqual(set(meta["cash_kinds"]), {e["kind"] for e in cash})
+
+    def test_money_rule(self):
+        # No row of the fixture that carries money or shares is answered a
+        # skip or a non-event without a reason: the template took none as
+        # UNBOOKED itself (backlog TJ-5668). Every shipped parser says what
+        # a row carries (`money_of`), whether or not its fixture skips one.
+        parser, _txs = self._parse()
+        self.assertFalse(lacks_money_of(self.parser_cls))
+        self.assertEqual(money_findings(parser), [])
 
     def test_skip_accounting(self):
         # The expected count lives beside the fixture (fixture.toml), the

@@ -59,7 +59,7 @@ while [ $# -gt 0 ]; do
     *) die "unknown option $1 (scripts/land.sh [--no-wait] [--timeout MINUTES] [--footer TEXT])" ;;
   esac
 done
-[[ "$TIMEOUT" =~ ^[0-9]+$ ]] || die "--timeout takes whole minutes (got '$TIMEOUT')."
+[[ "$TIMEOUT" =~ ^[0123456789]+$ ]] || die "--timeout takes whole minutes (got '$TIMEOUT')."
 
 [ "$(git rev-parse --abbrev-ref HEAD)" = main ] || die "Land from main (this is $(git rev-parse --abbrev-ref HEAD))."
 for f in scripts/hooks/pre-push scripts/check-pii.sh; do

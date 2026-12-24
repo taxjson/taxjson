@@ -1,4 +1,8 @@
 {
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "count": 2,
   "schema_version": 1,
   "symbol_codes": [],

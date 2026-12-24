@@ -163,7 +163,7 @@ from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 from taxjson.parsers.toolbox.money import money_close, money_tolerance
 from taxjson.lib.brokerages.base import (BaseBrokerage, BrokerageParseError,
-                                         option_parts,
+                                         MAPPED_SKIP, carried_text, option_parts,
                                          check_account_plans,
                                          check_account_plans_across,
                                          canonical_ca_listing,
@@ -171,7 +171,7 @@ from taxjson.lib.brokerages.base import (BaseBrokerage, BrokerageParseError,
                                          decode_broker_text,
                                          parse_strict_number,
                                          refuse_pasted_overlap,
-                                         shown_name)
+                                         shown_name, unbooked_text)
 from taxjson.lib.option_symbols import is_option_symbol, parse_option_expiry
 from taxjson.lib.dates import settlement_date
 from taxjson.parsers.protocol import Outcome, builds
@@ -1724,10 +1724,11 @@ class _GenParse:
     last_line: int
     line_offset: int                # the lines before the header (HEADER_WITHIN)
     option_fmt: str = _OPTION_EXPIRY_FMT    # [formats] option_expiry
-    # Rows with an unmapped action that move shares or cash.
-    unbooked: List[str] = dc_field(default_factory=list)
+    # Rows with an unmapped action that move shares or cash: (what, key),
+    # each its UNBOOKED line named by the row's key (TJ-5652).
+    unbooked: List[Tuple[str, str]] = dc_field(default_factory=list)
     # Rows mapped to cash that carry units: their own UNBOOKED line (TJ-2586).
-    cash_units: List[str] = dc_field(default_factory=list)
+    cash_units: List[Tuple[str, str]] = dc_field(default_factory=list)
     # Each consumed row's date, file order (newest-first detection).
     row_dates: List[str] = dc_field(default_factory=list)
     # Each repeated header's (line, row-date index): the segments' bounds
@@ -2248,14 +2249,19 @@ class GenericBrokerage(BaseBrokerage):
         """The repeated header a non-event and a segment boundary; else the
         row's cells kept in its pasted segment (the overlap check after
         the loop), and its action through the mapping's [actions] and
-        [[classify]] rules (`_classify_row`): unmapped, a skip noted as
-        unbooked when it moves shares or cash; mapped to skip, a skip;
-        else build, the label kept on the row."""
+        [[classify]] rules (`_classify_row`): unmapped, a reported skip
+        noted as unbooked when it moves shares or cash (its UNBOOKED line
+        names it; the skip summary does not list it again: TJ-5614), else
+        a skip; mapped to skip, a skip the summary keeps to the files'
+        note (base MAPPED_SKIP: the mapping's own choice), and a file of
+        such rows alone is still "parsed to 0 transactions"; else build,
+        the label kept on the row."""
         st = self._gen
         if r.header:
             st.segments.append((r.line, len(st.row_dates)))
             st.pasted.append((r.line, []))
-            return Outcome.nonevent("repeated header row (concatenated exports)")
+            return Outcome.nonevent("repeated header row (concatenated exports)",
+                                    money_ok="the header's labels, not a row")
         r.where = f"{st.shown} line {r.line}"
         st.pasted[-1][1].append((r.line, tuple(
             (str(v) if v is not None else '').strip()
@@ -2264,24 +2270,64 @@ class GenericBrokerage(BaseBrokerage):
             r.cells, st.cells.cell, st.cells.pulled, r.where, st.actions,
             st.defaults, st.mapping)
         if target is None:
-            self._note_unbooked(r.cells, st.cells.cell, st.cells.num,
-                                raw_action, r.where, st.unbooked)
+            if self._note_unbooked(r.cells, st.cells.cell, st.cells.num,
+                                   raw_action, r.where, st.unbooked,
+                                   self.unbooked_key(st.path, r.line, r.cells)):
+                return Outcome.reported(f"action {raw_action or '?'!s}")
             return Outcome.skip(f"action {raw_action or '?'!s}")
         if target == "skip":
-            return Outcome.skip(f"action {raw_action} (mapped skip)")
+            return Outcome.skip(f"action {raw_action} {MAPPED_SKIP}",
+                                money_ok="the mapping sends the action to skip: "
+                                         "its author's choice (docs/settings.md)")
         if target == "cash":
             # A cash move (a deposit, a withdrawal): no tax event, but a
             # row carrying units or a ticker is no cash move (TJ-2574).
             units = self._units_of(r.cells, st.cells.cell, st.cells.num)
             if units:
                 w = f"{r.where}: action {raw_action!r} carries {units}"
-                st.cash_units.append(w)
+                st.cash_units.append((
+                    f"{self._row_facts(r.cells, st.cells.cell)}action "
+                    f"{raw_action!r} carries {units}",
+                    self.unbooked_key(st.path, r.line, r.cells)))
                 self.lint_findings.append(
                     f"{w}: mapped to cash, not a cash move — not booked")
                 return Outcome.reported(f"action {raw_action} (cash, with units)")
-            return Outcome.nonevent(f"cash move ({raw_action})")
+            return Outcome.nonevent(
+                f"cash move ({raw_action})",
+                money_ok="the mapping says the action is a cash move (a "
+                         "deposit, a withdrawal), and the row carries no "
+                         "units or ticker")
         r.raw_action, r.target, r.desc = raw_action, target, desc
         return Outcome.build()
+
+    def money_of(self, r) -> str:
+        """What the row carries (the template's money rule, TJ-5668): what
+        `_note_unbooked` tests, a mapped quantity, amount, fee or ratio
+        cell that is not 0 or a new ticker, after the row's facts; '' for
+        the header repeated."""
+        st = self._gen
+        if r.header:
+            return ""
+        cell = st.cells.cell
+
+        def raw(field: str) -> str:
+            try:
+                return str(cell(r.cells, field) or "").strip()
+            except (KeyError, ValueError, AttributeError):
+                return ""
+        read = []
+        for f in ("quantity", "amount", "fee", "ratio"):
+            # The importer's own reader (`C$0.00` is 0 to it, not text).
+            try:
+                read.append((f, st.cells.num(r.cells, f, "") or 0.0,
+                             f in ("quantity", "ratio")))
+            except ValueError:
+                return (f"{self._row_facts(r.cells, cell)}has {f} {raw(f)!r} "
+                        f"(not a number)")
+        carried = carried_text(read)
+        if not carried and raw("symbol_new"):
+            carried = f"names a new ticker ({raw('symbol_new')})"
+        return f"{self._row_facts(r.cells, cell)}{carried}" if carried else ""
 
     def build(self, r) -> "List[Dict[str, Any]] | Outcome":
         """A row classified to build: what every such row reads of its
@@ -2827,26 +2873,27 @@ class GenericBrokerage(BaseBrokerage):
         if len(ctx.per_file[key]) > 1:
             check_account_plans(self, shown, ctx.per_file[key],
                                 "the export holds", **plan_kw)
+        # One UNBOOKED line a row, named by its key (TJ-5652): the row's
+        # facts first, what to do once per file (TJ-5663).
+        for w, key in st.cash_units:
+            emit_line(unbooked_text(key, (
+                f"{w}, mapped to cash: a cash move carries no shares — NOT "
+                f"in the books.")))
         if st.cash_units:
-            listed = "; ".join(st.cash_units[:5])
-            more = (f" (+{len(st.cash_units) - 5} more)"
-                    if len(st.cash_units) > 5 else "")
-            emit_line(f"warning: UNBOOKED: generic importer: "
-                  f"{len(st.cash_units)} row(s) mapped to cash carry units "
-                  f"and are NOT in the books: {listed}{more}. A cash move "
-                  f"carries no shares: enter a transfer in kind as a .tt "
-                  f"TRANSFER line, or map its rows to transfer_in or "
-                  f"transfer_out.{shipped_layout_hint(path)}")
+            self.say_unbooked_advice(
+                path, f"enter a transfer in kind mapped to cash as a .tt "
+                      f"TRANSFER line, or map its rows to transfer_in or "
+                      f"transfer_out.{shipped_layout_hint(path)}")
+        for w, key in unbooked:
+            emit_line(unbooked_text(key, (
+                f"{w}: the generic importer's mapping does not book it — "
+                f"NOT in the books.")))
         if unbooked:
-            shown = "; ".join(unbooked[:5])
-            more = (f" (+{len(unbooked) - 5} more)"
-                    if len(unbooked) > 5 else "")
-            emit_line(f"warning: UNBOOKED: generic importer: {len(unbooked)} "
-                  f"row(s) with an unmapped action move shares or cash "
-                  f"and are NOT in the books: {shown}{more}. Map the "
-                  f"action in [actions] or by a [[classify]] rule (or to "
-                  f"\"skip\" if it really is not an event)."
-                  f"{shipped_layout_hint(path)}")
+            self.say_unbooked_advice(
+                path, f"map an action the rows carry in [actions] or by a "
+                      f"[[classify]] rule (or to \"skip\" if it really is not "
+                      f"an event), or book the row in a .tt file."
+                      f"{shipped_layout_hint(path)}")
         return self._oldest_first(transactions)
 
     def _oldest_first(self, transactions: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -3134,7 +3181,9 @@ class GenericBrokerage(BaseBrokerage):
         if ratio == 1.0 and not new_symbol:
             return Outcome.nonevent(
                 f"{raw_action} {symbol}: a 1-for-1 with no new ticker "
-                f"(nothing to book)")
+                f"(nothing to book)",
+                money_ok="a split or rename row whose ratio is 1 and whose "
+                         "ticker stays: no unit moves")
         return {
             "action": "SPLIT",
             "date": date, "time": clock or "09:30:00",
@@ -3228,12 +3277,13 @@ class GenericBrokerage(BaseBrokerage):
             ratio = 1.0
         return "a ratio" if ratio else ""
 
-    def _note_unbooked(self, row, cell, num, raw_action, where, unbooked):
+    def _note_unbooked(self, row, cell, num, raw_action, where, unbooked,
+                       key: str) -> bool:
         """An unmapped action's row that moves shares, cash or a ticker is a
         real event the mapping does not book (a DRIP reinvest left the
         position short; a rename nobody mapped): surfaced as UNBOOKED, not
         just counted (R1-129). A mapped fee is cash too (TJ-0972); a ratio
-        cell is a split nobody mapped (TJ-2086)."""
+        cell is a split nobody mapped (TJ-2086). Whether it was noted."""
         moves = False
         for f in ("quantity", "amount", "fee", "ratio"):
             try:
@@ -3245,11 +3295,26 @@ class GenericBrokerage(BaseBrokerage):
         if str(cell(row, "symbol_new") or "").strip():
             moves = True
         if moves:
-            w = (f"{where}: action {raw_action or '?'!r} (not in [actions], "
+            w = (f"action {raw_action or '?'!r} (not in [actions], "
                  f"no [[classify]] rule) carries a quantity/amount/fee, a "
                  f"ratio or a new ticker")
-            unbooked.append(w)
-            self.lint_findings.append(f"{w} — not booked")
+            unbooked.append((f"{self._row_facts(row, cell)}{w}", key))
+            self.lint_findings.append(f"{where}: {w} — not booked")
+        return moves
+
+    @staticmethod
+    def _row_facts(row, cell) -> str:
+        """A row's date, symbol, quantity and amount as mapped (each that
+        is there, then a space): what its UNBOOKED line says first
+        (TJ-5663)."""
+        def _c(field: str) -> str:
+            try:
+                return str(cell(row, field) or "").strip()
+            except (KeyError, ValueError, AttributeError):
+                return ""
+        bits = [_c("date"), _c("symbol")]
+        bits += [f"{f} {v}" for f in ("quantity", "amount") if (v := _c(f))]
+        return "".join(f"{b} " for b in bits if b)
 
     def _option_size(self, symbol: str, target: str, qty: float,
                      price: float, amount_v: Optional[float], fee: float,
@@ -3411,9 +3476,12 @@ class GenericBrokerage(BaseBrokerage):
         assignment-shape check leaves alone."""
         import contextlib
         import io
-        from taxjson.engine.assign import (
-            _ASSIGN_LEG_LEAD_DAYS, _MARKED_LEG_MAX_LAG_DAYS, _assign_direction,
-            _make_assign_underlying_resolver, _pair_assign_legs, _signed_day_gap,
+        from taxjson.engine.readers import (
+            ASSIGN_LEG_LEAD_DAYS as _ASSIGN_LEG_LEAD_DAYS,
+            MARKED_LEG_MAX_LAG_DAYS as _MARKED_LEG_MAX_LAG_DAYS,
+            assign_direction as _assign_direction,
+            make_assign_underlying_resolver as _make_assign_underlying_resolver,
+            pair_assign_legs as _pair_assign_legs, signed_day_gap as _signed_day_gap,
         )
         from taxjson.model.transaction import TaxTransaction
         from taxjson.lib.contract_size import OPTION_CONTRACT_SHARES

@@ -13,9 +13,10 @@ import contextlib
 import hashlib
 import io
 import json
-import time
 import unittest
+from unittest import mock
 
+from taxjson.engine.ca.router import _MarkedShortRouter
 from taxjson.engine.ca.taxrules import CanadaTaxRules
 from taxjson.model.transaction import TaxTransaction
 from taxjson.lib.row_types import OPENING_TYPE
@@ -825,7 +826,11 @@ class TestMoveFuzz(unittest.TestCase):
     way; the Warning once per move that reads more than one way on the
     positions standing when it is read, in every convention, whatever it
     settles on; one answer in both conventions where the reading is sure;
-    the US engine's figures unchanged."""
+    the US engine's figures unchanged. And the move logic's work counted
+    (backlog TJ-5710, for a 30-second bound on the whole): each walk of a
+    book reads a move at most once for each move and row walked after it,
+    and once more at its day's end. How many walks the solver makes is its
+    own pass count, capped and reported (TJ-5615)."""
 
     SEEDS = range(1, 1001)
     # The US engine's figures on the generator's books (seeds 1-60), the
@@ -835,13 +840,31 @@ class TestMoveFuzz(unittest.TestCase):
     def test_invariants_in_every_convention(self):
         cls, orig = _move_fuzz.patch_keep()
         self.addCleanup(setattr, cls, 'keep', orig)
-        t0 = time.time()
-        figs = {}
+        work = {'readings': 0, 'walks': 0}
+        read, made = _MarkedShortRouter.move_pair, _MarkedShortRouter.__init__
+
+        def move_pair(router, *a, **kw):
+            work['readings'] += 1
+            return read(router, *a, **kw)
+
+        def init(router, *a, **kw):
+            work['walks'] += 1
+            return made(router, *a, **kw)
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(mock.patch.object(_MarkedShortRouter, 'move_pair', move_pair))
+        stack.enter_context(mock.patch.object(_MarkedShortRouter, '__init__', init))
+        figs, readings = {}, 0
         for conv in ('direction', 'change', 'unknown', 'unknownc'):
             for seed in self.SEEDS:
                 book = _move_fuzz.gen_book(seed, conv)
+                work.update(readings=0, walks=0)
                 r = _move_fuzz.run_one(book, conv)
                 figs[(conv, seed)] = (r['fig'], book['n_amb'] > 0)
+                m, rows = len(book['moves']), len(book['rows'])
+                readings += work['readings']
+                with self.subTest(conv=conv, seed=seed, check='the readings'):
+                    self.assertLessEqual(work['readings'], work['walks'] * m * (m + rows + 1), work)
                 with self.subTest(conv=conv, seed=seed):
                     # The Warning once per move read more than one way, and
                     # for no other; the positions the model's, unless an
@@ -861,7 +884,7 @@ class TestMoveFuzz(unittest.TestCase):
             with self.subTest(seed=seed, check='direction vs change'):
                 self.assertEqual(figs[('direction', seed)][0], figs[('change', seed)][0])
         self.assertGreater(same, len(self.SEEDS) // 2)
-        self.assertLess(time.time() - t0, 30.0)
+        self.assertGreater(readings, len(self.SEEDS))     # the moves were read
 
     def test_the_us_engine_is_unchanged(self):
         us = hashlib.sha256()

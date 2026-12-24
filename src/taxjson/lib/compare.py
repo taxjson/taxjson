@@ -56,6 +56,12 @@ SNAPSHOT_FILE = "snapshot.json"
 FULL = "snapshot"               # a full snapshot's `kind`
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 RESERVED = (PREV, FILED)
+# The kind of the run's own snapshot (`rotate_previous`), and the field of
+# its snapshot.json holding each copy's sha256 as the run copied it: `tjs
+# clean` removes work/compare/prev only while every copy holds those bytes
+# (lib/clean `_prev_problems`, TJ-6186).
+PREV_KIND = "previous run"
+COPIES_FIELD = "sha256"
 # reports/ mix a `tjs run --account` into the last full run's: the
 # accounts it rebuilt, one per line, under work/compare/ (a leading dot
 # is no snapshot name). Written by rotate_previous for a single-account
@@ -204,16 +210,16 @@ def aggregates(root: Path, cfg: Dict[str, Any], *, warn_stale: bool = True
                ) -> Dict[str, Dict[str, Any]]:
     """Each taxable account's filing aggregates from the books in
     work/ (the figures close-year locks); {} when they cannot be read
-    (the files that differ still tell). `warn_stale`: as
-    report_model.resolve_gains_files."""
+    (the files that differ still tell), as the run reads them (report_model
+    `vouched_gains_files`: never a wash file no record vouches for, TJ-6185).
+    `warn_stale`: as report_model.resolve_gains_files."""
     from taxjson.lib.filed_locks import aggregates_from_gains
-    from taxjson.lib.report_model import load_report_json, resolve_gains_files
+    from taxjson.lib.report_model import load_report_json, vouched_gains_files
     accounts = accounts_of(cfg)
     year = settings_of(cfg).year
     out: Dict[str, Dict[str, Any]] = {}
     try:
-        files = resolve_gains_files(Path(root) / "work",
-                                    warn_stale=warn_stale)
+        files = vouched_gains_files(Path(root) / "work", warn_stale=warn_stale)
     except Exception:                                   # noqa: BLE001
         return out
     for acct, path in sorted(files.items()):
@@ -233,8 +239,12 @@ def aggregates(root: Path, cfg: Dict[str, Any], *, warn_stale: bool = True
 
 
 def _snapshot_doc(root: Path, cfg: Dict[str, Any], files: Dict[str, bytes],
-                  kind: str, warn_stale: bool = True) -> Dict[str, Any]:
-    """A snapshot's record of the reports in `files`."""
+                  kind: str, warn_stale: bool = True,
+                  books_state: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """A snapshot's record of the reports in `files`; `books_state`, the
+    state of the books when they were copied (the command's check, cli/
+    books_checks `books_state`'s value), recorded when given (`tjs snapshot`
+    and `tjs compare --save`: backlog TJ-5822, TJ-5876)."""
     from taxjson.lib.checklist import input_fingerprint
     from taxjson.lib.fingerprint_record import recorded_fingerprint
     # What the reports were built from is what the last full run
@@ -256,11 +266,33 @@ def _snapshot_doc(root: Path, cfg: Dict[str, Any], files: Dict[str, bytes],
         # Reports a `run --account` partly rebuilt (`compare --save`
         # then): said, never passed off as one run's (backlog TJ-0254).
         doc["partial_accounts"] = partial
+    if books_state is not None:
+        doc["books_state"] = books_state
     return doc
 
 
+def books_before(doc: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The state of the books a snapshot's record says they were in when it
+    was taken (its `books_state`: `tjs snapshot`, `tjs compare --save`):
+    `clean` as recorded, and the problems whose text it can read, each as
+    recorded; None when it recorded none (the run's own `prev`, the reports
+    as filed, a snapshot an older taxjson took) or no boolean `clean`
+    (backlog TJ-5870, TJ-5876). Judged on `clean` alone: a problem of a
+    kind, or with a key, this taxjson does not know (a later taxjson's
+    snapshot) leaves the record not clean, never "nothing recorded" (the
+    review of 2026-12-10)."""
+    state = doc.get("books_state")
+    if not isinstance(state, dict) or not isinstance(state.get("clean"), bool):
+        return None
+    problems = state.get("problems")
+    return {"clean": state["clean"],
+            "problems": [dict(p) for p in (problems if isinstance(problems, list) else [])
+                         if isinstance(p, dict) and isinstance(p.get("text"), str)]}
+
+
 def take(root: Path, cfg: Dict[str, Any], dest: Path, kind: str,
-         warn_stale: bool = True, *, keep_same: bool = False) -> Optional[Dict[str, Any]]:
+         warn_stale: bool = True, *, keep_same: bool = False,
+         books_state: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
     """Snapshot reports/ into `dest` (replaced): dest/reports/<files>
     and dest/snapshot.json. None (nothing written, an old snapshot
     there kept) when reports/ holds no file; CompareError (nothing
@@ -272,10 +304,14 @@ def take(root: Path, cfg: Dict[str, Any], dest: Path, kind: str,
     files = report_files(root / "reports")
     if not files:
         return None
-    doc = _snapshot_doc(root, cfg, files, kind, warn_stale)
+    doc = _snapshot_doc(root, cfg, files, kind, warn_stale, books_state)
     from taxjson.lib.safe_write import write_atomic
     dest = Path(dest)
-    text = json.dumps(doc, indent=1, sort_keys=True) + "\n"
+    import hashlib
+    # (the run's own copy: each copy's hash beside it, for `tjs clean`)
+    rec = ({**doc, COPIES_FIELD: {n: hashlib.sha256(b).hexdigest() for n, b in files.items()}}
+           if kind == PREV_KIND else doc)
+    text = json.dumps(rec, indent=1, sort_keys=True) + "\n"
     if keep_same and _holds(dest, files, text):
         return doc
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -436,14 +472,17 @@ links_leaving = _links_leaving
 
 
 def take_full(root: Path, cfg: Dict[str, Any],
-              now: Optional[datetime] = None) -> Dict[str, Any]:
+              now: Optional[datetime] = None,
+              books_state: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """`tjs snapshot`: the project copied to
     snapshot/<year>.<timestamp>/, laid out as the project is (a year
     folder's copy is under its own name, beside the shared folders it
     reads, so `../inputs` still leads to them), with snapshot.json at the
     top; `project` in it names the folder of the copy holding reports/
-    ("" for a single project). Never replaces a snapshot. CompareError
-    (nothing left behind) when it cannot be made."""
+    ("" for a single project), and `books_state` the state of the books
+    when they were copied (`books_state`: the command's check, cli/
+    books_checks `books_state`'s value; backlog TJ-5822). Never replaces a
+    snapshot. CompareError (nothing left behind) when it cannot be made."""
     from taxjson.lib.channels import running_build
     from taxjson.lib.project_layout import LayoutError, snapshots_folder, years_layout
     from taxjson.lib.safe_write import write_atomic
@@ -466,7 +505,7 @@ def take_full(root: Path, cfg: Dict[str, Any],
             raise CompareError(f"{shown} is a folder this project reads: "
                                f"a snapshot needs that name for itself — "
                                f"rename the folder and its setting")
-    doc = _snapshot_doc(root, cfg, files, FULL)
+    doc = _snapshot_doc(root, cfg, files, FULL, books_state=books_state)
     doc["project"] = root.name if years_layout(root) else ""
     doc["taxjson"] = running_build()
     stage: Optional[Path] = None
@@ -554,7 +593,7 @@ def rotate_previous(root: Path, cfg: Dict[str, Any],
     partial = partial_accounts(root)
     kept = True
     if not partial:
-        kept = take(root, cfg, snap_dir(root, PREV), "previous run",
+        kept = take(root, cfg, snap_dir(root, PREV), PREV_KIND,
                     warn_stale=False, keep_same=True) is not None
     if account:
         from taxjson.lib.safe_write import write_atomic
@@ -573,9 +612,13 @@ def full_run_done(root: Path) -> None:
         pass
 
 
-def save(root: Path, cfg: Dict[str, Any], name: str) -> Dict[str, Any]:
+def save(root: Path, cfg: Dict[str, Any], name: str,
+         books_state: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """`tjs compare --save NAME`: reports/ kept as snapshot NAME, with the
+    state of the books (`books_state`: the command's check) recorded, as
+    `tjs snapshot` records it (backlog TJ-5876)."""
     name = check_name(name, saving=True)
-    doc = take(Path(root), cfg, snap_dir(root, name), "saved")
+    doc = take(Path(root), cfg, snap_dir(root, name), "saved", books_state=books_state)
     if doc is None:
         raise CompareError("reports/ holds no file to save — run "
                            "`tjs run` first")
@@ -625,9 +668,11 @@ def list_snapshots(root: Path, cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
             doc, _rep = load(root, cfg, n)
         except CompareError:
             continue
+        state = books_before(doc)
         out.append({"name": n, "kind": doc.get("kind") or "saved",
                     "taken": doc.get("taken") or "",
-                    "reports": len(doc.get("reports") or [])})
+                    "reports": len(doc.get("reports") or []),
+                    "books_clean": state["clean"] if state is not None else None})
     try:
         doc, _rep = load(root, cfg, FILED)
     except CompareError:
@@ -635,7 +680,8 @@ def list_snapshots(root: Path, cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
     else:
         out.append({"name": FILED, "kind": "filed",
                     "taken": doc.get("taken") or "",
-                    "reports": len(doc.get("reports") or [])})
+                    "reports": len(doc.get("reports") or []),
+                    "books_clean": None})
     return out
 
 
@@ -886,7 +932,10 @@ def compare(root: Path, cfg: Dict[str, Any], name: str = PREV, *,
            # or in the snapshot (backlog TJ-0254).
            "partial_now": partial_accounts(root),
            "partial_before": ([str(a) for a in _pb]
-                              if isinstance(_pb, list) else [])}
+                              if isinstance(_pb, list) else []),
+           # The books' state the snapshot recorded (TJ-5870), null when it
+           # recorded none.
+           "books_before": books_before(doc)}
     # The taxjson a full snapshot was made with, when another one is
     # running: an upgrade moves figures without any input changing.
     from taxjson.lib.channels import build_label, running_build
@@ -1027,8 +1076,25 @@ def render_list(items: List[Dict[str, Any]]) -> List[str]:
         return ["No snapshot yet: the next full `tjs run` keeps the "
                 "run before as `prev`; `tjs compare --save NAME` keeps "
                 "one by name; `tjs snapshot` copies the whole project."]
-    body = [[i["name"], i["kind"],
+    body = [[i["name"] + (" !" if i.get("books_clean") is False else ""), i["kind"],
              str(i["taken"]).replace("T", " ")[:16], str(i["reports"])]
             for i in items]
-    return _out.fit_table(["NAME", "KIND", "TAKEN", "REPORTS"], body,
-                          aligns=["<", "<", "<", ">"], per_record=False)
+    lines = _out.fit_table(["NAME", "KIND", "TAKEN", "REPORTS"], body,
+                           aligns=["<", "<", "<", ">"], per_record=False)
+    if any(i.get("books_clean") is False for i in items):
+        # (TJ-5870: a snapshot of stale books is marked)
+        lines += ["", "! taken of books that were not the clean result of their inputs: "
+                      "`tjs compare NAME` says why"]
+    return lines
+
+
+def books_before_warning(doc: Dict[str, Any]) -> Optional[Tuple[str, List[str]]]:
+    """(the warning, its lines) a comparison says once when the snapshot it
+    is against was taken of books that were not the clean result of their
+    inputs (`books_before`), with the problems it recorded; None when it
+    recorded clean books, or nothing (backlog TJ-5870)."""
+    state = doc.get("books_before")
+    if not isinstance(state, dict) or state.get("clean") is not False:
+        return None
+    return (f"{_against(doc)} was taken of books that were not the clean result of their "
+            f"inputs", [f"- {p['text']}" for p in state.get("problems") or []])

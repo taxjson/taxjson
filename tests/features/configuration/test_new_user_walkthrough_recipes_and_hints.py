@@ -584,10 +584,13 @@ class TestProductText(unittest.TestCase):
                                    "README.txt").read_text().split())
                 self.assertIn("keep each year's in YYYY/inputs/slips/",
                               readme)
-                self.assertIn("Kraken", (top / "inputs" / "crypto" /
-                                         "README.txt").read_text())
-                self.assertIn("Coinbase", (top / "inputs" / "crypto" /
-                                           "README.txt").read_text())
+                # The crypto account is written commented out (TJ-6230):
+                # no folder, the note above it names the exchanges.
+                self.assertFalse((top / "inputs" / "crypto").exists())
+                conf = " ".join((top / "2025" / "taxjson.toml").read_text()
+                                .replace("\n## ", " ").split())
+                self.assertIn("A Coinbase or Kraken account:", conf)
+                self.assertIn("save its exports in inputs/crypto/", conf)
         single = _tmp(self)
         _cli("init", "--single", "--country", "canada", str(single))
         self.assertIn("keep each year's in inputs/slips/", " ".join(

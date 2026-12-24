@@ -40,6 +40,7 @@ project-level front door is `tjs audit`, which resolves every
 path below from the project.
 """
 
+from taxjson.lib.exit_codes import EXIT_FAILURE, EXIT_OK
 from taxjson.lib.stage_msg import emit_line
 import argparse
 import json
@@ -47,22 +48,21 @@ import re
 import sys
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from taxjson.lib.cli_diag import guard_main, tax_year
-from taxjson.lib.json_contract import versioned
+from taxjson.lib.json_out import ORDERED_STR, json_out
 from taxjson.bin.taxjson_convert_currency import (LOOKBACK_DAYS,
                                                   default_rate_for,
                                                   positive_rate)
 from taxjson.bin.taxjson_convert_currency import rate_date as row_rate_date
-from taxjson.engine.by_country import get_tax_rules
 from taxjson.lib.tx_load import load_transactions
 from taxjson.lib.option_symbols import is_option_symbol
 from taxjson.lib.country import (add_country_argument, canonical_country,
                                  refuse_foreign_flags)
-from taxjson.lib.pipeline import (GainsRequest, apply_roc_record_dates,
-                                  engine_options, loss_overrides_from_args,
-                                  prepare_books)
+from taxjson.lib.pipeline import (UNCONVERGED_WARN, GainsRequest,
+                                  TransferValidationError, engine_request,
+                                  refuse_view, walk_engine)
 from taxjson.lib.trace_format import render_report_trace
 from taxjson.model.result import GainRow
 from taxjson.model import money as M
@@ -1123,19 +1123,30 @@ def _figure(v: GainRow, f: str):
 
 
 def _sum(recs: List[Dict[str, Any]], f: str) -> float:
-    return sum(float(_figure(GainRow(r), f) or 0.0) for r in recs)
+    """The rows' figure `f` added exactly, a float whose repr is that sum
+    (gains of 0.1, 0.7 and 0.005 are 0.805, whose cut is 0.81; a float sum
+    made 0.8049999999999999, 0.80: TJ-5056)."""
+    return M.exact_total(_figure(GainRow(r), f) for r in recs)
 
 
-def gain_total(events: List[Dict[str, Any]]) -> float:
+def _exact(recs: List[Dict[str, Any]], f: str) -> Decimal:
+    """`_sum` as the Decimal: a total to cut, never a float of it, which
+    holds about 15 significant digits (TJ-5056)."""
+    return M.exact_sum(_figure(GainRow(r), f) for r in recs)
+
+
+def gain_total(events: List[Dict[str, Any]], exact: bool = False) -> Any:
     """The events' computed gain: a manual-reporting sale's is not
     computed (TJ-0302), so it is left out (backlog TJ-3011); `tjs audit
-    --json` over several books sums it the same way (TJ-3019)."""
-    return _sum([e for e in events if not e.get("manual_reporting")], "gain")
+    --json` over several books sums it the same way (TJ-3019). `exact`:
+    the Decimal, for a cut (`_exact`)."""
+    recs = [e for e in events if not e.get("manual_reporting")]
+    return _exact(recs, "gain") if exact else _sum(recs, "gain")
 
 
-def disallowed_total(events: List[Dict[str, Any]]) -> float:
-    """The events' denied loss."""
-    return _sum(events, "disallowed_amount")
+def disallowed_total(events: List[Dict[str, Any]], exact: bool = False) -> Any:
+    """The events' denied loss (`exact`: as gain_total's)."""
+    return _exact(events, "disallowed_amount") if exact else _sum(events, "disallowed_amount")
 
 
 def _text_differences(g: Dict[str, Any], recs: List[Dict[str, Any]],
@@ -1946,8 +1957,8 @@ def render_reconciliation(events: List[Dict[str, Any]],
     W = 86
     paint = _mk_paint(use_color)
     OK = paint("\u2713", "ok")
-    total_gain = gain_total(events)
-    total_dis = disallowed_total(events)
+    total_gain = M.json_money(gain_total(events, exact=True), 2)
+    total_dis = M.json_money(disallowed_total(events, exact=True), 2)
     tied = sum(1 for e in events if (e["tie_out"].get("ties") is True))
     untied = sum(1 for e in events if (e["tie_out"].get("ties") is False))
     manual = sum(1 for e in events if e["tie_out"].get("manual")
@@ -2077,6 +2088,15 @@ def json_event(e: Dict[str, Any]) -> Dict[str, Any]:
     for k in EVENT_MONEY:
         if isinstance(d.get(k), float):
             d[k] = M.json_money(d[k], M.DERIVED_PLACES)
+    fx = d.get("fx")
+    if isinstance(fx, dict):
+        # A figure the audit could not compute, a NaN (a settled futures
+        # fill whose native net the parsed rows do not give: money_lineage,
+        # futures_native_nets), is no figure: null, as the document always
+        # had it, never a NaN, which the one writer refuses (lib/json_out;
+        # the owner's decision of 2026-12-10, backlog TJ-5889). The check it
+        # fails says so.
+        d["fx"] = {k: (None if isinstance(v, float) and v != v else v) for k, v in fx.items()}
     tie = d.get("tie_out")
     if isinstance(tie, dict):
         d["tie_out"] = {k: (M.json_money(v, M.GAINS_PLACES)
@@ -2084,19 +2104,6 @@ def json_event(e: Dict[str, Any]) -> Dict[str, Any]:
                             and isinstance(v, float) else v)
                         for k, v in tie.items()}
     return d
-
-
-def _finite(v):
-    """`v` with every non-finite float as None: --json is strict JSON (a
-    futures fill the parsed rows cannot re-derive carried NaN)."""
-    import math
-    if isinstance(v, float) and not math.isfinite(v):
-        return None
-    if isinstance(v, dict):
-        return {k: _finite(x) for k, x in v.items()}
-    if isinstance(v, (list, tuple)):
-        return [_finite(x) for x in v]
-    return v
 
 
 def manual_reporting_totals(events: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -2188,6 +2195,11 @@ def parse_args(argv=None):
                         "filed/<year>.json): wash-sale corrections stay in "
                         "the replacement sale's legal year; differences "
                         "from filed figures need review (US-WASH-22).")
+    p.add_argument("--registered-book", action="store_true",
+                   help="The main book is a registered (sheltered) account's, as "
+                        "in taxjson-gains: never short, and the loss rule is "
+                        "not applied to its own sales (`tjs run` walks "
+                        "such a book so).")
     p.add_argument("--no-wash", action="store_true",
                    help="Disable wash detection (US crypto: digital "
                         "assets are property, not securities — §1091 "
@@ -2238,13 +2250,14 @@ def parse_args(argv=None):
                    help="Filter: account name (repeatable).")
     p.add_argument("--summary", action="store_true",
                    help="One line per event instead of full blocks.")
-    # Wrapper plumbing (`tjs audit` runs one invocation per book and
-    # decides itself whether "nothing matched" is an error overall).
-    p.add_argument("--no-match-rc", type=int, default=1,
-                   help=argparse.SUPPRESS)
     # The accounts whose dispositions the filters kept, written to PATH
-    # one name a line (`tjs audit --account A,B` names a listed account
-    # no computation matched).
+    # one name a line once the book is walked (`tjs audit --account A,B`
+    # names a listed account no computation matched), under a first line
+    # that says how the audit ended (`write_matched`: refused, walked,
+    # checked, no match), which `tjs audit` reads to tell a stop from a
+    # failed check (backlog TJ-5878; it read the file's absence) and a
+    # filter that matched nothing, which it decides across its books, one
+    # invocation per book (TJ-5892: a private exit code, 3, said it).
     p.add_argument("--matched-accounts", metavar="PATH", default=None,
                    help=argparse.SUPPRESS)
     p.add_argument("--no-trace", action="store_true",
@@ -2346,11 +2359,8 @@ def main(argv=None) -> int:
         return True
 
     gains = [g for g in results["transactions"] if in_scope(g)]
-    if args.matched_accounts:
-        from taxjson.lib.safe_write import write_atomic
-        write_atomic(args.matched_accounts, "".join(
-            f"{a}\n" for a in sorted({str(g.get("account") or "")
-                                      for g in gains})))
+    _matched = sorted({str(g.get("account") or "") for g in gains})
+    write_matched(args.matched_accounts, AUDIT_WALKED, _matched)
 
     # US FIFO: one sell id can produce several lot records. The audit
     # block is per taxable EVENT (the sell); aggregate the lots and
@@ -2409,9 +2419,65 @@ def main(argv=None) -> int:
 
     _stop, _rc, failed = _audit_output(events, reconciliation_failures, args, base_currency,
                                        country, pool, other, check_labels)
+    # Every check made and said: a 1 now is a failed check, not a stop
+    # (TJ-5878); or none to make, the filter matching nothing (TJ-5892).
+    write_matched(args.matched_accounts,
+                  AUDIT_NO_MATCH if _no_match(args, events, reconciliation_failures)
+                  else AUDIT_CHECKED, _matched)
     if _stop:
         return _rc
-    return 1 if failed else 0
+    return EXIT_FAILURE if failed else EXIT_OK
+
+
+def _audit_filters(args: argparse.Namespace) -> List[str]:
+    """The filters given, as the no-match line names them."""
+    return [f"{k} {v}" for k, v in (
+        ("symbol", " ".join(args.symbol or [])), ("--id", args.gain_id),
+        ("--date", args.date),
+        ("--account", ",".join(args.account or ()))) if v]
+
+
+def _no_match(args: argparse.Namespace, events: List[Dict[str, Any]],
+              reconciliation_failures: List[str]) -> bool:
+    """A filter given that matched no disposition and no saved record."""
+    return bool(_audit_filters(args)) and not events and not reconciliation_failures
+
+
+# How an audit ended, the first line of its --matched-accounts file
+# (`write_matched`), which `tjs audit` reads (cli/explain `cmd_audit`):
+# refused (a book the run refuses: exit VIEW_REFUSED), walked (the walk
+# done, the checks not all made: an input read after it that cannot be
+# read, exit 2, or a crash), checked (every check made: exit 0, or 1 for a
+# failed check), no match (the filters matched no disposition: exit 1, as
+# on its own; `tjs wash-sales --explain`'s taxjson-explain writes it too,
+# for a book with no matching gains, exit 0). No file: it stopped before
+# the walk ended (backlog TJ-5878). "No match" was a private exit code, 3,
+# the table's "elections required" (TJ-5892).
+AUDIT_REFUSED, AUDIT_WALKED, AUDIT_CHECKED = "refused", "walked", "checked"
+AUDIT_NO_MATCH = "no match"
+_STATUS = "status: "
+
+
+def write_matched(path: Optional[str], status: str, accounts: Sequence[str] = ()) -> None:
+    """Write the --matched-accounts file `path` (nothing when None): its
+    status line (AUDIT_REFUSED, AUDIT_WALKED, AUDIT_CHECKED, AUDIT_NO_MATCH),
+    then the accounts whose dispositions the filters kept, one a line."""
+    if not path:
+        return
+    from taxjson.lib.safe_write import write_atomic
+    write_atomic(path, f"{_STATUS}{status}\n" + "".join(f"{a}\n" for a in accounts))
+
+
+def read_matched(path: Path) -> Tuple[Optional[str], List[str]]:
+    """(how the audit ended, the accounts) of a --matched-accounts file
+    (`write_matched`); (None, []) when there is none or it cannot be read."""
+    try:
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
+    except (OSError, ValueError):
+        return None, []
+    if not lines or not lines[0].startswith(_STATUS):
+        return None, []
+    return lines[0][len(_STATUS):], lines[1:]
 
 
 def _audit_books(args: argparse.Namespace) -> Tuple[
@@ -2493,58 +2559,50 @@ def _audit_engine(transactions: List[Any], sheltered: List[Any], affiliated: Lis
     """audit: the books prepared as the pipeline prepares them, and the
     engine re-run with the run's options (US: a filed year's wash-sale
     basis adds placed as the run places them)."""
-    # Same load-side preprocessing as the pipeline and explain, so the
-    # audit cannot contradict the .sum it justifies.
-    transactions, sheltered, affiliated, _ = prepare_books(
-        transactions, sheltered, affiliated, taxable=False,
-        incomplete_history=(Path(args.incomplete_history)
-                            if args.incomplete_history else None),
-        phantom_hint=False, country=country,
-        transfers_as_acquisitions=args.transfers_as_acquisitions)
+    # The run's own walk (lib/pipeline `walk_engine`: the books prepared,
+    # the trust ROC on its record date, the engine with the request's
+    # keywords and, in the US, the filed years' comparisons,
+    # `place_retro_wash_adjustments`, so the audit's rows are the saved
+    # ones), as a view's: the run has said its
+    # notes and ATTENTION lines already. Nothing of it is copied here, so
+    # the audit cannot contradict the .sum it justifies (re-audit
+    # A2-0033, A2-0314 to A2-0318, A2-0327; backlog TJ-0313, TJ-5684).
+    # The engine traces only when something shows them (`_request`).
+    from taxjson.engine.rows import AmbiguousTransferDateError
+    # The walk's refusals are a view's (`refuse_view`: its words, exit
+    # VIEW_REFUSED, the run's 1, TJ-5645), as taxjson-explain's: a book the
+    # run refuses (TRANSFER rows left in a taxable book: the run gave it no
+    # figure to audit, backlog TJ-5690; a book given by hand may be a
+    # registered account's, which --registered-book says), and a transfer
+    # dated in a loss window the engine cannot place
+    # (AmbiguousTransferDateError, one line: TJ-3008; main's guard's 2
+    # until the review of 2026-12-09). Each says so in the --matched-accounts
+    # file (AUDIT_REFUSED), which is how `tjs audit` knows the book's audit
+    # stopped (TJ-5878).
+    # `tjs audit` is a view (cli/books_state): the walk warns on a result
+    # the solver did not converge on (TJ-5656).
+    try:
+        walk = walk_engine(transactions, sheltered, affiliated,
+                           _request(args, country), view=True,
+                           unconverged=UNCONVERGED_WARN, prog="taxjson-audit")
+    except (TransferValidationError, AmbiguousTransferDateError) as e:
+        write_matched(args.matched_accounts, AUDIT_REFUSED)
+        refuse_view(e, "taxjson-audit")
+    return walk.books[0], walk.results
 
-    # The engine options and the income re-dating run_gains applies
-    # (lib/pipeline: one builder): the trust ROC record date
-    # (CA-INC-DATE-ROC-TRUST, A2-0033/A2-0315/A2-0327), the grant-timing
-    # since-year on the tax-date basis (A2-0314/A2-0317) and US
-    # per-account FIFO (A2-0318). Without them the re-run differed from
-    # the books and the tie-out failed a correct project.
-    req = GainsRequest(
-        country=country, tax_date=args.tax_date,
-        per_account_basis=args.per_account_basis,
-        option_premium_timing=args.option_premium_timing or "close",
-        option_grant_since=args.option_grant_since,
-        option_buyback_loss_superficial=args.option_buyback_wash,
-        corporate_distributions=tuple(args.corporate_distribution or ()),
-        ric_january_dividends=tuple(args.ric_january_dividend or ()),
-        loss_overrides=loss_overrides_from_args(args))
-    apply_roc_record_dates(transactions, req)
-    rules = get_tax_rules(country)
-    # The engine traces only when something shows them: the blocks
-    # (without --no-trace) and --json. --summary and --no-trace kept
-    # every sale's whole pool history all the same (backlog TJ-0334).
-    kwargs: Dict[str, Any] = dict(
-        sheltered_transactions=sheltered,
-        affiliated_transactions=affiliated,
-        trace=not args.no_trace and (args.json or not args.summary),
-        detect_wash_sales=not args.no_wash)
-    kwargs.update(engine_options(req))
-    # An AmbiguousTransferDateError (a ValueError) is main's guard's to
-    # report: one line, exit 2 (backlog TJ-3008).
-    results = rules.compute_gains(transactions, **kwargs)
-    if country == "usa":
-        # run_gains' post-engine pass (US-WASH-22): a wash-sale basis add
-        # to a replacement sold in a filed (locked) year stays in that
-        # year and is compared with the lock, as the run does it, so the
-        # audit's rows are the saved ones (backlog TJ-0313). The run has
-        # said its notes and ATTENTION lines already: not repeated here.
-        from taxjson.lib.pipeline import place_retro_wash_adjustments
-        import contextlib
-        import io
-        with contextlib.redirect_stderr(io.StringIO()):
-            place_retro_wash_adjustments(
-                results, args.tax_date, tuple(args.locked_year or ()),
-                args.year, tuple(args.locked_record or ()))
-    return transactions, results
+
+def _request(args: argparse.Namespace, country: str) -> GainsRequest:
+    """The audit's engine request: the run's for the flags given
+    (lib/pipeline `engine_request`), with what the audit walks its own
+    way named here. The whole history in one walk, filtered after it
+    (`year=None`: no year-end inventory); an audited book is a taxable
+    account's unless --registered-book says otherwise (the audit has no
+    --taxable; --no-wash still turns the rule off); the traces only when
+    something shows them."""
+    return engine_request(
+        args, country=country, year=None,
+        taxable=not args.registered_book,
+        trace=not args.no_trace and (args.json or not args.summary))
 
 
 def _audit_manual_tie(merged: List[Dict[str, Any]], events: List[Dict[str, Any]],
@@ -2721,21 +2779,19 @@ def _audit_output(events: List[Dict[str, Any]], reconciliation_failures: List[st
     failed = any(e["failures"] for e in events) \
         or bool(reconciliation_failures)
 
-    _filters = [f"{k} {v}" for k, v in (
-        ("symbol", " ".join(args.symbol or [])), ("--id", args.gain_id),
-        ("--date", args.date),
-        ("--account", ",".join(args.account or ()))) if v]
-    if _filters and not events and not reconciliation_failures:
+    if _no_match(args, events, reconciliation_failures):
         # An empty "0/0 ✓" reconciliation block read as a clean audit of
         # a typo (2026-09 CLI audit B15). A saved record the filter
         # matches with no engine event is a finding, not "no match".
-        if args.no_match_rc == 1:
+        # Given the --matched-accounts file, its caller (`tjs audit`)
+        # decides it across its books: said in the file (main), not here.
+        if not args.matched_accounts:
             _out.put(f"taxjson-audit: no disposition matches "
-                     f"{', '.join(_filters)}"
+                     f"{', '.join(_audit_filters(args))}"
                      + (f" in {args.year}" if args.year else "")
                      + " — check the filter (`--summary` lists every "
                        "event).", file=sys.stderr)
-        return True, args.no_match_rc, None
+        return True, EXIT_FAILURE, None
     if args.date and events:
         _by_trade = sum(1 for e in events if e.get("date") == args.date)
         emit_line(f"taxjson-audit: note: --date {args.date} matched "
@@ -2748,21 +2804,19 @@ def _audit_output(events: List[Dict[str, Any]], reconciliation_failures: List[st
     doc = _out.Doc(exact=True, width_=0, live=True)
     if args.json:
         slim = [json_event(e) for e in events]
-        json.dump(_finite(versioned({"base_currency": base_currency,
+        json_out({"base_currency": base_currency,
                    "country": country,
                    "events": slim,
-                   "total_gain": M.shown(gain_total(events), 2),
-                   "total_disallowed": M.shown(disallowed_total(events), 2),
+                   "total_gain": M.json_money(gain_total(events, exact=True), 2),
+                   "total_disallowed": M.json_money(disallowed_total(events, exact=True), 2),
                    "manual_reporting": manual_reporting_totals(events),
                    "totals_note": totals_note(country),
                    "pool_trades": pool,
                    "pool_other_rows": other,
                    "scope": SCOPE,
                    "reconciliation_failures": reconciliation_failures,
-                   "failed": failed}, "taxjson-audit")),
-                  sys.stdout, indent=2, default=str, allow_nan=False)
-        doc.blank()
-        return True, 1 if failed else 0, None
+                   "failed": failed}, schema="taxjson-audit", said=None, form=ORDERED_STR)
+        return True, EXIT_FAILURE if failed else EXIT_OK, None
 
     use_color = (not args.no_color and sys.stdout.isatty()
                  and not __import__("os").environ.get("NO_COLOR"))

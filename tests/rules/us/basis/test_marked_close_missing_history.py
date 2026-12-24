@@ -185,7 +185,7 @@ class TestUSMarkedClose(unittest.TestCase):
                 _t('close', '2025-06-02', -2, 28, 'C')]
         with contextlib.redirect_stderr(io.StringIO()):
             result = run_gains(rows, req=GainsRequest(country='usa', year=2025,
-                                                     taxable=True, phantom_hint=False))
+                                                     taxable=True, phantom_hint=False), unconverged='caller')
         self.assertEqual(result['summary']['total_gain'], 4)
         self.assertEqual(result['inventory'], [])
         self.assertEqual(len(result['manual_reporting_required']), 1)

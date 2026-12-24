@@ -70,7 +70,7 @@ def _gains(rows, year, ticker_map=None):
             with contextlib.redirect_stderr(io.StringIO()):
                 return run_gains(copy.deepcopy(txs), req=GainsRequest(
                     country="canada", year=year, taxable=True,
-                    phantom_hint=False))
+                    phantom_hint=False), unconverged='caller')
         finally:
             if ticker_map is not None:
                 markets.use_ticker_map(None)

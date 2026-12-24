@@ -185,8 +185,8 @@ def resolve_rows(cache: dict, from_curr: str, to_curr: str, start: str,
     it (today: covers yesterday) — an offline cache that ends a month
     ago does not smear its last rate over the month. `with_obs`: a
     fourth item, the date the rate was published (the Bank's; Yahoo's
-    cache keeps no publication date: the date itself) — backlog
-    TJ-0462."""
+    cache keeps no publication date: the date itself, and today the cached
+    day it is filled from, TJ-6213) — backlog TJ-0462."""
     pair = f"{from_curr}{to_curr}"
     use_boc = to_curr == "CAD" and from_curr in BOC_CURRENCIES
     boc_obs: Dict[str, str] = {}
@@ -251,8 +251,12 @@ def resolve_rows(cache: dict, from_curr: str, to_curr: str, start: str,
             if p and (p == d or _days(_yahoo_run_start(y_obs, p), d)
                       <= MAX_FILL_DAYS):
                 # %.6g keeps significant digits for small-magnitude
-                # rates (JPY→CAD ~0.00947 printed %.4f lost 0.5%).
+                # rates (JPY→CAD ~0.00947 printed %.4f lost 0.5%). Today,
+                # which the cache never holds (Yahoo's day is not over), is
+                # filled from an earlier day and names it, as a Bank fill
+                # does (TJ-6213); the cache holds its other days filled.
                 val, src = f"{y_obs[p]:.6g}", "yahoo"
+                obs = p if d == today else d
         if val is not None:
             rows.append((d, val, src) + ((obs,) if with_obs else ()))
         d = _shift(d, 1)

@@ -234,7 +234,7 @@ class TestStockDividendWhileShort(unittest.TestCase):
             err = io.StringIO()
             with contextlib.redirect_stderr(err):
                 res = run_gains(book, [], [], req=GainsRequest(
-                    country='canada', taxable=True, year=2025))
+                    country='canada', taxable=True, year=2025), unconverged='caller')
             return res, ' '.join(err.getvalue().split())
         res, short = said([_t('s', '2025-03-03', -100, 500), _div(),
                            _t('c', '2025-05-05', 110, -440)])

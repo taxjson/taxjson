@@ -30,10 +30,15 @@ The project: margin and beta (taxable), a superficial loss across them
 held), QQS.TO sold in both (a third of a cent in each sale's ACB: the
 list's Schedule 3 line is a cent from the two runs' added), a USD sale in
 beta, a sale with no purchase in beta (UUN.TO: not in the totals), rrsp
-and tfsa (sheltered), idle (taxable, no inputs, no books). Made-up
-tickers and amounts.
+and tfsa (sheltered), every book a run's. The check of a listed name with no
+gains file is read on its own (cli/common `_gains_files_of`): a taxable
+account with no input and no books has every filing command refuse the
+project first (TJ-6002), as a project of its own here shows, after a run.
+Made-up tickers and amounts.
 """
+import contextlib
 import csv
+import io
 import re
 import unittest
 from decimal import Decimal
@@ -45,8 +50,7 @@ from _tmpfiles import private_dir
 TOML = ('[settings]\nlocal_timezone = "America/Toronto"\nyear = 2025\n'
         'country = "canada"\nbase_currency = "CAD"\nsource_currencies = ["USD"]\n'
         '[accounts.margin]\ntype = "taxable"\n[accounts.beta]\ntype = "taxable"\n'
-        '[accounts.rrsp]\ntype = "sheltered"\n[accounts.tfsa]\ntype = "sheltered"\n'
-        '[accounts.idle]\ntype = "taxable"\n')
+        '[accounts.rrsp]\ntype = "sheltered"\n[accounts.tfsa]\ntype = "sheltered"\n')
 
 FILES = {
     "margin": ("BUYSELL 2025-01-06 10:00:00 ZZQ.TO 10 CAD 100.00 1000.00 0\n"
@@ -271,12 +275,10 @@ class TestSum(_Lists):
         self.assertEqual(_cells(doc["filing"]["totals"]),
                          _cells(self.json("sum", "margin")["filing"]["totals"]))
 
-    def test_a_listed_account_with_no_books_or_not_configured(self):
-        self.refused(("sum", "margin,idle"), 1, "no gains file for account 'idle' in work/")
-        self.refused(("sum", "idle,margin,nope"), 1, "no [accounts.nope] in taxjson.toml")
+    def test_a_listed_account_not_configured(self):
+        self.refused(("sum", "nope,margin"), 1, "no [accounts.nope] in taxjson.toml")
 
     def test_one_name(self):
-        self.refused(("sum", "idle"), 2, "no gains for account 'idle' in work/")
         self.refused(("sum", "nope"), 2, "no gains for account 'nope' in work/")
         self.assertIn("FOR ACCOUNT margin — CAD (Schedule 3, tax year 2025; not the whole "
                       "return)\n", self.tjs("sum", "margin").stdout)
@@ -344,14 +346,11 @@ class TestGainsBase(_Lists):
         self.assertEqual(_gb_return(doc), _cells(self.json("sum", "margin")["filing"]["totals"]))
         self.assertEqual(doc["totals"]["filing"]["command"], "tjs sum margin,rrsp")
 
-    def test_a_listed_account_with_no_books_or_not_configured(self):
-        self.refused(("gains-base", "margin,idle"), 1,
-                     "no gains file for account 'idle' in work/")
+    def test_a_listed_account_not_configured(self):
         self.refused(("gains-base", "all", "margin,nope"), 1,
                      "no [accounts.nope] in taxjson.toml")
 
     def test_one_name(self):
-        self.refused(("gains-base", "idle"), 2, "no gains for account 'idle' in work/")
         self.refused(("gains-base", "nope"), 2, "no gains for account 'nope' in work/")
 
 
@@ -433,10 +432,7 @@ class TestGainsCra(_Lists):
                            "`tjs gains-base rrsp,tfsa` lists their rows.")
         self.assertNotIn("without", err)
 
-    def test_a_listed_account_with_no_books_or_not_configured(self):
-        # The words sum and gains-base give it (cli/common `_gains_files_of`).
-        self.refused(("gains-cra", "margin,idle"), 1, "no gains file for account 'idle' in work/",
-                     "check the names (an account with no inputs has no books)")
+    def test_a_listed_account_not_configured(self):
         self.refused(("gains-cra", "margin,nope,rrsp"), 1,
                      "no [accounts.nope] in taxjson.toml")
 
@@ -444,8 +440,50 @@ class TestGainsCra(_Lists):
         err = self.refused(("gains-cra", "rrsp"), 1, "'rrsp' is not a taxable account",
                            "`tjs gains-base rrsp` lists its rows.")
         self.assertNotIn("without", err)
-        self.refused(("gains-cra", "idle"), 2, "no gains for account 'idle' in work/")
         self.refused(("gains-cra", "nope"), 2, "no gains for account 'nope' in work/")
+
+
+class TestAListedNameWithNoGainsFile(_Lists):
+    """The check every list reader gives (cli/common `_gains_files_of`: sum,
+    gains-base and gains-cra), read on its own: a name in the list with no
+    gains file in work/ is refused, exit 1, naming it."""
+
+    def test_refused(self):
+        from taxjson.cli.common import _gains_files_of
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
+            _gains_files_of(_PROJECT[0].root / "work", ["margin", "spare"])
+        said = f"{cm.exception.code}{err.getvalue()}"
+        self.assertIn("no gains file for account 'spare' in work/", said)
+        self.assertIn("check the names (an account with no inputs has no books)", said)
+
+
+class TestAnEmptyTaxableAccountInTheList(unittest.TestCase):
+    """A taxable account with no input, after a run that built the others':
+    every list that names it, the account alone and every account, refused,
+    no document: `tjs sum` and `tjs gains-base` find its gains file missing
+    from the list first, gains-cra and the whole project its input (TJ-6002)."""
+
+    @classmethod
+    def setUpClass(cls):
+        idle = '[accounts.idle]\ntype = "taxable"\n'
+        cls.p = Project(files={"margin": FILES["margin"]},
+                        toml=TOML.split("[accounts.beta]")[0] + idle)
+        cls.p.run()
+
+    def test_refused(self):
+        no_input = "no activity export or .tt for taxable account(s) idle"
+        for argv, code, said in (
+                (("sum", "margin,idle"), 1, "no gains file for account 'idle' in work/"),
+                (("sum", "idle"), 2, "no gains for account 'idle' in work/"),
+                (("gains-base", "margin,idle"), 1, "no gains file for account 'idle' in work/"),
+                (("gains-cra", "margin,idle"), 1, no_input),
+                (("gains-cra", "idle"), 1, no_input),
+                (("sum",), 1, no_input), (("form-export", "--form", "schedule3"), 1, no_input)):
+            with self.subTest(argv):
+                r = self.p.tjs(*argv, "--json")
+                self.assertEqual((r.returncode, r.stdout), (code, ""), r.stderr[-1500:])
+                self.assertIn(said, r.stderr)
 
 
 if __name__ == "__main__":

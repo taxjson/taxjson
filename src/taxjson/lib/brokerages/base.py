@@ -23,7 +23,7 @@ from decimal import Decimal
 import hashlib
 from pathlib import Path
 import re
-from typing import Any, Callable, Dict, FrozenSet, List, Optional, Tuple, Sequence
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Tuple, Sequence
 from taxjson.parsers.toolbox.errors import BrokerageParseError as BrokerageParseError
 from taxjson.parsers.toolbox.masking import mask_id
 from taxjson.parsers.toolbox.descriptions import ISSUER_ROC_KEY
@@ -34,7 +34,9 @@ from taxjson.parsers.toolbox.expiry import (
 # toolbox).
 from taxjson.parsers.toolbox.descriptions import (
     _DIV_QTY_ON_SHS_RE as _DIV_QTY_ON_SHS_RE, _parse_div_qty_rate as _parse_div_qty_rate)
-from taxjson.parsers.protocol import KNOWN_NONEVENT_PREFIX, Outcome, REPORTED_PREFIX, RowCounts
+from taxjson.parsers.protocol import (KNOWN_NONEVENT_PREFIX, MONEY_CHECKED_KINDS, Outcome,
+                                      REPORTED_PREFIX, RowCounts)
+from taxjson.parsers.protocol import UNBOOKED_PREFIX as UNBOOKED_PREFIX
 from taxjson.model import money as M
 from taxjson.model.transaction import event_identity
 
@@ -55,6 +57,15 @@ CASH_EVENT_BROKERS: FrozenSet[str] = _cash_event_brokers()
 # class in a counter's key (parsers.protocol: `skip_classes` the one decoding).
 _SKIP_PREFIX = {"skip": "", "nonevent": KNOWN_NONEVENT_PREFIX, "reported": REPORTED_PREFIX}
 _CONSUMED = Outcome.consumed()
+# The prefix `tjs run` echoes from a parse's captured stderr to the console
+# (pipeline/diagnostics ATTENTION_PREFIX, echo_parse_stats): the skip
+# summary's unclassified line carries it (TJ-5614).
+ATTENTION_PREFIX = "warning: ATTENTION:"
+# The end of the label of a row a mapping sends to `skip` (the generic
+# importer): an unclassified skip by the mapping's own choice, kept to the
+# files' note by `emit_skip_summary`, and still a skip, so a file of such
+# rows alone keeps its "parsed to 0 transactions" warning.
+MAPPED_SKIP = "(mapped skip)"
 
 
 def encode_occ_strike(strike) -> str:
@@ -293,8 +304,8 @@ def set_ticker_map(path) -> None:
         _TICKER_CASE = {}
         return
     from taxjson.lib.ticker_map_rules import merge_renames, named_symbols
-    from taxjson.lib.map_file import _parse_map_file
-    tmap = _parse_map_file(Path(path))[0]
+    from taxjson.lib.map_file import parse_map_file
+    tmap = parse_map_file(Path(path))[0]
     _TICKER_NAMED = named_symbols(tmap)
     _TICKER_MENTIONED = named_symbols(tmap, lookups=True)
     _TICKER_DISTINCT = frozenset(tmap.distinct)
@@ -845,6 +856,23 @@ def shown_name(path) -> str:
     return mask_ids(one_line(Path(str(path)).name))
 
 
+def unique_shown_names(paths) -> Dict[str, str]:
+    """{path: the file's name as one parse's rows (`source`) and row keys
+    show it}: its `shown_name`, then `#2`, `#3` ... after it for a later
+    file whose shown name an earlier one of `paths` has (two exports whose
+    names differ only in a masked account-number token), so a row key
+    names one file of the parse (backlog TJ-6004)."""
+    out: Dict[str, str] = {}
+    for p in paths:
+        nm = base = shown_name(p)
+        k = 1
+        while nm in out.values():
+            k += 1
+            nm = f"{base}#{k}"
+        out.setdefault(str(p), nm)
+    return out
+
+
 def source_key(path) -> str:
     """The dedup key beside a row's `source` (its shown_name): '' when
     the name has nothing masked, else sha256 of the real file name,
@@ -865,6 +893,238 @@ def source_identity(source, key) -> str:
     source = str(source or '')
     key = str(key or '')
     return f"{source}#{key}" if key and source else source
+
+
+# A row a parser could not book (its UNBOOKED line, which `tjs run` echoes
+# and `run --strict` refuses) is named by a row key, FILE:LINE:HASH
+# (`row_key`): the file's name as diagnostics show it (shown_name), the
+# row's export line for the reader, and a hash of the row's content
+# (`row_content_hash`). A .tt row line that books the row by hand carries
+# it (`row=<key>`, lib/booked_rows), matched on the file and the hash alone:
+# a row that moves to another line still matches, a changed row does not
+# (backlog TJ-5652). One `row=` convention with a CASHMOVE line's
+# `row=<file:line>` (lib/cash_lines): the row as the run's message prints
+# it, bare, or in double quotes where the file's name holds a space, a `#`
+# (the comment sign) or a quote (`row_token`). The prefix is the protocol's
+# (parsers.protocol UNBOOKED_PREFIX, the one spelling: the run's readers
+# import it from there or from here). The hash is 16 hex digits (64 bits):
+# with 8, two different UNBOOKED rows of an account could share it, and a
+# booking of one cleared the other as its copy (backlog TJ-6004). A key of
+# 8, as builds before that printed it, is refused, naming the form
+# (`legacy_row_key`, lib/tt_format `row_key_of`). The file is named as the
+# parse names it (`unique_shown_names`): two exports that show one masked
+# name are two files to a key.
+ROW_KEY_HASH_LEN = 16
+LEGACY_ROW_KEY_HASH_LEN = 8
+ROW_KEY_RE = re.compile(r"^(?P<file>.*[^:]):(?P<line>[1-9][0-9]*):"
+                        r"(?P<hash>[0-9a-f]{%d})$" % ROW_KEY_HASH_LEN)
+_LEGACY_ROW_KEY_RE = re.compile(r"^.*[^:]:[1-9][0-9]*:[0-9a-f]{%d}$"
+                                % LEGACY_ROW_KEY_HASH_LEN)
+_ROW_BARE = re.compile(r"^[^\s#\"'\\]+$")
+
+
+def row_cells(cells) -> List[str]:
+    """A row's cells as its key hashes them: the cells as the parser read
+    them, in the file's column order (a reader's dict by its values, a
+    column past the header included), each without the white space around
+    it and with its line ends as one `\\n`, the empty cells at the end
+    dropped. So the same export re-saved (CRLF or LF line ends, quoted or
+    not, trailing blanks or commas added or dropped) gives the same cells;
+    an amount, a date, the action or any other cell changed does not."""
+    vals = _cell_values(cells)
+    out = [str('' if v is None else v).replace('\r\n', '\n')
+           .replace('\r', '\n').strip() for v in vals]
+    while out and not out[-1]:
+        out.pop()
+    return out
+
+
+def _cell_values(cells) -> List[Any]:
+    """A row's cells in the file's column order: a reader's dict by its
+    values (a column past the header, a list, spread), else as given."""
+    if isinstance(cells, dict):
+        vals: List[Any] = []
+        for v in cells.values():
+            vals.extend(v if isinstance(v, (list, tuple)) else [v])
+        return vals
+    return list(cells or ())
+
+
+def row_content_hash(cells, nth: int = 1) -> str:
+    """The hash part of a row key: sha256 of the row's cells (`row_cells`),
+    first ROW_KEY_HASH_LEN hex; `nth` > 1 for a later row of the file
+    whose cells repeat an earlier one's (each is a row of its own)."""
+    text = '\x1f'.join(row_cells(cells)) + (f'\x1e{nth}' if nth > 1 else '')
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()[:ROW_KEY_HASH_LEN]
+
+
+def row_key(path, line: int, cells, nth: int = 1,
+            name: Optional[str] = None) -> str:
+    """A row's key, FILE:LINE:HASH: the file as diagnostics show it
+    (`shown_name`; `name`, the parse's name for it, where two of its files
+    show one name: `unique_shown_names`), the row's export line, its
+    content hash (`row_content_hash`)."""
+    return (f"{name or shown_name(path)}:{int(line)}:"
+            f"{row_content_hash(cells, nth)}")
+
+
+def row_key_parts(key: str) -> Optional[Tuple[str, int, str]]:
+    """(file, line, hash) of a row key, None when `key` is not one."""
+    m = ROW_KEY_RE.match(str(key or ''))
+    if m is None:
+        return None
+    return m.group('file'), int(m.group('line')), m.group('hash')
+
+
+def legacy_row_key(key: str) -> bool:
+    """Whether `key` is a row key as builds before backlog TJ-6004
+    printed it: its hash of LEGACY_ROW_KEY_HASH_LEN hex digits."""
+    return _LEGACY_ROW_KEY_RE.match(str(key or '')) is not None
+
+
+def row_token(row: str) -> str:
+    """`row=<row>` as a .tt line takes it and every message prints it: the
+    row as it is, or in double quotes where the file's name holds what a
+    line's words are split at, the comment sign or a quote (a `"` or a
+    backslash in it after a backslash)."""
+    if _ROW_BARE.match(row):
+        return f"row={row}"
+    return 'row="' + row.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def unbooked_text(key: str, msg: str) -> str:
+    """An UNBOOKED line: the prefix, the row's key (`row_token`, in
+    brackets, first, so a console that shows a message's headline alone
+    still shows it), the parser's message: the row's facts first (its
+    date, action, asset and amount), then why it is not booked, so a
+    headline cut short still shows them; what to do is said once per file
+    (`unbooked_advice_text`, backlog TJ-5663)."""
+    return f"{UNBOOKED_PREFIX} [{row_token(key)}] {msg}"
+
+
+# `row=<row>` as `row_token` writes it in a line of the run's: bare, or in
+# double quotes with its `"` and backslashes escaped. The one grammar the
+# readers of an UNBOOKED line's key (`unbooked_line_key`) and of a booked
+# row's note (lib/booked_rows) build their pattern on, each with the text
+# around it; `row_token_text` reads a match back.
+ROW_TOKEN_PATTERN = r'row=(?:"(?P<quoted>(?:[^"\\]|\\.)*)"|(?P<bare>\S+?))'
+
+
+def row_token_text(m: "re.Match[str]") -> str:
+    """The row a match of ROW_TOKEN_PATTERN names: the quoted form with its
+    escapes undone (`row_token`'s inverse), else the bare one."""
+    quoted = m.group('quoted')
+    return re.sub(r'\\(.)', r'\1', quoted) if quoted is not None else m.group('bare')
+
+
+# The key an UNBOOKED line names, right after its prefix (`unbooked_text`):
+# the one reader of it (lib/booked_rows, pipeline/diagnostics and the
+# counts read the key through `unbooked_line_key`).
+_UNBOOKED_KEY = re.compile(r'\[' + ROW_TOKEN_PATTERN + r'\] ')
+
+
+def unbooked_line_key(line: str) -> Optional[Tuple[str, int]]:
+    """(the row's key, where the line's message starts) of the key an
+    UNBOOKED line names first; None for another line, an UNBOOKED line
+    with no key (one that names no row: Kraken's trade-coverage gap) or a
+    key that is not one (`row_key_parts`)."""
+    if not line.startswith(UNBOOKED_PREFIX):
+        return None
+    m = _UNBOOKED_KEY.match(line, len(UNBOOKED_PREFIX) + 1)
+    if m is None:
+        return None
+    key = row_token_text(m)
+    return (key, m.end()) if row_key_parts(key) is not None else None
+
+
+def count_unbooked(lines) -> int:
+    """How many UNBOOKED events `lines` hold (a .diag's or a .sum's lines,
+    indented or not): one per row key, however many lines name it (a
+    row whose two problems are each said), and one per line that names no
+    row. What `--strict`, the checklist's run-clean step and close-year
+    count: one booking of a key clears one count (backlog TJ-5663)."""
+    keys = set()
+    bare = 0
+    for ln in lines:
+        ln = ln.lstrip()
+        if not ln.startswith(UNBOOKED_PREFIX):
+            continue
+        k = unbooked_line_key(ln)
+        if k is None:
+            bare += 1
+        else:
+            parts = row_key_parts(k[0])
+            keys.add((parts[0], parts[2]) if parts else k[0])
+    return len(keys) + bare
+
+
+def carried_text(cells: Iterable[Tuple[str, Any, bool]]) -> str:
+    """What a row carries, for a parser's `money_of`: the first of `cells`,
+    each (column, the cell as read, whether it holds units), that is not 0
+    or blank, said as an UNBOOKED line says it (`moves 5 units (Quantity)`,
+    `carries -2.50 (Commission)`); a cell that is no number counts (`has
+    Amount 'n/a' (not a number)`): never taken for a row that moves
+    nothing; '' when every cell is 0 or blank. A number the parser has read
+    already (a float) is taken as it is."""
+    for col, raw, units in cells:
+        if isinstance(raw, (int, float)):
+            v, shown = float(raw), f"{raw:g}"
+        else:
+            shown = str('' if raw is None else raw).strip()
+            try:
+                v = parse_strict_number(shown, field=col, allow_blank=True, blank=0.0)
+            except ValueError:      # (a BrokerageParseError is one)
+                return f"has {col} {shown!r} (not a number)"
+        if abs(v) >= (1e-9 if units else 0.005):
+            return (f"moves {v:g} units ({col})" if units
+                    else f"carries {shown} ({col})")
+    return ""
+
+
+def rows_cells(rows: Sequence[Any]) -> List[Any]:
+    """The cells a key over the rows of one event hashes (an RBC
+    reorganization's legs, a Questrade distribution chain, a spin-off's
+    cash-in-lieu rows; each row's cells as read, `row_cells`): one row's
+    cells as they are, several rows' cells each followed by a separator.
+    The key is the first row's file and line with this hash (`row_key`)."""
+    rows = list(rows)
+    out: List[Any] = []
+    for one in rows:
+        out.extend(_cell_values(one) + (['\x1d'] if len(rows) > 1 else []))
+    return out
+
+
+# What to do with a file's UNBOOKED rows of one kind, said once per file
+# (`BaseBrokerage.unbooked`'s `advice`): each row's line keeps its facts and
+# why it is not booked, so its headline shows them (backlog TJ-5663).
+UNBOOKED_ADVICE_PREFIX = "note: book by hand"
+UNBOOKED_ADVICE_TAIL = ("End the .tt line that books a row with the row= key "
+                        "its line names first ([row=...]).")
+
+
+def unbooked_advice_text(file: str, advice: str) -> str:
+    """The advice line of `file`'s UNBOOKED rows of one kind: `note: book
+    by hand (<file>): <advice> <how a .tt line names the row>`."""
+    return (f"{UNBOOKED_ADVICE_PREFIX} ({file}): {advice.rstrip()} "
+            f"{UNBOOKED_ADVICE_TAIL}")
+
+
+def unbooked_advice_file(line: str, files) -> Optional[str]:
+    """The file of `files` (as diagnostics show them) whose advice line
+    `line` is (`unbooked_advice_text`), None for another line."""
+    if not line.startswith(UNBOOKED_ADVICE_PREFIX + " ("):
+        return None
+    for f in sorted(files, key=len, reverse=True):
+        if line.startswith(f"{UNBOOKED_ADVICE_PREFIX} ({f}): "):
+            return f
+    return None
+
+
+# The key of a TRANSFER row's export row, on the row as the transfer sidecar
+# keeps it (taxjson-brokerage, `BaseBrokerage.transfer_row_key`): a crypto
+# send's UNBOOKED line names its row by it (the crypto-sends stage, backlog
+# TJ-5663). Never on a book row.
+ROW_KEY_FIELD = "row_key"
 
 
 def decode_broker_text(raw: bytes, name: str = '') -> str:
@@ -1131,6 +1391,30 @@ class BaseBrokerage:
         # rows}}, lib/symbol_case.record): what taxjson-brokerage writes
         # for `tjs run`'s check of two spellings of one symbol.
         self.symbol_spellings: Dict[str, Dict[str, int]] = {}
+        # The row keys given ({(file, content hash): [lines]}: a repeated
+        # row numbered after the first, `unbooked_key`), the advice said
+        # ({(file, advice)}, `say_unbooked_advice`), and the key of each
+        # TRANSFER row built ({id: (row, key)}, `transfer_row_key`):
+        # backlog TJ-5652, TJ-5663.
+        self._row_keys_seen: Dict[Tuple[str, str], List[int]] = {}
+        self._advice_said: set = set()
+        # The rows of the last parse the template took as UNBOOKED: the
+        # parser answered a skip or a non-event for a row that carries
+        # money or shares (`_held_to_money_rule`): (line, the answer's
+        # kind, its label, what the row carries). The conformance kit
+        # reports each (backlog TJ-5668).
+        self.money_fallbacks: List[Tuple[Optional[int], str, str, str]] = []
+        # The rows whose UNBOOKED key this parse has asked so far (the
+        # file's name and the export line: `unbooked_key`, from `read` or
+        # from a row's own turn; emptied when a parse starts): what a
+        # `reported` answer is held to (`_said_by_its_key`).
+        self._keyed_rows: set = set()
+        self._transfer_keys: Dict[int, Tuple[Dict[str, Any], str]] = {}
+        # {path: the name the parse gives the file} (base
+        # `unique_shown_names`), set by taxjson-brokerage before the
+        # parse: what a row key names the file by, so two exports showing
+        # one masked name are two files to a `row=` key (backlog TJ-6004).
+        self.key_names: Dict[str, str] = {}
 
     def row_counts(self) -> RowCounts:
         """What the parse counted (`parsers.protocol.RowCounts`): the one
@@ -1138,13 +1422,95 @@ class BaseBrokerage:
         return RowCounts(self._rows_seen, self._rows_consumed,
                          sum(self._skip_counts.values()))
 
-    def count_skip(self, category: str) -> None:
+    def unbooked_key(self, path, line: int, cells) -> str:
+        """The key (`row_key`) of the row at `line` of `path` that the
+        parse leaves UNBOOKED (or keeps as a crypto send's custody
+        evidence, `transfer_row_key`): a later row of the same file whose
+        cells repeat an earlier one's is numbered after it, so each is a
+        row of its own; the same row asked again keeps its key."""
+        lines = self._row_keys_seen.setdefault(
+            (str(path), row_content_hash(cells)), [])
+        if line not in lines:
+            lines.append(line)
+        self._keyed_rows.add((Path(str(path)).name, line))
+        return row_key(path, line, cells, lines.index(line) + 1,
+                       self.key_names.get(str(path)))
+
+    def asked_key(self, path, line: int, cells) -> Optional[str]:
+        """The key `unbooked_key` gave the row at `line` of `path`, None for
+        a row the parse asked none for; it asks nothing itself. What an
+        UNBOOKED commission refund's cash event keeps of its row
+        (lib/cash_lines `refund`, backlog TJ-5689)."""
+        lines = self._row_keys_seen.get((str(path), row_content_hash(cells)), [])
+        return (row_key(path, line, cells, lines.index(line) + 1,
+                        self.key_names.get(str(path))) if line in lines else None)
+
+    def unbooked(self, path, line: int, cells, msg: str,
+                 advice: str = "") -> str:
+        """The UNBOOKED line of the row at `line` of `path` (`cells` as
+        read), its key first (`unbooked_text`): emitted, and returned.
+        `msg`: the row's facts first, then why it is not booked; `advice`:
+        what to do with a row of its kind, said once per file and kind
+        after the first such row (`unbooked_advice_text`, TJ-5663)."""
+        text = unbooked_text(self.unbooked_key(path, line, cells), msg)
+        emit_line(text)
+        self.say_unbooked_advice(path, advice)
+        return text
+
+    def say_unbooked_advice(self, path, advice: str) -> None:
+        """`advice` for the UNBOOKED rows of `path` (`unbooked`'s),
+        emitted the first time the parse asks it for that file."""
+        if not advice:
+            return
+        said = (shown_name(path), advice)
+        if said not in self._advice_said:
+            self._advice_said.add(said)
+            emit_line(unbooked_advice_text(said[0], advice))
+
+    def transfer_row_key(self, tx: Dict[str, Any]) -> Optional[str]:
+        """The key of the export row a TRANSFER row of this parse was built
+        from (the template notes it, `unbooked_key`), None for another
+        row: the transfer sidecar keeps it (ROW_KEY_FIELD), so a crypto
+        send the run cannot book names its row (backlog TJ-5663)."""
+        hit = self._transfer_keys.get(id(tx))
+        # (the row itself is kept with its key, so its id is not reused)
+        return hit[1] if hit is not None and hit[0] is tx else None
+
+    def _note_transfer_keys(self, path, row, built) -> None:
+        """The key of `row` on each TRANSFER row `build` made of it
+        (`transfer_row_key`)."""
+        cells, line = getattr(row, 'cells', None), getattr(row, 'line', None)
+        if cells is None or not isinstance(line, int):
+            return
+        for t in built:
+            if isinstance(t, dict) and str(t.get('action') or '').upper() == 'TRANSFER':
+                self._transfer_keys[id(t)] = (
+                    t, self.unbooked_key(path, line, cells))
+
+    def count_skip(self, category: str, *, money_ok: str) -> None:
         """A row dropped unclassified, outside an Outcome (a row `read`
         drops, a parser off the template): the bare class, listed in the
         summary as unclassified. A label that starts with a class's prefix
         is refused, as for an Outcome (TJ-2420); `count_nonevent` is the
-        non-event class."""
-        self._count(Outcome.skip(category))
+        non-event class. `money_ok` (required): the template has no row to
+        ask what it carries (`money_of`), so the count names why the rows
+        may carry money and stay out of the books, as an Outcome's does."""
+        self._count(self._reasoned(Outcome.skip(category, money_ok=money_ok),
+                                   "count_skip"))
+
+    @staticmethod
+    def _reasoned(outcome: Outcome, what: str) -> Outcome:
+        """`outcome`, a count the template cannot hold to the money rule
+        itself (it has no row to ask: a count made in `read`, rows a
+        finish moves with `recount`), which therefore names its reason
+        (`money_ok`); without one it is a parser bug, whatever the file."""
+        if not outcome.money_ok.strip():
+            raise TypeError(
+                f"{what} of {outcome.kind} {outcome.label!r} without a reason: "
+                f"the template has no row to ask for its money (money_of), so "
+                f"the count says why the rows may carry money and stay out of "
+                f"the books (money_ok=; parsers.protocol)")
+        return outcome
 
     def note_row_consumed(self) -> None:
         self._count(_CONSUMED)
@@ -1285,9 +1651,19 @@ class BaseBrokerage:
         The rows seen and the tally hold, so the lint reconciliation (seen
         = consumed + skipped) and the template's guard do too. Moving more
         rows than `was` holds is a parser bug (rows another file read
-        counted here), refused as the template refuses a wrong Outcome."""
+        counted here), refused as the template refuses a wrong Outcome.
+
+        Rows moved out of the books' way (`now` a skip, a non-event or a
+        reported row) are held to the money rule by their reason: the
+        template has no row to ask (`money_of`), and a row the loop
+        consumed into the parser's state is one it meant to book, so `now`
+        says in `money_ok` why the rows may carry money and stay out of the
+        books (another export books them, the UNBOOKED line that says
+        them). Without it the move is refused, whatever the file holds."""
         if n < 0:
             raise TypeError(f"recount of {n} row(s): a parser bug")
+        if now.kind in MONEY_CHECKED_KINDS:
+            self._reasoned(now, "recount")
         if now.txs or was.txs:
             # Rows reach the books through the parse's answer; a move of the
             # counts would drop them (TJ-2413).
@@ -1320,18 +1696,26 @@ class BaseBrokerage:
                 rest[label] = n
         return known, reported, rest
 
-    def count_nonevent(self, category: str) -> None:
+    def count_nonevent(self, category: str, *, money_ok: str) -> None:
         """count_skip for a row the parser RECOGNIZES as a non-event
         (subtotal, FX conversion, fiat deposit, metadata). Still part
-        of the lint reconciliation; reported in the calmer note."""
-        self._count(Outcome.nonevent(category))
+        of the lint reconciliation; reported in the calmer note.
+        `money_ok` (required): why the rows may carry money, as
+        `count_skip`'s."""
+        self._count(self._reasoned(Outcome.nonevent(category, money_ok=money_ok),
+                                   "count_nonevent"))
 
     def emit_skip_summary(self, source_name: str) -> None:
         """One stderr note per parse listing what was dropped and why.
         Quiet when nothing was skipped. Recognized non-events (see
-        KNOWN_NONEVENT_PREFIX) get a separate, calmer line; rows the
-        parser's own note reports (REPORTED_PREFIX) are counted and not
-        listed again."""
+        KNOWN_NONEVENT_PREFIX) get a separate, calmer note, which stays in
+        the files; rows the parser's own note reports (REPORTED_PREFIX)
+        are counted and not listed again. The unclassified rows' line is
+        an ATTENTION warning, which `tjs run` shows on the console: a
+        plain skip was a note in work/*.diag and the .sum alone, quieter
+        than a row the parser reports (TJ-5614). Rows a mapping sends to
+        `skip` (MAPPED_SKIP) stay a note in the files: the mapping's own
+        choice."""
         if not self._skip_counts:
             return
         known, _reported, unknown = self.skip_classes()
@@ -1341,13 +1725,20 @@ class BaseBrokerage:
                                sorted(known.items()))
             emit_line(f"note: {source_name}: {total} recognized non-event "
                   f"row(s) not translated — {detail}.")
+        mapped = {c: n for c, n in unknown.items() if c.endswith(MAPPED_SKIP)}
+        unknown = {c: n for c, n in unknown.items() if c not in mapped}
+        if mapped:
+            detail = ", ".join(f"{cat}: {n}" for cat, n in sorted(mapped.items()))
+            emit_line(f"note: {source_name}: skipped {sum(mapped.values())} "
+                  f"row(s) the mapping sends to skip — {detail}.")
         if unknown:
             total = sum(unknown.values())
             detail = ", ".join(f"{cat}: {n}" for cat, n in
                                sorted(unknown.items()))
-            emit_line(f"note: {source_name}: skipped {total} unclassified "
-                  f"row(s) — {detail}. If any of these are trades/income, "
-                  f"the parser needs a new branch (see CONTRIBUTING).")
+            emit_line(f"{ATTENTION_PREFIX} {source_name}: skipped {total} "
+                  f"unclassified row(s) — {detail}. If any of these are "
+                  f"trades/income, book them in a .tt file: the parser "
+                  f"needs a new branch (see CONTRIBUTING).")
 
     # ------------------------------------------------ the parse, phase by phase
     # (parsers.protocol): every parser defines read, classify, build and
@@ -1388,6 +1779,83 @@ class BaseBrokerage:
         (TJ-2482, TJ-2490)."""
         return []
 
+    def money_of(self, row) -> str:
+        """What money or shares the row's cells carry, read with the
+        parser's own cell readers, as its UNBOOKED line would say it (the
+        row's date, action and asset where it has them, then the cell: `
+        2025-03-01 action 'ZZQ' for SAMPLQ carries 125.00 (Amount)`); ''
+        when it carries none: every quantity, amount and fee cell is 0 or
+        blank (a cell that is no number counts as money, never as nothing).
+        The template asks it of every row `classify` or `build` answers a
+        skip or a non-event without a reason (`Outcome.money_ok`), and
+        takes a row that carries some as UNBOOKED: "a row that moves money
+        or shares is never a plain skip", whatever the parser's branches
+        say (backlog TJ-5668; the owner's rule: nothing silent that can
+        give a wrong figure). A parser that answers a skip or a non-event
+        defines it; the template refuses one that does not."""
+        raise TypeError(
+            f"{type(self).__name__} answers a skip or a non-event and does not "
+            f"say what money a row carries: define money_of(row) "
+            f"(parsers.protocol; backlog TJ-5668)")
+
+    def _held_to_money_rule(self, path: Path, row, outcome: Outcome) -> Outcome:
+        """`outcome`, a skip, a non-event or a reported row the parser
+        answered for `row`, held to the money rule: as it is when it says
+        why it may carry money (`money_ok`) or the row carries none
+        (`money_of`); else the row is UNBOOKED, its line written here with
+        its key (`unbooked`), counted as reported under the answer's label
+        and kept in `money_fallbacks`. So `tjs run` shows it and
+        `--strict`, the checklist and close-year count it, and a .tt line
+        with its key books it; the parser's branch is wrong either way (it
+        answers through `unbooked` and `Outcome.reported` itself, with the
+        row's facts, or gives the reason), which the conformance kit says.
+
+        A `reported` answer says the parser's own line reports the row. It
+        stands when the parse has asked the row's UNBOOKED key by then
+        (`_said_by_its_key`: `unbooked`, or `unbooked_key` for a line the
+        parser writes itself, in `read` or in the row's own turn);
+        `money_of` is not asked then. One whose key was never asked and
+        that gives no reason is the quietest answer there is (nothing on
+        the console, nothing in the summary): held as a skip is."""
+        if outcome.kind not in MONEY_CHECKED_KINDS or outcome.money_ok:
+            return outcome
+        if outcome.kind == "reported" and self._said_by_its_key(path, row):
+            return outcome
+        carried = self.money_of(row)
+        if not isinstance(carried, str):    # a parser bug, not the file's
+            raise TypeError(f"money_of returned {carried!r}, not what the row "
+                            f"carries as text ('' for none; parsers.protocol)")
+        if not carried:
+            return outcome
+        line = self.row_line_of(row)
+        cells = getattr(row, "cells", None)
+        if line is None or cells is None:
+            raise TypeError(
+                f"a row answered {outcome.kind} {outcome.label!r} carries money "
+                f"({carried}) and has no line or cells to name it by: the "
+                f"row contract (parsers.protocol Row)")
+        self.money_fallbacks.append((line, outcome.kind, outcome.label, carried))
+        what = ("a recognized non-event" if outcome.kind == "nonevent"
+                else "a row its own line reports, and wrote none"
+                if outcome.kind == "reported" else "a row it does not know")
+        self.unbooked(
+            path, line, cells,
+            f"{carried}: the parser took the row for {what} "
+            f"({outcome.label}) — NOT booked.",
+            advice="a row the parser has no branch for that carries money or "
+                   "shares: book it by hand in a .tt file if it is a trade, "
+                   "income or a fee, and report its shape (a made-up row is "
+                   "enough).")
+        return Outcome.reported(f"{outcome.label} (see UNBOOKED warning)")
+
+    def _said_by_its_key(self, path: Path, row) -> bool:
+        """Whether this parse has asked the UNBOOKED key of `row`'s own
+        line (`unbooked_key`: the line the parser wrote, or writes at its
+        finish, names the row). A key asked for another row, or after the
+        row's answer, does not count."""
+        line = self.row_line_of(row)
+        return line is not None and (Path(str(path)).name, line) in self._keyed_rows
+
     def row_line_of(self, row) -> Optional[int]:
         """The export line a row came from, for the messages
         (rows_noting_lines): the row's `line` attribute (the protocol's
@@ -1423,6 +1891,8 @@ class BaseBrokerage:
         self._cash_rows = []            # (the same)
         # (the same: a refused file has no events, not the last file's)
         self.cash_events, self.cash_problem = None, ""
+        self.money_fallbacks = []
+        self._keyed_rows = set()
         # The lint reconciliation's count: every row the template iterates,
         # after what read adds for rows it drops and counts (footers,
         # duplicates). A read that finds the file is not its export sets
@@ -1454,11 +1924,14 @@ class BaseBrokerage:
                                     "template counts it")
                 if not isinstance(built, Outcome):
                     self.note_row_consumed()
+                    self._note_transfer_keys(path, row, built)
                     transactions.extend(built)
                     continue
                 outcome = built     # a skip or a non-event found building
             if outcome.kind in _SKIP_PREFIX:
-                self._count(outcome)
+                # (a skip or a non-event of a row that carries money, or a
+                # reported one whose line the parser did not write: UNBOOKED)
+                self._count(self._held_to_money_rule(path, row, outcome))
             elif outcome.kind == "consumed":
                 self.note_row_consumed()
                 transactions.extend(outcome.txs)

@@ -28,15 +28,15 @@ their exact shapes (the doc lists them).
 """
 
 import contextlib
-import json
-import math
 import os
 import re
 import shutil
 import sys
 import textwrap
 from bisect import bisect_left
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Iterable, List, Optional, Sequence, Tuple
+
+from taxjson.lib.exit_codes import EXIT_FAILURE
 
 from taxjson.lib.report_fmt import fmt_money, fmt_qty, render_table
 
@@ -50,7 +50,7 @@ __all__ = [
     "ACT", "act", "act_list", "details_hint", "CONCISE_ENV", "concise_on",
     "concise_show", "fold_summary", "truncate", "classify", "prose_lines", "act_lines",
     "split_message", "detail_command", "concise_line",
-    "render", "put", "clean_json", "JSON_SPEC",
+    "render", "put",
 ]
 
 # Prose wraps here when stdout is not a terminal (a pipe, a file, a test).
@@ -714,18 +714,21 @@ def exit_text(text: str, stream=None) -> str:
 
 
 def fail(text: str, *, prog: Optional[str] = None,
-         details: Iterable[str] = (), code: int = 1):
+         details: Iterable[str] = (), code: int = EXIT_FAILURE):
     """Stop with an error message (headline + details, as message()).
     Exit 1 (the command's refusal or finding) raises SystemExit(<the
     text>), as `sys.exit(msg)` does — the interpreter prints it to
     stderr, and an in-process caller still reads it from the exception;
-    exit 2 (a usage or input error, lib/cli_diag) prints it first."""
+    exit 2 (a usage or input error, lib/cli_diag) prints it first. Either
+    way the exception keeps `text` as given, whatever width laid it out,
+    as `headline` (cli/file `filed_check_stops` records it)."""
     lines = message("error", text, prog=prog, details=details,
                     stream=sys.stderr)
-    if code == 1:
-        raise SystemExit("\n".join(lines))
-    show(lines, sys.stderr)
-    raise SystemExit(code)
+    stop = SystemExit("\n".join(lines) if code == EXIT_FAILURE else code)
+    setattr(stop, "headline", text)
+    if code != EXIT_FAILURE:
+        show(lines, sys.stderr)
+    raise stop
 
 
 # -------------------------------------------------------------- tables
@@ -850,29 +853,6 @@ def relpath(path, root=None) -> str:
 
 
 # ------------------------------------------------------------- builder
-# What `--json` prints by default: pipeline/sanity._json_out's json.dumps
-# keywords, and `clean` (no json.dumps keyword): every non-finite float
-# as null (clean_json). A site's own spec says `clean` too, True or False
-# (render() refuses any other): the wash radar's keywords leave NaN as
-# json.dumps writes it, and a forgotten key must not change that.
-JSON_SPEC: Dict[str, Any] = {"indent": 2, "sort_keys": True, "default": str, "clean": True}
-
-
-def clean_json(v):
-    """`v` with every non-finite float (NaN, an infinity) as None, in
-    dicts, lists and tuples at any depth (a tuple becomes a list, as
-    json.dumps writes it). STRICT JSON: json.dumps' default allow_nan
-    wrote bare NaN / Infinity tokens, which are invalid JSON (node's
-    JSON.parse throws, jq corrupts them: REVIEW #41)."""
-    if isinstance(v, float) and not math.isfinite(v):
-        return None
-    if isinstance(v, dict):
-        return {k: clean_json(x) for k, x in v.items()}
-    if isinstance(v, (list, tuple)):
-        return [clean_json(x) for x in v]
-    return v
-
-
 class Doc:
     """A report built section by section, printed in the house layout:
     a title line, sections separated by exactly one blank line, each
@@ -893,9 +873,8 @@ class Doc:
     (an `! ` line after the data), hint() (the closing `More:` line).
     Ops added inside `with d.details():` belong to the long form only:
     lines(details=True) and print(details=True) show them (`--details`
-    as data, not a global). `json` (with `json_spec`, JSON_SPEC by
-    default; a site's own says `clean`) is what `--json` prints of the
-    same report (render()).
+    as data, not a global). A report's `--json` document is lib/json_out
+    `json_out`'s, never a Doc's.
 
     `exact=True` (PLAN step 15: a report whose raw print() calls become a
     Doc keeps their bytes): each op's lines as its call made them — no
@@ -928,8 +907,6 @@ class Doc:
         self.w = width(stream) if width_ is None else width_
         self.exact = exact
         self.live = live
-        self.json: Any = None
-        self.json_spec: Dict[str, Any] = dict(JSON_SPEC)
         # (kind, [(text, end, flush)], in the long form only)
         self._ops: List[Tuple[str, List[Tuple[Any, str, bool]], bool]] = []
         self._in_details = False
@@ -1100,25 +1077,13 @@ class Doc:
         _print_lines(self.lines(details), file)
 
 
-def render(doc: Doc, *, as_json: bool = False, details: bool = False,
-           file=None) -> None:
-    """Print a report to `file` (stdout by default): `as_json`, its
-    `json` as `--json` prints it (json.dumps with `json_spec`'s keywords,
-    non-finite floats null when its `clean` is true, and a newline); else
-    its text (Doc.print; `details`: the long form). A `json_spec` whose
-    `clean` is not True or False (left out, None, 1) is refused
-    (ValueError), as no default would be safe: True turns a site's NaN
-    into null, False a `_json_out` site's null into NaN."""
+def render(doc: Doc, *, details: bool = False, file=None) -> None:
+    """Print a report's text to `file` (stdout by default): Doc.print,
+    `details` the long form. A `--json` document is lib/json_out
+    `json_out`'s: its JSON path here, which wrote a non-finite figure as
+    null where the one writer refuses it, had no caller (the review of
+    2026-12-10, backlog TJ-5889)."""
     file = sys.stdout if file is None else file
-    if as_json:
-        spec = dict(doc.json_spec)
-        if not isinstance(spec.get("clean"), bool):
-            raise ValueError("Doc.json_spec: `clean` must be True "
-                             "(non-finite floats as null) or False (as "
-                             "json.dumps writes them)")
-        payload = clean_json(doc.json) if spec.pop("clean") else doc.json
-        _print_lines([json.dumps(payload, **spec)], file)
-        return
     doc.print(file, details=details)
 
 

@@ -48,7 +48,7 @@ def _gains(book, sheltered=(), year=2025, **req):
         res = run_gains(list(book), list(sheltered), [],
                         req=GainsRequest(country="usa", taxable=True,
                                          year=year, phantom_hint=False,
-                                         **req))
+                                         **req), unconverged='caller')
     res["_stderr"] = err.getvalue()
     return res
 

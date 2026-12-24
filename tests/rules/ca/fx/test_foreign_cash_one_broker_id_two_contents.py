@@ -234,7 +234,7 @@ class TestTheCommandsRefuseIt(unittest.TestCase):
                      "content", "120.00 in coinbase_new.csv:2", "100.00 in coinbase_old.csv:2",
                      "keep only the export with the right copy of the row"):
             self.assertIn(part, r.stdout + r.stderr)
-        from taxjson.cli.common import _run_state_problems
+        from taxjson.cli.books_checks import _run_state_problems
         from taxjson.pipeline.config import load_config
         with patch.object(TZ, "local_tz_name", return_value="America/Toronto"):
             problems = _run_state_problems(root, load_config(root))

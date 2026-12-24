@@ -48,7 +48,7 @@ class TestShortCoverIsNoPartialTaintLoss(unittest.TestCase):
                    quantity=q, net_amount=n, currency="CAD",
                    account="margin") for i, a, d, q, n in rows],
                 req=GainsRequest(country="canada", year=2025, taxable=True,
-                                 phantom_hint=False))
+                                 phantom_hint=False), unconverged='caller')
         return g, err.getvalue()
 
     @rule(R.CA_ACB_12)

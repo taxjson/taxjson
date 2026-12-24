@@ -277,7 +277,7 @@ def view_args(view) -> list:
 def view_argv(view) -> list:
     """The words the view runs: its argv after `tjs`, or a tool's console
     script and then its argv (`taxjson-sum-gains --json x.json`), as
-    scripts/style/byte_proof.py and tests/_views_ab.py read a command."""
+    tests/_views_ab.py reads a command."""
     tool = view_tool(view)
     first = [next(n for n, mod in console_scripts().items() if mod == tool)] if tool else []
     return first + view_args(view)

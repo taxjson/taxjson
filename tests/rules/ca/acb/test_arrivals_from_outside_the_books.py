@@ -25,12 +25,12 @@ import json
 import os
 import tempfile
 import unittest
-from pathlib import Path
 
 from tax_rules import rule
-from tax_rules.dual import cli, gains_both, settings_for, tx
+from tax_rules.dual import cli, gains_both, tx
 from taxjson.rules import ids as R
 from _style import CapturedWidth
+from _support.suite_projects import settings_files_project as _project
 
 
 # Captured output (TAXJSON_WIDTH=0, as scripts/ci.sh runs the suite):
@@ -56,20 +56,6 @@ def _qrow(td, action, sym, desc, qty, price, gross, net, cur="CAD",
           act="Trades", acct="55500001"):                      # pii-ok
     return (f"{td},{td},{action},{sym},{desc},{qty},{price},{gross},0.00,"
             f"{net},{cur},{act},{acct},Margin\n")
-
-
-def _project(tmp, *, country="canada", year=2025, accounts=None,
-             files=None, extra_settings=""):
-    root = Path(tmp)
-    (root / "taxjson.toml").write_text(
-        settings_for(country, year=year, source_currencies=[])
-        + extra_settings
-        + (accounts or '[accounts.margin]\ntype = "taxable"\n'))
-    for rel, text in (files or {}).items():
-        p = root / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(text)
-    return root
 
 
 # ---------------------------------------------------------------- item 3

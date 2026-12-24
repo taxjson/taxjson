@@ -63,6 +63,7 @@ from __future__ import annotations
 
 import collections.abc as _cabc
 
+import contextlib
 import functools
 import json
 import os
@@ -72,17 +73,26 @@ import sys
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Sequence, Tuple, Union
 
+from taxjson.lib.exit_codes import EXIT_FAILURE
 from taxjson.project.accounts import AccountSettings, _transfers_accounts, configured_accounts, estimate_of, typed_accounts
 from taxjson.project.toml_io import decode_toml_bytes, parse_toml, read_toml
 from taxjson.project.settings import Settings, settings_of
 from taxjson.lib import project_layout as _PL
+from taxjson.lib.run_problems import RunProblem, as_doc, from_doc, is_doc, kinds
 from taxjson.lib.fingerprint_record import (BUILT_BY_OTHER_CODE, FINGERPRINT_FILE,
-                                            SET_ASIDE_FILE, FingerprintUnreadable,
+                                            NO_FULL_RUN_RECORDED, RUN_STARTED_FILE,
+                                            SET_ASIDE_FILE,
+                                            FingerprintUnreadable,
                                             _load_fingerprint_doc, built_by_other_code,
-                                            recorded_booked_twice, recorded_fingerprint)
+                                            recorded_booked_twice, recorded_fingerprint,
+                                            solver_not_converged)
 from taxjson.lib.json_contract import SCHEMAS
+from taxjson.lib.readiness import FILED_PASS_ONLY, UNAPPLIED_SAID
+# A row that is a tax event the run could not book (its `warning: UNBOOKED:`
+# line, the protocol's one spelling), counted by its row key (TJ-5663).
+from taxjson.lib.brokerages.base import count_unbooked
 from taxjson.model import money as M
 
 STATE_FILE = "checklist.json"
@@ -92,9 +102,6 @@ STATE_FILE = "checklist.json"
 RESULTS_FILE = "checklist_results.json"
 RESULTS_FORMAT = "taxjson-checklist-results/1"
 NOT_CHECKED = "not checked yet: `tjs checklist --run`"
-# pipeline/diagnostics.UNBOOKED_PREFIX: a parser row that is a tax event the
-# run could not book.
-UNBOOKED_PREFIX = "warning: UNBOOKED:"
 # The sub-commands whose TEXT a detector reads (sanity, find-missing-
 # history, elections --pending, audit, check-filed) run with --details: the
 # long form, whatever their default view leaves out
@@ -407,9 +414,13 @@ class Result:
     own_question: Optional[bool] = None
     # The problems `detail` joins with "; ", each whole (run-clean: the
     # run-state banner and sum --json count them; one problem's own
-    # "changed: ...; added: ..." was split in two, backlog TJ-0109).
-    # Not stored.
-    problems: List[str] = field(default_factory=list)
+    # "changed: ...; added: ..." was split in two, backlog TJ-0109), each a
+    # RunProblem (lib/run_problems): stored with the verdict, so `tjs
+    # checklist --json` gives them as `--run` found them (`_item_json`'s
+    # `problems`, backlog TJ-5872); None for a blocked step (no reports: it
+    # judged nothing, TJ-5890) or a stored verdict that kept none (an older
+    # taxjson wrote it).
+    problems: Optional[List[str]] = field(default_factory=list)
 
     @property
     def effective(self) -> str:
@@ -634,13 +645,18 @@ _GIT_COMMAND_KEYS = (r"^(filter\..*\.(clean|smudge|process)"
                      r"|core\.attributesfile)$")
 
 
+# `git config --get-regexp`'s own exit code when no key matches: git's,
+# not one of taxjson's exit codes (lib/exit_codes).
+_GIT_CONFIG_NO_KEY = 1
+
+
 def _git_refusal(root: Path) -> Optional[str]:
     """Why the git checks are not run in this repository (a repo-local
     config key that would make git run a command), or None. Reading
     the config runs nothing."""
     code, out = _git(root, "config", "--show-scope", "--includes",
                      "--get-regexp", _GIT_COMMAND_KEYS)
-    if code not in (0, 1):                  # git before 2.26: no scope
+    if code not in (0, _GIT_CONFIG_NO_KEY):     # git before 2.26: no scope
         code, out = _git(root, "config", "--local", "--includes",
                          "--get-regexp", _GIT_COMMAND_KEYS)
         out = "".join(f"local\t{ln}\n" for ln in out.splitlines())
@@ -731,40 +747,59 @@ def _rbc_as_of_by_account(paths: List[Path]) -> List[Tuple[str, str]]:
              max([v] + shared)) for a, v in sorted(per.items())]
 
 
-def _rbc_inputs_cover(paths: List[Path], cutoff: str) -> bool:
-    """Positive January coverage when every recognized CSV is an RBC export.
+def _rbc_inputs_cover(paths: List[Path], cutoff: str) -> Tuple[bool, List[Path]]:
+    """Positive January coverage when every recognized CSV is an RBC
+    export: (proven, unranged).
 
-    A late download cannot extend an explicit shorter Date Range. Every
-    broker account must have its own covering export; unnamed exports
+    Proven: each broker account has its own export whose "Date Range:"
+    line spans January 1 to the cutoff, downloaded on or after it (a late
+    download cannot extend an explicit shorter range). Unnamed exports
     never certify named accounts. Other formats need their usual checks.
+
+    An export with no "Date Range" line proves nothing (the owner's
+    ruling on backlog TJ-5612): RBC need not write the range asked for,
+    so one taken after the cutoff may still stop short of January. When
+    such exports are all that is missing for proof (each would cover its
+    accounts if it held everything to its as-of date), `unranged` names
+    them, for the step to say; else it is empty.
     """
     import csv as _csv
     from taxjson.lib.brokerages.rbc_direct import (
         _export_span, _norm_account, RbcFormatError, read_rbc_rows)
     csvs = [p for p in paths if p.suffix.lower() == ".csv"]
     if not csvs:
-        return False
+        return False, []
     january_start = cutoff[:7] + "-01"
     known: set[str] = set()
     covered: set[str] = set()
+    unranged: Dict[str, List[Path]] = {}
     for path in csvs:
         try:
             exp = read_rbc_rows(path)
         except (OSError, RbcFormatError, _csv.Error):
-            return False
+            return False, []
         if exp.date_range_stated and not exp.date_range[0]:
-            return False
+            return False, []
         dates: Dict[str, List[str]] = {}
         for row in exp.rows:
             dates.setdefault(_norm_account(row.account), []).append(row.date)
         if not dates:
-            return False
+            return False, []
         known.update(dates)
         for account, ds in dates.items():
             lo, hi = _export_span(exp, ds)
             if exp.as_of >= cutoff and lo <= january_start <= cutoff <= hi:
-                covered.add(account)
-    return bool(known) and known <= covered and not ("" in known and len(known) > 1)
+                if exp.date_range[0]:
+                    covered.add(account)
+                else:
+                    unranged.setdefault(account, []).append(path)
+    if not known or ("" in known and len(known) > 1):
+        return False, []
+    if known <= covered:
+        return True, []
+    if known <= covered | set(unranged):
+        return False, sorted({p for a in known - covered for p in unranged[a]})
+    return False, []
 
 
 # ---------------------------------------------------------------- detectors
@@ -886,15 +921,9 @@ def _inputs_reach(ctx: Ctx) -> Result:
                       f"the books; re-export the account")
     if latest_d and latest_d >= cutoff:
         return Result("inputs-frozen", "done", f"latest activity {latest[:10]}")
-    required = _accounts_of(ctx, "taxable") + _accounts_of(ctx, "crypto")
-    if ctx.today > cutoff and required and all(
-            n in docs and isinstance(docs[n].get("transactions"), list)
-            and _rbc_inputs_cover(
-                _data_files(_PL.inputs_dir(ctx.root) / n), cutoff.isoformat())
-            for n in required):
-        return Result("inputs-frozen", "done",
-                      f"RBC export coverage reaches {cutoff.isoformat()} "
-                      "for every checked account, including a quiet January")
+    quiet = _quiet_january(ctx, docs, latest, cutoff)
+    if quiet is not None:
+        return quiet
     if ctx.today <= cutoff:
         return Result("inputs-frozen", "todo",
                       f"year still open — latest activity {latest[:10] or '?'}; "
@@ -905,6 +934,41 @@ def _inputs_reach(ctx: Ctx) -> Result:
     return Result("inputs-frozen", "attention",
                   f"latest activity {latest[:10] or '?'} — not through "
                   f"{cutoff.isoformat()} yet")
+
+
+def _quiet_january(ctx: Ctx, docs: Dict[str, Any], latest: str,
+                   cutoff: date) -> Optional[Result]:
+    """inputs-frozen with no activity at or after `cutoff`, once it has
+    passed: done when RBC exports prove every checked account's January
+    (_rbc_inputs_cover, backlog TJ-5388); attention naming the exports
+    with no "Date Range" line when only they could prove it (what such
+    an export holds is unknown: the owner's ruling on TJ-5612); None
+    when the exports prove nothing (the step's usual verdict)."""
+    required = _accounts_of(ctx, "taxable") + _accounts_of(ctx, "crypto")
+    if ctx.today <= cutoff or not required or not all(
+            n in docs and isinstance(docs[n].get("transactions"), list)
+            for n in required):
+        return None
+    end = cutoff.isoformat()
+    unranged: List[str] = []
+    for n in required:
+        proven, files = _rbc_inputs_cover(
+            _data_files(_PL.inputs_dir(ctx.root) / n), end)
+        if not proven and not files:
+            return None
+        unranged += [f"inputs/{n}/{p.name}" for p in files]
+    if not unranged:
+        return Result("inputs-frozen", "done",
+                      f"RBC export coverage reaches {end} "
+                      "for every checked account, including a quiet January")
+    one = len(unranged) == 1
+    fix = (f"re-export with a Date Range through {end}, or accept "
+           f"{'it' if one else 'them'}: `tjs checklist --done inputs-frozen --force`")
+    return Result("inputs-frozen", "attention",
+                  f"latest activity {latest[:10] or '?'}; "
+                  f"{', '.join(unranged)} {'states' if one else 'state'} no "
+                  f"Date Range: whether {'it holds' if one else 'they hold'} "
+                  f"everything to {end} is unknown — {fix}", do=fix)
 
 
 def d_export_coverage(ctx: Ctx) -> Result:
@@ -1055,47 +1119,356 @@ def d_inputs_committed(ctx: Ctx) -> Result:
     return Result("inputs-committed", "done", "clean")
 
 
-def _run_clean_inputs(ctx: Ctx, oldest_report: float) -> Tuple[bool, List[str]]:
-    """(whether the books are stale, run-clean's problems saying why) by
-    what the last FULL run was built from (content, not mtimes): a
-    deleted input or a corrected export copied with its old mtime
-    (cp -p, rsync -a, unzip) left this step done over stale reports
-    (S067-07). After a run that set that record aside and did not finish
-    a full run, what changed since it and that (backlog TJ-4356: with no
-    record, the times called books a scoped run rewrote clean). Books
-    another taxjson built (the record's code is not the running taxjson's,
-    as the filing commands compare it: cli/common `_books_older_than_inputs`)
-    are stale too: the views showed the old code's figures with no word
-    (backlog TJ-5613). Older projects without the record fall back to
-    mtimes, now including the project-root inputs `run` reads (R1-249)."""
-    diff = inputs_changed(ctx.root, ctx.cfg)
+def _run_clean_inputs(ctx: Ctx) -> Tuple[bool, List[RunProblem]]:
+    """(whether the books are stale, run-clean's problems saying why): the
+    last full run's record's answer (`record_problems`) for the project's
+    year: a lock of that year or a later one closed from these books since
+    is no change, as the refusals read it (`read_upto`; a US project's lock
+    is an input: the views' banner and `books_state` named it until the
+    next run, backlog TJ-4377). Books another taxjson built are judged
+    only when the caller handed in the running code's fingerprint."""
+    return record_problems(ctx.root, ctx.cfg, read_upto=ctx.year or None,
+                           package_fingerprint=ctx.package_fingerprint)
+
+
+def record_problems(root: Path, cfg: Dict[str, Any], *, read_upto: Optional[int] = None,
+                    unread: Tuple[str, ...] = (),
+                    package_fingerprint: Optional[Callable[[], str]] = None
+                    ) -> Tuple[bool, List[RunProblem]]:
+    """(whether the books are stale, the problems saying why) by what the
+    last FULL run was built from (content, not mtimes): the record's answer,
+    one function for run-clean (`_run_clean_inputs`) and the refusals' check
+    (cli/books_checks `_books_older_than_inputs`), so each kind has one
+    maker and one fact one answer on both paths (backlog TJ-5874, TJ-5896:
+    `no-full-run`, `built-by-other-code` and `box18-split` were made on
+    each, and inputs that cannot be read were `inputs-unreadable` on one and
+    an exception, `unchecked`, on the other).
+
+    A deleted input or a corrected export copied with its old mtime (cp -p,
+    rsync -a, unzip) left run-clean done over stale reports (S067-07). The
+    inputs that cannot be read (`inputs-unreadable`). After a run that set
+    the record aside and did not finish a full run, what changed since it
+    and that (backlog TJ-4356: with no record, the times called books a
+    scoped run rewrote clean). Books another taxjson built (the record's
+    code is not the running taxjson's, `package_fingerprint`'s; None: not
+    asked) are stale too: the views showed the old code's figures with no
+    word (backlog TJ-5613), and so are books whose T5 box 18 split is
+    missing or stale (cg_dividends `split_state`, TJ-5674): a split that is
+    no full run's is named in every stale state, beside what else is stale.
+    Current books the superficial-loss solver built without converging are
+    not stale but are a problem, in the filing commands' words
+    (fingerprint_record `solver_not_converged`, TJ-5615). No record at all
+    is stale too, in the filing commands' words (they refuse such books):
+    the mtimes this fell back to, the project-root inputs `run` reads among
+    them (R1-249), called them clean (TJ-5617). `read_upto`, `unread`: as
+    `inputs_changed` reads them."""
+    from taxjson.lib.cg_dividends import split_state
+    try:
+        diff = inputs_changed(root, cfg, read_upto=read_upto, unread=unread)
+    except (OSError, ValueError) as e:
+        return True, [RunProblem("inputs-unreadable", f"the inputs cannot be read: {e}")]
+    box18 = split_state(root / "work", cfg)
+    split = [RunProblem("box18-split", box18)] if box18 else []
     if diff:
-        return True, ["inputs changed since the last full run (" + diff + ")"]
-    if diff is not None:
-        if ctx.package_fingerprint is not None:
-            try:
-                other = built_by_other_code(ctx.root, ctx.package_fingerprint())
-            except (OSError, ValueError) as e:
-                # Said, not raised: the banner's caller drops every problem
-                # on an exception (review of TJ-5613).
-                return True, [f"which taxjson built the books in work/ cannot be "
-                              f"told: the running taxjson's code cannot be read ({e})"]
-            if other:
-                return True, [BUILT_BY_OTHER_CODE]
-        return False, []
-    why = _set_aside_changes(ctx.root, ctx.cfg)
-    if why is not None:
-        return True, ([f"inputs changed since the last full run ({why})"] if why else []) \
-            + [RUN_UNFINISHED]
-    newest_input = 0.0
-    for p in _input_paths(ctx.root, ctx.cfg):
+        return True, [changed_problem(diff)] + split
+    if diff is None:
+        # No full run's record (a `tjs run --account` and a stop at
+        # corp-action elections leave none): the split is named beside it too.
+        aside = _set_aside_changes(root, cfg, read_upto=read_upto, unread=unread)
+        if aside is not None:
+            return True, set_aside_problems(aside) + split
+        return True, [RunProblem("no-full-run", NO_FULL_RUN_RECORDED)] + split
+    if package_fingerprint is not None:
         try:
-            newest_input = max(newest_input, p.stat().st_mtime)
-        except OSError:
+            other = built_by_other_code(root, package_fingerprint())
+        except (OSError, ValueError) as e:
+            # Said, not raised: the banner's caller drops every problem
+            # on an exception (review of TJ-5613).
+            return True, [RunProblem(
+                "code-unknown", f"which taxjson built the books in work/ cannot be "
+                                f"told: the running taxjson's code cannot be read ({e})")]
+        if other:
+            return True, [RunProblem("built-by-other-code", BUILT_BY_OTHER_CODE)]
+    # The run's T5 box 18 split, which every view reads (TJ-5674): missing
+    # or stale, the filing commands refuse these books too.
+    if split:
+        return True, split
+    # Current, but built by a superficial-loss solver that did not
+    # converge: not stale (a re-run builds the same), not clean (TJ-5615).
+    unconverged = solver_not_converged(root)
+    return False, [RunProblem("solver-not-converged", unconverged)] if unconverged else []
+
+
+class GainsProblems(NamedTuple):
+    """`gains_problems`' answer: the problems, `why` (what made them, said
+    before a refusal's fix: "" with none, or with only those whose text holds
+    their cure, CURE_IN_TEXT), and the accounts `no-gains-file` and
+    `no-activity-input` name (`missing`, `no_input`: run-clean's `unreported`
+    and `unblended` leave them to those, one problem per fact), and the books
+    `unlisted-books` names, by account (`unlisted`: run-clean's
+    `orphan-books` leaves those to it)."""
+    problems: List[RunProblem]
+    why: str
+    missing: List[str]
+    no_input: List[str]
+    unlisted: Dict[str, List[str]]
+
+
+# Whether a taxable account whose inputs folder holds no CSV at all (a README,
+# or nothing: a fresh `tjs init` project's unused `crypto` account) is
+# `no-activity-input`, refused by the filing commands as one holding only a
+# positions report is (TJ-6002). False leaves it to the run's own warning ("no
+# CSVs or .tt files in inputs/crypto; skipping account 'crypto'"), as before; with
+# this line go the two tests that pin it (tests/features/run/
+# test_the_gains_files_the_filing_commands_read.py: test_an_empty_folder,
+# test_a_fresh_projects_unused_crypto_account) and the docs' empty-folder sentences.
+EMPTY_TAXABLE_FOLDER_REFUSED = True
+
+
+def no_activity_input_do(accounts: Sequence[str]) -> str:
+    """The cure of `no-activity-input` for `accounts`, in its text and so in
+    every refusal's: no run builds books from what their folders hold, so
+    each one's export, or its table out of taxjson.toml (TJ-6002)."""
+    tables = " or ".join(f"[accounts.{a}]" for a in accounts)
+    return (f"save the account's activity export for the year there (one with no rows if it "
+            f"had no trades: a header-only export builds its books) or a .tt, or remove "
+            f"{tables} from taxjson.toml if you hold none")
+
+
+# run-clean's next step when its one problem is `no-activity-input`: the
+# account's export, never a run (TJ-6002); the problem names the account.
+NO_ACTIVITY_INPUT_DO = ("save the account's activity export for the year in its inputs "
+                        "folder or a .tt, or remove its [accounts.NAME] table from "
+                        "taxjson.toml if you hold none, as the problem says")
+# run-clean's next step when its one problem is `unlisted-books`: what the
+# problem says first (the books moved out or their export put back), a run
+# alone does not cure an account with no export (TJ-6185).
+UNLISTED_BOOKS_DO = ("what the problem says of the books no run lists (an account's export "
+                     "put back, or the books moved out of work/), then `tjs run`")
+# The problems of `gains_problems` whose text holds their cure: a refusal
+# names no run for them alone, and run-clean's next step is theirs.
+CURE_IN_TEXT = {"no-activity-input": NO_ACTIVITY_INPUT_DO, "unlisted-books": UNLISTED_BOOKS_DO}
+
+
+def gains_problems(root: Path, cfg: Dict[str, Any], *, skip: Sequence[str] = ()
+                   ) -> GainsProblems:
+    """The problems of the gains files the filing commands read when the
+    last full run's record says the books are current (`record_problems`):
+    one maker of each for run-clean (`d_run_clean`, so a view's
+    `books_state`) and the refusals (cli/books_checks
+    `_refuse_books_older_than_inputs`), one fact one answer:
+    - `no-activity-input`: a taxable account with no gains file and no base
+      book in work/ whose inputs folder holds no file a run builds books
+      from (lib/rename_migration `_has_inputs`, the run's own test: a
+      positions report or an empty folder builds none), none of its
+      elections pending, its cure in its text (`no_activity_input_do`; an
+      empty folder's only when EMPTY_TAXABLE_FOLDER_REFUSED): `tjs sum`
+      served the other accounts' figures and the other filing commands asked
+      for a run that could not build them, or said nothing (TJ-6002). A full
+      run removes such an account's books, a completed run's or a stopped
+      one's (pipeline/stage_table `unfinished`, TJ-6038): a base book no
+      record names (written by hand, `_hand_built_book`) is not this
+      problem but `unlisted-books` unless the last run's list names it; one
+      a record names is the account's problem all the same;
+    - `no-gains-file`: a taxable account with such inputs and no gains file
+      in work/, none of its elections pending, in the words of form-export's
+      refusal (cli/file `_require_taxable_books`): `tjs sum` read the other
+      accounts' gains as the whole, and it, `tjs list` and `tjs carryover`
+      said the books were clean (backlog TJ-6002);
+    - `stale-gains`: the file an account files from (report_model
+      `resolve_gains_files`) is not the last full run's: a wash file older
+      than an input of its pass or not the file that pass wrote (TJ-6000),
+      the plain gains file of an account with no wash pass not the file the
+      run wrote (TJ-6038; report_model `stale_gains_text`), or an account
+      with plain gains only whose wash file the last run wrote (report_model
+      `wash_due`: a crypto account's too, TJ-6089; with no record of the
+      run, not known: due) and no pending election defers. A view said a wash file's in a line of the resolver's beside a
+      document that read clean (TJ-6003);
+    - `unlisted-books`: a book in work/ that the last run's list does not
+      name as its account's (report_model `unlisted_books`: an older
+      taxjson's, one put back by hand; every book with no list at all), of
+      an account taxjson.toml names or of any other a reader finds books by
+      (`book_names`: one taxjson.toml no longer names, its gains file alone
+      too), its cure in its text: a full run of an account with no input
+      neither removes nor vouches for it, and the filing commands served it
+      as clean books (TJ-6185). A crypto account's plain gains with no list
+      are this problem alone, not `stale-gains`;
+    - `rates-changed`: work/to_base.csv is not the file the last run that
+      completed wrote, nor the one its books' records name (report_model
+      `rates_replaced`: edited, replaced or removed since, or put back with
+      an older record): the books were converted at the rates it held, and
+      the views read it again (the FX cash ledger, gains-cra's rates;
+      TJ-6184);
+    - `rates-not-refreshed`: the last run's refresh of the rates failed and
+      it kept an earlier run's file (report_model `rates_not_refreshed`): its
+      rates may end before a date the books needed, where the converter
+      takes a rate of up to five days before; a run that refreshes them
+      cures it (TJ-6184);
+    - `rates-not-published`: rows dated after their currency's last
+      published rate, converted at it (`_rates_problems`, TJ-6213).
+    `skip`:accounts whose plain gains another problem says (run-clean's
+    `unblended`: no wash file); a missing or replaced file is still said.
+    A wash file stale only for the books of an account said missing is that
+    account's problem, said once. With the record current no `tjs run
+    --account` ran since: each `why` is a file of work/ copied over,
+    restored or removed by hand."""
+    from taxjson.lib.rename_migration import _has_inputs
+    from taxjson.lib.report_model import (
+        no_stage_writes, resolve_gains_files, stale_gains_text, stale_wash_inputs,
+        unlisted_books, unlisted_books_text, wash_due, wash_replaced, wash_written)
+    cache = Path(root) / "work"
+    configured = typed_accounts((cfg or {}).get("accounts"))
+    # Books no run lists (TJ-6185): a run of an account with no input
+    # neither removes nor vouches for them, and with no list none is the run's.
+    unlisted = unlisted_books(cache, configured)
+    no_input: List[str] = []
+    missing: List[str] = []
+    stale: List[str] = []
+    plain: List[str] = []
+    unknown: List[str] = []     # (of `plain`: crypto, no record of the run)
+    replaced: List[Path] = []
+    found: Dict[str, Tuple[Any, Optional[Path]]] = {}
+    for n, a in configured.items():
+        if not a.taxable:
             continue
-    if newest_input > oldest_report + 1:
-        return True, ["inputs changed since the last run"]
-    return False, []
+        found[n] = (a, resolve_gains_files(cache, n, warn_stale=False).get(n))
+        if found[n][1] is None and not (cache / f"{n}_pending_elections.json").exists():
+            if _has_inputs(root, n):
+                missing.append(n)
+            elif (not _hand_built_book(cache / f"{n}_base.json")
+                  and (EMPTY_TAXABLE_FOLDER_REFUSED or _holds_a_csv(root, n))):
+                no_input.append(n)
+    gone = tuple(f"{m}_" for m in missing)
+    for n, (a, p) in found.items():
+        washed = p is not None and p.name.endswith("_gains_wash.json")
+        if p is None or (washed and missing and not wash_replaced(p) and all(
+                f.startswith(gone) for f in stale_wash_inputs(p))):
+            continue
+        if washed and p.name in unlisted.get(n, ()) and no_stage_writes(cache, n, p.name):
+            continue        # a wash file no stage writes: unlisted-books' alone
+        if why := stale_gains_text(p):
+            stale.append(f"{n} ({why})")
+            # (a plain file is stale only when it is not the run's)
+            if not washed or wash_replaced(p):
+                replaced.append(p)
+        elif (not washed and n not in skip and wash_due(cache, n, bool(a.crypto))
+              and not (cache / f"{n}_pending_elections.json").exists()):
+            if a.crypto and wash_written(cache, n) is None:
+                if n in unlisted:
+                    continue        # no list: its books are unlisted-books' alone
+                unknown.append(n)
+            plain.append(n)
+    probs: List[RunProblem] = []
+    if no_input:
+        folders = ", ".join(_PL.shown(_PL.inputs_dir(root) / n, root) for n in no_input)
+        probs.append(RunProblem("no-activity-input",
+                                f"no activity export or .tt for taxable account(s) "
+                                f"{', '.join(no_input)} in {folders} (a positions report or "
+                                f"an empty folder builds no books): "
+                                f"{no_activity_input_do(no_input)}"))
+    if missing:
+        probs.append(RunProblem("no-gains-file",
+                                f"no gains file for taxable account(s) {', '.join(missing)} — "
+                                f"the last `tjs run` did not build them (did it fail?)"))
+    if stale or plain:
+        probs.append(RunProblem("stale-gains",
+                                f"the wash-adjusted gains of {'; '.join(sorted(stale) + sorted(plain))}"
+                                f" are not the last full run's"))
+    if unlisted:
+        probs.append(RunProblem("unlisted-books",
+                                unlisted_books_text(root, unlisted, configured)))
+    rate_probs, rate_why = _rates_problems(cache, settings_of(cfg), (cfg or {}).get("accounts"))
+    probs += rate_probs
+    kind =("A wash file" if all(p.name.endswith("_gains_wash.json") for p in replaced)
+            else "A gains file")
+    why = ((f"{kind} in work/ was copied over or restored since the run wrote it. "
+            if replaced else "")
+           + ("A book in work/ that the wash pass read was copied over, restored or removed "
+              "since the run wrote it. " if len(stale) > len(replaced) else "")
+           + ("A wash file in work/ was removed since the run wrote it. "
+              if len(plain) > len(unknown) else "")
+           + (f"The last run's record of what it wrote (work/.deps/run.json) is missing or "
+              f"cannot be read: whether it wrote wash-adjusted gains for {', '.join(unknown)} "
+              f"is not known. " if unknown else "")
+           + ("Figures without those accounts' gains would leave them out. " if missing
+              else "")
+           + rate_why)
+    return GainsProblems(probs, why, missing, no_input, unlisted)
+
+
+def _rates_problems(cache: Path, settings: Settings, accounts: Any = None
+                    ) -> Tuple[List[RunProblem], str]:
+    """`gains_problems`' problems of work/to_base.csv, the rates the books
+    were converted at, and what each adds to the refusal's why:
+    `rates-changed` (report_model `rates_replaced`), `rates-not-refreshed`
+    (`rates_not_refreshed`, TJ-6184) and `rates-not-published`, one per
+    currency (`rates_after_published`: rows dated after its last published
+    rate, converted at it, whose figures land in the project's year or
+    before; the run's warning says the same line, TJ-6213), none of a
+    sheltered account's (`accounts`, report_model `sheltered_books`: in no
+    filed figure, the run says them)."""
+    from taxjson.lib.report_model import (
+        RATES_KEPT, RATES_REPLACED, rates_after_published, rates_after_published_text,
+        rates_not_refreshed, rates_replaced, sheltered_books)
+    probs: List[RunProblem] = []
+    if (rates := rates_replaced(cache)):
+        probs.append(RunProblem("rates-changed", f"work/to_base.csv {RATES_REPLACED}"))
+    if (kept := rates_not_refreshed(cache)):
+        probs.append(RunProblem("rates-not-refreshed", f"work/to_base.csv {RATES_KEPT}"))
+    late = rates_after_published(cache, settings, sheltered=sheltered_books(accounts))
+    probs += [RunProblem("rates-not-published", rates_after_published_text(*c)) for c in late]
+    return probs, (
+        ("The rates file was edited, replaced or removed since the run wrote it. "
+         if rates else "")
+        + ("Run it online, so that it refreshes the rates. " if kept else "")
+        + ("A row of the books is dated after the last rate published for it: once the "
+           "source publishes the day's rate (the Bank of Canada about 16:30 Toronto time), a "
+           "run online converts the row at it. " if late else ""))
+
+
+def _hand_built_book(p: Path) -> bool:
+    """`p` a book no record of taxjson's names (lib/records: written by hand,
+    or by a taxjson from before the records): one a run left, completed or
+    stopped, has one, and a full run removes it for an account with no
+    input (TJ-6038)."""
+    from taxjson.lib.records import read_record
+    return p.is_file() and read_record(p) is None
+
+
+def _holds_a_csv(root: Path, account: str) -> bool:
+    """The account's inputs folder holds a .csv the run would look at (a
+    positions report, when it builds no books from it), not a README or
+    nothing (EMPTY_TAXABLE_FOLDER_REFUSED)."""
+    folder = _PL.inputs_dir(Path(root)) / account
+    try:
+        return any(p.suffix.lower() == ".csv" and p.is_file() and not _PL.input_file_skipped(p)
+                   for p in folder.iterdir())
+    except OSError:
+        return False
+
+
+# run-clean's next step when its one problem is books the superficial-loss
+# solver built without converging: a run does not change them (TJ-5615).
+SOLVER_NOT_CONVERGED_DO = ("report it with a made-up reproduction "
+                           "(docs/troubleshooting.md, \"the superficial-loss solver "
+                           "did not converge\"): a `tjs run` of the same inputs "
+                           "builds the same books")
+
+
+def _run_clean_next(problems: Sequence[str]) -> Dict[str, str]:
+    """run-clean's Next line (the Result's cmd and do) before the other
+    findings' own: SOLVER_NOT_CONVERGED_DO when the solver's verdict is its
+    one problem, the account's export when its folder builds no books
+    (NO_ACTIVITY_INPUT_DO: no run cures it, TJ-6002), or books no run lists
+    (UNLISTED_BOOKS_DO, TJ-6185): CURE_IN_TEXT, each one's cure in its order
+    when every problem is one of those (the one ending in the run last); else
+    {} (the step's `tjs run`)."""
+    if kinds(problems) == ["solver-not-converged"]:
+        return {"cmd": "-", "do": SOLVER_NOT_CONVERGED_DO}
+    if problems and all(k in CURE_IN_TEXT for k in kinds(problems)):
+        return {"cmd": "-", "do": "; ".join(do for k, do in CURE_IN_TEXT.items()
+                                            if k in kinds(problems))}
+    return {}
 
 
 def _cash_id_conflicts(ctx: Ctx) -> List[str]:
@@ -1157,47 +1530,196 @@ def _undated_listing(cache: Path) -> List[str]:
             f"— see the Warning of `tjs run` (`run --strict` stops on them)"]
 
 
+@dataclass
+class _SumReading:
+    """What run-clean reads in the reports/*.sum (`_read_sums`)."""
+    errors: Dict[str, int] = field(default_factory=dict)
+    unbooked: Dict[str, int] = field(default_factory=dict)
+    empty_parse: List[str] = field(default_factory=list)
+    unreadable: List[str] = field(default_factory=list)
+    no_verdict: List[str] = field(default_factory=list)
+
+
+def _read_sums(sums: List[Path]) -> _SumReading:
+    """Each report's validation errors, UNBOOKED rows and exports that
+    parsed to nothing, per account (<acct>.sum and <acct>_wash.sum carry
+    the SAME account's diagnostics: one error was counted twice, R1-252),
+    by the lines' one definition (lib/sum_lines). A report that cannot be
+    read (S067-04), or holds no validation verdict (a stage's line
+    reworded, a run that wrote none), has a count that is unknown, not 0."""
+    from taxjson.lib.sum_lines import empty_exports, validation_errors
+    got = _SumReading()
+    for s in sums:
+        try:
+            text = s.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            got.unreadable.append(f"reports/{s.name}")
+            continue
+        acct = s.stem[:-len("_wash")] if s.stem.endswith("_wash") else s.stem
+        n = validation_errors(text)
+        if n is None:
+            got.no_verdict.append(f"reports/{s.name}")
+        elif n:
+            got.errors[acct] = max(got.errors.get(acct, 0), n)
+        # A non-empty export that parsed to nothing dropped a whole file
+        # from the books (R1-247).
+        got.empty_parse += [f for f in empty_exports(text) if f not in got.empty_parse]
+        # Rows the parsers (or the crypto-sends stage) know are tax events
+        # but could not book: the gate `run --strict` applies (A2-0357,
+        # A2-0362), one per row however many lines name its key (TJ-5663).
+        n_unb = count_unbooked(text.splitlines())
+        if n_unb:
+            got.unbooked[acct] = max(got.unbooked.get(acct, 0), n_unb)
+    return got
+
+
+def _run_clean_report_problems(ctx: Ctx, read: _SumReading, unreadable: List[str], errors: int,
+                               unbooked: Dict[str, int], pend: bool,
+                               stale: bool) -> List[RunProblem]:
+    """run-clean's problems of the reports the last run wrote (`_read_sums`'
+    `read`): unreadable, with no verdict, with validation errors or
+    UNBOOKED events; pending elections; books of an account no longer
+    configured, but those `unlisted-books` says when the books are judged
+    (not `stale`: `gains_problems`, one problem per fact, TJ-6185). Each of
+    its kind (TJ-5853)."""
+    problems: List[RunProblem] = []
+    if unreadable:
+        problems.append(RunProblem("report-unreadable",
+                                   f"cannot read {', '.join(unreadable)} — its "
+                                   f"validation errors are unknown"))
+    if read.no_verdict:
+        problems.append(RunProblem(
+            "no-verdict", f"no validation verdict in {', '.join(read.no_verdict)} — its "
+                          f"validation errors are unknown"))
+    if errors:
+        problems.append(RunProblem("validation-errors",
+                                   f"{errors} validation error(s) in reports/*.sum"))
+    if unbooked:
+        problems.append(RunProblem(
+            "unbooked",
+            f"{sum(unbooked.values())} UNBOOKED event(s) in "
+            f"{', '.join(f'reports/{a}.sum' for a in sorted(unbooked))} — "
+            f"rows the run could not book are not in the books "
+            f"(`run --strict` refuses them)"))
+    if pend:
+        problems.append(RunProblem("pending-elections",
+                                   "pending elections (`tjs elections --pending`)"))
+    orphans = orphan_work_accounts(ctx.root, ctx.accounts)
+    if orphans and not stale:
+        from taxjson.lib.report_model import unlisted_books
+        said = unlisted_books(ctx.cache, ctx.accounts)
+        orphans = [a for a in orphans if a not in said]
+    if orphans:
+        problems.append(RunProblem(
+            "orphan-books",
+            f"work/ carries books of account(s) not in taxjson.toml: "
+            f"{', '.join(orphans)} — every total counts them again; "
+            f"delete work/<name>_* and reports/<name>* (a renamed "
+            f"account) or restore the account"))
+    return problems
+
+
+def _tt_line_problems(ctx: Ctx) -> List[RunProblem]:
+    """run-clean's problems of the .tt lines the run passed on as written
+    and `run --strict` stops on, read from the .tt stage's .diag: a total
+    that is not its qty x price +/- fee (lib/tt_totals; QA F2), and a
+    trade under 1e-9 units a person wrote, booked as written in Canada,
+    left out of the US lots (lib/tt_dust; backlog TJ-6007: the lines `tjs
+    crypto-sends` writes are not counted, as --strict passes them)."""
+    from taxjson.lib.tt_dust import hand_line_fix, project_dust
+    from taxjson.lib.tt_totals import project_mismatches
+    out: List[RunProblem] = []
+    tt_off = [f"inputs/{a}/{tt}:{m.where.rsplit(':', 1)[-1]}"
+              for a, tt, m in project_mismatches(ctx.root, ctx.accounts)]
+    if tt_off:
+        out.append(RunProblem(
+            "tt-total",
+            f"{len(tt_off)} .tt line(s) whose total is not qty x price "
+            f"+/- fee, booked as written: {', '.join(tt_off[:5])}"
+            + (f" +{len(tt_off) - 5} more" if len(tt_off) > 5 else "")
+            + " — fix the total or put the difference in the fee column"))
+    dust = [f"inputs/{a}/{tt}:{n}" for a, tt, n in project_dust(ctx.root, ctx.accounts)]
+    if dust:
+        out.append(RunProblem(
+            "tt-dust",
+            f"{len(dust)} .tt trade(s) under 1e-09 units: {', '.join(dust[:5])}"
+            + (f" +{len(dust) - 5} more" if len(dust) > 5 else "")
+            + f" — {hand_line_fix(ctx.settings.country)}"))
+    return out
+
+
+def _run_clean_books(ctx: Ctx, stale: bool) -> List[RunProblem]:
+    """run-clean's problems of the accounts' books (`d_run_clean`), one per
+    fact: an account with inputs and no report (`unreported`), taxable
+    equity accounts the pass across accounts did not build (`unblended`),
+    and, when the record says the books are current (not `stale`), the
+    gains files the filing commands read, as their refusals say them
+    (`gains_problems`). A taxable account whose gains files are gone is
+    `no-gains-file` alone, one with nothing a run builds books from
+    `no-activity-input` alone (TJ-6002): neither `unreported` nor
+    `unblended`. A registered account's `unreported` counts any export, a
+    positions report too, as before."""
+    # Two or more taxable equity accounts are filed on ONE blended
+    # (s.47 ACB / cross-account wash) pass. `run --account` and a run
+    # stopped at pending elections skip it, and with no wash files at
+    # all every filing view read the per-account books as Schedule 3
+    # figures in silence (S004-07).
+    equity = _accounts_of(ctx, "taxable")
+    unblended: List[str] = []
+    if len(equity) >= 2:
+        unblended = [n for n in equity
+                     if (ctx.reports / f"{n}.sum").is_file()
+                     and not (ctx.cache / f"{n}_gains_wash.json").is_file()]
+    # The gains files the filing commands read: as the refusals, after the record.
+    gains = (gains_problems(ctx.root, ctx.cfg, skip=unblended) if not stale
+             else GainsProblems([], "", [], [], {}))
+    unblended = [n for n in unblended if n not in gains.missing]
+    problems: List[RunProblem] = []
+    # Every configured account with inputs must have its report: a run
+    # that died on one account, or a single `run --account X`, left the
+    # others without books while this step said done (S018-02).
+    # (a registered account with a positions report only too, as ever: its
+    # activity can deny a taxable account's loss; a taxable one with no run
+    # input is `no-activity-input` alone)
+    unreported = [n for n in ctx.accounts
+                  if n not in gains.missing and n not in gains.no_input
+                  and _data_files(_PL.inputs_dir(ctx.root) / n)
+                  and not (ctx.reports / f"{n}.sum").is_file()]
+    if unreported:
+        problems.append(RunProblem(
+            "unreported", f"no reports/<account>.sum for {', '.join(unreported)} "
+                          f"— the last run did not finish them (run `tjs run` "
+                          f"with no --account)"))
+    if unblended:
+        # US basis is never blended: the missing pass is the
+        # cross-account §1091 wash pass (A2-1262).
+        if is_us(ctx.settings.country):
+            _pass, _books = ("cross-account wash-sale (§1091) pass",
+                             "per-account books with no cross-account "
+                             "wash sales")
+        else:
+            _pass, _books = ("blended (s.47) pass",
+                             "unblended per-account books")
+        problems.append(RunProblem(
+            "unblended",
+            f"no {_pass} for {', '.join(unblended)} — "
+            f"the last run was per-account (`run --account`) or "
+            f"stopped at pending elections, so the filing figures "
+            f"are {_books} (run `tjs run` "
+            f"with no --account)"))
+    return problems + gains.problems
+
+
 def d_run_clean(ctx: Ctx) -> Result:
     sums = sorted(ctx.reports.glob("*.sum")) if ctx.reports.is_dir() else []
     if not sums:
-        return Result("run-clean", "blocked", "no reports — run `tjs run`")
-    per_account: Dict[str, int] = {}
-    unbooked: Dict[str, int] = {}
-    empty_parse: List[str] = []
-    unreadable: List[str] = []
-    for s in sums:
-        try:
-            head = s.read_text(encoding="utf-8", errors="replace")[:20000]
-        except OSError:
-            # Its validation count is unknown, not zero (S067-04).
-            unreadable.append(f"reports/{s.name}")
-            continue
-        m = re.search(r"validation: (\d+) error", head)
-        if m:
-            # <acct>.sum and <acct>_wash.sum carry the SAME account's
-            # diagnostics: one error was counted twice (R1-252).
-            acct = s.stem[:-len("_wash")] if s.stem.endswith("_wash") \
-                else s.stem
-            per_account[acct] = max(per_account.get(acct, 0),
-                                    int(m.group(1)))
-        # A non-empty export that parsed to nothing dropped a whole
-        # file from the books (R1-247).
-        for f in re.findall(r"warning: (\S+) parsed to 0 transactions",
-                            head):
-            if f not in empty_parse:
-                empty_parse.append(f)
-        # Rows the parsers (or the crypto-sends stage) know are tax
-        # events but could not book — the gate `run --strict` applies
-        # (A2-0357, A2-0362). Counted per account, like the errors.
-        try:
-            whole = s.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            whole = head
-        acct_ = s.stem[:-len("_wash")] if s.stem.endswith("_wash") else s.stem
-        n_unb = sum(1 for ln in whole.splitlines()
-                    if ln.lstrip().startswith(UNBOOKED_PREFIX))
-        if n_unb:
-            unbooked[acct_] = max(unbooked.get(acct_, 0), n_unb)
+        # It judged nothing: no list of problems, not an empty one ("none
+        # found"; backlog TJ-5890). The views say these books' state their
+        # own way (cli/books_checks `_no_reports_problems`).
+        return Result("run-clean", "blocked", "no reports — run `tjs run`", problems=None)
+    read = _read_sums(sums)
+    per_account, unbooked, empty_parse, unreadable = (
+        read.errors, read.unbooked, read.empty_parse, read.unreadable)
     errors = sum(per_account.values())
     pend = [p for p in ctx.cache.glob("*pending_elections.json")
             if p.is_file() and p.stat().st_size > 2]
@@ -1211,29 +1733,15 @@ def d_run_clean(ctx: Ctx) -> Result:
             if f"reports/{s.name}" not in unreadable:
                 unreadable.append(f"reports/{s.name}")
     oldest_report = min(_mtimes) if _mtimes else 0.0
-    problems = []
-    if unreadable:
-        problems.append(f"cannot read {', '.join(unreadable)} — its "
-                        f"validation errors are unknown")
-    if errors:
-        problems.append(f"{errors} validation error(s) in reports/*.sum")
-    if unbooked:
-        problems.append(
-            f"{sum(unbooked.values())} UNBOOKED event(s) in "
-            f"{', '.join(f'reports/{a}.sum' for a in sorted(unbooked))} — "
-            f"rows the run could not book are not in the books "
-            f"(`run --strict` refuses them)")
-    if pend:
-        problems.append("pending elections (`tjs elections --pending`)")
-    orphans = orphan_work_accounts(ctx.root, ctx.accounts)
-    if orphans:
-        problems.append(
-            f"work/ carries books of account(s) not in taxjson.toml: "
-            f"{', '.join(orphans)} — every total counts them again; "
-            f"delete work/<name>_* and reports/<name>* (a renamed "
-            f"account) or restore the account")
-    stale, changed = _run_clean_inputs(ctx, oldest_report)
-    problems += changed + _year_end_inexact(sums) + _cash_id_conflicts(ctx) + _undated_listing(ctx.cache)
+    # Each problem of its kind (lib/run_problems KINDS: what reads a
+    # problem reads its kind, never its words; TJ-5853).
+    stale, changed = _run_clean_inputs(ctx)
+    problems = _run_clean_report_problems(ctx, read, unreadable, errors, unbooked, bool(pend),
+                                          stale)
+    problems += changed
+    problems += [RunProblem("year-end-inexact", p) for p in _year_end_inexact(sums)]
+    problems += [RunProblem("cash-id-conflict", p) for p in _cash_id_conflicts(ctx)]
+    problems += [RunProblem("undated-listing", p) for p in _undated_listing(ctx.cache)]
     # One export (or broker account) in two accounts: every row of it is
     # booked in both, and every figure counts it twice. The run warned
     # and this step said done (backlog TJ-0478). First: it moves every
@@ -1241,10 +1749,11 @@ def d_run_clean(ctx: Ctx) -> Result:
     # at ACT_WIDTH) keeps it.
     twice = recorded_booked_twice(ctx.root)
     if twice:
-        problems.insert(0, "booked twice: keep each export in one "
-                        "inputs/<account>/ folder, then `tjs run` ("
-                        + "; ".join(twice) + ": every row in two "
-                        "accounts' books)")
+        problems.insert(0, RunProblem("booked-twice",
+                                      "booked twice: keep each export in one "
+                                      "inputs/<account>/ folder, then `tjs run` ("
+                                      + "; ".join(twice) + ": every row in two "
+                                      "accounts' books)"))
     # The run that would rebuild them stops on a .tt line: that line
     # first, and the Next line on it — `tjs run` again only repeated the
     # refusal (backlog TJ-0032). Read only when the inputs changed (every
@@ -1256,48 +1765,14 @@ def d_run_clean(ctx: Ctx) -> Result:
         except Exception:                               # noqa: BLE001
             refused = ""        # (the tt-lines step says what is wrong)
     if refused:
-        problems.insert(0, refused)
-    # Every configured account with inputs must have its report: a run
-    # that died on one account, or a single `run --account X`, left the
-    # others without books while this step said done (S018-02).
-    unreported = [n for n in ctx.accounts
-                  if _data_files(_PL.inputs_dir(ctx.root) / n)
-                  and not (ctx.reports / f"{n}.sum").is_file()]
-    if unreported:
-        problems.append(f"no reports/<account>.sum for {', '.join(unreported)} "
-                        f"— the last run did not finish them (run `tjs run` "
-                        f"with no --account)")
-    # Two or more taxable equity accounts are filed on ONE blended
-    # (s.47 ACB / cross-account wash) pass. `run --account` and a run
-    # stopped at pending elections skip it, and with no wash files at
-    # all every filing view read the per-account books as Schedule 3
-    # figures in silence (S004-07).
-    equity = _accounts_of(ctx, "taxable")
-    if len(equity) >= 2:
-        unblended = [n for n in equity
-                     if (ctx.reports / f"{n}.sum").is_file()
-                     and not (ctx.cache / f"{n}_gains_wash.json").is_file()]
-        if unblended:
-            # US basis is never blended: the missing pass is the
-            # cross-account §1091 wash pass (A2-1262).
-            if is_us(ctx.settings.country):
-                _pass, _books = ("cross-account wash-sale (§1091) pass",
-                                 "per-account books with no cross-account "
-                                 "wash sales")
-            else:
-                _pass, _books = ("blended (s.47) pass",
-                                 "unblended per-account books")
-            problems.append(
-                f"no {_pass} for {', '.join(unblended)} — "
-                f"the last run was per-account (`run --account`) or "
-                f"stopped at pending elections, so the filing figures "
-                f"are {_books} (run `tjs run` "
-                f"with no --account)")
+        problems.insert(0, RunProblem("tt-refused", refused))
+    problems += _run_clean_books(ctx, stale)
     empty_only = False
     if empty_parse:
         empty_only = not problems
-        problems.append(f"{', '.join(empty_parse)} parsed to 0 "
-                        f"transactions (its rows are not in the books)")
+        problems.append(RunProblem("empty-parse",
+                                   f"{', '.join(empty_parse)} parsed to 0 "
+                                   f"transactions (its rows are not in the books)"))
     # An unconverted spreadsheet is never read; `tjs run` refuses
     # it (R1-248) — the checklist must not call that run clean.
     sheets = []
@@ -1311,21 +1786,12 @@ def d_run_clean(ctx: Ctx) -> Result:
                    and p.suffix.lower() in SPREADSHEET_SUFFIXES
                    and p.stem.lower() not in stems]
     if sheets:
-        problems.append("unread spreadsheet(s) " + ", ".join(sheets)
-                        + " — convert to CSV (taxjson-xlsx-to-csv)")
-    # A .tt line whose total is not its qty x price +/- fee is booked as
-    # written (lib/tt_totals; `run --strict` refuses it — QA F2).
-    from taxjson.lib.tt_totals import project_mismatches
-    tt_off = [f"inputs/{a}/{tt}:{m.where.rsplit(':', 1)[-1]}"
-              for a, tt, m in project_mismatches(ctx.root, ctx.accounts)]
-    if tt_off:
-        problems.append(
-            f"{len(tt_off)} .tt line(s) whose total is not qty x price "
-            f"+/- fee, booked as written: {', '.join(tt_off[:5])}"
-            + (f" +{len(tt_off) - 5} more" if len(tt_off) > 5 else "")
-            + " — fix the total or put the difference in the fee column")
+        problems.append(RunProblem("unread-spreadsheet",
+                                   "unread spreadsheet(s) " + ", ".join(sheets)
+                                   + " — convert to CSV (taxjson-xlsx-to-csv)"))
+    problems += _tt_line_problems(ctx)
     if problems:
-        extra: Dict[str, str] = {}
+        extra: Dict[str, str] = _run_clean_next(problems)
         if refused:
             extra = {"cmd": "tjs check-tt", "do": TT_REFUSED_DO}
         elif twice:
@@ -1371,8 +1837,9 @@ _ELECTIONS_NAMES = (_PL.ELECTIONS, _PL.OLD_ELECTIONS)
 # the estimate's province, handoff's prior-year path, `sanity`'s
 # holdings files and `fetch`'s broker keys. An edit to them (or to a
 # comment) does not make the books stale (A2-0681, A2-1157).
-_PLANNING_TABLES = ("instalments", "estimate", "carryover",
-                    "capital_gains_dividends")
+# [[capital_gains_dividends]] is not one: the run splits it into each
+# account's .sum and report (the stage table's box18 row, TJ-5651).
+_PLANNING_TABLES = ("instalments", "estimate", "carryover")
 _PLANNING_SETTINGS = ("province", "prior_year_record", "holdings_dir",
                       "exports_dir",
                       # Where the exports are: each file is
@@ -1472,8 +1939,12 @@ def _run_config_digest(path: Path) -> str:
     document without the planning-only tables and keys, canonically
     serialised (comments and layout do not count). A file that does
     not parse is hashed as bytes — it changed, whatever it says."""
+    return _run_config_digest_of(path.read_bytes())
+
+
+def _run_config_digest_of(raw: bytes) -> str:
+    """_run_config_digest of taxjson.toml's bytes `raw`."""
     import hashlib
-    raw = path.read_bytes()
     doc = _run_config_part(raw)
     if doc is None:
         return hashlib.sha256(raw).hexdigest()
@@ -1577,25 +2048,116 @@ def _locked_years_entry(root: Path, cfg: Dict[str, Any]) -> Optional[str]:
     return "locked-years:" + ",".join(ids) if ids else None
 
 
+# The fingerprint entry of the prior year's foreign-cash close, which the
+# run's FX-cash report opens from (not a file's hash: the part of the
+# prior-year record read, see _prior_fx_cash_entry).
+PRIOR_FX_CASH_KEY = "filed/ (prior year's foreign-cash close)"
+
+
+def _prior_fx_cash_entry(root: Path, cfg: Dict[str, Any]) -> Optional[str]:
+    """What the run's FX-cash report (reports/fx_cash.rpt, pipeline/run
+    `_write_fx_cash_report`) opens the year from, when the run writes it
+    from the ledger v2 ([settings] fx_cash_gains true, fx_cash_ledger
+    "v2"): the prior year's close in the prior-year record (filed/<year-1>
+    .json, or the record [settings] prior_year_record names; pipeline/run
+    `_fx_cash_carry`). No stage reads that record in a Canadian project
+    and `prior_year_record` is a planning setting, so the prior year
+    closed again with another cash close (or the setting pointed at
+    another record) left the report with the old openings while `tjs
+    fx-cash --ledger v2` showed the new ones, the run called clean.
+
+    The entry is the hash of the two parts the carry reads, the record's
+    `fx_cash_v2` and its `country` (a re-close that moves neither is no
+    change); of the bytes for a record that does not read as a JSON
+    object. None when the report is off or not the v2 ledger's, the year
+    is unset, or there is no record or no close in it (a year closed
+    under the default ledger carries nothing): a record or a close that
+    appears later adds the entry, one that goes removes it."""
+    import hashlib
+    from taxjson.lib.filed_locks import PriorRecordError, prior_record_setting
+    settings = settings_of(cfg)
+    # (the ledger word as pipeline/run `_fx_cash_ledger_choice` reads it)
+    if not settings.fx_cash_gains or str(
+            settings.fx_cash_ledger or "v1").strip().lower() != "v2":
+        return None
+    try:
+        year = int(settings.year or 0)
+        p = prior_record_setting(root, settings)
+    except (PriorRecordError, TypeError, ValueError):
+        return None                 # (the run refuses such a setting itself)
+    if not year:
+        return None
+    p = Path(p) if p is not None else Path(root) / "filed" / f"{year - 1}.json"
+    try:
+        raw = p.read_bytes()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError:
+        return "prior-fx-cash:unreadable"
+    try:
+        rec = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        rec = None
+    if not isinstance(rec, dict):
+        return "prior-fx-cash:not-a-record:" + hashlib.sha256(raw).hexdigest()
+    if rec.get("fx_cash_v2") is None:
+        return None
+    blob = json.dumps({"country": rec.get("country"), "fx_cash_v2": rec["fx_cash_v2"]},
+                      sort_keys=True, default=str).encode("utf-8")
+    return "prior-fx-cash:" + hashlib.sha256(blob).hexdigest()
+
+
 def input_fingerprint(root: Path, cfg: Dict[str, Any]) -> Dict[str, str]:
     """{project-relative path: sha256} of every run input, plus the
-    locked years a US gains run reads (LOCKED_YEARS_KEY)."""
-    import hashlib
+    locked years a US gains run reads (LOCKED_YEARS_KEY) and the prior
+    year's foreign-cash close the run's FX-cash report opens from
+    (PRIOR_FX_CASH_KEY)."""
     out: Dict[str, str] = {}
     locked = _locked_years_entry(root, cfg)
     if locked:
         out[LOCKED_YEARS_KEY] = locked
+    prior_cash = _prior_fx_cash_entry(root, cfg)
+    if prior_cash:
+        out[PRIOR_FX_CASH_KEY] = prior_cash
     for p in _input_paths(root, cfg):
-        if p.name in _ELECTIONS_NAMES and _empty_manifest(p):
-            continue
-        try:
-            out[_fp_key(root, p)] = (
-                _run_config_digest(p) if p.parent == root
-                and p.name == "taxjson.toml"
-                else hashlib.sha256(p.read_bytes()).hexdigest())
-        except OSError:
-            continue
+        digest = _input_digest(root, p)
+        if digest is not None:
+            out[_fp_key(root, p)] = digest
     return out
+
+
+def _input_digest(root: Path, p: Path) -> Optional[str]:
+    """The digest input_fingerprint records for the run input `p`: None for
+    none (no file, one that cannot be read, the empty elections file the
+    corp stage once created)."""
+    import hashlib
+    if p.name in _ELECTIONS_NAMES and _empty_manifest(p):
+        return None
+    try:
+        return (_run_config_digest(p) if p.parent == root and p.name == "taxjson.toml"
+                else hashlib.sha256(p.read_bytes()).hexdigest())
+    except OSError:
+        return None
+
+
+def started_fingerprint(root: Path, cfg: Dict[str, Any], config_read: Optional[bytes]
+                        ) -> Tuple[Dict[str, str], Any]:
+    """(the inputs' fingerprint, taxjson.toml's run-read part) as a full run
+    starts, before any stage reads them (record_input_fingerprint's
+    `started` and `config_started`): taxjson.toml's entry and part are of
+    `config_read`, the bytes the run's settings were parsed from (pipeline/run
+    `_run_config`), never of the file as it is by now: the run reads its
+    settings before it takes its lock, and an edit in between was recorded
+    as what the books were built from (backlog TJ-5994). None: the file
+    changed while the run read it, so which version it holds is not known:
+    EDITED_DURING_RUN, which no content matches."""
+    fp = input_fingerprint(root, cfg)
+    key = _fp_key(root, root / "taxjson.toml")
+    if config_read is None:
+        fp[key] = EDITED_DURING_RUN
+        return fp, None
+    fp[key] = _run_config_digest_of(config_read)
+    return fp, _run_config_part(config_read)
 
 
 def _fp_key(root: Path, p: Path) -> str:
@@ -1668,23 +2230,160 @@ def _legacy_input_fingerprint(root: Path, cfg: Dict[str, Any]
     return out
 
 
-# The inputs a run may write itself — the elections it asks for
-# (elections.json), the crypto send decisions (sends.json) and the
-# crypto_sends.tt they regenerate in a frozen year: recorded as the run
-# leaves them, never as an edit made while it ran.
-_RUN_WRITTEN_NAMES = _ACCOUNT_SIDECARS + (_PL.OLD_ELECTIONS,
-                                          "crypto_sends.tt")
+# What record_input_fingerprint records for an input edited (added,
+# removed) while the run read the inputs: no file's digest is ever this, so
+# the books read as stale until the next full run records the input anew,
+# whatever the file holds meanwhile, put back as it was included (backlog
+# TJ-6001: the record kept its starting digest, which a revert matched).
+EDITED_DURING_RUN = "edited-during-run"
+# How a diff (_fingerprint_diff) names such an input.
+_EDITED_LABEL = "edited while that run read it"
+
+# A stage's digests of one input: before it ran, after (None: no file).
+_Written = Tuple[Optional[str], Optional[str]]
 
 
-def _edited_during_run(started: Dict[str, str], now: Dict[str, str]
-                       ) -> List[str]:
+class RunWrites:
+    """The inputs a full run's own stages may write — an account's elections
+    file (the corp-action stage: an answer at its prompt, an auto-election),
+    a crypto account's sends.json and the crypto_sends.tt the run generates
+    from them (the crypto-sends stage) — as each such stage found and left
+    them, in the order the stages ran (`watch`): {fingerprint key: [(digest
+    before, after)]}, record_input_fingerprint's `writes`. A change the
+    stage's own writers made is the run's own write; one before the first
+    stage, between two, after the last, or inside a stage but not by its
+    writers is an edit made while the run read its inputs, whoever made it
+    (backlog TJ-5994: the three were exempt by name, so an election `tjs
+    elections --set` saved during a run was recorded as what the books were
+    built from; TJ-6035: so was one saved while a stage that may write the
+    file ran, a prompt keeping it open as long as its answer took)."""
+
+    def __init__(self) -> None:
+        self.seen: Dict[str, List[_Written]] = {}
+
+    def begin(self, work: Optional[Path] = None) -> None:
+        """A run starts, under its lock: nothing seen yet, and the journals a
+        stage killed midway left in `work` (`watch`) removed."""
+        self.seen = {}
+        if work is None:
+            return
+        from taxjson.lib.fingerprint_record import RUN_WRITES_PREFIX
+        try:
+            for j in Path(work).glob(f"{RUN_WRITES_PREFIX}*.jsonl"):
+                if j.is_file() and not j.is_symlink():
+                    j.unlink()
+        except OSError:
+            pass                # (one left is no input: never read again)
+
+    @contextlib.contextmanager
+    def watch(self, root: Path, paths: Sequence[Path]) -> Iterator[None]:
+        """Around a stage that may write `paths`: each one's digest before
+        and after it, a file of an account's inputs folder only (the files
+        input_fingerprint keys; the crypto_sends.tt a project of shared
+        exports generates in work/ is none), the stage's own when its
+        writers' journal (lib/fingerprint_record `note_run_write`, named for
+        the stage's time in RUN_WRITES_ENV, a new file in work/ that the next
+        run's `begin` sweeps when a killed stage leaves it) leads from the one
+        to the other, each write from the file as the last one left it; else
+        an edit (`_OUTSIDE`). Kept when the stage fails too: it may have
+        saved an answer first."""
+        import tempfile
+        from taxjson.lib.fingerprint_record import RUN_WRITES_ENV, RUN_WRITES_PREFIX
+        from taxjson.lib.records import sha256_file
+        folder = _PL.inputs_dir(root)
+        mine = [Path(p) for p in paths if Path(p).parent.parent == folder]
+        before = [(_input_digest(root, p), sha256_file(p)) for p in mine]
+        try:
+            fd, journal = tempfile.mkstemp(prefix=RUN_WRITES_PREFIX, suffix=".jsonl",
+                                           dir=str(Path(root) / "work"))
+            os.close(fd)
+        except OSError:
+            journal = ""        # (none: every change in the stage is an edit, safe)
+        kept = os.environ.get(RUN_WRITES_ENV)
+        if journal:
+            os.environ[RUN_WRITES_ENV] = journal
+        try:
+            yield
+        finally:
+            if kept is None:
+                os.environ.pop(RUN_WRITES_ENV, None)
+            else:
+                os.environ[RUN_WRITES_ENV] = kept
+            wrote = _journal(Path(journal)) if journal else {}
+            for p, (was, raw) in zip(mine, before):
+                now = _input_digest(root, p)
+                own = _led(raw, wrote.get(str(p.resolve()), []), sha256_file(p))
+                self.seen.setdefault(_fp_key(root, p), []).append(
+                    (was if own else _OUTSIDE, now))
+
+
+# A watched input changed inside a stage but not by its writers (RunWrites
+# `watch`): a "before" no digest is, so `_edited_during_run` finds it edited.
+_OUTSIDE = "changed-outside-the-stage"
+
+
+def _journal(path: Path) -> Dict[str, List[_Written]]:
+    """{file: [(sha256 before, after)]} of the writes a stage's writers
+    journalled in `path` (lib/fingerprint_record `note_run_write`), in
+    order; the journal removed. A line that cannot be read is no write, and
+    a journal that cannot be read, or is not UTF-8, is none: every change in
+    the stage an edit."""
+    out: Dict[str, List[_Written]] = {}
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return out
+    finally:
+        with contextlib.suppress(OSError):
+            path.unlink()
+    try:
+        lines = raw.decode("utf-8").splitlines()
+    except UnicodeDecodeError:
+        return out
+    for line in lines:
+        try:
+            w = json.loads(line)
+            out.setdefault(str(w["path"]), []).append((w["before"], w["after"]))
+        except (ValueError, KeyError, TypeError):
+            continue
+    return out
+
+
+def _led(start: Optional[str], writes: Sequence[_Written], end: Optional[str]) -> bool:
+    """Whether the writes `writes` (sha256 before, after) lead a file from
+    `start` to `end`, each from the file as the one before left it: what the
+    stage's writers did, and nothing else (RunWrites `watch`)."""
+    last = start
+    for b, a in writes:
+        if b != last:
+            return False
+        last = a
+    return last == end
+
+
+# This process's: begun by each `tjs run` (pipeline/run `_run_folders`),
+# watched by the corp-action and crypto-sends stages (pipeline/stages
+# `_corp_build`, `_stage_crypto_sends`, `stage_own_account_moves`), read
+# when the run records what the books were built from (`_run_finish`).
+RUN_WRITES = RunWrites()
+
+
+def _edited_during_run(started: Dict[str, str], now: Dict[str, str],
+                       writes: Optional[Dict[str, List[_Written]]] = None) -> List[str]:
     """The fingerprint keys of the inputs that changed between a run's
-    start (`started`) and its end (`now`), the run's own files
-    (_RUN_WRITTEN_NAMES) aside: changed, removed or added meanwhile."""
-    keys = sorted(set(started) | set(now))
-    return [k for k in keys
-            if started.get(k) != now.get(k)
-            and _fingerprint_name(k) not in _RUN_WRITTEN_NAMES]
+    start (`started`) and its end (`now`), changed, removed or added
+    meanwhile, but by the run's own stages (`writes`, RunWrites): a file
+    such a stage wrote is edited only when it changed outside them."""
+    writes = writes or {}
+    out = []
+    for k in sorted(set(started) | set(now) | set(writes)):
+        last, outside = started.get(k), False
+        for before, after in writes.get(k, ()):
+            outside = outside or before != last
+            last = after
+        if outside or now.get(k) != last:
+            out.append(k)
+    return out
 
 
 def _requirement_raised_alone(root: Path, started: Dict[str, str],
@@ -1710,7 +2409,9 @@ def record_input_fingerprint(root: Path, cfg: Dict[str, Any], *,
                              booked_twice: Sequence[str] = (),
                              started: Optional[Dict[str, str]] = None,
                              code: Optional[str] = None,
-                             config_started: Any = None) -> List[str]:
+                             config_started: Any = None,
+                             solver_not_converged: Sequence[str] = (),
+                             writes: Optional[Dict[str, List[_Written]]] = None) -> List[str]:
     """Called by a successful FULL `tjs run`: what the reports were
     built from, for run-clean's staleness check. `booked_twice`: what
     the run found booked in two accounts (one export file in two
@@ -1719,15 +2420,21 @@ def record_input_fingerprint(root: Path, cfg: Dict[str, Any], *,
     (recorded_booked_twice, backlog TJ-0478). `started`: the inputs'
     fingerprint taken when the run started, before any stage read
     them. An input edited (added, removed) while the run read them is
-    recorded as it was at the start, so the books read as stale until
-    the next run: the version read afterwards was never the one
-    calculated (backlog TJ-0929). `code`: the package fingerprint of the
+    recorded as EDITED_DURING_RUN, which no content matches, so the books
+    read as stale until the next full run, the file put back as it was
+    included: the run may have read either version (backlog TJ-0929,
+    TJ-6001). `writes`: what the run's own stages wrote of the inputs
+    (RunWrites), no edit (backlog TJ-5994). `code`: the package fingerprint of the
     taxjson that built them (pipeline/freshness), so the filing commands
     refuse books another taxjson built and run-clean says it
     (fingerprint_record `built_by_other_code`).
     `config_started`: taxjson.toml's run-read part at the start
     (run_config_state): requires_taxjson raised alone meanwhile is no
-    edit (_requirement_raised_alone). Returns those inputs' keys."""
+    edit (_requirement_raised_alone). `solver_not_converged`: the accounts
+    whose books the superficial-loss solver built without converging
+    (pipeline/run), so the filing commands refuse them and run-clean says
+    it (fingerprint_record `solver_not_converged`, TJ-5615). Returns those
+    inputs' keys."""
     work = root / "work"
     work.mkdir(parents=True, exist_ok=True)
     files = input_fingerprint(root, cfg)
@@ -1736,16 +2443,15 @@ def record_input_fingerprint(root: Path, cfg: Dict[str, Any], *,
         if config_started is not None:
             started = _requirement_raised_alone(root, started, files,
                                                 config_started)
-        edited = _edited_during_run(started, files)
+        edited = _edited_during_run(started, files, writes)
         for k in edited:
-            if k in started:
-                files[k] = started[k]
-            else:
-                files.pop(k, None)
+            files[k] = EDITED_DURING_RUN
     doc: Dict[str, Any] = {"version": FINGERPRINT_VERSION,
                            "files": files}
     if booked_twice:
         doc["booked_twice"] = [str(x) for x in booked_twice]
+    if solver_not_converged:
+        doc["solver_not_converged"] = [str(x) for x in solver_not_converged]
     if code:
         doc["code"] = code
     # The country the books were built under: a report command on books
@@ -1760,11 +2466,15 @@ def record_input_fingerprint(root: Path, cfg: Dict[str, Any], *,
     write_changed(work / FINGERPRINT_FILE,
                   json.dumps(doc, indent=1, sort_keys=True) + "\n")
     # The earlier record this run set aside (pipeline/run _drop_run_records)
-    # is no longer the last full run's.
-    try:
-        (work / SET_ASIDE_FILE).unlink()
-    except OSError:
-        pass
+    # is no longer the last full run's, and the run's mark that it began
+    # (RUN_STARTED_FILE) is this record's now: removed after it is written.
+    from taxjson.lib.records import drop_note
+    for name in (SET_ASIDE_FILE, RUN_STARTED_FILE):
+        try:
+            (work / name).unlink()
+        except OSError:
+            pass
+        drop_note(work / name)          # (its writer's note goes with it: TJ-6186)
     return edited
 
 
@@ -1773,10 +2483,37 @@ RUN_UNFINISHED = ("the last `tjs run` did not finish a full run (an --account "
                   "full run's")
 
 
-def _set_aside_changes(root: Path, cfg: Dict[str, Any]) -> Optional[str]:
+def changed_problem(diff: str) -> RunProblem:
+    """The problem of `inputs_changed`'s answer `diff` when the books are not
+    the record's (a diff text, or the record's own RunProblem when it cannot
+    be read, said in its own sentence, never as an input that changed): the
+    one maker of `inputs-changed` for run-clean (`_run_clean_inputs`) and the
+    refusals' check (cli/books_checks `_books_older_than_inputs`), so a changed
+    input is one text everywhere (backlog TJ-5874)."""
+    if isinstance(diff, RunProblem):
+        return diff
+    return RunProblem("inputs-changed", f"inputs changed since the last full run ({diff})")
+
+
+def set_aside_problems(aside: str) -> List[RunProblem]:
+    """A run that set the last full run's record aside and did not finish a
+    full run (`_set_aside_changes`' answer `aside`, not None): what changed
+    since that record, when anything did (`changed_problem`), then the
+    unfinished run (`run-not-full`, RUN_UNFINISHED). Two facts, two problems,
+    for run-clean and the refusals alike (backlog TJ-5874: the refusals said
+    them as one)."""
+    return ([changed_problem(aside)] if aside else []) \
+        + [RunProblem("run-not-full", RUN_UNFINISHED)]
+
+
+def _set_aside_changes(root: Path, cfg: Dict[str, Any], *,
+                       read_upto: Optional[int] = None,
+                       unread: Tuple[str, ...] = ()) -> Optional[str]:
     """What changed since the last full run, by its record a later run set
     aside (fingerprint_record SET_ASIDE_FILE): a diff text, "" when nothing
-    did (or the record cannot be compared), None when none was set aside."""
+    did (or the record cannot be compared), None when none was set aside.
+    `read_upto`, `unread`: as `inputs_changed` reads them (a lock closed
+    from these books since is no change here either: backlog TJ-4377)."""
     try:
         doc = _load_fingerprint_doc(root, SET_ASIDE_FILE)
     except FingerprintUnreadable:
@@ -1786,9 +2523,33 @@ def _set_aside_changes(root: Path, cfg: Dict[str, Any]) -> Optional[str]:
     if doc.get("version") != FINGERPRINT_VERSION:
         return ""
     try:
-        return _fingerprint_diff(doc["files"], input_fingerprint(root, cfg))
+        return _record_diff(root, cfg, doc["files"], read_upto=read_upto, unread=unread)
     except (OSError, ValueError):
         return ""
+
+
+def _record_diff(root: Path, cfg: Dict[str, Any], files: Dict[str, str], *,
+                 read_upto: Optional[int], unread: Tuple[str, ...]) -> str:
+    """What changed between a record's `files` and the inputs now: a diff
+    text, "" for none. `unread`: the names of files the caller writes
+    itself, whose changes do not count; `read_upto`: the latest year the
+    caller reads, a lock of it or a later one closed from these books since
+    no change (`_locks_from_these_books`)."""
+    before, now = _kept(files, unread), _kept(input_fingerprint(root, cfg), unread)
+    if read_upto is not None and _locks_from_these_books(root, cfg, before, now, read_upto):
+        # (the locks only: the prior year's foreign-cash close still
+        # counts, PRIOR_FX_CASH_KEY)
+        before, now = _without_locked_years(before), _without_locked_years(now)
+    return _fingerprint_diff(before, now)
+
+
+def _kept(fp: Dict[str, str], unread: Tuple[str, ...]) -> Dict[str, str]:
+    """`fp` without the files the caller writes itself (`unread`), but a
+    record's EDITED_DURING_RUN: what the run found is the run's, whichever
+    file it names, and no later write of the caller's made it (backlog
+    TJ-5994)."""
+    return {k: v for k, v in fp.items()
+            if v == EDITED_DURING_RUN or _fingerprint_name(k) not in unread}
 
 
 BOOKED_TWICE_DO = ("keep each broker account's exports in one "
@@ -1797,30 +2558,34 @@ BOOKED_TWICE_DO = ("keep each broker account's exports in one "
 
 
 def inputs_changed(root: Path, cfg: Dict[str, Any], *,
-                   read_upto: Optional[int] = None) -> Optional[str]:
+                   read_upto: Optional[int] = None,
+                   unread: Tuple[str, ...] = ()) -> Optional[str]:
     """Why the books are not the result of the current inputs according
     to the last full run's record: a diff text, "" when they are, None
-    when no record exists (the caller falls back to mtimes). The one
+    when no record exists (NO_FULL_RUN_RECORDED, for every caller). The one
     rule for run-clean and the filing banners. `read_upto`: the latest
     year the caller reads; a lock closed from these books since, of that
     year or later, is no change (`_locks_from_these_books`: check-filed
-    after close-year, a re-close); a lock removed or replaced is."""
+    after close-year, a re-close); a lock removed or replaced is.
+    `unread`: the names of files the caller writes itself, whose changes
+    do not count (find-missing-history's write flags: missing_history.tt,
+    taxjson.toml). A record that cannot be read is said as its own kind
+    (a RunProblem "record-unreadable", its text the diff's), never as an
+    input that changed."""
     try:
         doc = _load_fingerprint_doc(root)
     except FingerprintUnreadable as e:
-        return (f"work/{FINGERPRINT_FILE} cannot be read ({e}) — what the "
-                f"last full run was built from is unknown")
+        return RunProblem("record-unreadable",
+                          f"work/{FINGERPRINT_FILE} cannot be read ({e}) — what the "
+                          f"last full run was built from is unknown")
     if doc is None:
         return None
     if doc.get("version") == FINGERPRINT_VERSION:
-        before, now = doc["files"], input_fingerprint(root, cfg)
-        if read_upto is not None and _locks_from_these_books(
-                root, cfg, before, now, read_upto):
-            before, now = frozen_files(before), frozen_files(now)
-        return _fingerprint_diff(before, now)
+        return _record_diff(root, cfg, doc["files"], read_upto=read_upto, unread=unread)
     # An older record: the old comparison, plus the inputs it did not
     # cover, by mtime against the record itself.
-    why = _fingerprint_diff(doc["files"], _legacy_input_fingerprint(root, cfg))
+    why = _fingerprint_diff(_kept(doc["files"], unread),
+                            _kept(_legacy_input_fingerprint(root, cfg), unread))
     if why:
         return why
     try:
@@ -1831,7 +2596,7 @@ def inputs_changed(root: Path, cfg: Dict[str, Any], *,
     newer = sorted(_fp_key(root, p)
                    for p in _input_paths(root, cfg)
                    if _canon_key(_fp_key(root, p)) not in legacy
-                   and p.name != "taxjson.toml"
+                   and p.name != "taxjson.toml" and p.name not in unread
                    and not (p.name in _ELECTIONS_NAMES and _empty_manifest(p))
                    and p.stat().st_mtime > since + 1)
     if newer:
@@ -1924,7 +2689,15 @@ def frozen_files(fp: Dict[str, str]) -> Dict[str, str]:
     only. The set of locked years (LOCKED_YEARS_KEY, a US project's) is
     not an input the year was filed from: closing the year adds its own
     lock to it, so the frozen record (taken before the lock exists)
-    never had it (workflow audit 2026-10-22)."""
+    never had it (workflow audit 2026-10-22). Nor is the prior year's
+    foreign-cash close (PRIOR_FX_CASH_KEY): it is no file of this year,
+    and the year's own close in its lock (`fx_cash_v2`) is computed from
+    it when the year is closed."""
+    return {k: v for k, v in fp.items() if k not in (LOCKED_YEARS_KEY, PRIOR_FX_CASH_KEY)}
+
+
+def _without_locked_years(fp: Dict[str, str]) -> Dict[str, str]:
+    """A fingerprint without the set of locked years (LOCKED_YEARS_KEY)."""
     return {k: v for k, v in fp.items() if k != LOCKED_YEARS_KEY}
 
 
@@ -2022,12 +2795,14 @@ def _canon_key(k: str) -> str:
 def _fingerprint_diff(before: Dict[str, str], now: Dict[str, str]) -> str:
     before, now = _same_tobase(_canon_fingerprint(before),
                                _canon_fingerprint(now))
+    # (a record's EDITED_DURING_RUN: said as such, there or not now)
+    during = sorted(k for k, v in before.items() if v == EDITED_DURING_RUN)
     changed = sorted(k for k in before.keys() & now.keys()
-                     if before[k] != now[k])
+                     if before[k] != now[k] and k not in during)
     added = sorted(now.keys() - before.keys())
-    removed = sorted(before.keys() - now.keys())
+    removed = sorted(before.keys() - now.keys() - set(during))
     parts = []
-    for label, items in (("changed", changed), ("added", added),
+    for label, items in ((_EDITED_LABEL, during), ("changed", changed), ("added", added),
                          ("removed", removed)):
         if items:
             shown = [k + (_SHARED_NOTE if _shared_key(k) else "")
@@ -2037,39 +2812,132 @@ def _fingerprint_diff(before: Dict[str, str], now: Dict[str, str]) -> str:
     return "; ".join(parts)
 
 
-# The quantity finding of `sanity --details`: its count line, and the
-# rows of the table above it (the COST and INCOME sections after it are
-# informational, never the step's finding: backlog TJ-0082, TJ-0094).
-_SANITY_COUNT_RE = re.compile(r"^(\d+) discrepancy\(ies\)\.$")
-_SANITY_ISSUES = ("MISSING_IN_HOLDINGS", "MISSING_IN_TAXJSON", "QTY_MISMATCH")
-_SANITY_QTY_RE = re.compile(r"^-?\d[\d.]*$")
+def _sub_doc(out: str) -> Optional[Dict[str, Any]]:
+    """A sub-command's `--json` document (its stdout), None when it printed
+    none (a refusal) or not an object (`_no_doc` says which). `_step_doc`'s
+    alone: a step that calls it reads a document by hand (the rule of
+    tests/features/checks/test_checklist_steps_read_documents_one_way.py)."""
+    try:
+        doc = json.loads(out) if out.strip() else None
+    except ValueError:
+        return None
+    return doc if isinstance(doc, dict) else None
 
 
-def _sanity_differences(out: str) -> str:
-    """`2 differ: ZZB.TO (margin), ZZB.TO (margin2)` from `sanity
-    --details` output (the count line alone when no row is found), or
-    "" when it has no count line."""
-    lines = [ln.strip() for ln in out.splitlines()]
-    at = next((i for i, ln in enumerate(lines)
-               if _SANITY_COUNT_RE.match(ln)), None)
-    if at is None:
+def _no_doc(sid: str, argv: str, out: str) -> Optional[Result]:
+    """Attention when the sub-command `argv` printed something that is no
+    JSON document: never read as a clean answer (a step said done, or none
+    pending, on output it could not read); None when it printed one, or
+    nothing at all. `_step_doc`'s alone, as `_sub_doc`: by itself it let
+    nothing at exit 0, and a document without the step's keys, through."""
+    if out.strip() and _sub_doc(out) is None:
+        return Result(sid, "attention", f"`tjs {argv}` printed no JSON document: "
+                                        f"{_last_line(out)[:80]}")
+    return None
+
+
+class _Absent:
+    """A key a document does not have. In a shape `_step_doc` checks,
+    `(list, _Absent)` is a list or no such key: a key its writer adds only
+    with a value, or one the step reads for its words alone, never for its
+    verdict. A key whose absence could give a cleaner verdict than the
+    document holds (done for attention) is required."""
+
+
+_NUMBER = (int, float)          # a JSON number (never a boolean)
+_OBJECTS = "a list of objects"  # a list whose items are all objects
+
+
+def _shape_ok(v: Any, want: Any) -> bool:
+    """Whether `v` (_Absent() for a missing key) is of the shape `want`: a
+    type, _OBJECTS, or a tuple of either (any of them; type(None) where null
+    is a value). A boolean is a number only where `bool` is named."""
+    if isinstance(want, tuple):
+        return any(_shape_ok(v, w) for w in want)
+    if want == _OBJECTS:
+        return isinstance(v, list) and all(isinstance(x, dict) for x in v)
+    return isinstance(v, want) and (want is bool or not isinstance(v, bool))
+
+
+def _at(v: Any, keys: List[str]) -> List[Any]:
+    """The values at the path `keys` under `v`: one, _Absent() where the
+    path leaves the document; for a `*` segment, one per value of the
+    object there, or per item of the list there (none for an empty
+    one)."""
+    if not keys:
+        return [v]
+    if keys[0] == "*" and isinstance(v, (dict, list)):
+        items = v.values() if isinstance(v, dict) else v
+        return [x for item in items for x in _at(item, keys[1:])]
+    if not isinstance(v, dict) or keys[0] == "*":
+        return [_Absent()]
+    return _at(v.get(keys[0], _Absent()), keys[1:])
+
+
+def _doc_lacks(sid: str, argv: str, doc: Dict[str, Any],
+               need: Dict[str, Any]) -> Optional[Result]:
+    """Attention naming `tjs argv` when its document `doc` lacks a key the
+    step reads in the shape it reads it (`need`: {key, or dotted path:
+    shape}, `_shape_ok`; a `*` segment is every value of the object there,
+    `accounts.*.pending`, or every item of the list, `rows.*.action`): a
+    key renamed or retyped under the same
+    schema_version is never read as nothing to do (the re-read of
+    2026-12-05, its first finding). None when it has them all."""
+    bad = []
+    for path, want in need.items():
+        if not all(_shape_ok(v, want) for v in _at(doc, path.split("."))):
+            bad.append(path)
+    if not bad:
+        return None
+    return Result(sid, "attention", f"`tjs {argv}` printed a document without "
+                                    f"the key(s) this step reads: {', '.join(bad[:3])}"
+                                    + (f" +{len(bad) - 3} more" if len(bad) > 3 else ""))
+
+
+def _step_doc(sid: str, argv: str, code: int, out: str,
+              need: Dict[str, Any]) -> Union[None, Result, Dict[str, Any]]:
+    """The one reader of a sub-command's `--json` for a checklist step
+    (`argv` as the step names it, `code` and `out` its exit code and
+    stdout): the document, when it is a JSON object with every key `need`
+    names in its shape (`_doc_lacks`); None when it printed nothing at an
+    exit other than 0, a refusal the step says from the exit code and
+    stderr; else attention naming the command: text that is no JSON
+    object (`_no_doc`), nothing at exit 0, or a document without a key the
+    step reads. Never an empty answer read as a clean one (`d_carryover`
+    read text as `{}` and went on; `d_check_dates` read any object as "0
+    rows checked")."""
+    if not out.strip():
+        return None if code != 0 else Result(
+            sid, "attention", f"`tjs {argv}` printed nothing at exit 0")
+    doc = _sub_doc(out)
+    if doc is None:
+        return _no_doc(sid, argv, out)          # (text that is no JSON object)
+    return _doc_lacks(sid, argv, doc, need) or doc
+
+
+# The keys of `tjs sanity --json` the sanity step's verdict reads
+# (`_step_doc`): both of its documents print them all (pipeline/sanity
+# `_sanity_json_doc`, `_nothing_to_compare_json`).
+_SANITY_KEYS = {
+    "groups": _OBJECTS, "uncovered_accounts": list, "discrepancies": _OBJECTS,
+    "incomplete.notes": _NUMBER, "incomplete.accounts": _NUMBER,
+    "incomplete.unread": _NUMBER}
+
+
+def _sanity_differences(doc: Optional[Dict[str, Any]]) -> str:
+    """`2 differ: ZZB.TO (margin), ZZB.TO (margin2)`: the differences in
+    quantity `sanity --json` found (`discrepancies`, each with its accounts
+    where more than one group was compared, as its table shows them), ""
+    for none (the COST and INCOME sections are informational, never the
+    step's finding: backlog TJ-0082, TJ-0094)."""
+    rows = (doc or {}).get("discrepancies") or []
+    if not rows:
         return ""
-    named: List[str] = []
-    for ln in lines[:at]:
-        c = ln.split()
-        # A row: [ACCOUNTS] SYMBOL ISSUE TAXJSON HOLDINGS DIFF (the
-        # legend line above the table names the issues too, with no
-        # quantity after them).
-        i = next((k for k, x in enumerate(c[:3]) if x in _SANITY_ISSUES),
-                 None)
-        if i is None or i == 0 or len(c) < i + 3 \
-                or not _SANITY_QTY_RE.match(c[i + 1]):
-            continue
-        named.append(f"{c[i - 1]} ({c[i - 2]})" if i == 2 else c[i - 1])
-    if not named:
-        return lines[at]
-    n = int(_SANITY_COUNT_RE.match(lines[at]).group(1))
-    return (f"{n} differ: " + ", ".join(named[:3])
+    groups = (doc or {}).get("groups") or []
+    multi = len(groups) > 1 or any(g.get("paired") for g in groups)
+    named = [f"{r.get('symbol')} ({'+'.join(r.get('accounts') or [])})" if multi
+             else str(r.get("symbol")) for r in rows]
+    return (f"{len(rows)} differ: " + ", ".join(named[:3])
             + (f" +{len(named) - 3} more" if len(named) > 3 else ""))
 
 
@@ -2106,32 +2974,44 @@ def _sanity_verdict(ctx: Ctx, others: int) -> Result:
                         f"sanity ACCOUNT=FILE.toml` by hand")
         if not resolve_gains_files(Path(ctx.root) / "work"):
             return manual
-    code, out, err = ctx.sub("sanity", LONG_FORM)
-    if no_files and code == 0 and not any(
-            ln.startswith("UNCHECKED") for ln in out.splitlines()):
+    # Its --json, never its text: a reworded line turned the step from
+    # attention to done with nothing compared (backlog TJ-5676). Through
+    # the one reader: nothing printed at exit 0, or a document without a
+    # key the verdict reads, said "positions tie" (the re-read's review).
+    from taxjson.lib.positions_check import incomplete_line, unchecked_line
+    code, out, err = ctx.sub("sanity", "--json")
+    doc = _step_doc("sanity", "sanity --json", code, out, _SANITY_KEYS)
+    if isinstance(doc, Result):
+        return doc
+    if doc is None:             # (a refusal: nothing printed, said by its error)
+        return Result("sanity", "attention", _last_line(err) or f"exit {code}")
+    uncovered = [str(a) for a in doc.get("uncovered_accounts") or []]
+    # (with no group to compare, the text's line says there is nothing)
+    unchecked = unchecked_line(uncovered, "" if doc.get("groups") else
+                               " — nothing to compare with") if uncovered else ""
+    if no_files and code == 0 and not unchecked:
         # No holdings file and no account holding a position: nothing
         # the books could be tied to; the broker's own list confirms it.
         return manual
-    incomplete = [ln for ln in out.splitlines()
-                  if ln.startswith("INCOMPLETE")]
-    if code == 0 and incomplete:
+    # (the INCOMPLETE line where sanity's text has one: something compared)
+    inc = (doc.get("incomplete") or {}) if doc.get("groups") else {}
+    if code == 0 and inc.get("notes"):
         # An account whose configured holdings file is missing was
         # never compared: exit 0 covers the other groups only (2026-09
         # audit R1-324).
-        return Result("sanity", "attention", incomplete[0])
-    unchecked = [ln for ln in out.splitlines()
-                 if ln.startswith("UNCHECKED")]
+        return Result("sanity", "attention", incomplete_line(
+            int(inc["notes"]), int(inc.get("accounts") or 0), int(inc.get("unread") or 0),
+            _PL.shown(_PL.holdings_folder(ctx.root), ctx.root)))
     if code == 0 and unchecked:
         # An account with positions and no holdings file at all was
         # never tied either (S044-19) — nor when no account has one: a
         # confirm step there let `--done sanity` close it with nothing
         # compared (backlog TJ-0136).
-        return Result("sanity", "attention", unchecked[0])
+        return Result("sanity", "attention", unchecked)
     if code == 0:
         return Result("sanity", "done", "positions tie to the holdings files")
     return Result("sanity", "attention",
-                  _sanity_differences(out) or _last_line(out)
-                  or _last_line(err) or f"exit {code}")
+                  _sanity_differences(doc) or _last_line(err) or f"exit {code}")
 
 
 def _mh_name(ctx) -> str:
@@ -2141,91 +3021,64 @@ def _mh_name(ctx) -> str:
     return "missing-history"
 
 
-def d_missing_history(ctx: Ctx) -> Result:
-    code, out, err = ctx.sub("find-missing-history", LONG_FORM)
-    if code != 0:
-        # Exit 1 is "no base files" / "no transactions loaded": nothing
-        # was checked, so it is never "nothing affects the year".
-        return Result("missing-history", "blocked", _last_line(err) or _last_line(out) or f"exit {code}")
-    syms: List[str] = []
-    remove: List[str] = []
-    remove_keys: List[Tuple[str, str, str]] = []
-    stale: List[str] = []
-    stale_keys: List[Tuple[str, str, str]] = []
-    in_affects = False
-    in_remove = False
-    in_stale = False
-    in_replaced = False
-    replaced: List[str] = []
-    # An AFFECTS row whose detail says what makes it short other than a
-    # missing purchase (find-missing-history --details): a trade after a
-    # rename (backlog TJ-0442), an in-kind withdrawal NOT booked
-    # (TJ-0439). The step names the fix with the row.
-    why: Dict[int, str] = {}
-    # Every table row printed under an AFFECTS heading counts — a strict
-    # symbol/currency pattern dropped 'SAMPLC/B', a '?' currency, 'USDT'
-    # and lower-case coins, and the step said "nothing affects the
-    # year" (S067-10). A section ends at the blank line before the next
-    # heading; the header, the rules and indented detail lines are not
-    # rows.
-    for ln in out.splitlines():
-        if ln.startswith("AFFECTS"):
-            in_affects = True
-            continue
-        # missing-history entries on a real short / a written option
-        # (A2-0639): the run applies them, so they are work to do.
-        if ln.startswith("REMOVE from "):
-            in_remove = True
-            continue
-        # Lines whose purchase is in the books now: the run still opens
-        # their units at an unknown cost (audit 2026-10-23 #1).
-        if ln.startswith("STALE in "):
-            in_stale = True
-            continue
-        # Lines an opening snapshot replaces: they open nothing and
-        # their sales are in the totals (backlog TJ-5007); the row is
-        # marked, and said apart from the stale ones.
-        if ln.startswith("REPLACED in "):
-            in_stale = in_replaced = True
-            continue
-        if (not ln.strip() or ln.startswith(("##", "NOT relevant",
-                                              "To fix", "SHELTERED",
-                                              "COVERED"))):
-            # A blank line ends the section; registered-account rows have
-            # no reportable gain: never counted as affecting the year
-            # (audit S035-08); pairs the missing-history file covers are not work
-            # to do (R1-339).
-            in_affects = in_remove = in_stale = in_replaced = False
-            continue
-        if (in_affects and syms and ln.startswith("  ")
-                and not ln.startswith("   ")):
-            _d = ln.strip()
-            if _d.startswith("a trade in ") and " after its rename" in _d:
-                why.setdefault(len(syms) - 1, "a trade after its rename: "
-                               "`tjs renames`")
-            elif _d.startswith("the in-kind withdrawal "):
-                why.setdefault(len(syms) - 1, "an in-kind withdrawal NOT "
-                               "booked: its INKIND line")
-        if (not (in_affects or in_remove or in_stale) or ln[:1].isspace()
-                or ln.startswith("-") or ln.startswith("Symbol ")):
-            continue
-        parts = ln.split()
-        if len(parts) >= 2:
-            # A REMOVE / STALE row names where its line is (a third
-            # word, `inputs/margin/hand.tt:1`): said with it.
-            where = (f", {parts[2]}" if (in_remove or in_stale)
-                     and len(parts) > 2 else "")
-            if in_replaced:
-                replaced.append(f"{parts[0]} ({parts[1]}{where})")
-                continue
-            (remove if in_remove else stale if in_stale else syms).append(
-                f"{parts[0]} ({parts[1]}{where})")
-            if in_remove or in_stale:
-                (remove_keys if in_remove else stale_keys).append(
-                    (parts[0], parts[1], parts[2] if len(parts) > 2 else ""))
+# find-missing-history --json's `why` of an AFFECTS row: what the step says
+# makes it short when that is no missing purchase (backlog TJ-0442: a trade
+# after a rename; TJ-0439: an in-kind withdrawal NOT booked).
+_MH_WHY = {"rename": "a trade after its rename: `tjs renames`",
+           "in_kind": "an in-kind withdrawal NOT booked: its INKIND line"}
 
-    for i, w in why.items():
-        syms[i] = syms[i][:-1] + f"; {w})"
+
+# find-missing-history --json's lists of rows to fix, which the step reads
+# (`_step_doc`; each row's shape is `_mh_rows`' to refuse).
+_MH_KINDS = ("affects", "remove", "stale", "replaced")
+_MH_KEYS = {k: list for k in _MH_KINDS}
+
+
+def _mh_rows(doc: Dict[str, Any], kind: str) -> Optional[List[Tuple[str, str, str, Any]]]:
+    """(symbol, account, where or "", why) of each row of find-missing-history
+    --json's `kind` list; None when the list or a row is not of its shape
+    (the step never reads a shape it does not know as nothing to fix)."""
+    rows = doc.get(kind)
+    if not isinstance(rows, list):
+        return None
+    out = []
+    for r in rows:
+        if not (isinstance(r, dict) and isinstance(r.get("symbol"), str) and r["symbol"]
+                and isinstance(r.get("account"), str) and r["account"]):
+            return None
+        out.append((r["symbol"], r["account"], str(r.get("where") or ""), r.get("why")))
+    return out
+
+
+def d_missing_history(ctx: Ctx) -> Result:
+    # Its --json, never its text: a reworded heading or row read as
+    # "nothing affects the year" (backlog TJ-5694).
+    code, out, err = ctx.sub("find-missing-history", "--json")
+    if code != 0:
+        # Exit 1 is "no base files" / "no transactions loaded", or an
+        # input not checked: never "nothing affects the year".
+        return Result("missing-history", "blocked", _last_line(err) or f"exit {code}")
+    doc = _step_doc("missing-history", "find-missing-history --json", code, out, _MH_KEYS)
+    if not isinstance(doc, dict):
+        return doc or Result("missing-history", "blocked", f"exit {code}")
+    found = {k: _mh_rows(doc, k) for k in _MH_KINDS}
+    if any(v is None for v in found.values()):
+        return Result("missing-history", "attention",
+                      "`tjs find-missing-history --json` printed no document of the "
+                      "rows to fix (`affects`, `remove`, `stale`, `replaced`)")
+    # Each AFFECTS row, and what makes it short where that is no missing
+    # purchase (the step names the fix with the row); each REMOVE, STALE
+    # and REPLACED line with where it is.
+    syms = [f"{s} ({a}" + (f"; {_MH_WHY[w]})" if w in _MH_WHY else ")")
+            for s, a, _w, w in found["affects"] or []]
+
+    def _lines(kind: str) -> Tuple[List[str], List[Tuple[str, str, str]]]:
+        rows = found[kind] or []
+        return ([f"{s} ({a}{', ' + w if w else ''})" for s, a, w, _y in rows],
+                [(s, a, w) for s, a, w, _y in rows])
+    remove, remove_keys = _lines("remove")
+    stale, stale_keys = _lines("stale")
+    replaced, _replaced_keys = _lines("replaced")
 
     def _shown(items: List[str]) -> str:
         return ", ".join(items[:4]) + (" ..." if len(items) > 4 else "")
@@ -2402,8 +3255,21 @@ def _zero_value_elections(ctx: Ctx) -> int:
     return n
 
 
+# The keys of `tjs elections --pending --json` the elections step reads
+# (`_step_doc`): each account's pending events (the command prints the list
+# for every account it names: pipeline/run `_load_pending_agg`), and the
+# saved elections the project's country does not know (always printed, []
+# for none: cli/elections `_elect_pending_view`; absent, it read as none).
+_PENDING_KEYS = {"accounts": dict, "accounts.*.pending": _OBJECTS,
+                 "wrong_country": _OBJECTS}
+
+
 def d_elections(ctx: Ctx) -> Result:
-    code, out, err = ctx.sub("elections", "--pending", LONG_FORM)
+    """The pending corp-action elections, from `elections --pending
+    --json` and the saved ones from `elections --json`, never their text
+    (backlog TJ-5676): its detail is the line the text ends with (lib/
+    corp_views `pending_next_line`)."""
+    code, out, err = ctx.sub("elections", "--pending", "--json")
     # A deferred FMV is an unresolved election too: booked at $0 it
     # carries no income and a $0 cost for the new shares (R1-11).
     zero = _zero_value_elections(ctx)
@@ -2418,11 +3284,33 @@ def d_elections(ctx: Ctx) -> Result:
                       f"fmv_per_share (or {roll}) "
                       f"with `tjs elections` (see "
                       f"the .sum DIAGNOSTICS)")
-    if "No pending elections" in out or (code == 0 and not out.strip()):
-        return Result("elections", "done", "none pending")
-    if code != 0 and not out:
+    # Through the one reader: nothing printed at exit 0, or a document
+    # whose `accounts` (or an account's `pending`) was renamed, said "none
+    # pending" (the re-read's review).
+    doc = _step_doc("elections", "elections --pending --json", code, out, _PENDING_KEYS)
+    if isinstance(doc, Result):
+        return doc
+    if doc is None:
         return Result("elections", "blocked", _last_line(err) or f"exit {code}")
-    return Result("elections", "attention", _last_line(out))
+    events = [(a, ev) for a, d in sorted(doc["accounts"].items()) for ev in d["pending"]]
+    if not events and not doc["wrong_country"]:
+        return Result("elections", "done", "none pending")
+    saved: Dict[str, Any] = {}
+    if events:
+        scode, sout, serr = ctx.sub("elections", "--json")
+        sdoc = _step_doc("elections", "elections --json", scode, sout, {"accounts": dict})
+        if isinstance(sdoc, Result):
+            return sdoc
+        if sdoc is None:
+            return Result("elections", "blocked", _last_line(serr) or f"exit {scode}")
+        saved = sdoc["accounts"]
+
+    def _elected(acct: str, ev: Dict[str, Any]) -> bool:
+        rec = (saved.get(acct) or {}).get(str(ev.get("event_id") or ""))
+        return isinstance(rec, dict) and rec.get("saved", True) is not False
+    from taxjson.lib.corp_views import pending_next_line
+    return Result("elections", "attention", pending_next_line(
+        sum(1 for a, ev in events if not _elected(a, ev)), len(events)))
 
 
 def _us_self_sends(rep: Dict[str, Any], country: Any) -> List[str]:
@@ -2550,7 +3438,7 @@ def d_crypto_sends(ctx: Ctx) -> Result:
                   else "every send arrived on another exchange")
 
 
-def _books_state(ctx: Ctx) -> Optional[Result]:
+def _books_for_this_year(ctx: Ctx) -> Optional[Result]:
     """blocked/attention for the steps that compare the taxable books
     (audit, form-export) when work/ was built for another tax year or a
     wash-adjusted file is older than its inputs — otherwise their
@@ -2583,15 +3471,52 @@ def _books_state(ctx: Ctx) -> Optional[Result]:
                       f"({', '.join(other)}; [settings] year is {ctx.year}) "
                       f"— rebuild with `tjs run`")
     if stale:
-        return Result("", "attention",
-                      f"the wash-adjusted books of {', '.join(stale)} are "
-                      f"older than their inputs (a `run --account` skipped "
-                      f"the cross-account pass) — run `tjs run`")
+        return Result("", "attention", _stale_wash_words(ctx, stale))
     return None
 
 
+def _stale_wash_words(ctx: Ctx, stale: List[str]) -> str:
+    """The checks' words for the accounts `stale` whose wash-adjusted books
+    are stale: not the file the last wash pass wrote (report_model
+    wash_replaced: backlog TJ-6000), or older than their inputs."""
+    from taxjson.lib.report_model import wash_replaced
+    gone = [n for n in stale if wash_replaced(ctx.cache / f"{n}_gains_wash.json")]
+    older = [n for n in stale if n not in gone]
+    return "; ".join(
+        ([f"the wash-adjusted books of {', '.join(gone)} are not the files the last "
+          f"wash pass wrote (copied over or restored since)"] if gone else [])
+        + ([f"the wash-adjusted books of {', '.join(older)} are older than their "
+            f"inputs (a `run --account` skipped the cross-account pass)"] if older else [])
+    ) + " — run `tjs run`"
+
+
+def _audit_tie_out(doc: Dict[str, Any]) -> Optional[Tuple[int, int, int, int]]:
+    """(tied, MISMATCHED, not found, tied to MANUAL REPORTING) of `tjs audit
+    --json`'s dispositions, as its text's tie-out line counts them
+    (bin/taxjson_audit `render_reconciliation`): each event's `tie_out`
+    `ties` true, false, or null and neither `manual` nor `out_of_scope`;
+    an unknown-cost sale tied to the hand-reported row (A2-1150; the
+    form-export step asks for those). None when the document has no
+    `events` list, or an event no `tie_out` object with a `ties` key: the
+    step never reads a shape it does not know as a clean audit."""
+    events = doc.get("events")
+    if not isinstance(events, list):
+        return None
+    ties = []
+    for e in events:
+        tie = e.get("tie_out") if isinstance(e, dict) else None
+        if not isinstance(tie, dict) or "ties" not in tie:
+            return None
+        ties.append(tie)
+    return (sum(1 for t in ties if t["ties"] is True),
+            sum(1 for t in ties if t["ties"] is False),
+            sum(1 for t in ties if t["ties"] is None and not t.get("out_of_scope")
+                and not t.get("manual")),
+            sum(1 for t in ties if t.get("manual") and t["ties"] is not False))
+
+
 def d_audit(ctx: Ctx) -> Result:
-    st = _books_state(ctx)
+    st = _books_for_this_year(ctx)
     if st is not None:
         st.id = "audit"
         return st
@@ -2604,29 +3529,30 @@ def d_audit(ctx: Ctx) -> Result:
                       f"corp-action elections pending for "
                       f"{', '.join(pending)} — `tjs elections --pending`, "
                       f"then `tjs run`")
-    code, out, err = ctx.sub("audit", LONG_FORM)
-    if not out:
+    # Its --json, never its text: a reworded tie-out line at exit 0 read
+    # as "0 disposition(s) tied", done (backlog TJ-5694).
+    code, out, err = ctx.sub("audit", "--json")
+    # (its dispositions' shape is `_audit_tie_out`'s to refuse, in its words)
+    doc = _step_doc("audit", "audit --json", code, out,
+                    {"events": (list, _Absent), "failed": (bool, _Absent)})
+    if isinstance(doc, Result):
+        return doc
+    if doc is None:
         return Result("audit", "blocked", _error_line(err) or f"exit {code}")
-    bad = 0
-    notfound = 0
-    events = 0
-    for m in re.finditer(r"pipeline tie-out\s+([\d,]+) tied, ([\d,]+) MISMATCHED, ([\d,]+) not found", out):
-        events += int(m.group(1).replace(",", ""))
-        bad += int(m.group(2).replace(",", ""))
-        notfound += int(m.group(3).replace(",", ""))
-    # Unknown-cost sales the books route to manual reporting are tied
-    # out as such by the audit (A2-1150); form-export's step asks for
-    # the hand-reported rows.
-    manual = sum(int(m.group(1).replace(",", "")) for m in re.finditer(
-        r"([\d,]+) (?:unknown-cost|phantom-basis) disposition\(s\) "
-        r"tied to MANUAL REPORTING", out))
+    counts = _audit_tie_out(doc)
+    if counts is None:
+        # A document whose dispositions or tie-out it cannot read is never
+        # a clean audit.
+        return Result("audit", "attention", "`tjs audit --json` printed a document "
+                                            "without each disposition's tie-out")
+    events, bad, notfound, manual = counts
     if bad:
         return Result("audit", "attention", f"{bad} disposition(s) MISMATCHED")
     if notfound:
         return Result("audit", "attention",
                       f"{notfound} disposition(s) not found in the gains file "
                       f"— stale books? re-run `tjs run`")
-    if code != 0:
+    if code != 0 or doc.get("failed") is not False:
         return Result("audit", "attention", _error_line(err) or f"exit {code}")
     return Result("audit", "done", f"{events} disposition(s) tied"
                   + (f"; {manual} sale(s) with unknown cost (no purchase "
@@ -2719,10 +3645,7 @@ def d_wash_reviewed(ctx: Ctx) -> Result:
     if not seen:
         return Result("wash-reviewed", "blocked", "no gains files — run `tjs run`")
     if stale:
-        return Result("wash-reviewed", "attention",
-                      f"the wash-adjusted books of {', '.join(stale)} are "
-                      f"older than their inputs (a `run --account` skipped "
-                      f"the cross-account pass) — run `tjs run`")
+        return Result("wash-reviewed", "attention", _stale_wash_words(ctx, stale))
     # US projects in §1091's words, never CRA's (S049-14).
     _us = is_us(ctx.settings.country)
     # A loss on one listing with the other listing bought in its window,
@@ -2885,6 +3808,16 @@ def _attention_reason(row: Dict[str, Any]) -> str:
     return re.split(r"; | — | until | \(the ", act, 1)[0].strip().rstrip(".")
 
 
+# The keys of `tjs option-boundary --json` the option-boundary step reads
+# (`_step_doc`), each row's among them (lib/option_boundary writes the three
+# on every row): a row whose `action` or `attention` was renamed counted as
+# no amendment and no finding, and the step said "done: no amendment
+# required" (the re-read of 2026-12-05, its second review).
+_OPTION_BOUNDARY_KEYS = {
+    "rows": _OBJECTS, "rows.*.action": str, "rows.*.attention": bool,
+    "rows.*.question": bool, "missing_books": list, "since_warning": bool}
+
+
 def d_option_boundary(ctx: Ctx) -> Result:
     if not _accounts_of(ctx, "taxable"):
         return Result("option-boundary", "n/a",
@@ -2892,13 +3825,12 @@ def d_option_boundary(ctx: Ctx) -> Result:
     if is_us(ctx.settings.country):
         return _us_expired_options(ctx)
     code, out, err = ctx.sub("option-boundary", "--json")
-    try:
-        doc = json.loads(out) if code == 0 else None
-    except ValueError:
-        doc = None
-    if not isinstance(doc, dict):
+    if code != 0:
         # Exit 1 = no taxable book was checked ("NOT CHECKED").
         return Result("option-boundary", "blocked", _last_line(err) or f"exit {code}")
+    doc = _step_doc("option-boundary", "option-boundary --json", code, out, _OPTION_BOUNDARY_KEYS)
+    if not isinstance(doc, dict):
+        return doc or Result("option-boundary", "blocked", f"exit {code}")
     rows = doc.get("rows") or []
     amend = sum(1 for r in rows if str(r.get("action", "")).startswith("T1-ADJ"))
     att = sum(1 for r in rows if r.get("attention"))
@@ -2950,12 +3882,10 @@ def d_option_boundary(ctx: Ctx) -> Result:
 
 def d_check_dates(ctx: Ctx) -> Result:
     code, out, err = ctx.sub("check-dates", "--json")
-    try:
-        doc = json.loads(out) if out.strip() else None
-    except ValueError:
-        doc = None
+    doc = _step_doc("check-dates", "check-dates --json", code, out,
+                    {"errors": _NUMBER, "warnings": _NUMBER, "checked": _NUMBER})
     if not isinstance(doc, dict):
-        return Result("check-dates", "blocked", _last_line(err) or f"exit {code}")
+        return doc or Result("check-dates", "blocked", _last_line(err) or f"exit {code}")
     if doc.get("errors"):
         return Result("check-dates", "attention",
                       f"{doc['errors']} impossible date(s) — `tjs check-dates`")
@@ -3031,6 +3961,14 @@ def _shell_arg(text: str) -> str:
     return shlex.quote(text)
 
 
+# The keys of `tjs handoff --json` the handoff step reads (`_step_doc`):
+# its count of problems; the lists only name them.
+_HANDOFF_KEYS: Dict[str, Any] = {
+    "problems": _NUMBER, "carry_unchecked": (bool, _Absent),
+    **{k: (list, _Absent) for k in ("positions", "missed", "double", "timing",
+                                    "boundary", "partial", "carry")}}
+
+
 def d_handoff(ctx: Ctx) -> Result:
     y = ctx.year
     configured = ctx.settings.prior_year_record
@@ -3041,12 +3979,15 @@ def d_handoff(ctx: Ctx) -> Result:
                       f"{y - 1} project and set [settings] prior_year_record "
                       f"to it (mark done if {y} is the first year)")
     code, out, err = ctx.sub("handoff", "--json")
-    try:
-        doc = json.loads(out) if out.strip() else None
-    except ValueError:
-        doc = None
-    if not isinstance(doc, dict):
-        detail = _last_line(err) or f"exit {code}"
+    doc = _step_doc("handoff", "handoff --json", code, out, _HANDOFF_KEYS)
+    if isinstance(doc, Result):
+        return doc
+    if doc is None:
+        # The error names the problem (stale books, a missing record); the fix
+        # after it ("Run `tjs run` first.") is the Next line, as d_carryover's
+        # (TJ-5664).
+        line, fix = _error_line(err), _last_line(err)
+        detail = line or f"exit {code}"
         gone = _missing_prior_lock(ctx)
         if gone is not None:
             # The record prior_year_record names is a closed year's
@@ -3060,7 +4001,7 @@ def d_handoff(ctx: Ctx) -> Result:
                           do=f"restore {_PL.shown(lock, ctx.root)} from git "
                              f"or a backup, or close {yr} again: "
                              f"`{reclose}`")
-        return Result("handoff", "blocked", detail)
+        return Result("handoff", "blocked", detail, do=fix if fix != line else "")
     unchecked = (f"[carryover] claimed {y - 1} could not be compared with "
                  f"the {y - 1} record: the carryover ledger could not be used")
     if doc.get("problems"):
@@ -3132,13 +4073,11 @@ def _unread_slip_files(root: Path) -> List[Path]:
                   and p.name.lower() != SLIPS_FILE)
 
 
-def _slip_mismatch_summary(code: int, out: str, err: str) -> str:
+def _slip_mismatch_summary(rep: Optional[Dict[str, Any]], code: int, err: str) -> str:
     """The actual mismatch summary of a `reconcile-slips --json` run (the
-    last text line was a generic note, not the finding)."""
-    try:
-        rep = json.loads(out)
-    except ValueError:
-        rep = None
+    last text line was a generic note, not the finding), from its document
+    `rep` as the step's reader gave it (`_step_doc`: read once, there);
+    None, a refusal that printed none, is said by its error."""
     if isinstance(rep, dict):
         c = rep.get("counts") or {}
         parts = [f"{c.get('mismatch', 0)} mismatch",
@@ -3162,10 +4101,9 @@ def _slip_mismatch_summary(code: int, out: str, err: str) -> str:
         if bad:
             parts.append("e.g. " + ", ".join(bad[:3]) + (" ..." if len(bad) > 3 else ""))
         return ", ".join(parts)
-    for ln in reversed(out.splitlines()):
-        if re.search(r"\d+ OK, \d+ mismatch", ln) or ln.startswith("NOT RECONCILED"):
-            return ln.strip()
-    return _last_line(err) or _last_line(out) or f"exit {code}"
+    # (No document: a refusal, said by its error. Its text is never read for
+    # the finding: d_t5008 reads `--json` through `_step_doc`.)
+    return _last_line(err) or f"exit {code}"
 
 
 def _slip_names(ctx: Ctx) -> str:
@@ -3196,10 +4134,20 @@ def d_t5008(ctx: Ctx) -> Result:
     # as missing from the slip (R1-207).
     code, out, err = ctx.sub("reconcile-slips", *[str(f) for f in files],
                              "--json")
+    # (its verdict is the exit code, of a run that printed its document:
+    # `counts` and `rows`, which the command always prints, name the
+    # finding; without them, {} at exit 0 said done and a renamed `counts`
+    # "0 mismatch" (TJ-5722's second review; `unreadable_rows` only when
+    # the slip has such rows))
+    doc = _step_doc("t5008", "reconcile-slips --json", code, out,
+                    {"counts": dict, "rows": _OBJECTS,
+                     "unreadable_rows": (_NUMBER, _Absent)})
+    if isinstance(doc, Result):
+        return doc
     problems = []
     if code != 0:
         problems.append(", ".join(f.name for f in files) + ": "
-                        + _slip_mismatch_summary(code, out, err))
+                        + _slip_mismatch_summary(doc, code, err))
     if unread:
         problems.append("not reconciled (not CSV): "
                         + ", ".join(p.name for p in unread)
@@ -3280,7 +4228,7 @@ def d_form_export(ctx: Ctx) -> Result:
     """The export must equal what the engine computed: form-export's totals
     against `tjs sum`'s FOR THE RETURN block (same dispositions), and
     that block's gain against the taxable accounts' realized gain."""
-    st = _books_state(ctx)
+    st = _books_for_this_year(ctx)
     if st is not None:
         st.id = "form-export"
         return st
@@ -3288,12 +4236,24 @@ def d_form_export(ctx: Ctx) -> Result:
     if code != 0:
         return Result("form-export", "blocked", _last_line(err) or f"exit {code}")
     scode, sout, serr = ctx.sub("sum", "--json")
-    try:
-        rep = json.loads(out)
-        summ = json.loads(sout)
-    except ValueError:
+    rep = _step_doc("form-export", "form-export --json", code, out,
+                    {"form": str, "manual_reporting_required": list,
+                     "readiness.issues": _OBJECTS,
+                     "gain_unrounded": (_NUMBER, _Absent),
+                     "section_1256_totals": (dict, _Absent),
+                     "manual_proceeds": (_NUMBER, type(None), _Absent)})
+    summ = _step_doc("form-export", "sum --json", scode, sout,
+                     {"accounts": _OBJECTS, "filing.totals": dict})
+    if isinstance(rep, Result) or isinstance(summ, Result):
+        return rep if isinstance(rep, Result) else summ
+    if rep is None or summ is None:
         return Result("form-export", "blocked",
                       _last_line(serr) or _last_line(err) or "could not read the reports")
+    lacks = _doc_lacks("form-export", "form-export --json", rep, (
+        {"part_I_totals": dict, "part_II_totals": dict, "part_I": list, "part_II": list}
+        if rep["form"] == "8949" else {"totals": dict, "rows": list}))
+    if lacks is not None:
+        return lacks
     if rep.get("form") == "8949":
         t = {k: M.shown(sum((rep.get(p) or {}).get(k, 0.0)
                             for p in ("part_I_totals", "part_II_totals")), 2)
@@ -3374,15 +4334,21 @@ def d_form_export(ctx: Ctx) -> Result:
             f"`tjs run` ({_open_comp[0].get('detail')})")
     # A cost or a quantity the engine's conservation check says the books
     # lost track of: the totals above tie, equally short (backlog TJ-1115).
-    cons = [str(i.get("detail") or "") for i in (
-                (rep.get("readiness") or {}).get("issues") or [])
+    cons = [i for i in ((rep.get("readiness") or {}).get("issues") or [])
             if isinstance(i, dict) and i.get("kind") == "conservation"]
     if cons:
+        first = str(cons[0].get("detail") or "")
+        # A row only the pass across accounts, the one filed, cannot place
+        # is no account's rows to audit (backlog TJ-6086), and a row the US
+        # engine did not apply asks what its line says (TJ-6125): the
+        # issue's own fix.
+        fix = (str(cons[0].get("fix") or "")
+               if FILED_PASS_ONLY in first or UNAPPLIED_SAID in first
+               else "`tjs audit`; check the account's rows for the symbol")
         problems.append(
             f"the books lost track of a cost or a quantity "
-            f"({cons[0].split(' — ')[0]}"
-            f"{f', and {len(cons) - 1} more' if len(cons) > 1 else ''}) — "
-            f"`tjs audit`; check the account's rows for the symbol")
+            f"({first.split(' — ')[0]}"
+            f"{f', and {len(cons) - 1} more' if len(cons) > 1 else ''}) — {fix}")
     if problems:
         return Result("form-export", "attention", "; ".join(problems))
     return Result("form-export", "done",
@@ -3443,13 +4409,27 @@ def _t1135_assumed(rep: Dict[str, Any]) -> str:
             f"listing (`tjs t1135 --details`)")
 
 
+# The keys of `tjs t1135 --json` the t1135 step reads (`_step_doc`): each
+# whose absence could read as "below the threshold, done", and the ones it
+# names in its words.
+_T1135_KEYS: Dict[str, Any] = {
+    "classification_status": str, "filing_required": (bool, type(None)),
+    "country_review_symbols": list, "total_settled": bool,
+    "cash_not_counted": _OBJECTS, "properties": _OBJECTS, "year_complete": bool,
+    "classification_unresolved_symbols": (list, _Absent),
+    "over_threshold_as_counted": (bool, _Absent), "assumed_symbols": (list, _Absent),
+    "cash_unknown_cost": (list, _Absent), "cash_ledger_status": (str, type(None), _Absent),
+    "as_of": (str, type(None), _Absent)}
+
+
 def d_t1135(ctx: Ctx) -> Result:
     if is_us(ctx.settings.country):
         return Result("t1135", "n/a", "US project")
     code, out, err = ctx.sub("t1135", "--json")
-    try:
-        rep = json.loads(out)
-    except ValueError:
+    rep = _step_doc("t1135", "t1135 --json", code, out, _T1135_KEYS)
+    if isinstance(rep, Result):
+        return rep
+    if rep is None:
         # Books a full run did not build from these inputs are refused
         # (TJ-4347): the step says why, and names the run.
         if "`tjs run`" in err:
@@ -3552,13 +4532,19 @@ def d_carryover(ctx: Ctx) -> Result:
     _cfg = getattr(ctx, "cfg", None) or {}
     claimed = bool((_cfg.get("carryover") or {}).get("claimed")) \
         if isinstance(_cfg.get("carryover"), dict) else False
-    if code != 0 and not out:
-        return Result("carryover", "blocked", _last_line(err) or f"exit {code}")
-    try:
-        doc = json.loads(out) if out.strip() else {}
-    except ValueError:
-        doc = {}
-    doc = doc if isinstance(doc, dict) else {}
+    doc = _step_doc("carryover", "carryover --json", code, out,
+                    {"rows": _OBJECTS, "claimed_ignored": (list, _Absent),
+                     "excluded_unknown_cost": (list, _Absent),
+                     "incomplete_years": (list, _Absent)})
+    if isinstance(doc, Result):
+        return doc
+    if doc is None:
+        # A refusal that printed nothing. The error names the account or the
+        # books; the fix after it (the elections first, for a deferred
+        # account) is the Next line (TJ-5617).
+        line, fix = _error_line(err), _last_line(err)
+        return Result("carryover", "blocked", line or f"exit {code}",
+                      do=fix if fix != line else "")
     ignored = doc.get("claimed_ignored") or []
     if ignored:
         # A claimed line the ledger could not read is not applied: the
@@ -3568,13 +4554,7 @@ def d_carryover(ctx: Ctx) -> Result:
                       f"(not applied): {ignored[0]}"
                       + (" ..." if len(ignored) > 1 else "")
                       + " — fix the entry")
-    books = doc.get("missing_books")
-    if books:
-        # It exits 0 with figures: not the ledger of these books (TJ-1446).
-        names = ", ".join(map(str, books)) if isinstance(books, list) else books
-        return Result("carryover", "attention",
-                      f"no base file for {names}: the ledger leaves their "
-                      f"sales out — run `tjs run`")
+    # (A missing base book stops `tjs carryover`, exit 2: blocked above, TJ-5617.)
     # Sales with an unknown cost left out, under close-year's own rule
     # (lib/carry_back.py). Where they can move the split it stops on, attention
     # (TJ-1436, TJ-1457). Elsewhere no figure of the lock rests on them and they
@@ -3614,16 +4594,22 @@ def d_fx_cash(ctx: Ctx) -> Result:
     DONE mark answers the year and reportable amount it saw — a changed
     figure asks again)."""
     code, out, err = ctx.sub("fx-cash", "--json")
-    if code != 0 or not out.strip():
+    if code != 0:
         # The refusal's reason, not the last line of its advice; the advice's
         # `tjs run` is the Next line's (review of commit 6).
         return Result("fx-cash", "blocked", _error_line(err) or f"exit {code}",
                       cmd="tjs run" if "`tjs run`" in err else "")
-    try:
-        doc = json.loads(out)
-    except ValueError:
-        return Result("fx-cash", "blocked", "unreadable `tjs fx-cash "
-                                            "--json`")
+    # (`reportable` and `year`: the question's key, fx_review_key)
+    doc = _step_doc("fx-cash", "fx-cash --json", code, out,
+                    {"ledger": str, "headline": (str, _Absent),
+                     "reportable": (_NUMBER, type(None), _Absent),
+                     "year": (_NUMBER, str, type(None), _Absent)})
+    if not isinstance(doc, dict):
+        return doc or Result("fx-cash", "blocked", f"exit {code}")
+    lacks = _doc_lacks("fx-cash", "fx-cash --json", doc, {"status": str} if doc["ledger"] == "v2"
+                       else {"active": bool, "overdrafts_in_year": dict})
+    if lacks is not None:
+        return lacks
     head = str(doc.get("headline") or "")
     if doc.get("ledger") == "v2":
         if doc.get("status") == "computed":
@@ -3682,12 +4668,14 @@ def d_amt(ctx: Ctx) -> Result:
     """`tjs amt --json`: whether AMT binds, what carryover was
     recovered and where it came from (Canada only)."""
     code, out, err = ctx.sub("amt", "--json")
-    if code != 0 or not out.strip():
+    if code != 0:
         return Result("amt", "blocked", _last_line(err) or f"exit {code}")
-    try:
-        doc = json.loads(out)
-    except ValueError:
-        return Result("amt", "blocked", "unreadable `tjs amt --json`")
+    # (always "manual": its words say whether AMT binds, and by how much)
+    doc = _step_doc("amt", "amt --json", code, out,
+                    {"amt.binding": bool, "amt.headroom": (_NUMBER, _Absent),
+                     "amt.excess_fed": (_NUMBER, _Absent), "carry_sources": (dict, _Absent)})
+    if not isinstance(doc, dict):
+        return doc or Result("amt", "blocked", f"exit {code}")
     a = doc.get("amt") or {}
     c = a.get("carryover") or {}
     src = (doc.get("carry_sources") or {}).get("amt_carryover")
@@ -3778,22 +4766,57 @@ def d_filed_lock(ctx: Ctx) -> Result:
                       f"inputs changed since the last run ({changed}) — "
                       f"`tjs run` recomputes the filed year against "
                       f"filed/{ctx.year}.json")
-    code, out, err = ctx.sub("check-filed", LONG_FORM)
-    if code != 0:
-        # Only a reported DRIFT is drift; a failed recompute (bad
-        # config, unreadable lock, crash) is not a reason to amend a
-        # return or re-lock it (S031-21).
-        if "DRIFTED" in err or "DRIFTED" in out:
-            return Result("filed-lock", "attention",
-                          "check-filed reports drift against the lock — amend or "
-                          "`close-year --force` after re-filing")
-        why = next((ln.strip() for ln in (err + "\n" + out).splitlines()
-                    if "could not be checked" in ln), "")
-        return Result("filed-lock", "blocked",
-                      "check-filed could not check the lock (not drift): "
-                      + (why or _last_line(err) or _last_line(out)
-                         or f"exit {code}"))
-    return Result("filed-lock", "done", f"locked; no drift")
+    was = _filed_check_stamp(ctx.root)
+    # Its verdict is the record this check wrote and its exit code, never
+    # a word of its text (backlog TJ-5676, TJ-5720).
+    code = ctx.sub("check-filed", LONG_FORM)[0]
+    return _filed_lock_verdict(code, _PL.filed_check_end(ctx.root)
+                               if _filed_check_stamp(ctx.root) != was else None)
+
+
+def _filed_lock_verdict(code: int, end: Optional[Tuple[str, str]]) -> Result:
+    """The filed-lock step by `tjs check-filed`'s exit `code` and `end`, the
+    outcome and line of the record it wrote of this check (lib/
+    project_layout `filed_check_end`; None when it wrote none). Only a
+    drift is drift: a stop (books older than the inputs, a bad setting), a
+    damaged lock or a failed recompute is no reason to amend a return or
+    re-lock it (S031-21). No drift from books that are not clean
+    (NOT_CONCLUSIVE, exit 0) is no "done" either: attention. With no record
+    (an advisory write: a full disk, a read-only work/, none), the exit code
+    alone: 1 is drift, a damaged lock or a stop, which only its text tells
+    apart, so it needs attention."""
+    outcome, why = end or ("", "")
+    if outcome == _PL.FILED_CHECK_DRIFTED:
+        return Result("filed-lock", "attention",
+                      "check-filed reports drift against the lock — amend or "
+                      "`close-year --force` after re-filing")
+    if outcome == _PL.FILED_CHECK_NOT_CONCLUSIVE:
+        # No drift from books that are not clean is no verdict (its text:
+        # "an OK here is not conclusive"; TJ-5720's re-read).
+        return Result("filed-lock", "attention",
+                      "check-filed found no drift, but not conclusively: "
+                      + (why or "the books are not clean")
+                      + " — fix them, then `tjs run`")
+    if code == 0 and outcome in ("", _PL.FILED_CHECK_OK):
+        return Result("filed-lock", "done", "locked; no drift")
+    if not outcome and code == EXIT_FAILURE:
+        return Result("filed-lock", "attention",
+                      "check-filed exited 1 (drift, a damaged lock or a stop) and kept no "
+                      "record of which in work/ — `tjs check-filed` says which")
+    return Result("filed-lock", "blocked",
+                  "check-filed could not check the lock (not drift): "
+                  + (why or f"it stopped with exit {code} — `tjs check-filed` says why"))
+
+
+def _filed_check_stamp(root: Path) -> Optional[Tuple[int, int, int]]:
+    """Which write of check-filed's record (lib/project_layout
+    FILED_CHECK_STATE, replaced whole on each write: a new inode) is there
+    now; None when there is none."""
+    try:
+        st = (Path(root) / "work" / _PL.FILED_CHECK_STATE).stat()
+    except OSError:
+        return None
+    return (st.st_ino, st.st_mtime_ns, st.st_size)
 
 
 def d_lock_committed(ctx: Ctx) -> Result:
@@ -5350,10 +6373,12 @@ def evaluate(ctx: Ctx, only: Optional[List[str]] = None,
         slots.append((sid, r, True))
     found = _run_detectors(ctx, pending, country, progress, jobs)
     if pending and not has_books(ctx):
-        # No run yet: every check blocked for the run says so alike.
+        # No run yet: every check blocked for the run says so alike (by its
+        # detail, or its Next line: carryover's error names the accounts).
         for sid in pending:
             r = found[sid]
-            if r.status == "blocked" and _detail_cmd(r.detail) == "tjs run":
+            if r.status == "blocked" and "tjs run" in (_detail_cmd(r.detail),
+                                                       _detail_cmd(r.do)):
                 found[sid] = Result(sid, "blocked", NO_BOOKS)
     results: List[Result] = []
     for sid, r, marked in slots:
@@ -5771,6 +6796,8 @@ def _save_results_locked(ctx: Ctx, results: List[Result],
             "answers": list(r.answers), "actionable": bool(r.actionable),
             "checked": when, "basis": bid,
         }
+        if r.problems:
+            steps[r.id]["problems"] = [as_doc(p) for p in r.problems]
     bases[bid] = basis
     used = {e.get("basis") for e in steps.values()}
     doc = {"format": RESULTS_FORMAT, "year": ctx.year, "steps": steps,
@@ -5841,6 +6868,21 @@ def _stale_reasons(ctx: Ctx, doc: Dict[str, Any], sids: List[str]
     return reasons, stale_ids
 
 
+def _stored_problems(sid: str, entry: Dict[str, Any]) -> Optional[List[str]]:
+    """The problems a stored verdict kept (`save_results`: run-clean's,
+    each `as_doc`'s object), as RunProblems; None for a verdict of
+    run-clean that kept none and is not `done` (an attention verdict an
+    older taxjson stored, or one that judged nothing: blocked, todo;
+    backlog TJ-5890), or one that kept what is no problem's shape: what it
+    found is then said by its detail only."""
+    kept = entry.get("problems")
+    if kept is None:
+        return None if sid == "run-clean" and entry.get("status") != "done" else []
+    if not isinstance(kept, list) or not all(is_doc(p) for p in kept):
+        return None
+    return [from_doc(p) for p in kept]
+
+
 def load_results(ctx: Ctx, only: Optional[List[str]] = None,
                  doc: Optional[Dict[str, Any]] = None
                  ) -> Tuple[List[Result], RunInfo]:
@@ -5880,7 +6922,8 @@ def load_results(ctx: Ctx, only: Optional[List[str]] = None,
                        cmd=str(e.get("cmd") or ""),
                        do=str(e.get("do") or ""),
                        answers=[str(a) for a in (e.get("answers") or [])],
-                       actionable=bool(e.get("actionable", True)))
+                       actionable=bool(e.get("actionable", True)),
+                       problems=_stored_problems(sid, e))
             stored.append(sid)
             if isinstance(e.get("checked"), str):
                 times.append(e["checked"])
@@ -6473,6 +7516,25 @@ def render_guide(year: Optional[int] = None,
     return d.text()
 
 
+# The run-clean verdicts that judged the books (d_run_clean): any other
+# status (blocked, todo: no reports, a check that failed or was not made)
+# judged nothing, and has no list of problems (backlog TJ-5890).
+_JUDGED = ("attention", "done")
+
+
+def _step_problems(r: Optional[Result]) -> Optional[List[Dict[str, Any]]]:
+    """The run-clean step's `problems` in `tjs checklist --json`: each
+    problem its detail joins, as every document gives one (lib/run_problems
+    `as_doc`: `kind`, `text`; backlog TJ-5872: the detail alone was prose no
+    script could split); [] when the step found none; None when it judged
+    nothing (not checked, blocked, no reports yet: `_JUDGED`; it said [],
+    "none found", while every view said the books are no full run's,
+    TJ-5890), or its stored verdict kept none (`_stored_problems`)."""
+    if r is None or r.problems is None or r.detail == NOT_CHECKED or r.status not in _JUDGED:
+        return None
+    return [as_doc(p) for p in r.problems]
+
+
 def _item_json(n: int, it: Item, r: Optional[Result], is_next: bool,
                country: Optional[str]) -> Dict[str, Any]:
     command = (step_meta(it.id, country or "canada")[3] if it.check
@@ -6486,6 +7548,7 @@ def _item_json(n: int, it: Item, r: Optional[Result], is_next: bool,
         "status": r.status if r else None,
         "effective": r.effective if r else None,
         "detail": r.detail if r else "",
+        **({"problems": _step_problems(r)} if it.id == "run-clean" else {}),
         "override": r.override if r else None,
         "note": r.note if r else "",
         "finding": r.finding if r else "",

@@ -42,6 +42,7 @@ from typing import List, Optional, Tuple
 
 from taxjson.lib.brokerages.schema import render_schema_prompt
 from taxjson.lib import out as _out
+from taxjson.lib.exit_codes import EXIT_FAILURE, EXIT_INPUT
 
 
 # Stable across every invocation: instructions + canonical schema + BaseBrokerage
@@ -240,7 +241,7 @@ def _call_claude(system_text: str, user_text: str, model_id: str) -> str:
     api_key = os.environ.get("ANTHROPIC_API_KEY")
     if not api_key:
         emit_line("taxjson-generate-parser: error: ANTHROPIC_API_KEY is not set", file=sys.stderr)
-        sys.exit(1)
+        sys.exit(EXIT_FAILURE)
     try:
         import anthropic
     except ImportError:
@@ -249,7 +250,7 @@ def _call_claude(system_text: str, user_text: str, model_id: str) -> str:
             "    pip install '.[generate-parser]'",
             file=sys.stderr,
         )
-        sys.exit(1)
+        sys.exit(EXIT_FAILURE)
 
     client = anthropic.Anthropic(api_key=api_key)
     try:
@@ -265,7 +266,7 @@ def _call_claude(system_text: str, user_text: str, model_id: str) -> str:
         )
     except anthropic.APIStatusError as e:
         emit_line(f"taxjson-generate-parser: error: Claude API error ({e.status_code}): {e.message}", file=sys.stderr)
-        sys.exit(1)
+        sys.exit(EXIT_FAILURE)
 
     usage = response.usage
     cache_read = getattr(usage, 'cache_read_input_tokens', 0) or 0
@@ -283,7 +284,7 @@ def _call_gemini(system_text: str, user_text: str, model_id: str) -> str:
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
         emit_line("taxjson-generate-parser: error: GEMINI_API_KEY is not set", file=sys.stderr)
-        sys.exit(1)
+        sys.exit(EXIT_FAILURE)
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", category=FutureWarning)
@@ -294,7 +295,7 @@ def _call_gemini(system_text: str, user_text: str, model_id: str) -> str:
             "    pip install '.[generate-parser]'",
             file=sys.stderr,
         )
-        sys.exit(1)
+        sys.exit(EXIT_FAILURE)
 
     genai.configure(api_key=api_key)
     model = genai.GenerativeModel(model_id)
@@ -327,10 +328,10 @@ def main():
     if not input_path.exists():
         # Exit 2: a missing input is a usage error (A2-1435).
         emit_line(f"taxjson-generate-parser: error: file not found: {shown_name(input_path)}", file=sys.stderr)
-        sys.exit(2)
+        sys.exit(EXIT_INPUT)
     if not all(p.exists() for p in (base_path, protocol_path, example_path)):
         emit_line(f"taxjson-generate-parser: error: base.py, parsers/protocol.py or parsers/example.py not found under {here}", file=sys.stderr)
-        sys.exit(1)
+        sys.exit(EXIT_FAILURE)
 
     brokerage_name = args.brokerage_name or _safe_default_name(input_path.stem)
     if not args.brokerage_name and brokerage_name != input_path.stem:
@@ -347,10 +348,10 @@ def main():
         sample = _read_sample(input_path, args.sample_lines)
     except BrokerageParseError as e:
         emit_line(f"taxjson-generate-parser: error: {e}", file=sys.stderr)
-        sys.exit(1)
+        sys.exit(EXIT_FAILURE)
     if not sample:
         emit_line(f"taxjson-generate-parser: error: {shown_name(input_path)} is empty", file=sys.stderr)
-        sys.exit(1)
+        sys.exit(EXIT_FAILURE)
     # The sample goes to a third-party API, and broker exports keep the
     # holder's name, account id and address in their first lines: scan it
     # with the redactor's detectors (and the private denylist) and refuse
@@ -365,7 +366,7 @@ def main():
                   f"found no personal data there, or to send it anyway, "
                   f"pass --allow-unredacted (the file is then sent as it is).",
                   file=sys.stderr)
-        sys.exit(1)
+        sys.exit(EXIT_FAILURE)
     if found:
         emit_line(f"warning: sending a sample that carries personal data "
                   f"({', '.join(found)}) — --allow-unredacted", file=sys.stderr)
@@ -408,7 +409,7 @@ def main():
         )
         bad_path = output_path.with_suffix(output_path.suffix + '.bad')
         bad_path.write_text(code, encoding='utf-8')
-        sys.exit(1)
+        sys.exit(EXIT_FAILURE)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(code, encoding='utf-8')

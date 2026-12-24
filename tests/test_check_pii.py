@@ -1,9 +1,12 @@
 """scripts/check-pii.sh and scripts/hooks/pre-push, driven in a throwaway
 git repository with a throwaway denylist (TAXJSON_PII_DENYLIST). Every
 "private" value here is synthetic and assembled at run time."""
+import collections
 import os
+import shutil
 import subprocess
 import unittest
+from unittest import mock
 from _support.release_pii_sandbox import REPO_ROOT, _ACCT, _NAME, _Sandbox
 
 
@@ -109,6 +112,7 @@ class TestDiffAndPush(_Sandbox):
         return remote
 
     def _pre_push(self, lines):
+        self.own_lists()
         return subprocess.run(["bash", str(self.repo / "scripts" / "hooks" / "pre-push"),
                                "origin", "unused-url"], cwd=self.repo,
                               capture_output=True, text=True, input=lines, env=self.env)
@@ -656,6 +660,7 @@ class TestCommitMessageAmounts(_Sandbox):
         self.assertEqual(self.scan().returncode, 0)
 
     def _pre_push(self, lines):
+        self.own_lists()
         return subprocess.run(["bash", str(self.repo / "scripts" / "hooks" / "pre-push"),
                                "origin", "unused-url"], cwd=self.repo,
                               capture_output=True, text=True, input=lines, env=self.env)
@@ -713,6 +718,7 @@ class TestPushEveryCommitAndDiffAmounts(_Sandbox):
         return base
 
     def _pre_push(self, new, old):
+        self.own_lists()
         return subprocess.run(
             ["bash", str(self.repo / "scripts" / "hooks" / "pre-push"),
              "origin", "unused-url"], cwd=self.repo, capture_output=True,
@@ -898,6 +904,7 @@ class TestMergeResolutionScanned(_Sandbox):
         self.git("checkout", "-q", "main")
 
     def _pre_push(self, new, old, ref="main"):
+        self.own_lists()
         return subprocess.run(
             ["bash", str(self.repo / "scripts" / "hooks" / "pre-push"),
              "origin", "unused-url"], cwd=self.repo, capture_output=True,
@@ -1026,21 +1033,95 @@ class TestMergeResolutionScanned(_Sandbox):
         self._commit(path, text, "add")
         return self.git("diff", head, "HEAD")
 
+    def _counted_pre_push(self, new, old):
+        """The hook's run, with the scans and git commands it starts
+        counted: a `git` first on PATH and a check-pii.sh in front of the
+        sandbox's copy each write a line, then run the real one."""
+        bin_ = self.tmp / "counted-bin"
+        tally = self.tmp / "counted"
+        scripts = self.repo / "scripts"
+        if not bin_.exists():
+            bin_.mkdir()
+            (bin_ / "git").write_text(f'#!/bin/sh\necho git >> "$TJ_COUNTED"\n'
+                                      f'exec "{shutil.which("git")}" "$@"\n')
+            (scripts / "check-pii.sh").rename(scripts / "check-pii-scan.sh")
+            (scripts / "check-pii.sh").write_text(
+                '#!/usr/bin/env bash\necho scan >> "$TJ_COUNTED"\n'
+                'exec bash "$(dirname "$0")/check-pii-scan.sh" "$@"\n')
+            for f in (bin_ / "git", scripts / "check-pii.sh"):
+                f.chmod(0o755)
+        tally.write_text("")
+        self.own_lists()
+        r = subprocess.run(
+            ["bash", str(scripts / "hooks" / "pre-push"), "origin", "unused-url"],
+            cwd=self.repo, capture_output=True, text=True,
+            env=dict(self.env, PATH=f"{bin_}{os.pathsep}{self.env['PATH']}",
+                     TJ_COUNTED=str(tally)),
+            input=f"refs/heads/main {new} refs/heads/main {old}\n")
+        return r, collections.Counter(tally.read_text().split())
+
     def test_many_merges_stay_fast(self):
-        import time
+        """One merge or forty, the hook starts the same number of scans
+        and git commands: the per-commit pass is one `git log -p --cc` that
+        one scan reads, not a scan per commit. Counted, not timed (backlog
+        TJ-5648: a 30-second bound on forty merges stood in for this)."""
         base = self._remote_with_base()
+        tips = []
         for i in range(40):
             self.git("checkout", "-q", "-b", f"s{i}")
             self._commit(f"f{i}.txt", f"line {i}\n" * 50, f"s{i}")
             self.git("checkout", "-q", "main")
             self._commit("notes.txt", f"main {i}\n", f"m{i}")
-            self._merge(f"s{i}")
-        tip = self.git("rev-parse", "HEAD").strip()
-        t = time.monotonic()
-        r = self._pre_push(tip, base)
-        took = time.monotonic() - t
+            tips.append(self._merge(f"s{i}"))
+        one, counted_one = self._counted_pre_push(tips[0], base)
+        forty, counted_forty = self._counted_pre_push(tips[-1], base)
+        for r in (one, forty):
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertGreater(counted_one["scan"], 0)
+        self.assertGreater(counted_one["git"], 0)
+        self.assertEqual(counted_forty, counted_one)
+        # A scan per commit would show as more: the count sees each one.
+        scripts = self.repo / "scripts"
+        (self.tmp / "counted").write_text("")
+        r = subprocess.run(["bash", str(scripts / "check-pii.sh"), "--text"], cwd=self.repo,
+                           capture_output=True, text=True, input="fine\n",
+                           env=dict(self.env, TJ_COUNTED=str(self.tmp / "counted")))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertLess(took, 30, f"pre-push took {took:.1f}s on 40 merges")
+        self.assertEqual((self.tmp / "counted").read_text().split(), ["scan"])
+
+
+class TestTheSandboxReadsOnlyItsOwnLists(_Sandbox):
+    """Every scan here reads synthetic lists under the sandbox's own HOME:
+    a list the environment names (a maintainer's shell can set
+    TAXJSON_PII_AMOUNTS to the real figure list) is dropped before any
+    scan runs (backlog TJ-5648)."""
+
+    _OUTSIDE = os.path.join(os.sep, "nonexistent", "owner", ".config", "taxjson")
+
+    def setUp(self):
+        with mock.patch.dict(os.environ, {
+                "TAXJSON_PII_AMOUNTS": os.path.join(self._OUTSIDE, "pii-amounts"),
+                "TAXJSON_PII_DENYLIST": os.path.join(self._OUTSIDE, "pii-denylist"),
+                "TAXJSON_PII_SOMETHING_NEW": self._OUTSIDE}):
+            super().setUp()
+
+    def test_no_list_from_the_environment(self):
+        self.assertNotIn("TAXJSON_PII_AMOUNTS", self.env)
+        self.assertNotIn("TAXJSON_PII_SOMETHING_NEW", self.env)
+        self.assertEqual((self.env["HOME"], self.env["TAXJSON_PII_DENYLIST"]),
+                         (str(self.tmp), str(self.deny)))
+        # A figure list the scan was told of and cannot find fails it: the
+        # clean scan shows the outside one was never named.
+        r = self.scan("--text", stdin="nothing private here\n")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("nonexistent", r.stdout + r.stderr)
+
+    def test_the_check_refuses_a_list_outside(self):
+        for k in ("TAXJSON_PII_AMOUNTS", "TAXJSON_PII_DENYLIST", "HOME"):
+            with self.subTest(k=k), self.assertRaises(AssertionError):
+                self.own_lists(dict(self.env, **{k: os.path.join(self._OUTSIDE, "x")}))
+        with self.assertRaises(AssertionError):
+            self.own_lists(dict(self.env, TAXJSON_PII_SOMETHING_NEW="x"))
 
 
 class TestPrivateFigureList(_Sandbox):

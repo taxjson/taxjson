@@ -93,22 +93,29 @@ import sys
 from pathlib import Path
 from taxjson.lib.cli_diag import guard_main, tax_year
 from taxjson.lib.exchange_rates import norm_currency
+from taxjson.lib.filing_figures import load_dispositions
 from taxjson.lib.json_input import gains_row_kind
+from taxjson.lib.run_problems import RunProblem, from_doc
 from taxjson.model.result import GainRow
 from taxjson.model import money as M
+from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 from taxjson.lib.tax_forms import (
     DIGITAL_ASSET_BOXES_FROM,
     PERIOD_YEAR,
     _infer_year,
+    _unfooted,
     build_8949,
     build_schedule3,
     line_title,
     load_json,
     mark_crypto,
     schedule3_line,
+    unrounded_totals,
 )
 from taxjson.lib import out as _out
+from taxjson.lib.exit_codes import EXIT_INPUT
+from taxjson.lib.json_contract import Said, with_said
 
 
 _INCOME_ACTIONS = ("DIVIDEND", "DIVIDEND_IN_LIEU")
@@ -136,39 +143,6 @@ def load_manual_rows(paths: List[Path], year: Optional[int],
                 continue
             out.append(e)
     return out
-
-
-def load_dispositions(paths: List[Path], year: Optional[int],
-                      date_key: str) -> Tuple[List[Dict[str, Any]], int]:
-    """Disposition entries (sells) from gains files; income rows and
-    tainted rows are excluded. Returns (entries, tainted_skipped) —
-    tainted_skipped counts the in-year manual_reporting_required rows
-    too (see load_manual_rows for the rows themselves)."""
-    entries: List[Dict[str, Any]] = []
-    tainted_skipped = 0
-    ystr = str(year) if year else None
-    for p in paths:
-        # load_json holds every row to the gains-row contract (lib/
-        # json_input.check_gains_rows): a disposition missing its gain
-        # or units is refused there, never skipped here (issue #17).
-        data = load_json(p)
-        for e in data.get("transactions", []):
-            kind = gains_row_kind(e)
-            if kind == "income":
-                continue
-            date = e.get(date_key) or e.get("date") or ""
-            if ystr and not date.startswith(ystr):
-                continue
-            if kind == "manual":
-                tainted_skipped += 1
-                continue
-            entries.append(e)
-        for e in data.get("manual_reporting_required") or []:
-            date = e.get(date_key) or e.get("date") or ""
-            if ystr and not str(date).startswith(ystr):
-                continue
-            tainted_skipped += 1
-    return entries, tainted_skipped
 
 
 def is_short_cover(r: Dict[str, Any]) -> bool:
@@ -390,78 +364,6 @@ def build_txf(rep_8949: Dict[str, Any], box: str) -> str:
     return "\n".join(lines) + "\n"
 
 
-def filing_lines(entries: List[Dict[str, Any]],
-                 year: Optional[int] = None,
-                 date_key: str = "date_settle") -> List[Dict[str, Any]]:
-    """One dict per Schedule 3 line that has dispositions: the line
-    number / codes / label plus PROCEEDS, ACB, OUTLAYS, GAIN, DENIED and
-    the disposition count — the rows of `tjs sum`'s FOR THE RETURN
-    block, identical to form-export's line totals by construction."""
-    return build_schedule3(entries, year, date_key)["lines"]
-
-
-def filing_totals(entries: List[Dict[str, Any]],
-                  year: Optional[int] = None,
-                  date_key: str = "date_settle") -> Dict[str, float]:
-    """The amounts a return's capital-gains entry asks for, summed over
-    `entries` (all Schedule 3 lines) on the Schedule 3 convention (a
-    short sale's proceeds as PROCEEDS and its cover as ACB, sell-side
-    commissions split out as outlays, a rebate kept netted), with
-    the ACB chosen so that PROCEEDS − ACB − OUTLAYS equals the ALLOWED
-    gain: a denied superficial loss REDUCES the ACB shown here (the
-    denied amount is added to the replacement property's ACB instead).
-    `denied` reports how much that is."""
-    rep = build_schedule3(entries, year, date_key)
-    # Each column is the sum of its row cells, as the line totals are:
-    # re-deriving ACB as a residual of the sums was a second residual
-    # site that showed ACB -0.01 for a zero-ACB sale (A2-1107).
-    agg = {k: M.shown(sum(r[k] for r in rep["rows"]), 2) + 0.0
-           for k in ("proceeds", "acb", "outlays", "gain", "denied",
-                     "denied_contribution")}
-    return {"proceeds": agg["proceeds"],
-            "acb": agg["acb"],
-            "outlays": agg["outlays"], "gain": agg["gain"],
-            "denied": agg["denied"],
-            # An in-kind contribution's loss, nil by s.40(2)(g)(iv) — not
-            # in `denied` (CA-INKIND-03).
-            "denied_contribution": agg["denied_contribution"],
-            "dispositions": len(entries)}
-
-
-def filing_parts_8949(entries: List[Dict[str, Any]],
-                      year: Optional[int] = None) -> List[Dict[str, Any]]:
-    """Form 8949's own totals per part and checkbox group — (d)
-    proceeds, (e) cost, (g) adjustment, (h) gain — for `tjs sum`'s
-    US FOR THE RETURN block, so it shows exactly what the 8949 export
-    carries to Schedule D. From 2025 the digital-asset boxes (G/H/I,
-    J/K/L) are rows of their own (A2-0482)."""
-    rep = build_8949(entries, year)
-    has_da = any(g["digital_asset"] for g in rep["groups"])
-    names = {"I": ("Part I — short-term", "Schedule D Part I"),
-             "II": ("Part II — long-term", "Schedule D Part II")}
-    out = []
-    for g in rep["groups"]:
-        label, sched_d = names[g["part"]]
-        if has_da:
-            label += (" digital assets" if g["digital_asset"] else "") \
-                + f" (box {g['boxes']})"
-        t = g["totals"]
-        out.append({"part": g["part"], "boxes": g["boxes"],
-                    "digital_asset": g["digital_asset"],
-                    "label": label, "schedule_d": sched_d,
-                    "proceeds": t["proceeds"], "cost": t["cost"],
-                    "adjustment": t["adjustment"], "gain": t["gain"],
-                    "dispositions": g["rows"]})
-    return out
-
-
-def filing_6781(entries: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """The §1256 contracts `build_8949` keeps off Form 8949 (tax-logic
-    US-FUT-02 / US-OPT-04): {"dispositions": n, "gain": net P/L} for
-    `tjs sum`'s US FOR THE RETURN note (A2-0324)."""
-    return dict(build_8949(entries)["section_1256_totals"])
-
-
 SEC1256_NOTE = ("§1256 contracts (futures, options on futures, broad-"
                 "based index options such as SPX) are NOT on Form 8949: "
                 "report them on Form 6781 by hand — the net is split 60% "
@@ -602,33 +504,36 @@ def _manual_console(rows: List[Dict[str, Any]], cur: str,
     return lines
 
 
-def _rounding_note(rep: Dict[str, Any]) -> List[str]:
+def _rounding_note(rep: Dict[str, Any],
+                   exact: Optional[Dict[str, Any]] = None) -> List[str]:
     """The note `tjs sum` prints beside FOR THE RETURN (R1-166),
     for the export too (A2-1108): rows are rounded to the cent as
     filed, so the totals can differ from the gains files' unrounded
-    sums by a few cents."""
+    sums by a few cents. Both are compared at the cent, as `tjs sum`
+    compares them: an unrounded total on a half cent (0.805) is 0.81,
+    no gap from a total of 0.81 (it said "+0.01": TJ-5056). `exact`:
+    those sums as the rows add them (tax_forms `unrounded_totals`), cut
+    as they are; else the document's `<key>_unrounded` floats."""
     out = []
     if rep.get("form") == "8949":
-        pairs = [("gain", sum(rep[f"part_{p}_totals"]["gain"]
-                              for p in ("I", "II")),
-                  rep.get("gain_unrounded")),
-                 ("adjustment (g)", sum(rep[f"part_{p}_totals"]["adjustment"]
-                                        for p in ("I", "II")),
-                  rep.get("adjustment_unrounded"))]
+        pairs = [("gain", "gain", M.exact_sum(rep[f"part_{p}_totals"]["gain"]
+                                              for p in ("I", "II"))),
+                 ("adjustment (g)", "adjustment",
+                  M.exact_sum(rep[f"part_{p}_totals"]["adjustment"] for p in ("I", "II")))]
     else:
-        pairs = [("gain", (rep.get("totals") or {}).get("gain_all", 0.0),
-                  rep.get("gain_unrounded")),
-                 ("denied", sum(r.get("denied", 0.0)
-                                for r in rep.get("rows") or []),
-                  rep.get("denied_unrounded"))]
-    for label, shown, raw in pairs:
+        pairs = [("gain", "gain", M.of((rep.get("totals") or {}).get("gain_all", 0.0))),
+                 ("denied", "denied", M.exact_sum(r.get("denied", 0.0)
+                                                  for r in rep.get("rows") or []))]
+    for label, key, shown in pairs:
+        raw = (exact or {}).get(key, rep.get(f"{key}_unrounded"))
         if raw is None:
             continue
-        gap = M.shown(float(shown) - float(raw), 2)
-        if abs(gap) >= 0.005:
+        cut = M.json_money(raw, 2)
+        gap = shown - M.of(cut)
+        if abs(gap) >= Decimal("0.005"):
             out += _item(f"Rows are rounded to the cent, as filed: the "
                          f"gains files' unrounded total {label} is "
-                         f"{M.shown(float(raw), 2):,.2f} ({gap:+,.2f} on the totals "
+                         f"{cut:,.2f} ({M.json_money(gap, 2):+,.2f} on the totals "
                          f"above).")
     return out
 
@@ -645,7 +550,10 @@ def _not_in_rows(rep: Dict[str, Any]) -> List[str]:
     """One `! ` line each for what the books leave out of these rows and
     the gains files cannot tell (the wrapper counts them, as `tjs
     sum` does): an in-kind move with a registered account the run could
-    not value, a sale with no purchase in the files (backlog TJ-0251)."""
+    not value, a sale with no purchase in the files (backlog TJ-0251);
+    and the engine's problems the readiness reads (lib/readiness, in
+    `tjs sum`'s words: a conservation problem, an assignment's premium
+    in no gain, a dividend compensation not settled; TJ-6125)."""
     from taxjson.lib.out import act
     miss = rep.get("not_in_rows") or {}
     out: List[str] = []
@@ -665,11 +573,22 @@ def _not_in_rows(rep: Dict[str, Any]) -> List[str]:
                        f"before your files: {'its' if n == 1 else 'their'} "
                        f"gain or loss is NOT in these rows",
                        "tjs find-missing-history"))
+    n = int(miss.get("conservation") or 0)
+    if n:
+        out.append(act(f"{n} conservation problem{'s' if n != 1 else ''}: a cost or quantity "
+                       f"these rows do not account for", "tjs audit"))
+    if miss.get("unconsumed_premium"):
+        out.append(act("option-assignment premium in no gain: an assignment's stock leg is "
+                       "not in the books", "tjs audit"))
+    n = int(miss.get("unsettled_compensation") or 0)
+    if n:
+        out.append(act(f"{n} dividend compensation payment{'s' if n != 1 else ''} on a short "
+                       f"inside its 45 days: not settled", "tjs sum --details"))
     return out
 
 
 def render_8949(rep: Dict[str, Any], year: Optional[int], cur: str,
-                details: bool = True) -> str:
+                details: bool = True, exact: Optional[Dict[str, Any]] = None) -> str:
     """The Form 8949 console report. `details` (--details): the notes
     and each row's filing-position note; the default view (docs/output-
     style.md, Essentials first) is the legend, the rows and totals, and
@@ -780,14 +699,22 @@ def render_8949(rep: Dict[str, Any], year: Optional[int], cur: str,
     if any(r.get("filing_position") for p in ("I", "II")
            for r in rep[f"part_{p}"]):
         lines += _item(FILING_POSITION_NOTE_8949)
-    lines += _rounding_note(rep)
+    lines += _rounding_note(rep, exact)
     lines += _item("Not tax advice; reconcile against your 1099-B before "
                    "filing.")
     return "\n".join(lines)
 
 
+def _unfooted_rows(rep: Dict[str, Any]) -> List[str]:
+    """The symbols of the rows whose cells do not foot (lib/tax_forms
+    `_unfooted`: a GAIN cut above PROCEEDS with no ACB or OUTLAYS to give)."""
+    return [r["symbol"] for r in rep.get("rows") or []
+            if _unfooted(r["proceeds"], r["acb"], r["outlays"], r["gain"])]
+
+
 def render_schedule3(rep: Dict[str, Any], year: Optional[int],
-                     cur: str, details: bool = True) -> str:
+                     cur: str, details: bool = True,
+                     exact: Optional[Dict[str, Any]] = None) -> str:
     """The Schedule 3 console report. `details` (--details): each line's
     form label, the rows' notes and the NOTES; the default view (docs/
     output-style.md, Essentials first) is the legend, the rows and line
@@ -845,6 +772,10 @@ def render_schedule3(rep: Dict[str, Any], year: Optional[int],
         if _fp:
             lines.append(act(f"{_fp} row(s) carry a filing position "
                              f"(.tt ALLOWLOSS)", _cmd))
+        _nf = _unfooted_rows(rep)
+        if _nf:
+            lines.append(act(f"{len(_nf)} row(s) whose cells do not foot (a GAIN(LOSS) "
+                             f"cut half up above PROCEEDS − ACB − OUTLAYS)", _cmd))
         _den = [r for r in _rows if (r.get("denied") or 0) > 0.005]
         if _den:
             lines.append(f"{len(_den)} row(s) with a denied superficial "
@@ -893,6 +824,11 @@ def render_schedule3(rep: Dict[str, Any], year: Optional[int],
                    "acquisition, which is permanent for this return with "
                    "no ACB addition here (an affiliated person adds it to "
                    "their own ACB, s.53(1)(f); noted per row).")
+    if _unfooted_rows(rep):
+        lines += _item("Except " + ", ".join(_unfooted_rows(rep)) + ": its "
+                       "GAIN(LOSS) is the allowed gain cut half up, above "
+                       "PROCEEDS − ACB − OUTLAYS by the cent its note says, "
+                       "with why (its ACB and OUTLAYS shown no lower).")
     if any(r.get("filing_positions") for r in rep.get("rows") or []):
         lines += _item(FILING_POSITION_NOTE_S3)
     lines += _item("Apply the inclusion rate on Schedule 3 itself; these "
@@ -901,7 +837,7 @@ def render_schedule3(rep: Dict[str, Any], year: Optional[int],
                    "be shown separately (a commission rebate, and a short "
                    "sale's opening commission, stay netted in PROCEEDS; a written option's premium is shown gross, the write's commission an outlay); "
                    "the gain is unchanged.")
-    lines += _rounding_note(rep)
+    lines += _rounding_note(rep, exact)
     lines += _item("FX gains on foreign cash (s.39(1.1), `tjs "
                    "fx-cash`) are not in these rows; T4037 puts them on "
                    "line 15300.")
@@ -1035,7 +971,7 @@ def _rows_csv(rep: Dict[str, Any], f) -> None:
 
 
 @guard_main("taxjson-form-export")
-def main(argv: Optional[List[str]] = None) -> int:
+def main(argv: Optional[List[str]] = None, *, said: Optional[Said] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Render taxjson gains into IRS Form 8949 or CRA "
                     "Schedule 3 shaped output.")
@@ -1084,10 +1020,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                         help="Also write the rows as CSV to this path")
     parser.add_argument("--json", action="store_true",
                         help="Emit the report as JSON instead of text")
-    # The wrapper's run-state problems (cli/common._run_state_problems),
-    # carried into --json's readiness record.
-    parser.add_argument("--run-state-problem", action="append",
-                        default=[], help=argparse.SUPPRESS)
     # ...and what the books leave out of the rows that the gains files
     # cannot tell, counted as `tjs sum` counts them (backlog TJ-0251).
     parser.add_argument("--in-kind-unbooked", type=int, default=0,
@@ -1116,7 +1048,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                              "form-export` reads the project's; without "
                              "this option the TAXJSON_TICKER_MAP variable, "
                              "else none")
-    args = parser.parse_args(argv)
+    args = with_said(parser.parse_args(argv), said)
     if args.form == "txf" and args.json:
         # TXF is its own format: --json printed the TXF text, not JSON,
         # under a warning (the --json contract: one JSON object or a
@@ -1126,7 +1058,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                    details=["Drop --json to print the TXF (or --out FILE "
                             "to write it); `--form 8949 --json` is the "
                             "same rows as JSON."])
-        return 2
+        return EXIT_INPUT
     if args.ticker_map:
         # Before any row is classified (backlog TJ-1029).
         if not Path(args.ticker_map).is_file():
@@ -1143,12 +1075,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                                   variant=args.form)
     if _cp:
         _out.put(f"taxjson-form-export: {_cp}", file=sys.stderr)
-        return 2
+        return EXIT_INPUT
 
     for p in args.files + args.crypto:
         if not p.exists():
             _out.put(f"taxjson-form-export: no such file: {p}", file=sys.stderr)
-            return 2
+            return EXIT_INPUT
 
     try:
         return _main(args)
@@ -1159,7 +1091,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("taxjson-form-export: could not read the gains files: "
               + rerun_advice(str(e), " — re-run `tjs run` to rebuild them."),
               file=sys.stderr)
-        return 2
+        return EXIT_INPUT
 
 
 def _files_date_basis(paths: List[Path]) -> Optional[str]:
@@ -1264,7 +1196,7 @@ def _check_currency(paths: List[Path], base: str) -> None:
                      f"converted <account>_gains(_wash).json, not the native "
                      f"*_raw_gains.json (`tjs form-export` does)",
                      file=sys.stderr)
-            raise SystemExit(2)
+            raise SystemExit(EXIT_INPUT)
 
 
 def _unique_paths(paths: List[Path]) -> Tuple[List[Path], List[Path]]:
@@ -1314,7 +1246,7 @@ def _main(args) -> int:
                  f"pass the converted <account>_gains(_wash).json "
                  f"(`tjs run` converts them; `tjs form-export` "
                  f"passes them).", file=sys.stderr)
-        raise SystemExit(2)
+        raise SystemExit(EXIT_INPUT)
     _check_currency(list(args.files) + list(args.crypto), _home)
     if args.year is None:
         _years = _source_years(
@@ -1328,7 +1260,7 @@ def _main(args) -> int:
                      f"pass --year YEAR, or only that year's files "
                      f"(`tjs form-export` passes the project's year).",
                      file=sys.stderr)
-            raise SystemExit(2)
+            raise SystemExit(EXIT_INPUT)
     entries, tainted = load_dispositions(
         [p for p in args.files if p.resolve() not in _crypto],
         args.year, date_key)
@@ -1385,18 +1317,29 @@ def _main(args) -> int:
     _ynote = year_not_ended_note(form_year or rep.get("year"))
     if _ynote:
         rep["year_not_ended"] = _ynote
+    # The engine's problems --json's readiness reads complete false on
+    # (lib/readiness): said in the text too, as `tjs sum` says them
+    # (TJ-6125).
+    from taxjson.lib import readiness as _RD
+    _paths = list(args.files) + list(args.crypto)
+    _book = {} if args.json else {
+        "conservation": len(_RD.conservation_lines(_paths)),
+        "unconsumed_premium": len(_RD.unconsumed_premium_lines(_paths)),
+        "unsettled_compensation": len(_RD.unsettled_compensation_lines(_paths))}
     if not args.json and (args.in_kind_unbooked or args.no_purchase
-                          or args.unbacked_cover):
+                          or args.unbacked_cover or any(_book.values())):
         # The text view's `! ` lines (--json: the readiness record).
         rep["not_in_rows"] = {"in_kind_unbooked": args.in_kind_unbooked,
                               "no_purchase": args.no_purchase,
-                              "unbacked_cover": args.unbacked_cover}
+                              "unbacked_cover": args.unbacked_cover, **_book}
+    # The rounding note's exact sums, from the rows (TJ-5056).
+    _exact = unrounded_totals(entries, "8949" if args.form == "8949" else "schedule3")
     if args.form == "8949":
         text = render_8949(rep, form_year, rep["currency"],
-                           not args.brief)
+                           not args.brief, _exact)
     else:
         text = render_schedule3(rep, form_year, rep["currency"],
-                                not args.brief)
+                                not args.brief, _exact)
 
     if args.csv:
         try:
@@ -1524,6 +1467,18 @@ def _export_txf(args: argparse.Namespace, rep_8949: Optional[Dict[str, Any]],
         sys.stdout.write(doc)
 
 
+def _run_state(args: argparse.Namespace) -> List[RunProblem]:
+    """The run state the command that runs this tool found of its books
+    (`said`, lib/json_contract `said_by`: the problems of its `books_state`,
+    each with its kind), for the readiness record's `run-state` issues: the
+    one channel, the document's own key's (backlog TJ-5895: a hidden
+    `--run-state-problem` flag carried the same list a second time). None
+    said (the tool run on its own, or a command called as a function): []."""
+    from taxjson.lib.json_contract import said_by
+    said = said_by(args)
+    return [from_doc(p) for p in said[1]["problems"]] if said is not None else []
+
+
 def _export_report(args: argparse.Namespace, rep: Optional[Dict[str, Any]], tainted: int,
                    manual: List[Dict[str, Any]], text: str) -> None:
     """form-export: the report printed, or with --json the document with
@@ -1538,7 +1493,7 @@ def _export_report(args: argparse.Namespace, rep: Optional[Dict[str, Any]], tain
         from taxjson.lib import readiness as _RD
         if isinstance(rep, dict):
             rep["readiness"] = _RD.build(
-                run_state=args.run_state_problem,
+                run_state=_run_state(args),
                 unknown_cost=max(tainted, len(manual)),
                 no_purchase=args.no_purchase,
                 unbacked_cover=args.unbacked_cover,
@@ -1549,12 +1504,12 @@ def _export_report(args: argparse.Namespace, rep: Optional[Dict[str, Any]], tain
                 unconsumed_premium=_RD.unconsumed_premium_lines(
                     list(args.files) + list(args.crypto)),
                 unsettled_compensation=_RD.unsettled_compensation_lines(
-                    list(args.files) + list(args.crypto)))
+                    list(args.files) + list(args.crypto)),
+                unapplied=_RD.unapplied_advisories(list(args.files) + list(args.crypto)))
         # A NaN figure is refused, never written (issue #8).
-        from taxjson.lib.json_contract import versioned
-        from taxjson.lib.json_input import dump_filing_json
-        dump_filing_json(versioned(rep, "form-export"), sys.stdout)
-        d.blank()
+        from taxjson.lib.json_contract import said_by
+        from taxjson.lib.json_out import SORTED, json_out
+        json_out(rep, schema="form-export", said=said_by(args), form=SORTED)
     else:
         d.line(text)
 

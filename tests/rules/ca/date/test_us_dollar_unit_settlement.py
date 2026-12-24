@@ -217,7 +217,7 @@ class TestUsDollarUnitGain(unittest.TestCase):
                 for t in _book(rows)]
         with contextlib.redirect_stderr(io.StringIO()):
             res = run_gains(copy.deepcopy(book), [], [],
-                            req=GainsRequest(country="canada", year=2025))
+                            req=GainsRequest(country="canada", year=2025), unconverged='caller')
         self.assertAlmostEqual(res['summary']['total_gain'], 14.0)
 
 

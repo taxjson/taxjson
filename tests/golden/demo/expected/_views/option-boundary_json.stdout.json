@@ -1,6 +1,10 @@
 {
   "amend": 0,
   "attention": 0,
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "filed_years": [],
   "missing_books": [],
   "partial_locks": {},

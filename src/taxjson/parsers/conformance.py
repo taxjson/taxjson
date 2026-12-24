@@ -11,7 +11,9 @@ basis the rows are the same under each country and under none, and
 the same under every basis but in the fields the parser declares) and
 the kinds (every row and cash event is of a kind, `parsers.protocol`
 ROW_KINDS and CASH_KINDS, and each kind the folder's fixture.toml claims
-has one). tests/parser_conformance.py asserts them per fixture folder; `tjs
+has one) and the money rule (no row that carries money or shares, by the
+parser's own `money_of`, is answered a skip or a non-event without a
+reason: `money_findings`). tests/parser_conformance.py asserts them per fixture folder; `tjs
 parser-check` runs them for any registered parser, a third party's
 fixture folder included. Each check returns findings, [] when it
 passes."""
@@ -279,6 +281,39 @@ def accounting_findings(parser, expected_skips: Optional[int] = None
                        f"path counts a row the template counts too (consumed and "
                        f"skipped, or skipped twice)")
     return out
+
+
+def lacks_money_of(parser_cls) -> bool:
+    """Whether the class answers the template's money question with the
+    base's refusal: it defines no `money_of` of its own (told by where the
+    method was written: the kit imports no parser and not the base)."""
+    hook = getattr(parser_cls, "money_of", None)
+    return str(getattr(hook, "__qualname__", "")).split(".")[0] == "BaseBrokerage"
+
+
+_NO_MONEY_OF = ("the parser defines no money_of"
+                + _NL + "the template asks every row answered a skip or a non-event "
+                "what money or shares it carries, so that none is skipped quietly, "
+                "and refuses a parser that cannot say: define money_of(row) from "
+                "the parser's own cell readers ('' for none; parsers.protocol), "
+                "whether or not this fixture has such a row")
+
+
+def money_findings(parser) -> List[str]:
+    """The money rule (backlog TJ-5668): a row that carries money or
+    shares is never answered a plain skip or a non-event, nor a reported
+    row whose UNBOOKED key the parse never asked. One finding per
+    row of the fixture the template had to take as UNBOOKED itself (the
+    parse's `money_fallbacks`): the parser's branch answers it through
+    `unbooked` and `Outcome.reported` with the row's facts, books it, or
+    says why it may carry money (`money_ok`). None for a parser off the
+    template (`accounting_findings` says that)."""
+    return [f"line {line}: a row that carries money or shares was answered "
+            f"{kind} {label!r}{_NL}{carried}: book the row, answer it through "
+            f"unbooked and Outcome.reported with its facts, or say why it may "
+            f"carry money (Outcome.{kind}(..., money_ok=...)); the template took "
+            f"it as UNBOOKED (parsers.protocol)"
+            for line, kind, label, carried in getattr(parser, "money_fallbacks", ())]
 
 
 def kind_findings(txs: Sequence[Dict[str, Any]], expiries: Iterable[Dict[str, Any]] = (),
@@ -562,7 +597,8 @@ def country_findings(parser_cls, sample: Path, *, known=()) -> List[str]:
             out.append(f"the parser refused the fixture under {country}{_NL}{error}")
             continue
         out += [f"under {country}: {f}"
-                for f in schema_findings(txs) + accounting_findings(parser)
+                for f in (schema_findings(txs) + accounting_findings(parser)
+                          + money_findings(parser))
                 if f not in known]
     return out + _identical_rows_findings(parser_cls, sample, parsed)
 
@@ -587,7 +623,9 @@ def check(parser_cls, fixture_dir: Path, *, expected_skips: Optional[int] = None
     the rows and of the cash events its parse builds, and the
     kinds the parser declares (`parser_kinds`); that each declared kind is
     claimed is the parser's, over its folders (`declared_findings`).
-    The golden is rewritten only when the output
+    The money rule (`money_findings`) is held on the default parse and on
+    each country's; a parser that defines no `money_of` is one finding
+    (`lacks_money_of`), whether or not the fixture has a skipped row. The golden is rewritten only when the output
     passes the schema: a non-conformant output is never recorded as the
     contract; the cash golden (CASH_GOLDEN) whenever the parse's cash
     events are taken. They are taken only for a folder that asks for them
@@ -606,11 +644,18 @@ def check(parser_cls, fixture_dir: Path, *, expected_skips: Optional[int] = None
         parser, txs = parse_fixture(parser_cls, sample)
     except _REFUSALS as e:
         return [f"the parser refused the fixture{_NL}{e}"], 0, 0
+    except TypeError:
+        if lacks_money_of(parser_cls):  # (the template's refusal: a finding)
+            return [_NO_MONEY_OF], 0, 0
+        raise
     schema = schema_findings(txs)
     if update_golden and schema:
         schema.append(f"the golden was not rewritten{_NL}fix the schema "
                       f"findings first")
-    accounting = accounting_findings(parser, expected_skips)
+    # (the hook is asked of every parser: a fixture with no skipped row
+    # would pass one that stops on a user's file)
+    accounting = (accounting_findings(parser, expected_skips) + money_findings(parser)
+                  + ([_NO_MONEY_OF] if lacks_money_of(parser_cls) else []))
     pid = parser_id or str(meta.get("parser") or Path(fixture_dir).name)
     cash_golden = Path(fixture_dir) / CASH_GOLDEN
     asks_cash = _claims(meta, "cash_kinds") is not None or cash_golden.is_file()

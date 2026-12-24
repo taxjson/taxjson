@@ -213,3 +213,6 @@ _LOT_EVENT_TYPES = (SPINOFF_355_TYPE, REORG_356_TYPE)
 # as money, read once (TJ-3089).
 _US_EPSILON = 1e-8
 _US_MONEY_EPSILON = M.of(_US_EPSILON)
+# The same zero read outside the engine: the wash radar's backing buy
+# (bin/taxjson_wash_radar `_Radar._ev_backs`; backlog TJ-6047).
+US_EPSILON = _US_EPSILON

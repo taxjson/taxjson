@@ -40,7 +40,7 @@ def gains_of(rows, year=2025):
     whole history), as `tjs run` writes it."""
     with contextlib.redirect_stderr(io.StringIO()):
         return run_gains(list(rows), [], [], GainsRequest(
-            country="canada", taxable=True, year=year, phantom_hint=False))
+            country="canada", taxable=True, year=year, phantom_hint=False), unconverged='caller')
 
 
 def report(rows, gains, year=2025, **kw):

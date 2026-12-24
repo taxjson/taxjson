@@ -15,6 +15,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from _support.cli_inproc import tool_inproc
 import taxjson.bin.taxjson_merge2 as M
 from taxjson.model.transaction import TaxTransaction
 from tax_rules import rule
@@ -42,21 +43,8 @@ def _merge(tmp, *files_rows, args=(), raw=None):
         p = Path(tmp) / name
         p.write_text(text, encoding="utf-8")
         paths.append(str(p))
-    out, err = io.StringIO(), io.StringIO()
-    saved = sys.argv
-    sys.argv = ["taxjson-merge2", *args, *paths]
-    code = 0
-    try:
-        with contextlib.redirect_stdout(out), \
-                contextlib.redirect_stderr(err):
-            try:
-                code = M.main() or 0
-            except SystemExit as e:
-                code = e.code
-    finally:
-        sys.argv = saved
-    text = out.getvalue()
-    return code, (json.loads(text) if text.strip() else None), err.getvalue()
+    code, text, err = tool_inproc(M.main, [*args, *paths], prog="taxjson-merge2")
+    return code, (json.loads(text) if text.strip() else None), err
 
 
 def _div(**kw):

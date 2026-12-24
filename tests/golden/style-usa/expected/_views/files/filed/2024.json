@@ -55,6 +55,7 @@
       "tainted": 0
     }
   },
+  "assumed_withholding": [],
   "basis": "wash-adjusted",
   "boundary_rows": [
     {

@@ -166,6 +166,25 @@ class TestTheRateDates(unittest.TestCase):
                 _within(self, r, Decimal("0.01"))
                 self.assertFalse([n for n in r["notes"] if MISMATCH in n], r["notes"])
 
+    def test_a_sale_whose_parts_add_to_a_half_cent(self):
+        # QZTI.US: 549.00 net and a 1.00 commission at 1.4911, held as
+        # 818.6139 + 1.4911 (exact at the gains file's four places) = 820.105
+        # CAD, half up 820.11 (added as floats 820.10, backlog TJ-5334), the
+        # same cents in every reader of Schedule 3's cells.
+        rate = _SET["2025-06-10"]
+        self.assertEqual(Decimal(550) * rate, Decimal("820.1050"))
+        gain = M.present(Decimal(549) * rate - Decimal(501) * usd("2025-01-06"), 2)
+        want = (Decimal("820.11"), M.present(rate, 2), gain)
+        r = _one(self.doc, "QZTI.US")
+        self.assertEqual((cents(r["proceeds"]), cents(r["outlays"]), cents(r["gain"])), want)
+        self.assertEqual(cents(r["acb"]), want[0] - want[1] - want[2])
+        fe = self.p.json("form-export", "--form", "schedule3")
+        (row,) = [x for x in fe["rows"] if x["symbol"] == "QZTI.US"]
+        self.assertEqual(tuple(cents(row[k]) for k in CELLS),
+                         tuple(cents(r[k]) for k in CELLS))
+        (gb,) = [x for x in self.p.json("gains-base")["rows"] if x["id"] == r["id"]]
+        self.assertEqual((cents(gb["proceeds"]), cents(gb["allowed"])), (want[0], want[2]))
+
     def test_weighted_rows_are_checked_at_four_places(self):
         weighted = [r for r in self.doc["rows"]
                     if r["fx_source"] == "weighted" and r["native_proceeds"]]

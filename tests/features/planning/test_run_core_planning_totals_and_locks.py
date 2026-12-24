@@ -730,7 +730,7 @@ class TestYearsAndLocks(unittest.TestCase):
             # timing's own guard, S046-02, is for books with no record).
             r = _run_cli(root, "close-year", "--yes", "--force")
             self.assertNotEqual(r.returncode, 0, r.stdout)
-            self.assertIn("older than the inputs (changed: taxjson.toml)",
+            self.assertIn("inputs changed since the last full run (changed: taxjson.toml)",
                           r.stderr)
             self.assertFalse((root / "filed" / "2025.json").exists())
             (root / "taxjson.toml").write_text(_CONFIG)
@@ -783,9 +783,9 @@ class TestWashAdvice(unittest.TestCase):
     """S046-10 (US crypto), S047-02 / S047-03 / S047-05 / S047-08 (last
     loss line), S047-06 (bare coin), S048-19 / S049-15 (still-held)."""
 
-    def _ca_project(self, tmp, margin_tt, crypto_tt=None):
+    def _ca_project(self, tmp, margin_tt, crypto_tt=None, year=None):
         from datetime import date
-        y = date.today().year
+        y = year or date.today().year
         cfg = _CONFIG.replace("2025", str(y))
         if crypto_tt is not None:
             cfg += '\n[accounts.kr]\ntype = "taxable"\ncrypto = true\n'
@@ -865,13 +865,19 @@ class TestWashAdvice(unittest.TestCase):
             self.assertIn("other_gains.json", err.getvalue())
 
     def test_bare_coin_query_and_still_held_wording(self):
+        # The project's year is the one the loss sale counts in: its
+        # "last loss sale this tax year" line is the `settled` one (on 1
+        # January the sale six days back was the year before's: backlog
+        # TJ-5629).
+        from _support.planning_toml import _year_of
+        sold = _days_ago(6)
         with tempfile.TemporaryDirectory() as tmp:
             root = self._ca_project(
-                tmp,
+                tmp, year=_year_of(sold),
                 margin_tt=(
                     f"BUYSELL {_days_ago(40)} 09:30:00 ETH.TO 100 CAD 10.0 "
                     f"-1000.0 0\n"
-                    f"BUYSELL {_days_ago(6)} 09:30:00 ETH.TO -100 CAD 8.0 "
+                    f"BUYSELL {sold} 09:30:00 ETH.TO -100 CAD 8.0 "
                     f"800.0 0\n"
                     f"BUYSELL {_days_ago(9)} 09:30:00 XYZ.TO 10 CAD 10.0 "
                     f"-100.0 0\n"),

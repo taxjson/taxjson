@@ -16,17 +16,13 @@ Every fixture is SYNTHETIC: account 99900001, made-up tickers ZZ*.
 Formerly: test_fix_audit_1022_b
 """
 import json
-import os
-import re
-import subprocess
-import sys
+import shutil
 import tempfile
 import unittest
 from datetime import date
 from pathlib import Path
-import _paths
+from _support.cli_init_projects import init_single_project as _single, _tjs
 
-REPO = _paths.REPO
 ACCT = "99900001"
 
 QT_HEAD = ("Transaction Date,Settlement Date,Action,Symbol,Description,"
@@ -38,39 +34,6 @@ QT_OVER = (QT_HEAD
              f"0,-600.00,CAD,Trades,{ACCT},Margin\n"
            + "2025-05-12,2025-05-13,Sell,ZZOV.TO,ZZOV CORP,-50,12.00,600.00,"
              f"-4.95,595.05,CAD,Trades,{ACCT},Margin\n")
-
-
-def _tjs(root, *args, cwd=None):
-    env = dict(os.environ, PYTHONPATH=str(REPO / "src"),
-               TAXJSON_OFFLINE="1", TAXJSON_WIDTH="0")
-    argv = [sys.executable, "-m", "taxjson.bin.taxjson_run"]
-    if root is not None:
-        argv += ["-C", str(root)]
-    return subprocess.run(argv + list(args), capture_output=True,
-                          text=True, env=env, cwd=cwd,
-                          stdin=subprocess.DEVNULL, timeout=600)
-
-
-def _single(tmp, keep=("margin", "crypto")):
-    """`init --single` (Canada, 2025), its accounts cut to `keep`."""
-    root = Path(tmp) / "proj"
-    r = _tjs(None, "init", "--single", "--country", "canada", "--year",
-             "2025", str(root))
-    assert r.returncode == 0, r.stderr
-    cfg = root / "taxjson.toml"
-    text = cfg.read_text()
-    for name in ("margin", "tfsa", "rrsp", "crypto"):
-        if name in keep:
-            continue
-        text = re.sub(r"\n\[accounts\.%s\]\n(?:[^\n\[]+\n)*" % name, "\n",
-                      text)
-        d = root / "inputs" / name
-        if d.is_dir():
-            for f in d.iterdir():
-                f.unlink()
-            d.rmdir()
-    cfg.write_text(text)
-    return root
 
 
 class TestSaleBeyondHeldIsNotInTheTotals(unittest.TestCase):
@@ -97,7 +60,14 @@ class TestSaleBeyondHeldIsNotInTheTotals(unittest.TestCase):
         self.assertNotIn("is in the totals", out)
 
     def test_sum_readiness_is_incomplete(self):
-        r = _tjs(self.root, "sum", "--json")
+        # On a copy whose crypto account has an empty .tt: a taxable account
+        # with nothing a run builds books from is refused (TJ-6002).
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "proj"
+            shutil.copytree(self.root, root)
+            (root / "inputs" / "crypto" / "none.tt").write_text("")
+            self.assertEqual(_tjs(root, "run", "--no-input").returncode, 0)
+            r = _tjs(root, "sum", "--json")
         self.assertEqual(r.returncode, 0, r.stderr)
         doc = json.loads(r.stdout)
         self.assertFalse(doc["readiness"]["complete"])

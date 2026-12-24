@@ -14,9 +14,21 @@ CFG = {"settings": {"year": 2025, "country": "canada",
        "accounts": {"margin": {"type": "taxable"}}}
 
 
+def write_cad_books(work: Path, account: str, tx) -> None:
+    """`account`'s books as a run leaves them for a CAD account: its base
+    book (work/<account>_base.json) and its native book (work/<account>_
+    raw.json), the same rows, a CAD account's being their own currency's (a
+    test of another currency writes its own native book after). A base
+    book without its native book is no run's: slip-audit leaves such an
+    account uncompared (TJ-5674)."""
+    for book in (f"{account}_base.json", f"{account}_raw.json"):
+        (Path(work) / book).write_text(
+            json.dumps({"transactions": list(tx), "metadata": {}}), encoding="utf-8")
+
+
 def _project(book_rows, slips_toml="year = 2025\n"):
-    """A project folder with work/margin_base.json holding `book_rows`
-    (transaction dicts) and inputs/slips/slips.toml."""
+    """A project folder with margin's books holding `book_rows`
+    (transaction dicts, `write_cad_books`) and inputs/slips/slips.toml."""
     root = Path(private_dir("r7c-slip-"))
     (root / "inputs" / "margin").mkdir(parents=True)
     sd = root / "inputs" / "slips"
@@ -28,8 +40,7 @@ def _project(book_rows, slips_toml="year = 2025\n"):
              "source": "trades.tt", "description": ""}
         t.update(r)
         tx.append(t)
-    (root / "work" / "margin_base.json").write_text(
-        json.dumps({"transactions": tx, "metadata": {}}), encoding="utf-8")
+    write_cad_books(root / "work", "margin", tx)
     (sd / "slips.toml").write_text(slips_toml, encoding="utf-8")
     return root
 

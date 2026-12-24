@@ -31,7 +31,7 @@ def _gains_one(book, country, **req):
     with contextlib.redirect_stderr(err):
         res = run_gains(copy.deepcopy(list(book)), [], [],
                         req=GainsRequest(country=country, taxable=True,
-                                         **req))
+                                         **req), unconverged='caller')
     res["_stderr"] = err.getvalue()
     return res
 
@@ -74,7 +74,7 @@ class TestCanadaStockDividendNote(unittest.TestCase):
         with contextlib.redirect_stderr(err):
             run_gains(copy.deepcopy(self._book()), [], [],
                       req=GainsRequest(country="canada", taxable=False,
-                                       year=2024))
+                                       year=2024), unconverged='caller')
         self.assertNotIn("stock dividend of 180", err.getvalue())
 
     @rule(R.CA_INC_DATE_ROC_TRUST)
@@ -90,7 +90,7 @@ class TestCanadaStockDividendNote(unittest.TestCase):
             err = io.StringIO()
             with contextlib.redirect_stderr(err):
                 run_gains(copy.deepcopy(book), [], [], req=GainsRequest(
-                    country="canada", taxable=taxable, year=2025))
+                    country="canada", taxable=taxable, year=2025), unconverged='caller')
             self.assertEqual("no record date" in err.getvalue(), want,
                              err.getvalue())
 

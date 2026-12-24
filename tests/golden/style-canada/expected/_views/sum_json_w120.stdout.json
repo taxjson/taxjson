@@ -58,7 +58,12 @@
       "type": "sheltered"
     }
   ],
+  "assumed_withholding_sheltered": [],
   "basis": "wash-adjusted",
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "currency": "CAD",
   "filing": {
     "accounts": [
@@ -230,8 +235,7 @@
       }
     ]
   },
-  "run_state_problems": [],
-  "schema_version": 1,
+  "schema_version": 2,
   "sheltered_included": [
     "rrsp",
     "tfsa"

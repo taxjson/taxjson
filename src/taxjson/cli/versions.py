@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING
 from taxjson.pipeline.messages import _die, _die_input, _PROG
 from taxjson.lib import out as _out
 from taxjson.lib.command_log import ask as _ask_logged
+from taxjson.lib.exit_codes import EXIT_FAILURE, EXIT_INPUT, EXIT_INTERRUPTED
+from taxjson.lib.json_out import ORDERED, json_out
 
 if TYPE_CHECKING:
     from taxjson.lib.versions import VersionsError
@@ -22,7 +24,7 @@ ONE_COPY = ("Two versions must not share one project folder: each "
 def _refuse(e: "VersionsError") -> None:
     """A lib/versions refusal as the command's error: exit 2 (usage,
     input) or 1 (an install or removal that failed)."""
-    (_die if e.code == 1 else _die_input)(e.text, *e.details)
+    (_die if e.code == EXIT_FAILURE else _die_input)(e.text, *e.details)
 
 
 def cmd_install(args: argparse.Namespace) -> None:
@@ -70,9 +72,7 @@ def cmd_default(args: argparse.Namespace) -> None:
     the launchers. Refused, exit 2, nothing changed: a release that is
     not installed or is not its release any more, the development
     checkout, a channel's name."""
-    import json
     from taxjson.lib import versions as vs
-    from taxjson.lib.json_contract import versioned
     try:
         vs.posix_only(f"{_PROG} default")
         if not args.version:
@@ -81,7 +81,7 @@ def cmd_default(args: argparse.Namespace) -> None:
             doc = {"default": df["version"], "dir": df["dir"],
                    "state": df["state"], "previous": None}
             if args.json:
-                _out.put(json.dumps(versioned(doc, "default"), indent=2))
+                json_out(doc, schema="default", said=None, form=ORDERED)
             elif df["state"] == "ok":
                 _out.put(f"default: {df['version']}  ({df['dir']})")
             if df["state"] == "unset":
@@ -120,9 +120,8 @@ def cmd_default(args: argparse.Namespace) -> None:
         _refuse(e)
     tag = plan["tag"]
     if args.json:
-        _out.put(json.dumps(versioned(
-            {"default": tag, "dir": str(plan["dir"]), "state": "ok",
-             "previous": plan["previous"]}, "default"), indent=2))
+        json_out({"default": tag, "dir": str(plan["dir"]), "state": "ok",
+                   "previous": plan["previous"]}, schema="default", said=None, form=ORDERED)
         return
     # A copy git could not read is the default unchecked, said (as `tjs
     # use` says it); a shell switched to another version keeps running it.
@@ -172,7 +171,6 @@ def cmd_versions(args: argparse.Namespace) -> None:
     """`tjs versions [--json]`: the side-by-side copies, the default (the
     `tjs` on PATH outside any `use`) and the development checkout, the
     one `tjs` runs in this shell marked."""
-    import json
     from taxjson.lib import older_install as oi
     from taxjson.lib import versions as vs
     try:
@@ -180,8 +178,7 @@ def cmd_versions(args: argparse.Namespace) -> None:
     except vs.VersionsError as e:
         _refuse(e)
     if args.json:
-        from taxjson.lib.json_contract import versioned
-        _out.put(json.dumps(versioned(st, "versions"), indent=2))
+        json_out(st, schema="versions", said=None, form=ORDERED)
     else:
         _out.put(vs.render(st))
 
@@ -461,25 +458,22 @@ def cmd_compare_versions(args: argparse.Namespace) -> None:
                    details=["The run was stopped (its whole process "
                             "group) and the copy removed (but for a "
                             "--keep)."])
-        raise SystemExit(130) from None
+        raise SystemExit(EXIT_INTERRUPTED) from None
     if as_json:
-        import json
-        from taxjson.lib.json_contract import versioned
-        _out.put(json.dumps(versioned(cv.json_doc(doc), "compare-versions"),
-                            indent=2))
+        json_out(cv.json_doc(doc), schema="compare-versions", said=None, form=ORDERED)
     if not doc["compared"]:
         head, details = cv.failure(doc)
         if as_json:
             # (the document says it: `failed`; the code is the contract)
             _out.error(head, prog=f"{_PROG} {cv.COMMAND}", file=sys.stderr)
-            raise SystemExit(2)
+            raise SystemExit(EXIT_INPUT)
         _die_input(head, *details)
     if not as_json:
         d = _out.Doc(exact=True, width_=0, live=True)
         for ln in cv.render(doc, details=_details(args)):
             d.line(ln)
     if doc["different"]:
-        raise SystemExit(1)
+        raise SystemExit(EXIT_FAILURE)
 
 
 def _register_default(sub: argparse._SubParsersAction) -> None:

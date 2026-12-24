@@ -40,13 +40,13 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from tax_rules.dual import settings_for
 from _style import CapturedWidth
 
 from taxjson.project.settings import Settings
 from taxjson.lib.dispatch import python_module_argv
 from taxjson.pipeline import run_state
 import _paths
+from _support.suite_projects import canada_2024_project as _project
 
 REPO_ROOT = _paths.REPO
 SRC = REPO_ROOT / "src"
@@ -76,17 +76,6 @@ def _cli(root: Path, *args: str, width: str = "0"
                            ["-C", str(root), *args]),
         capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL,
         timeout=600)
-
-
-def _project(root: Path, accounts: str, **settings) -> Path:
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "taxjson.toml").write_text(
-        settings_for("canada", **dict({"year": 2024,
-                                       "source_currencies": []},
-                                      **settings))
-        + accounts, encoding="utf-8")
-    os.chmod(root, 0o700)
-    return root
 
 
 class TestCryptoOnly(unittest.TestCase):
@@ -187,8 +176,10 @@ class TestSharedExportsFolder(unittest.TestCase):
             r = _cli(self.root, cmd)
             self.assertEqual(r.returncode, 1, cmd)
             text = " ".join(r.stderr.split())
+            # (the scaffold's three accounts: its crypto account is
+            # written commented out, TJ-6230)
             self.assertIn("the last run had no input: ../inputs/margin, "
-                          "../inputs/tfsa, ../inputs/rrsp +1 more are empty",
+                          "../inputs/tfsa, ../inputs/rrsp are empty",
                           text, cmd)
             # The fix is the export, not another run (the older
             # option-boundary contract, features.planning.test_option_boundary_empty_taxable_folder).

@@ -502,8 +502,10 @@ class TestTheRunsRecord(unittest.TestCase):
         (self.root / "work/coins_gains_wash.json").write_text("{}\n", encoding="utf-8")
         self.assertNotIn("coins", {a for a, e in self._checks().items()
                                    if e["tax_year"]["file"] == "coins_gains_wash.json"})
+        # The run's own check names the plain gains the readers serve: a
+        # wash file no stage writes is no reader's (TJ-6219, TJ-6221).
         self._full_run()
-        self.assertEqual(self._tax_year()["coins"], ("coins_gains_wash.json", "not_yet"))
+        self.assertEqual(self._tax_year()["coins"], ("coins_gains.json", "own"))
 
 
 if __name__ == "__main__":

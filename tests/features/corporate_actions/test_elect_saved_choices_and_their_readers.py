@@ -250,29 +250,44 @@ class TestElectNeverSavesAnotherCountrysElection(unittest.TestCase):
 
 
 # A child that saves one election with `tjs elections --set`, holding each
-# manifest save until the other child is about to save too (or 2 s
-# pass): unlocked, both have loaded the original file by then and the
-# later save drops the other's election; locked, the second waits
-# before it loads, and the first goes on after the 2 s.
+# manifest save until the other child is about to save too (unlocked: both
+# have loaded the original file by then, and the later save drops the
+# other's election) or waits for the manifest's lock this one holds
+# (locked: `<eid>.waiting`, from safe_write.file_lock's on_wait): on that,
+# never on a timer that lets it go on regardless (backlog TJ-5710). Two
+# minutes without either is a failure of the run, not a pass.
 _SAVE_BARRIER_CHILD = '''\
 import sys, time
 from pathlib import Path
 from taxjson.lib import corp_actions as ca
+from taxjson.lib import safe_write
 from taxjson.bin import taxjson_run as R
 
 root, eid = Path(sys.argv[1]), sys.argv[2]
 gate = root / "gate"
-_save = ca.Manifest.save
+_save, _lock = ca.Manifest.save, safe_write.file_lock
+
+
+def file_lock(path, *, on_wait=None):
+    def waiting():
+        if Path(path).name == ".elections.json.lock":
+            (gate / (eid + ".waiting")).touch()
+        if on_wait is not None:
+            on_wait()
+    return _lock(path, on_wait=waiting)
 
 
 def save(self, path):
     (gate / (eid + ".ready")).touch()
-    limit = time.monotonic() + 2.0
-    while len(list(gate.glob("*.ready"))) < 2 and time.monotonic() < limit:
+    limit = time.monotonic() + 120
+    while len(list(gate.glob("*.ready"))) < 2 and not list(gate.glob("*.waiting")):
+        if time.monotonic() > limit:
+            sys.exit(eid + ": the other save never came")
         time.sleep(0.01)
     return _save(self, path)
 
 
+safe_write.file_lock = file_lock
 ca.Manifest.save = save
 sys.argv = ["tjs", "-C", str(root), "elections", "margin", "--set",
             eid + "=ignore"]
@@ -313,6 +328,8 @@ class TestConcurrentElectionsBothKept(unittest.TestCase):
                               "elections.json").read_text())
             self.assertEqual(sorted(man["elections"]),
                              ["event-a", "event-b"])
+            # The race was run: one save waited for the other's lock.
+            self.assertEqual(len(list((root / "gate").glob("*.waiting"))), 1)
             # The lock is a hidden file beside the manifest, which no
             # inputs scan reads.
             self.assertTrue((root / "inputs" / "margin" /

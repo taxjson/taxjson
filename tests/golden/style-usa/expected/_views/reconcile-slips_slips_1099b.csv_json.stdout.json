@@ -1,4 +1,8 @@
 {
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "clean": false,
   "counts": {
     "ambiguous_listing": 0,

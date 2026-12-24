@@ -244,12 +244,19 @@ class TestIbCashFromItsParse(unittest.TestCase):
                                      head=HEAD + _PERIOD + 'Trades,Header,Asset Category,'
                                      'Currency,Symbol,Quantity\n'),
              [('FXCONV', '2025-07-01', 'CAD', 405.0, 'ib.csv:7')]),
-            # A stock's Order row sets the level for the Forex fills too.
+            # A stock's Order row sets no level for a Forex fill: the level
+            # is per fill, the securities' (`_ib_order_covers`), so a fill
+            # given at Trade level alone is read, by the events and by the
+            # parse's reconciliation alike. Until backlog TJ-5999 the
+            # statement-wide "has Order rows" dropped it here (no event)
+            # and this Cash Report left the conversion out to agree.
             ('stock Order', HEAD + _PERIOD + TRADES_H + stock
              + _trade('USD.CAD', _W1, 300, 1.35, -405, cat='Forex', cur='CAD', acct=_ACCT,
                       disc='Trade')
              + _cash([('Starting Cash', 'USD', 0), ('Ending Cash', 'USD', 0),
-                      ('Trades (Purchase)', 'USD', -200), ('Commissions', 'USD', -1)]), []),
+                      ('Trades (Purchase)', 'USD', -200), ('Trades (Sales)', 'USD', 300),
+                      ('Trades (Purchase)', 'CAD', -405), ('Commissions', 'USD', -1)]),
+             [('FXCONV', '2025-07-01', 'CAD', 405.0, 'ib.csv:7')]),
         ]
         for name, text, want in cases:
             with self.subTest(name):

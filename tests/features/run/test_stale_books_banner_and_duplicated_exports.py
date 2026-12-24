@@ -21,6 +21,7 @@ from pathlib import Path
 
 from taxjson.lib.dispatch import python_module_argv
 import _paths
+from _support.suite_projects import accounts_files_project as _project
 
 REPO = _paths.REPO
 
@@ -38,29 +39,6 @@ def _tjs(root, *args, cwd=None, env_extra=None):
     return subprocess.run(argv + list(args), capture_output=True,
                           text=True, env=env, cwd=cwd,
                           stdin=subprocess.DEVNULL, timeout=600)
-
-
-def _project(root, *, country="canada", year=2025, accounts=None,
-             files=None, settings=""):
-    """A project at `root`: taxjson.toml, an empty ticker.map and one
-    inputs/<account>/ per account; `files` maps "account/name" to its
-    text."""
-    root = Path(root)
-    root.mkdir(parents=True, exist_ok=True)
-    accounts = accounts or {"margin": "taxable"}
-    cur = "CAD" if country == "canada" else "USD"
-    (root / "taxjson.toml").write_text(
-        f'[settings]\nyear = {year}\ncountry = "{country}"\n'
-        f'base_currency = "{cur}"\nsource_currencies = []\n{settings}\n'
-        + "".join(f'[accounts.{a}]\ntype = "{t}"\n'
-                  for a, t in accounts.items()))
-    (root / "ticker.map").write_text("")
-    for a in accounts:
-        (root / "inputs" / a).mkdir(parents=True, exist_ok=True)
-    for name, text in (files or {}).items():
-        acct, _, fn = name.partition("/")
-        (root / "inputs" / acct / fn).write_text(text)
-    return root
 
 
 _QT_HEAD = ("Transaction Date,Settlement Date,Action,Symbol,Description,"
@@ -114,7 +92,7 @@ class TestStaleBooksBannerOnReviewCommands(unittest.TestCase):
         self.assertEqual(self.clean["cash"].returncode, 0, self.clean["cash"].stderr)
         r = _tjs(self.p, "cash", "--json")
         self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertIn("the books in work/ are older than the inputs (changed: "
+        self.assertIn("inputs changed since the last full run (changed: "
                       "inputs/margin/trades.tt)", r.stderr)
         self.assertIn("Run `tjs run` first.", r.stderr)
         self.assertEqual(r.stdout, "")
@@ -122,8 +100,13 @@ class TestStaleBooksBannerOnReviewCommands(unittest.TestCase):
     def test_slip_audit_and_reconcile_slips_warn(self):
         r = _tjs(self.p, "slip-audit")
         self.assertIn("these books are not the clean result", r.stderr)
+        # --template reads the books too: the boxes it suggests are their
+        # income (and the run's box 18 split), so slip-audit's stale-books
+        # entry (warn) gives it the banner as it gives the audit. It said
+        # nothing, as though it read no books (TJ-5674's review).
         r = _tjs(self.p, "slip-audit", "--template")
-        self.assertNotIn("not the clean result", r.stderr)
+        self.assertIn("these books are not the clean result", r.stderr)
+        self.assertTrue(r.stdout.startswith("# T5 / T3 slips for 2025"), r.stdout[:200])
         slip = self.p / "t5008.csv"
         slip.write_text("date,symbol,quantity,proceeds\n")
         r = _tjs(self.p, "reconcile-slips", str(slip))

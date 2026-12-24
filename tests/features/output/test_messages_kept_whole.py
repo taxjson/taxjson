@@ -156,6 +156,39 @@ class TestARelayedDetail(_Shown):
         self.assertIn("more", text)
 
 
+class TestARelayedErrorsFix(_Shown):
+    """A relayed error's details hold the fix: shown without --details. A
+    warning whose headline quotes ": error: " is no error: its details wait
+    for --details, as every warning's do (cli/common `_AN_ERROR`; the review
+    of TJ-5915, 2026-12-11)."""
+
+    def _relayed(self, text):
+        err = io.StringIO()
+        with mock.patch.object(run_state, "current_details", False), \
+                contextlib.redirect_stderr(err):
+            common.relay_messages(common.child_messages(text))
+        return err.getvalue()
+
+    def test_an_error_s_fix_without_details(self):
+        for head in ("tjs estimate: error: x", "error: x", "Error: x",
+                     "taxjson-form-export: error: x"):
+            with self.subTest(head):
+                self.assertTrue(common.ChildMessage(head).is_error)
+                self.assertIn("the fix: do this", self._relayed(f"{head}\n  the fix: do this\n"))
+
+    def test_a_warning_quoting_an_error_waits_for_details(self):
+        text = ('tjs estimate: warning: the export says "row 3: error: bad price"\n'
+                "  its detail\n")
+        self.assertFalse(common.child_messages(text)[0].is_error)
+        shown = self._relayed(text)
+        self.assertIn("row 3: error: bad price", shown)
+        self.assertNotIn("its detail", shown)
+        for head in ("tjs estimate: warning: x: error: y", "RuntimeError: boom",
+                     "tjs estimate: note: error: in a note"):
+            with self.subTest(head):
+                self.assertFalse(common.ChildMessage(head).is_error)
+
+
 class TestARelayedMessageIsFlushLeft(_Shown):
     LONG = "taxjson-gains: warning: " + "a long warning that wraps " * 5 + "\n  the detail\n"
 
@@ -216,14 +249,17 @@ class TestFindMissingHistoryRelaysAChild(_Shown):
         self.assertNotIn("/tmp/copy.csv", text)
 
     def test_it_does_not_count_an_older_nested_command_as_said(self):
-        with run_state.nested_command():
+        # Only the marks a relay is given count (TJ-5950: a relay with no
+        # marks took the last nested command's, whatever child it showed).
+        with run_state.nested_command() as said:
             run_state.current.ambiguous_warned.add("QZA")
-        self.addCleanup(setattr, run_state, "_last_nested", None)
+        self.addCleanup(run_state.current.ambiguous_warned.discard, "QZA")
         self._relayed("taxjson-gains: warning: other\n")
         self.assertNotIn("QZA", run_state.current.ambiguous_warned)
         common._relay_child_stderr("")
+        self.assertNotIn("QZA", run_state.current.ambiguous_warned)
+        common._relay_child_stderr("", said=said)
         self.assertIn("QZA", run_state.current.ambiguous_warned)
-        run_state.current.ambiguous_warned.discard("QZA")
 
 
 class TestTheTemporaryFile(unittest.TestCase):
@@ -240,8 +276,7 @@ class TestTheTemporaryFile(unittest.TestCase):
                 mock.patch.object(books, "load_settings", return_value={}), \
                 mock.patch.object(books, "_country", return_value="canada"), \
                 mock.patch.object(books, "_tax_date", return_value="trade"), \
-                mock.patch.object(books, "option_timing_flags", return_value=[]), \
-                mock.patch.object(books, "income_dating_flags", return_value=[]):
+                mock.patch.object(books, "engine_flags", return_value=[]):
             try:
                 result = books._gains_suggestions(args, Path("."), Path("a.csv"),
                                                   2025, False, "--x")

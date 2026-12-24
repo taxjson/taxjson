@@ -117,7 +117,10 @@ class TestSummaryUsesFilingBasis(unittest.TestCase):
             'base_currency = "CAD"\n[accounts.margin]\ntype = "taxable"\n')
         _work(td, wash=wash)
         # The record a full run writes (sum refuses books without it:
-        # TJ-4347), never the wash file it would write too.
+        # TJ-4347), never the wash file it would write too, and its list of
+        # the books it wrote (a book no run lists is refused: TJ-6185).
+        from _support.filing_run_record import list_books
+        list_books(root)
         from taxjson.lib import checklist
         from taxjson.lib.project_layout import read_config
         from taxjson.pipeline.freshness import package_fingerprint

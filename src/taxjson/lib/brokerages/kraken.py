@@ -8,10 +8,10 @@ from collections.abc import Set as AbstractSet
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
-from taxjson.parsers.protocol import Outcome, Row, builds
+from taxjson.parsers.protocol import UNBOOKED_PREFIX, Outcome, Row, builds
 from taxjson.lib.brokerages.base import (BaseBrokerage, BrokerageParseError,
-                                         read_broker_text,
-                                         shown_name)
+                                         carried_text, read_broker_text,
+                                         row_cells, shown_name, unbooked_text)
 from taxjson.lib.brokerages.schema import QTY_ZERO
 from taxjson.lib.brokerages._crypto_common import (FIAT_CURRENCIES,
                                                    USD_STABLECOINS, RowIds,
@@ -130,6 +130,30 @@ _STAKING_WALLET_MOVES = ('spottostaking', 'stakingfromspot',
 # The label of a leg under the books' zero that is not booked (the dust
 # branches and the finish's moves share it, TJ-2374).
 _DUST_LABEL = f"Kraken dust leg under {QTY_ZERO:g} units (not booked)"
+# Why a non-event of this parser may carry coins or cash (parsers.protocol
+# `Outcome.money_ok`, the template's money rule: backlog TJ-5668).
+_DUST_OK = ("units under the books' zero, which no row of the books can hold: "
+            "said by the dust note when worth anything")
+_WALLET_MOVE_OK = ("coins moving between the account's own spot and Earn "
+                   "wallets (a fee in a coin is said UNBOOKED on its own)")
+_FOREX_OK = ("cash to cash (a stablecoin booked as cash folds to it): a "
+             "currency conversion, not modeled (docs/limits.md)")
+_RELABEL_OK = ("two spellings of one property and the quantities agree: a "
+               "relabel, nothing is disposed of")
+# Why a reported row needs no UNBOOKED line with its own key (`Outcome.reported`'s
+# `money_ok`; a row moved by the finish names its reason too, base `recount`).
+_REPEATED_OK = ("the same txid and content as a ledger row read above, which "
+                "is the one booked; the file's note counts the repeats")
+_FIAT_FUNDING_OK = ("fiat cash deposited or withdrawn with no fee in a coin: no "
+                    "income and no disposition; the file's cash events hold "
+                    "the row and its note counts it")
+_ORPHAN_OK = ("said by the leg's UNBOOKED line (`_orphan_unbooked`), named by "
+              "the key of the leg's rows")
+_OTHER_EXPORT_OK = ("the account's other export, which holds the counter-leg, "
+                    "books the trade with this leg")
+_TRADES_EXPORT_OK = ("a ledger row of a fill: the trades export books the fill, "
+                     "and a fill no trades export holds is said by the UNBOOKED "
+                     "warning of the gap (`_check_trade_coverage`)")
 
 # `earn` subtypes moving coins between the spot and Earn wallets (paired
 # rows, the coins stay yours): a recognised non-event. `autoallocate` is
@@ -325,6 +349,17 @@ def _mask(ref: Any) -> str:
     ids, A2-0756/A2-1381); `''` when missing. The raw id stays the
     work-JSON transaction id, which is data, not a message."""
     return mask_id(ref, empty="''")
+
+
+# An instant-trade leg with no counter-leg: warned UNBOOKED, its row a
+# reported skip, counted and not listed again by the skip summary, whose
+# unclassified line reaches the console too (TJ-2401, TJ-5614).
+_ORPHAN_HEAD = "orphan "
+
+
+def _orphan_label(leg_type: str, refid: Any) -> str:
+    """The skip label of an orphan `leg_type` leg (spend or receive)."""
+    return f"{_ORPHAN_HEAD}{leg_type} (refid {_mask(refid)})"
 
 
 def _lower_row(row: Dict[str, Any]) -> Dict[str, Any]:
@@ -1961,7 +1996,12 @@ class _KrParse:
     trade_refids: Dict[str, str] = field(default_factory=dict)
     seen_txids: Dict[str, tuple] = field(default_factory=dict)
     repeated: int = 0
+    # (kind, date, asset, amount, line, key) of each ledger row the parse
+    # leaves UNBOOKED; (type, line, key) of each trades row of a type
+    # neither buy nor sell: each its UNBOOKED line, named by its key
+    # (TJ-5652).
     unbooked: List[tuple] = field(default_factory=list)
+    unbooked_fills: List[tuple] = field(default_factory=list)
 
 
 class KrakenBrokerage(BaseBrokerage):
@@ -2084,6 +2124,11 @@ class KrakenBrokerage(BaseBrokerage):
         if type_ not in ('buy', 'sell'):
             st.ignored_types[type_ or '?'] = (
                 st.ignored_types.get(type_ or '?', 0) + 1)
+            # (its facts for the line: the time, pair and volume as read)
+            st.unbooked_fills.append((type_ or '?', line, self.unbooked_key(
+                st.path, line, r.cells), " ".join(
+                    str(row.get(k) or '').strip() or '?'
+                    for k in ('time', 'pair', 'vol'))))
             return Outcome.reported(f"type {type_ or '?'} (neither buy nor sell)")
         return r.build(self._build_fill)
 
@@ -2107,7 +2152,7 @@ class KrakenBrokerage(BaseBrokerage):
                         f"corrupt or two accounts' exports were "
                         f"merged; fix it before parsing.")
                 st.repeated += 1
-                return Outcome.reported("repeated ledger row")
+                return Outcome.reported("repeated ledger row", money_ok=_REPEATED_OK)
             st.seen_txids[txid] = ident
         refid = r.refid = (row.get('refid') or '').strip()
         type_raw = r.type_raw = (row.get('type') or '').strip().lower()
@@ -2139,10 +2184,14 @@ class KrakenBrokerage(BaseBrokerage):
             # unbooked here. Its fee in a coin still is.)
             if fee and not (type_raw.startswith(_HYBRID_EARN)
                             and fee_ccy in self._fiat):
-                st.unbooked.append((f"{type_raw}/{subtype} fee",
-                                    date, fee_ccy, -abs(fee)))
+                st.unbooked.append((f"{type_raw}/{subtype}" if subtype
+                                    else type_raw, date,
+                                    f"fee {abs(fee):g} {fee_ccy or '?'}",
+                                    r.line,
+                                    self.unbooked_key(st.path, r.line, r.cells)))
             return Outcome.nonevent("Kraken Earn wallet move "
-                                    "(allocation/deallocation)")
+                                    "(allocation/deallocation)",
+                                    money_ok=_WALLET_MOVE_OK)
         if ((type_raw in ('withdrawal', 'deposit',
                           'hybridearnwithdrawal')
              or (type_raw == 'transfer'
@@ -2154,7 +2203,7 @@ class KrakenBrokerage(BaseBrokerage):
             self._add_instant_leg(
                 st.instant_trades, row, st.shown, ctx, refid,
                 type_raw, amount, fee, asset, asset_name, fee_ccy,
-                date, time)
+                date, time, read=(st.path, r.line, r.cells))
             return Outcome.consumed()           # paired after the loop
         if type_raw == 'trade':
             # Its fills are the trades export's: read into the coverage
@@ -2170,10 +2219,13 @@ class KrakenBrokerage(BaseBrokerage):
                 or type_raw in ('margin', 'rollover', 'settled')):
             _kind = (f"{type_raw}/{subtype}" if subtype
                      else (type_raw or '?'))
-            if amount:
-                st.unbooked.append((_kind, date, asset_name, amount))
-            else:
-                st.unbooked.append((f"{_kind} fee", date, fee_ccy, -abs(fee)))
+            _key = self.unbooked_key(st.path, r.line, r.cells)
+            # One line a row: its amount and its fee together (a row
+            # with both named only the amount: TJ-5663).
+            _moves = ", ".join(
+                ([f"{amount:g} {asset_name or '?'}"] if amount else [])
+                + ([f"fee {abs(fee):g} {fee_ccy or '?'}"] if fee else []))
+            st.unbooked.append((_kind, date, _moves, r.line, _key))
             return Outcome.reported(f"type {_kind} (not booked)")
         st.ignored_types[type_raw or '?'] = st.ignored_types.get(type_raw or '?', 0) + 1
         return Outcome.reported(f"type {type_raw or '?'} (fiat cash or nothing moved)")
@@ -2181,6 +2233,23 @@ class KrakenBrokerage(BaseBrokerage):
     def build(self, r) -> "List[Dict[str, Any]] | Outcome":
         """The builder classify chose, run."""
         return r.builder(r)
+
+    def money_of(self, r) -> str:
+        """What the row carries (the template's money rule, TJ-5668): a
+        trades row's volume, cost or fee, a ledger row's amount or fee,
+        after its time, type and pair or asset."""
+        row = r.row
+        # Every cell may be in a coin (a ledger fee is in its row's asset, a
+        # trade's cost and fee in its quote): the units' threshold, not
+        # money's cent.
+        cells, named = ((("vol", "cost", "fee"), 'pair') if self._kr.kind == 'trades'
+                        else (("amount", "fee"), 'asset'))
+        carried = carried_text((col, row.get(col), True) for col in cells)
+        if not carried:
+            return ""
+        facts = " ".join(str(row.get(k) or '').strip() or '?'
+                         for k in ('time', 'type', named))
+        return f"{facts} {carried}"
 
     @builds("trade")
     def _build_fill(self, r) -> "List[Dict[str, Any]] | Outcome":
@@ -2263,6 +2332,14 @@ class KrakenBrokerage(BaseBrokerage):
             st.margin_fills += 1
 
 
+        if base in _FIAT_CURRENCIES and quote not in _FIAT_CURRENCIES:
+            # Cash priced in a coin (USD/XBT): the coin side is a
+            # disposition or an acquisition, and no branch books a pair
+            # written that way. No reason given: the template takes the row
+            # as UNBOOKED (the base alone was tested, so it was a "forex
+            # conversion": the review of TJ-5668).
+            return Outcome.nonevent(f"pair {pair}: cash priced in a coin "
+                                    f"(not modeled)")
         if base in _FIAT_CURRENCIES:
             # USD/CAD, USDC/USD (base folds to USD), USDT/CAD:
             # a currency conversion. Emitting it as a BUYSELL
@@ -2270,7 +2347,8 @@ class KrakenBrokerage(BaseBrokerage):
             # in the book; FX cash gains are not modeled here
             # (KNOWN_ISSUES) — count it and move on.
             return Outcome.nonevent(f"forex conversion {pair} "
-                                f"(not modeled — docs/limits.md)")
+                                f"(not modeled — docs/limits.md)",
+                                    money_ok=_FOREX_OK)
 
         if base == quote:
             # Two spellings of ONE property (DOT28.S/DOT, or
@@ -2281,7 +2359,7 @@ class KrakenBrokerage(BaseBrokerage):
             return Outcome.nonevent(self._same_property_swap(
                 abs(vol), abs(cost), base,
                 f"trades {shown_name(path)} line {r.line} "
-                f"({pair})"))
+                f"({pair})"), money_ok=_RELABEL_OK)
 
         same_coin_hint(base, quote, vol, cost,
                        f"Kraken trades {shown_name(path)} "
@@ -2546,7 +2624,8 @@ class KrakenBrokerage(BaseBrokerage):
         legs = fee_coin_sale(row, ctx, fee, fee_ccy, type_raw, date, time, txid,
                              fee_sym=self._norm(fee_ccy), fiat=self._fiat,
                              account=self.DEFAULT_ACCOUNT)
-        return legs or Outcome.reported(f"type {type_raw} (fiat funding)")
+        return legs or Outcome.reported(f"type {type_raw} (fiat funding)",
+                                        money_ok=_FIAT_FUNDING_OK)
 
     @builds("trade")
     def finish(self, transactions: List[Dict[str, Any]], path: Path
@@ -2597,20 +2676,22 @@ class KrakenBrokerage(BaseBrokerage):
 
     def _finish_trades(self, transactions, path):
         st = self._kr
-        ignored_types, unverified, ledger_idx = st.ignored_types, st.unverified, st.ledger_idx
+        unverified, ledger_idx = st.unverified, st.ledger_idx
         margin_fills, coin_fee_fills = st.margin_fills, st.coin_fee_fills
-        if ignored_types:
+        for type_, _line, key, facts in st.unbooked_fills:
             # A fill whose type is blank or not buy/sell has no booking:
             # an UNBOOKED warning (echoed by `tjs run`, fatal under
             # --strict) as on the ledger and Coinbase twins — it was a
-            # quiet `note:` only the .sum showed (re-audit A2-0245).
-            detail = ', '.join(f"{k} x{v}"
-                               for k, v in sorted(ignored_types.items()))
-            emit_line(f"warning: UNBOOKED: Kraken trades {shown_name(path)}: "
-                  f"{sum(ignored_types.values())} row(s) whose type is "
-                  f"neither buy nor sell ({detail}) are NOT in the books "
-                  f"— fix the type cell, or enter each fill via a .tt "
-                  f"file and remove the row from the export.")
+            # quiet `note:` only the .sum showed (re-audit A2-0245). One
+            # line a row, named by its key (TJ-5652): its facts first,
+            # what to do once per file (TJ-5663).
+            emit_line(unbooked_text(key, (
+                f"{facts} type {type_}: a Kraken trades row whose type "
+                f"({type_}) is neither buy nor sell — NOT in the books.")))
+        if st.unbooked_fills:
+            self.say_unbooked_advice(
+                path, "fix the type cell of a row whose type is neither "
+                      "buy nor sell, or book the fill in a .tt file.")
         if unverified:
             where = ("no Kraken ledgers export (kr_ledgers*.csv) is in "
                      "the same folder" if ledger_idx is None else
@@ -2660,20 +2741,19 @@ class KrakenBrokerage(BaseBrokerage):
             emit_line(f"note: Kraken ledger {shown_name(path)}: {repeated} repeated "
                   f"ledger row(s) (same txid and content as an earlier "
                   f"row — overlapping exports pasted together) skipped.")
+        for k, d, moves, line, key in unbooked:
+            # One UNBOOKED line a row, named by its key (TJ-5652): its
+            # date, type, amount and fee first, what to do once per file
+            # (TJ-5663).
+            emit_line(unbooked_text(key, (
+                f"{d} {k} {moves}: a Kraken ledger row of a type the parser "
+                f"does not book (property or margin P&L) — NOT in the "
+                f"books.")))
         if unbooked:
-            kinds: Dict[str, int] = {}
-            for k, _d, _a, _m in unbooked:
-                kinds[k] = kinds.get(k, 0) + 1
-            dates = sorted(d for _k, d, _a, _m in unbooked)
-            assets = sorted({a for _k, _d, a, _m in unbooked})
-            emit_line(f"warning: UNBOOKED: Kraken ledger {shown_name(path)}: "
-                  f"{len(unbooked)} row(s) of type(s) the parser does not "
-                  f"book ({', '.join(f'{k} x{n}' for k, n in sorted(kinds.items()))}"
-                  f"; {dates[0]}..{dates[-1]}; assets "
-                  f"{', '.join(assets[:8])}) move property or margin "
-                  f"P&L — an airdrop is an acquisition, a conversion or "
-                  f"sale a disposition. They are NOT in the books: enter "
-                  f"each via a .tt file.")
+            self.say_unbooked_advice(
+                path, "a ledger row of a type the parser does not book moves "
+                      "property: an airdrop is an acquisition, a conversion "
+                      "or sale a disposition. Book each in a .tt file.")
         if ignored_types:
             detail = ', '.join(f"{k} x{v}" for k, v in sorted(ignored_types.items()))
             emit_line(f"note: Kraken ledger {shown_name(path)}: ignored "
@@ -2707,17 +2787,21 @@ class KrakenBrokerage(BaseBrokerage):
                         for _leg in _side.values():
                             self.recount(Outcome.nonevent(
                                 f"instant-trade leg booked with its "
-                                f"counter-leg in {joined}"), self._own_rows(_leg))
+                                f"counter-leg in {joined}",
+                                money_ok=_OTHER_EXPORT_OK), self._own_rows(_leg))
                     continue
                 if joined:
                     sides = joined
             transactions.extend(self._build_instant_trades(sides, refid))
         known, _reported, unrecognized = self.skip_classes()
         nonevents = sum(known.values())
+        # An orphan leg is a reported skip (its UNBOOKED line), never a
+        # recognized non-event.
+        orphans = any(lbl.startswith(_ORPHAN_HEAD) for lbl in _reported)
         if (not transactions and not unbooked
                 and not self.zero_tx_reason
                 and (nonevents or ignored_types)
-                and not unrecognized):
+                and not unrecognized and not orphans):
             # Every row is a recognized non-event (a same-coin relabel,
             # an Earn wallet move, a fiat deposit): the parser worked,
             # so no "parsed to 0 transactions" warning, which `run
@@ -2781,7 +2865,7 @@ class KrakenBrokerage(BaseBrokerage):
                     f"the excess is entered via a .tt file")
         country = getattr(self, 'country', None)
         if country:
-            from taxjson.lib.country import home_currency
+            from taxjson.rules.country import home_currency
             if self._norm(bare) == home_currency(country):
                 return (f"{bare} is the project's own currency: no coin is missing, and "
                         f"`tjs fx-cash` computes no gain or loss on it")
@@ -3082,10 +3166,12 @@ class KrakenBrokerage(BaseBrokerage):
 
     def _add_instant_leg(self, instant_trades, row, src, ctx, refid,
                          type_raw, amount, fee, asset, asset_name, fee_ccy,
-                         date, time) -> None:
+                         date, time, read=None) -> None:
         """Add one ledger spend/receive row (`src`: the file as messages
         name it) to its refid's legs in `instant_trades`, refusing a leg
-        the books cannot hold."""
+        the books cannot hold. `read`: (path, line, cells) of the row as
+        this export read it, kept on the leg (`key_rows`) for the key of
+        an orphan leg's UNBOOKED line (`_orphan_unbooked`)."""
         if fee and self._norm(fee_ccy) != asset:
             raise ValueError(
                 f"Kraken {ctx}: instant-trade {type_raw} "
@@ -3141,6 +3227,8 @@ class KrakenBrokerage(BaseBrokerage):
             leg['amount'] += abs(amount)
             leg['fee'] += abs(fee)
             leg['rows'][src] = leg['rows'].get(src, 0) + 1
+            if read is not None:
+                leg.setdefault('key_rows', []).append(read)
             if leg['usd'] is not None and usd_v is not None:
                 leg['usd'] += usd_v
             else:
@@ -3160,6 +3248,8 @@ class KrakenBrokerage(BaseBrokerage):
                 # each (a receipt two exports split is one leg: TJ-4463).
                 'rows': {src: 1},
             }
+            if read is not None:
+                side[asset]['key_rows'] = [read]
 
     def _fill_from_copies(self, row, refid, txid) -> None:
         """Fill the instant-trade leg `row`'s blank valuation cells from
@@ -3280,7 +3370,8 @@ class KrakenBrokerage(BaseBrokerage):
         # The rows the loop consumed into this check are the trades
         # export's, booked there or not: reported here (the note or the
         # warning says which), never this file's.
-        self.recount(Outcome.reported("trade row (the trades export's)"), trade_rows)
+        self.recount(Outcome.reported("trade row (the trades export's)",
+                                      money_ok=_TRADES_EXPORT_OK), trade_rows)
         txids = self._sibling_trades_txids(path)
         missing = sorted((d, r) for r, d in trade_refids.items()
                          if txids is None or r not in txids)
@@ -3298,7 +3389,7 @@ class KrakenBrokerage(BaseBrokerage):
                "in the same folder" if txids is None else
                "the trades export(s) beside it do not contain them — "
                "they likely cover a shorter date range")
-        emit_line(f"warning: UNBOOKED: Kraken ledger {shown_name(path)}: "
+        emit_line(f"{UNBOOKED_PREFIX} Kraken ledger {shown_name(path)}: "
               f"{len(missing)} trade(s) of {len(trade_refids)} "
               f"({dates[0]}..{dates[-1]}; refids {masked}{more}) are NOT "
               f"booked — {why}. The ledger's trade rows are not parsed; "
@@ -3439,15 +3530,24 @@ class KrakenBrokerage(BaseBrokerage):
             # tail (0.0027 - 0.00013116 = 0.0025688399999999998) into
             # the books, every view and the .tt round trip.
             net_qty = _dec_sub(gross_qty, fee_qty)
+            if net_qty < -1e-12:
+                # The fee is more than the reward: units left the account,
+                # nothing is "consumed". No reason given, so the template
+                # takes the row as UNBOOKED (the review of TJ-5668: `<=`
+                # called it consumed).
+                return Outcome.nonevent("Kraken Earn reward smaller than its fee")
             if net_qty <= 1e-12:
-                return Outcome.nonevent("Kraken Earn reward fully consumed by its fee")
+                return Outcome.nonevent(
+                    "Kraken Earn reward fully consumed by its fee",
+                    money_ok="the reward's fee, in its own coin, takes all of "
+                             "it: no unit is received")
             if net_qty < QTY_ZERO and asset_name not in self._fiat:
                 # Under the books' zero: its acquisition cannot be a
                 # BUYSELL (0 units, refused by the schema); left out
                 # only when its income is nil too (CA-CRYPTO-11).
                 self._dust_reward(ctx, date, asset_name, net_qty,
                                   usd_value)
-                return Outcome.nonevent(_DUST_LABEL)
+                return Outcome.nonevent(_DUST_LABEL, money_ok=_DUST_OK)
             net_usd = None
             if usd_value:
                 f_usd = fee_usd or 0.0
@@ -3479,7 +3579,7 @@ class KrakenBrokerage(BaseBrokerage):
                                   date, time, txid, fee_sym=self._norm(fee_ccy),
                                   fiat=self._fiat, account=self.DEFAULT_ACCOUNT,
                                   fee_usd=fee_usd)
-                    or Outcome.nonevent(_DUST_LABEL))
+                    or Outcome.nonevent(_DUST_LABEL, money_ok=_DUST_OK))
         # The commission reduces the income, and the fee COINS left the
         # account: a sale of them at that value (A2-0582) — they used to
         # stay in the book.
@@ -3688,8 +3788,8 @@ class KrakenBrokerage(BaseBrokerage):
                   f"{'a leg' if n == 1 else f'{n} legs'} under the books' "
                   f"zero ({QTY_ZERO:g} units) and worth at most "
                   f"{M.shown(_DUST_USD, 2):.2f} USD, not booked: {what}.{split}")
-        self.recount(Outcome.nonevent(_DUST_LABEL),
-                                  self._own_rows(*(_lg for _lg, _r in dust)))
+        self.recount(Outcome.nonevent(_DUST_LABEL, money_ok=_DUST_OK),
+                     self._own_rows(*(_lg for _lg, _r in dust)))
 
     def _own_rows(self, *legs) -> int:
         """The rows of this export the legs fold: a leg joined across files
@@ -3699,24 +3799,48 @@ class KrakenBrokerage(BaseBrokerage):
         shown = self._kr.shown
         return sum(leg['rows'].get(shown, 0) for leg in legs)
 
+    def _orphan_unbooked(self, refid, leg_type, leg, missing) -> None:
+        """The UNBOOKED line of an instant trade's leg with no counter-leg,
+        named by the key of its rows (their cells together, at its first
+        row: TJ-5652)."""
+        # Its facts first (the date, the leg, the amount and coin), then
+        # why; what to do once per file (TJ-5663).
+        msg = (f"{leg['date']} orphan {leg_type} {leg['amount']:g} "
+               f"{leg['asset']} (Kraken ledger refid {_mask(refid)}): an "
+               f"instant-trade leg with no matching {missing} leg — row "
+               f"SKIPPED, NOT in the books.")
+        advice = ("a lone spend is a real taxable disposition (and a lone "
+                  "receive an acquisition with basis): find the missing "
+                  "counter-leg (truncated export?) or enter the trade in a "
+                  ".tt file.")
+        read = leg.get('key_rows') or []
+        if not read:
+            # (an orphan is a leg of this export's own rows, read with
+            # them: legs joined from another export's copy are a whole
+            # trade, never an orphan; not reached)
+            emit_line(f"{UNBOOKED_PREFIX} {msg} {advice[0].upper()}{advice[1:]}")
+            return
+        cells: List[Any] = []
+        for _p, _ln, c in read:
+            cells.extend(row_cells(c) + ['\x1d'])
+        self.unbooked(read[0][0], read[0][1], cells, msg, advice=advice)
+
+    def _orphan_leg(self, refid, leg_type, leg) -> None:
+        """An instant trade's leg with no counter-leg: its UNBOOKED line
+        (`_orphan_unbooked`), and its rows, consumed into the pairing by
+        the loop, moved to the reported count."""
+        self._orphan_unbooked(refid, leg_type, leg,
+                              'receive' if leg_type == 'spend' else 'spend')
+        self.recount(Outcome.reported(_orphan_label(leg_type, refid), money_ok=_ORPHAN_OK),
+                     self._own_rows(leg))
+
     def _instant_trades(self, sides, refid=''):
         spends = list(sides['spend'].values())
         recvs = list(sides['receive'].values())
         if not spends or not recvs:
             for leg_type, legs in (('spend', spends), ('receive', recvs)):
                 for leg in legs:
-                    missing = 'receive' if leg_type == 'spend' else 'spend'
-                    emit_line(f"warning: UNBOOKED: Kraken ledger refid "
-                          f"{_mask(refid)}: orphan "
-                          f"{leg_type} row ({leg['asset']} "
-                          f"{leg['amount']:g} on {leg['date']}) has no "
-                          f"matching {missing} leg — row SKIPPED. A lone "
-                          f"spend is a real taxable disposition (and a lone "
-                          f"receive an acquisition with basis); this event "
-                          f"is NOT in the output — find the missing "
-                          f"counter-leg (truncated export?) or enter the "
-                          f"trade manually via a .tt file.")
-                    self.recount(Outcome.skip(f"orphan {leg_type} (refid {_mask(refid)})"), self._own_rows(leg))
+                    self._orphan_leg(refid, leg_type, leg)
             return []
         if len(spends) > 1 and len(recvs) > 1:
             raise ValueError(
@@ -3817,18 +3941,7 @@ class KrakenBrokerage(BaseBrokerage):
         """
         if 'spend' not in trade or 'receive' not in trade:
             for leg_type, leg in trade.items():
-                missing = 'receive' if leg_type == 'spend' else 'spend'
-                emit_line(f"warning: UNBOOKED: Kraken ledger refid "
-                      f"{_mask(refid)}: orphan "
-                      f"{leg_type} row ({leg['asset']} "
-                      f"{leg['amount']:g} on {leg['date']}) has no "
-                      f"matching {missing} leg — row SKIPPED. A lone "
-                      f"spend is a real taxable disposition (and a lone "
-                      f"receive an acquisition with basis); this event "
-                      f"is NOT in the output — find the missing "
-                      f"counter-leg (truncated export?) or enter the "
-                      f"trade manually via a .tt file.")
-                self.recount(Outcome.skip(f"orphan {leg_type} (refid {_mask(refid)})"), self._own_rows(leg))
+                self._orphan_leg(refid, leg_type, leg)
             return []
         spend = trade['spend']
         recv = trade['receive']
@@ -3851,9 +3964,9 @@ class KrakenBrokerage(BaseBrokerage):
                     f"Kraken ledger refid {_mask(refid)}: a swap between "
                     f"two spellings of {spend['asset']} with a fee in the "
                     f"coin — not modeled; enter it via a .tt file{_TT_REMOVE}.")
-            self.recount(Outcome.nonevent(
-                self._same_property_swap(spend['amount'], recv['amount'], spend['asset'],
-                                         f"ledger refid {_mask(refid)}")), self._own_rows(spend, recv))
+            _swap = self._same_property_swap(spend['amount'], recv['amount'], spend['asset'],
+                                             f"ledger refid {_mask(refid)}")
+            self.recount(Outcome.nonevent(_swap, money_ok=_RELABEL_OK), self._own_rows(spend, recv))
             return []
         same_coin_hint(spend['asset'], recv['asset'], spend['amount'],
                        recv['amount'], f"Kraken ledger refid {_mask(refid)}")
@@ -3885,9 +3998,9 @@ class KrakenBrokerage(BaseBrokerage):
                                f"Kraken ledger refid {_mask(refid)}",
                                currency=_fiat)
             self.recount(Outcome.nonevent(
-                f"forex conversion {_rs}->{_rr} "
-                f"(instant trade / dust sweep, not modeled — "
-                f"docs/limits.md)"), self._own_rows(spend, recv))
+                f"forex conversion {_rs}->{_rr} (instant trade / dust sweep, "
+                f"not modeled — docs/limits.md)", money_ok=_FOREX_OK),
+                self._own_rows(spend, recv))
             return []
 
         if spend['asset'] in self._fiat:

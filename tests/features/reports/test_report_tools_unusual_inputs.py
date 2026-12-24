@@ -75,6 +75,31 @@ class TestWrongShapeRowLists(unittest.TestCase):
                     self.assertEqual(r.returncode, 0, r.stderr)
 
 
+class TestOptionReportStdinExits(unittest.TestCase):
+    """The option reports read stdin with no file named: stdin that is not
+    UTF-8, empty or not valid JSON is an input that cannot be read, exit 2,
+    the table's code, as a document that is no JSON object already was (the
+    owner's decision of 2026-12-10, backlog TJ-5893: the three exited 1);
+    `python -m taxjson.bin._entry` with no tool is a usage error, exit 2 (it
+    exited 1)."""
+
+    def test_stdin_it_cannot_read_exits_2(self):
+        for tool in ("taxjson.bin.taxjson_leaps_gains", "taxjson.bin.taxjson_ccd_gains"):
+            for data, said in ((b"\xff\xfe{", "not UTF-8 text"), (b"", "no input provided"),
+                               (b"{", "not valid JSON"), (b"1", "expected a JSON object")):
+                with self.subTest(tool=tool, data=data):
+                    r = subprocess.run(python_module_argv(tool), input=data, capture_output=True,
+                                       env=_env(), timeout=300)
+                    self.assertEqual(r.returncode, 2, r.stderr)
+                    self.assertIn(said, r.stderr.decode("utf-8", "replace"))
+
+    def test_the_entry_with_no_tool_is_a_usage_error(self):
+        r = subprocess.run(python_module_argv("taxjson.bin._entry"), capture_output=True,
+                           text=True, env=_env(), stdin=subprocess.DEVNULL, timeout=300)
+        self.assertEqual((r.returncode, r.stderr),
+                         (2, "usage: python -m taxjson.bin._entry <module> [ARGS...]\n"))
+
+
 class TestBlendedBesideAnEmptyInput(unittest.TestCase):
     """TJ-1232: an input naming the holding at quantity 0 holds nothing,
     yet it counted as a second holder, and TJ-1071 then wrote the known
@@ -275,9 +300,12 @@ class TestPartialClaimOverSubCentRows(unittest.TestCase):
             return json.loads(r.stdout)
 
     def test_filed_loss_above_the_ledger(self):
+        # Losses of 5.0075 a row: 50.075 on the ledger. A claim of 50.15 is
+        # 0.075 past it, 0.08 half up (a float balance made 0.0749…, 0.07;
+        # TJ-5056).
         for claim, left, over in (("50.00", 0.08, None), ("50.05", 0.03, None),
                                   ("50.07", 0.01, None), ("50.08", 0.0, None),
-                                  ("50.10", 0.0, None), ("50.15", 0.0, 0.07)):
+                                  ("50.10", 0.0, None), ("50.15", 0.0, 0.08)):
             with self.subTest(claim=claim):
                 doc = self._final(_losses(10), claim)
                 self.assertAlmostEqual(doc["final_carryforward"], left,
@@ -290,10 +318,13 @@ class TestPartialClaimOverSubCentRows(unittest.TestCase):
 
     def test_filed_loss_below_the_ledger(self):
         # 5.0025 a row (40.01 for four): 50.03 on the ledger, 50.00 filed.
-        # Only the side of the real gap is absorbed.
+        # Only the side of the real gap is absorbed. What a claim leaves is
+        # the exact 50.025 less it, cut half up: 0.035 is 0.04 and 0.075 is
+        # 0.08 (a float balance made 0.0349… and 0.0749…, 0.03 and 0.07;
+        # TJ-5056).
         tt = _losses(10, ("10.00", "30.00")).replace(
             "1 CAD 10.00 10.00 0", "1 CAD 10.01 10.01 0")
-        for claim, left in (("50.00", 0.0), ("49.99", 0.03), ("49.95", 0.07)):
+        for claim, left in (("50.00", 0.0), ("49.99", 0.04), ("49.95", 0.08)):
             with self.subTest(claim=claim):
                 doc = self._final(tt, claim)
                 self.assertAlmostEqual(doc["final_carryforward"], left,

@@ -38,11 +38,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tax_rules.dual import settings_for
 from _style import CapturedWidth
 
 from taxjson.lib.dispatch import python_module_argv
 import _paths
+from _support.suite_projects import canada_2024_project as _project
 
 REPO_ROOT = _paths.REPO
 SRC = REPO_ROOT / "src"
@@ -69,24 +69,13 @@ def _cli(root: Path, *args: str, width: str = "0"
         timeout=600)
 
 
-def _project(root: Path, accounts: str, **settings) -> Path:
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "taxjson.toml").write_text(
-        settings_for("canada", **dict({"year": 2024,
-                                       "source_currencies": []},
-                                      **settings))
-        + accounts, encoding="utf-8")
-    os.chmod(root, 0o700)
-    return root
-
-
 class TestRunStateProblemsWhole(unittest.TestCase):
     """TJ-0109: one inputs-changed problem is one problem.
 
     Formerly: test_fix_backlog_runcon.TestRunStateProblemsWhole"""
 
     def test_detail_with_semicolons_stays_one_problem(self):
-        from taxjson.cli import common as cli_common
+        from taxjson.cli import books_checks as cli_checks
         from taxjson.lib import checklist as CL
         one = ("inputs changed since the last full run (changed: "
                "inputs/margin/a.tt; added: inputs/margin/b.tt)")
@@ -95,7 +84,7 @@ class TestRunStateProblemsWhole(unittest.TestCase):
                         problems=[one, "pending elections"])
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(CL, "d_run_clean", return_value=res):
-            got = cli_common._run_state_problems(Path(tmp), {"settings": {
+            got = cli_checks._run_state_problems(Path(tmp), {"settings": {
                 "year": 2024}})
         self.assertEqual(got, [one, "pending elections"])
 
@@ -116,9 +105,9 @@ class TestRunStateProblemsWhole(unittest.TestCase):
                 "BUYSELL 2024-02-02 09:30:00 ZZC.US 10 USD 5.00 50.00 0\n")
             # (`tjs sum` refuses such books, TJ-4347: the problems the
             # review commands' banner counts.)
-            from taxjson.cli import common as cli_common
+            from taxjson.cli import books_checks as cli_checks
             from taxjson.pipeline.config import load_config
-            probs = cli_common._run_state_problems(root, load_config(root))
+            probs = cli_checks._run_state_problems(root, load_config(root))
             self.assertEqual(len(probs), 1, probs)
             self.assertIn("changed: inputs/margin/a.tt", probs[0])
             self.assertIn("added: inputs/margin/b.tt)", probs[0])

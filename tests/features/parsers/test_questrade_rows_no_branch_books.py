@@ -71,10 +71,18 @@ class TestUnknownActionCash(unittest.TestCase):
             _BUY, _row("ZZQ", desc="SAMPLX CORP CASH PAYMENT", net="125.00"))
         self.assertEqual((reported, rest), ({"action ZZQ": 1}, {}))
         self.assertEqual(len(txs), 1)
-        self.assertEqual(_unbooked(err), [
-            "warning: UNBOOKED: export.csv line 3: action 'ZZQ' carries 125.00 CAD (Net Amount) "
-            "and no quantity ('SAMPLX CORP CASH PAYMENT') — not an action the parser knows; NOT "
-            "booked. Book it in a .tt file."])
+        # Named by the row's key first (TJ-5652: tests/features/parsers/
+        # test_unbooked_row_keys_booked_by_hand).
+        [line] = _unbooked(err)
+        self.assertRegex(line, r"^warning: UNBOOKED: \[row=export\.csv:3:[0-9a-f]{16}\] ")
+        # Its date and facts first, then why; what to do once per file
+        # (TJ-5663).
+        self.assertEqual(line.split("] ", 1)[1],
+            "2025-04-01 action 'ZZQ' carries 125.00 CAD (Net Amount) "
+            "and no quantity ('SAMPLX CORP CASH PAYMENT'): not an action the parser knows — NOT "
+            "booked.")
+        self.assertEqual(len([ln for ln in err.splitlines()
+                              if ln.startswith("note: book by hand (export.csv): ")]), 1)
 
     def test_with_a_symbol(self):
         (_known, reported, rest), _txs, err = _parse(
@@ -104,7 +112,7 @@ class TestUnknownActionCash(unittest.TestCase):
             _BUY, _row("INT", sym="SAMPLQ", desc="SAMPLQ BOND INTEREST", net="8.40",
                        act="Interest"))
         self.assertEqual((reported, rest), ({"action INT": 1}, {}))
-        self.assertIn("— not a shape of INT the parser books; NOT booked.", err)
+        self.assertIn(": not a shape of INT the parser books — NOT booked.", err)
         self.assertEqual([t["action"] for t in txs], ["BUYSELL"])
 
     def test_stock_lending_income_naming_a_security(self):
@@ -184,7 +192,7 @@ class TestCashInLieuItCannotBook(unittest.TestCase):
             _BUY, _row("CIL", sym="SAMPLX.TO", desc="SAMPLX CORP CASH IN LIEU OF SHARES",
                        net="1.00"))
         self.assertEqual((reported, rest), ({"action CIL": 1}, {}))
-        self.assertIn("— not a shape of CIL the parser books; NOT booked.", err)
+        self.assertIn(": not a shape of CIL the parser books — NOT booked.", err)
 
     def test_a_fraction_and_no_money_stays_a_skip(self):
         # Booked, it would be the fraction bought at $0 and sold for $0.

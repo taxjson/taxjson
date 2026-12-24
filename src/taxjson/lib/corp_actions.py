@@ -49,7 +49,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
 from pathlib import Path
-from typing import Mapping, Any, Callable, Dict, List, Optional, Tuple
+from typing import Mapping, Any, Callable, Dict, List, Optional, Set, Tuple
 from taxjson.lib.privacy import mask_id
 from taxjson.lib.ib_listing import (_IB_CURRENCY_TAGS, _ib_currency_ext,
                                     _ib_listing_ext)
@@ -151,6 +151,16 @@ class CorporateAction:
     # (`aliases`, Manifest.migrate_legacy; backlog TJ-4616). '' otherwise.
     # NOT part of the event id.
     read_event_id: str = ''
+    # The key of the cash-in-lieu row(s) of a spin-off (lib/brokerages/
+    # base `row_key`: the first row's export and line, a hash of the
+    # rows' cells): the UNBOOKED line of a fraction no row sells names it,
+    # and a .tt line that sells it by hand carries it (`row=`; backlog
+    # TJ-5663). '' when the extractor names none. NOT part of the event id.
+    cil_row_key: str = ''
+    # The same rows' key in each export holding them (overlapping
+    # downloads: the same hash, another file and line), `cil_row_key`
+    # among them: a .tt line may carry any (warn_unsold_spinoff_cil).
+    cil_row_copies: Tuple[str, ...] = ()
 
     def __post_init__(self):
         # The emitters date a second leg one second AFTER the event
@@ -1467,27 +1477,13 @@ def _collapse_cross_listing_chains(events: List[CorporateAction]) -> List[Corpor
 
 
 # Questrade encodes corp actions in the "Action=DIS" rows (Activity Type
-# = "Dividends"). The Description text carries the structural detail in
-# free-form English. A spinoff often spans 2-3 rows that share a symbol:
-#   1) "...SPINOFF ON 100 SHS FROM SEC# X000003 SAMPLE SPINCO CORP..."
-#      — initial warrant receipt (positive qty)
-#   2) "...SPINOFF ... RELEASING AS RIGHTS DIST"
-#      — warrant retired pending the rights distribution (negative qty)
-#   3) "...PENDING RTS DIST ON 1000 SHS REC..."
-#      — rights credited (positive qty)
-# Row 3 doesn't mention SPINOFF, so a strict regex would miss it and the
-# group would fail to net out correctly. Match either keyword and let
-# the netting logic sort it out per-symbol.
-_QT_SPINOFF_RE = re.compile(r'\b(SPINOFF|RTS\s+DIST|RIGHTS\s+DIST)\b', re.IGNORECASE)
-_QT_PARENT_RE = re.compile(
-    r'FROM\s+SEC#\s+(\S+)\s+(.+?)\s+REC\s', re.IGNORECASE,
-)
-# Thousands commas are part of the number: '[\d.]+' stopped at the comma,
-# missed 'ON 1,500 SHS' and showed a 150-for-1 ratio (audit S073-02).
-_QT_ON_SHS_RE = re.compile(
-    r'\bON\s+(\d{1,3}(?:,\d{3})+(?:\.\d+)?|[\d.]+)\s+SHS\b', re.IGNORECASE)
-_QT_REC_PAY_RE = re.compile(
-    r'\bREC\s+(\S+)\s+PAY\s+(\S+)', re.IGNORECASE)
+# = "Dividends"): which rows are a chain's legs, how they group into a chain
+# and where its units are booked are the parser's helpers
+# (lib/brokerages/questrade.py `qt_ca_leg`, `qt_chain_groups`,
+# `qt_chain_target`, with the patterns `_QT_CA_LEG_RE`, `_QT_PARENT_RE`,
+# `_QT_ON_SHS_RE`, `_QT_REC_PAY_RE`): the parser leaves the legs to this
+# stage, and its position plan counts them where this stage books them
+# (TJ-5900, TJ-5901). One reading in both.
 
 
 def _parse_qt_date(s: str) -> str:
@@ -1502,8 +1498,10 @@ def parse_questrade_corporate_actions(
     context_files: Optional[List[Path]] = None,
     renames: Optional[Dict[str, str]] = None,
     symbol_codes: Optional[Path] = None,
+    booked: Optional[Set[Tuple[str, str]]] = None,
 ) -> List[CorporateAction]:
-    """Extract spinoff events from a Questrade activity CSV.
+    """Extract spinoff events from a Questrade activity CSV. (`booked`: the
+    account's .tt row keys, `_qt_chain_key`.)
 
     Spinoff bookkeeping in Questrade often spans 2-3 DIS rows because
     they record warrants→rights conversions as intermediate moves. We
@@ -1522,11 +1520,14 @@ def parse_questrade_corporate_actions(
     # name, and the ticker the parent position is BOOKED under lives on
     # the Trade/Transfer rows describing that same company. Imported
     # lazily — this module is broker-agnostic apart from the extractors.
-    from taxjson.lib.brokerages.questrade import (_CIL_RE as _QT_CIL_RE,
-                                                  _FX_SETTLED_RE,
+    from taxjson.lib.brokerages.questrade import (_QT_ON_SHS_RE,
                                                   _INTERNAL_CODE_RE,
-                                                  QuestradeBrokerage)
-    from taxjson.lib.symbol_codes import _get_desc_key
+                                                  QuestradeBrokerage,
+                                                  qt_ca_leg, qt_chain_groups,
+                                                  qt_chain_parent,
+                                                  qt_chain_target, qt_cil_row,
+                                                  qt_parents,
+                                                  qt_traded_listings)
     import io
     # The parser's own symbol shape (market suffix; a dotted class share
     # or warrant keeps its dot, a Venture .VN is the canonical .TO line)
@@ -1537,6 +1538,9 @@ def parse_questrade_corporate_actions(
     _codes = read_state(Path(symbol_codes)) if symbol_codes else {}
     _code_hits = _codes.get("resolved") or {}
     _code_miss = _codes.get("unresolved") or {}
+
+    # Where each row read was, by the row's id (`_qt_union`, TJ-5663).
+    where_read: Dict[int, Tuple[str, int]] = {}
 
     def _read(path: Path) -> List[Dict[str, str]]:
         # Decoded and header-normalized exactly like the parser: a
@@ -1549,7 +1553,9 @@ def parse_questrade_corporate_actions(
         reader = csv.DictReader(io.StringIO(text, newline=''))
         reader.fieldnames = [h.strip() if h else h
                              for h in (reader.fieldnames or [])]
-        return list(reader)
+        rows = list(reader)
+        where_read.update({id(r): (str(path), n) for n, r in enumerate(rows, 2)})
+        return rows
     all_rows = _read(csv_path)
     # The parent is usually bought in an EARLIER export (last year's)
     # than the one holding the DIS row: its ticker is looked up in every
@@ -1567,150 +1573,57 @@ def parse_questrade_corporate_actions(
         others.append(rows_o)
         lookup_rows.extend(rows_o)
 
-    def _listing(row) -> str:
-        # The parser's listing rule: a CAD row that says EXCHANGE RATE
-        # is a US security bought from the CAD side (questrade.py).
-        cur = (row.get('Currency') or 'USD').strip().upper()
-        if cur == 'CAD' and _FX_SETTLED_RE.search(row.get('Description')
-                                                  or ''):
-            cur = 'USD'
-        return cur
+    # ticker -> {listing currencies}, and the tables a chain's parent is
+    # looked up in (`qt_parents`, `qt_chain_parent`: the position plan's
+    # own lookup, so a parent's listing places the child alike in both),
+    # from the Trades/Transfers rows of every export.
+    symbol_listing = qt_traded_listings(lookup_rows)
+    parents = qt_parents(lookup_rows)
 
-    # company-name key -> {(ticker, listing currency)}; ticker ->
-    # {listing currencies}; (ticker, listing) -> [(date, qty)] from the
-    # Trades/Transfers rows of every export. A key with several listings
-    # (an interlisted company) is resolved by the one HELD on the
-    # spin-off date, never by the first row in file order (audits
-    # S073-05, S074-08).
-    name_to_symbol: Dict[str, set] = {}
-    symbol_listing: Dict[str, set] = {}
-    moves: Dict[tuple, list] = defaultdict(list)
-    for row in lookup_rows:
-        if (row.get('Activity Type') or '').strip() not in ('Trades',
-                                                            'Transfers'):
-            continue
-        sym = (row.get('Symbol') or '').strip().lstrip('.')
-        sym = re.sub(r'\.TO$', '', sym, flags=re.IGNORECASE)
-        if not sym or _INTERNAL_CODE_RE.match(sym):
-            continue
-        lst = _listing(row)
-        symbol_listing.setdefault(sym.upper(), set()).add(lst)
-        key = _get_desc_key(row.get('Description') or '')
-        if key:
-            name_to_symbol.setdefault(key, set()).add((sym, lst))
-        # The parser's strict number (a decimal comma is refused, never
-        # read 100x too large — the S072-17 sibling): this lookup sizes
-        # the parent held on the spin-off date.
-        from taxjson.lib.brokerages.base import parse_strict_number
-        q = parse_strict_number(row.get('Quantity'), field='Quantity',
-                                where=f"Questrade {row.get('Symbol') or ''} "
-                                      f"row of {row.get('Transaction Date')}",
-                                allow_blank=True, blank=0.0)
-        moves[(sym, lst)].append(
-            (_parse_qt_date(row.get('Transaction Date', '')), q))
-
-    def _held_on(cand, date: str) -> float:
-        return sum(q for d, q in moves.get(cand, ()) if d <= date)
-
-    # DIS rows of EVERY export of the account: a chain whose placeholder
-    # posts in December and its release/repost in January straddles two
-    # exports, and each half alone netted to nothing or had no target
-    # symbol (audit S073-09). Rows the exports repeat (an overlapping
-    # re-download) count once — the most copies any one export holds.
-    def _ident(row) -> tuple:
-        return tuple(sorted((k, (v or '').strip()) for k, v in row.items()
-                            if k is not None and isinstance(v, str)))
-    own_ids = {_ident(r) for r in all_rows}
-    union: Dict[tuple, Tuple[Dict[str, str], int]] = {}
-    for rows_f in [all_rows] + others:
-        counts: Dict[tuple, int] = defaultdict(int)
-        firsts: Dict[tuple, Dict[str, str]] = {}
-        for r in rows_f:
-            if (r.get('Action') or '').strip() != 'DIS':
-                continue
-            i = _ident(r)
-            counts[i] += 1
-            firsts.setdefault(i, r)
-        for i, n in counts.items():
-            if i not in union or union[i][1] < n:
-                union[i] = (firsts[i], n)
-    dis_rows = [(r, i) for i, (r, n) in union.items() for _ in range(n)]
+    # The chains' legs of EVERY export of the account: a chain whose
+    # placeholder posts in December and its release/repost in January
+    # straddles two exports, and each half alone netted to nothing or had
+    # no target symbol (audit S073-09). Rows the exports repeat count once
+    # (`_qt_union`). A leg is the parser's (`qt_ca_leg`): the rows it
+    # leaves to this stage and says so, no others (an Action of ` dis `
+    # was one of them, and read here as none: TJ-5901).
+    own_ids = {_qt_row_ident(r) for r in all_rows}
+    dis_rows, places = _qt_union([all_rows] + others, qt_ca_leg, where_read)
     # The same union of the CIL rows: a spin-off's cash in lieu of the
     # fraction, which the s.86.1 rollover books as its sale (CA-CORP-05).
-    cil_union: Dict[tuple, Tuple[Dict[str, str], int]] = {}
-    for rows_f in [all_rows] + others:
-        counts = defaultdict(int)
-        firsts = {}
-        for r in rows_f:
-            if ((r.get('Action') or '').strip() != 'CIL'
-                    or not _QT_CIL_RE.search(r.get('Description') or '')):
-                continue
-            i = _ident(r)
-            counts[i] += 1
-            firsts.setdefault(i, r)
-        for i, n in counts.items():
-            if i not in cil_union or cil_union[i][1] < n:
-                cil_union[i] = (firsts[i], n)
-    cil_rows = [r for r, n in cil_union.values() for _ in range(n)]
+    cil_rows = [r for r, _i in _qt_union([all_rows] + others, qt_cil_row)[0]]
     cil_used: set = set()
 
-    by_target: Dict[tuple, list] = defaultdict(list)
+    from taxjson.lib.brokerages.base import parse_strict_number
+    legs = []
     for row, ident in dis_rows:
-        action_code = (row.get('Action') or '').strip()
         description = row.get('Description') or ''
-        if action_code != 'DIS':
-            continue
-        if not _QT_SPINOFF_RE.search(description):
-            continue
-
-        symbol = (row.get('Symbol') or '').strip()
-        from taxjson.lib.brokerages.base import parse_strict_number
-        qty = parse_strict_number(row.get('Quantity'), field='Quantity',
-                                  where=f"{Path(csv_path).name} DIS row "
-                                        f"{description[:50]!r}",
-                                  allow_blank=True, blank=0.0)
-        currency = (row.get('Currency') or 'USD').strip()
-        date = _parse_qt_date(row.get('Transaction Date', ''))
-
-        # Group rows belonging to the same distribution CHAIN.
-        # Keying on target symbol alone broke a warrant distribution:
-        # Questrade's placeholder row carries NO symbol (an event
-        # with an EMPTY target — an invalid book row downstream),
-        # while its reversal/repost pair carries the real symbol
-        # and netted to zero (event skipped). All three rows share
-        # the REC/PAY dates and the ON-N-SHS count — that is the
-        # chain identity; symbol is only the fallback. And the parent's
-        # SEC# code, which every leg names: two parents' spin-offs on the
-        # same dates and share count were one chain, the two children
-        # netted into one target (TJ-0751).
-        m_rp = _QT_REC_PAY_RE.search(description)
-        m_shs = _QT_ON_SHS_RE.search(description)
-        m_par = _QT_PARENT_RE.search(description)
-        if m_rp:
-            key = ('chain', m_rp.group(1), m_rp.group(2),
-                   m_shs.group(1).replace(',', '') if m_shs else '',
-                   m_par.group(1).strip().upper() if m_par else '')
-        else:
-            key = ('symbol', symbol)
-        by_target[key].append({
-            'date': date, 'symbol': symbol, 'qty': qty,
-            'currency': currency, 'description': description,
+        legs.append({
+            'date': _parse_qt_date(row.get('Transaction Date', '')),
+            'symbol': (row.get('Symbol') or '').strip(),
+            'qty': parse_strict_number(
+                row.get('Quantity'), field='Quantity',
+                where=f"{Path(csv_path).name} DIS row {description[:50]!r}",
+                allow_blank=True, blank=0.0),
+            'currency': (row.get('Currency') or 'USD').strip(),
+            'description': description,
             'account': (row.get('Account #') or '').strip(),
             'own': ident in own_ids,
+            # Its places and its cells (`_qt_chain_key`).
+            'places': places.get(ident) or [(str(csv_path), 0)],
+            'at': (places.get(ident) or [(str(csv_path), 0)])[0], 'cells': row,
         })
-    # A leg that names no parent joins the chain of its dates and share
-    # count when exactly one parent's chain has them.
-    for key in [k for k in by_target if k[0] == 'chain' and not k[4]]:
-        sib = [k for k in by_target
-               if k[0] == 'chain' and k[1:4] == key[1:4] and k[4]]
-        if len(sib) == 1:
-            by_target[sib[0]].extend(by_target.pop(key))
+    # The rows of one distribution CHAIN (`qt_chain_groups`): its dates,
+    # share count and parent code, the symbol only the fallback, as a
+    # placeholder leg carries none (TJ-0751).
+    by_target = qt_chain_groups(legs)
 
     events: List[CorporateAction] = []
     chains: List[list] = []
     for rows in by_target.values():
         if any(r['own'] for r in rows):
-            chains.extend(_qt_split_chain(rows, cil_rows))
+            chains.extend(_qt_split_chain(rows, cil_rows,
+                                          unbooked=_qt_chain_say(rows, csv_path, booked)))
     for rows in chains:
         if not any(r['own'] for r in rows):
             continue                    # another export's chain
@@ -1722,15 +1635,16 @@ def parse_questrade_corporate_actions(
             # and nothing else books it: the parser counts these legs
             # as corporate-action rows for this stage. Say so instead of
             # dropping it (audit S062-11): the units stay in inventory
-            # and their ACB is never claimed.
+            # and their ACB is never claimed. The facts first, then why
+            # (TJ-5663).
             _syms = sorted({r['symbol'] for r in rows if r['symbol']})
-            emit_line(f"warning: UNBOOKED: Questrade DIS corporate-action "
-                      f"chain on {min(r['date'] for r in rows)} "
-                      f"({', '.join(_syms) or 'no symbol'}) nets "
-                      f"{net_qty:g} units — a removal, not a spinoff; NOT "
-                      f"booked. If the units lapsed or were taken back, book "
-                      f"the disposition (a $0 sale) in a .tt file: "
-                      f"{rows[0]['description'][:90]}")
+            _qt_chain_say(rows, csv_path, booked)(
+                f"{min(r['date'] for r in rows)} Questrade DIS chain "
+                f"({', '.join(_syms) or 'no symbol'}) nets {net_qty:g} "
+                f"units: a removal, not a spinoff — NOT booked. If the "
+                f"units lapsed or were taken back, book the disposition (a "
+                f"$0 sale) in a .tt file, its line ending with this row= "
+                f"key: {rows[0]['description'][:90]}")
             continue
         if net_qty <= 0 and not (
                 all(abs(r['qty']) < 1e-12 for r in rows)
@@ -1749,12 +1663,15 @@ def parse_questrade_corporate_actions(
                        if r['symbol'] and r.get('survivor')), '') or first_symbol
         internal = bool(symbol and _INTERNAL_CODE_RE.match(symbol.upper()))
         if not symbol:
-            emit_line(f"warning: Questrade spinoff chain on "
-                      f"{min(r['date'] for r in rows)} has NO resolvable "
-                      f"target symbol — SKIPPED (an empty-symbol share "
-                      f"row would corrupt the books). Add the position "
-                      f"manually via a .tt file if it is real: "
-                      f"{rows[0]['description'][:90]}")
+            # Nothing books its units: UNBOOKED, with the chain's row key
+            # (`run --strict` stops), as a removal is; a plain warning left
+            # them in no holding with nothing on the console (TJ-5901).
+            _qt_chain_say(rows, csv_path, booked)(
+                f"{min(r['date'] for r in rows)} Questrade DIS chain of "
+                f"{net_qty:g} units has NO resolvable target symbol (no leg "
+                f"names one) — NOT booked (an empty-symbol share row would corrupt the "
+                f"books). Book the position by hand in a .tt file, its line "
+                f"ending with this row= key: {rows[0]['description'][:90]}")
             continue
 
         # Extract parent reference from whichever row carries it: the
@@ -1764,32 +1681,21 @@ def parse_questrade_corporate_actions(
         # hit THAT pool: pointed at the bare code it lands on an empty
         # pool, the parent keeps its full ACB and the spun-off shares
         # carry the allocated basis a second time.
-        parent_code = ''
-        parent_name = ''
-        for r in rows:
-            m = _QT_PARENT_RE.search(r['description'])
-            if m:
-                parent_code = m.group(1).strip()
-                parent_name = m.group(2).strip()
-                break
+        # (A name of several listings is narrowed to the one held on the
+        # chain's first day, else said and not guessed.)
+        parent_code, parent_name, cands = qt_chain_parent(rows, parents)
         parent_symbol = ''
         parent_listing = ''
         event_date = min(r['date'] for r in rows)
-        cands = sorted(name_to_symbol.get(_get_desc_key(parent_name))
-                       or ()) if parent_name else []
         if len(cands) > 1:
-            held = [c for c in cands if _held_on(c, event_date) > 1e-9]
-            if len(held) == 1:
-                cands = held
-            else:
-                emit_line(f"warning: Questrade spinoff parent "
-                          f"{parent_name!r} (SEC# {parent_code}) trades under "
-                          f"several listings in this account ("
-                          f"{', '.join(_suffix(sy, c) for sy, c in cands)}) "
-                          f"and the one held on {event_date} is not clear — "
-                          f"not guessed; a tax-deferred spin-off's parent "
-                          f"cost reduction would land on the SEC# code. Fold the listings "
-                          f"with a ticker.map rule.")
+            emit_line(f"warning: Questrade spinoff parent "
+                      f"{parent_name!r} (SEC# {parent_code}) trades under "
+                      f"several listings in this account ("
+                      f"{', '.join(_suffix(sy, c) for sy, c in cands)}) "
+                      f"and the one held on {event_date} is not clear — "
+                      f"not guessed; a tax-deferred spin-off's parent "
+                      f"cost reduction would land on the SEC# code. Fold the listings "
+                      f"with a ticker.map rule.")
         hit = cands[0] if len(cands) == 1 else None
         if hit:
             parent_listing = hit[1].upper()
@@ -1819,16 +1725,9 @@ def parse_questrade_corporate_actions(
         # parent (bought from the CAD side, EXCHANGE RATE rows) is the
         # US listing too; else the DIS row's currency.
         _as_written = symbol
-        bare = re.sub(r'\.TO$', '', symbol.lstrip('.'), flags=re.IGNORECASE)
         _cur = (rows[0]['currency'] or 'USD').upper()
-        listings = symbol_listing.get(bare.upper()) or set()
-        if len(listings) == 1:
-            listing = next(iter(listings))
-        else:
-            listing = ('USD' if _cur == 'CAD' and parent_listing == 'USD'
-                       else _cur)
-        if symbol.upper().endswith('.TO'):
-            listing = 'CAD' if len(listings) != 1 else listing
+        bare, listing, _by_parent = qt_chain_target(
+            symbol, rows[0]['currency'], symbol_listing, parent_listing)
         # The parser's shape: ABC.WS -> ABC.WS.US (the old "no dot yet"
         # test left a dotted target bare), NEWCO.VN -> NEWCO.TO.
         symbol = _suffix(bare, listing)
@@ -1929,7 +1828,8 @@ def parse_questrade_corporate_actions(
 def _qt_child_name(description: str) -> str:
     """The distributed security's name, as a DIS row's text gives it
     ("SPNW WT SPINOFF ON ..." -> "SPNW WT")."""
-    m = _QT_SPINOFF_RE.search(description or '')
+    from taxjson.lib.brokerages.questrade import _QT_CA_LEG_RE
+    m = _QT_CA_LEG_RE.search(description or '')
     return ' '.join((description or '')[:m.start()].split()).upper() if m \
         else ''
 
@@ -1939,6 +1839,7 @@ def _qt_paid_on_all_accounts(rows: List[dict]) -> float:
     account states its own "ON n SHS", once however many legs repeat it (a
     posting, its reversal, the repost), and one whose units were all taken
     back was paid on nothing. 0 with one account (TJ-1290)."""
+    from taxjson.lib.brokerages.questrade import _QT_ON_SHS_RE
     by_acct: Dict[str, List[dict]] = {}
     for r in rows:
         by_acct.setdefault(r['account'], []).append(r)
@@ -1956,7 +1857,90 @@ def _qt_paid_on_all_accounts(rows: List[dict]) -> float:
     return total
 
 
-def _qt_split_chain(rows: List[dict], cil_rows=()) -> List[List[dict]]:
+def _qt_row_ident(row) -> tuple:
+    """A Questrade export row's cells as one value: the same row in two
+    exports (an overlapping re-download) is one row."""
+    return tuple(sorted((k, (v or '').strip()) for k, v in row.items()
+                        if k is not None and isinstance(v, str)))
+
+
+def _qt_union(exports: List[List[Dict[str, str]]],
+              keep: Callable[[Dict[str, str]], bool],
+              where_read: Optional[Dict[int, Tuple[str, int]]] = None
+              ) -> Tuple[List[Tuple[Dict[str, str], tuple]],
+                         Dict[tuple, List[Tuple[str, int]]]]:
+    """The rows `keep` takes from every export of the account, each with
+    its `_qt_row_ident`: a row the exports repeat (an overlapping
+    re-download) counts once, as often as the export holding the most
+    copies holds it. And each row's places in the exports (`where_read`
+    by the row's id), least (file, line) first, the same list whichever
+    export is read first: a chain two exports hold is said once, at one of
+    them (`_qt_chain_key`, backlog TJ-5663)."""
+    union: Dict[tuple, Tuple[Dict[str, str], int]] = {}
+    places: Dict[tuple, List[Tuple[str, int]]] = defaultdict(list)
+    for rows_f in exports:
+        counts: Dict[tuple, int] = defaultdict(int)
+        firsts: Dict[tuple, Dict[str, str]] = {}
+        for r in rows_f:
+            if not keep(r):
+                continue
+            i = _qt_row_ident(r)
+            counts[i] += 1
+            firsts.setdefault(i, r)
+            at = (where_read or {}).get(id(r))
+            if at is not None and at not in places[i]:
+                places[i].append(at)
+        for i, n in counts.items():
+            if i not in union or union[i][1] < n:
+                union[i] = (firsts[i], n)
+    return ([(r, i) for i, (r, n) in union.items() for _ in range(n)],
+            {i: sorted(at) for i, at in places.items()})
+
+
+def _qt_chain_say(rows: List[dict], csv_path: Path,
+                  booked: Optional[Set[Tuple[str, str]]] = None
+                  ) -> Callable[[str], None]:
+    """What says the UNBOOKED line of the distribution chain `rows`, named
+    by its first row (`_qt_chain_key`, `booked` the account's .tt keys):
+    said by the export of that row's place (`csv_path` the export
+    parsed), never by another."""
+    key, at = _qt_chain_key(rows, booked)
+    if Path(at).resolve() != Path(csv_path).resolve():
+        return lambda _msg: None        # said by the first row's export
+    from taxjson.lib.brokerages.base import unbooked_text
+    return lambda msg: emit_line(unbooked_text(key, msg))
+
+
+def _qt_chain_key(rows: List[dict],
+                  booked: Optional[Set[Tuple[str, str]]] = None
+                  ) -> Tuple[str, str]:
+    """(key, export) of a Questrade distribution chain's UNBOOKED line
+    (`parse_questrade_corporate_actions`'s rows, each with its places
+    `places`, the first `at`, and its `cells`): the first row by date (the
+    larger posting first, then its place) names it, the hash over every
+    row's cells (base `row_key`, `rows_cells`), so a .tt line books it by
+    that key (backlog TJ-5663); a chain changed by a row is another key.
+    Its place is the first row's first, or the place in another export
+    holding the same rows whose key a .tt line of the account carries
+    (`booked`: (file as shown, hash)): those rows are a copy of the
+    chain, so an overlapping export added later that sorts first leaves
+    a booked chain booked (a parse's row in two exports likewise,
+    TJ-5652). The key it does not pick is no different chain. No repeat
+    number (a parser's, base `row_key`): the hash is over the chain's own
+    rows, which no other chain holds, a row repeated in one export among
+    them."""
+    from taxjson.lib.brokerages.base import row_key, row_key_parts, rows_cells
+    order = sorted(rows, key=lambda r: (r['date'], -r['qty'], r['at']))
+    cells = rows_cells([r['cells'] for r in order])
+    keys = [(row_key(path, max(line, 1), cells), path)
+            for path, line in order[0].get('places') or [order[0]['at']]]
+    return next((k for k in keys
+                 if row_key_parts(k[0])[::2] in (booked or ())), keys[0])
+
+
+def _qt_split_chain(rows: List[dict], cil_rows=(),
+                    unbooked: Optional[Callable[[str], None]] = None
+                    ) -> List[List[dict]]:
     """One distribution chain as the events it holds. The chain identity
     (dates, share count, parent) cannot name the child, since a
     placeholder leg carries no symbol, so a parent distributing two
@@ -1979,7 +1963,15 @@ def _qt_split_chain(rows: List[dict], cil_rows=()) -> List[List[dict]]:
     onto another (TJ-1250).
 
     Cash in lieu under a symbol left out of the events (`cil_rows`) is on
-    no event, and the warning says so."""
+    no event, and the warning says so.
+
+    `unbooked`: says a refused chain's UNBOOKED line (the caller's, with
+    the chain's row key: `_qt_chain_key`); None, unkeyed."""
+    if unbooked is None:
+        from taxjson.lib.brokerages.base import UNBOOKED_PREFIX
+
+        def unbooked(msg: str) -> None:
+            emit_line(f"{UNBOOKED_PREFIX} {msg}")
     by_sym: Dict[str, List[dict]] = {}
     blanks = []
     for r in rows:
@@ -2033,21 +2025,21 @@ def _qt_split_chain(rows: List[dict], cil_rows=()) -> List[List[dict]]:
     chain_net = _net(rows)
     if unknown and (len(live) >= 2 or chain_net > 1e-9):
         total = sum(r['qty'] for r in unknown)
-        emit_line(f"warning: UNBOOKED: Questrade DIS corporate-action chain "
-                  f"on {min(r['date'] for r in rows)} holds {syms} and "
-                  f"{total:g} unit(s) on rows with no symbol, and nothing "
-                  f"says which of them those units are. NOTHING was booked: "
-                  f"book the distributions by hand in a .tt file. "
-                  f"{unknown[0]['description'][:90]}")
+        unbooked(f"{min(r['date'] for r in rows)} Questrade DIS chain "
+                 f"({syms}) holds {total:g} unit(s) on rows with no symbol: "
+                 f"nothing says which security those units are — NOTHING "
+                 f"was booked. Book the distributions by hand in a .tt "
+                 f"file, a line ending with this row= key: "
+                 f"{unknown[0]['description'][:90]}")
         return []
     if taken_back and len(live) >= 2 and chain_net > 1e-9:
         total = sum(_net(rs) for rs in taken_back)
-        emit_line(f"warning: UNBOOKED: Questrade DIS corporate-action chain "
-                  f"on {min(r['date'] for r in rows)} holds {syms} and takes "
-                  f"back {-total:g} unit(s), and nothing says which security "
-                  f"those units came from. NOTHING was booked: book the "
-                  f"distributions by hand in a .tt file. "
-                  f"{taken_back[0][0]['description'][:90]}")
+        unbooked(f"{min(r['date'] for r in rows)} Questrade DIS chain "
+                 f"({syms}) takes back {-total:g} unit(s): nothing says "
+                 f"which security those units came from — NOTHING was "
+                 f"booked. Book the distributions by hand in a .tt file, a "
+                 f"line ending with this row= key: "
+                 f"{taken_back[0][0]['description'][:90]}")
         return []
     if taken_back or len(live) < 2:
         if not taken_back and live:
@@ -2145,6 +2137,8 @@ def _qt_spinoff_cil(chain: List[dict], cil_rows: List[Dict[str, str]],
 parse_questrade_corporate_actions.accepts_context = True
 parse_questrade_corporate_actions.accepts_renames = True
 parse_questrade_corporate_actions.accepts_symbol_codes = True
+# A chain's UNBOOKED line names the copy a .tt line books (`_qt_chain_key`).
+parse_questrade_corporate_actions.accepts_booked = True
 # Questrade's parser upper-cases its rows' symbols as it reads them, so its
 # events' spellings are not a spelling the trades were read in: not counted
 # for the check of two spellings of one symbol (corp_extract.extract_events,
@@ -3243,16 +3237,21 @@ class Manifest:
         # and on Windows (Python 3.3+).
         import os
         import tempfile
+        from taxjson.lib.fingerprint_record import note_run_write
+        from taxjson.lib.records import sha256_file
         # A write failure (read-only folder, full disk) propagates as an
         # OSError: the commands report it as one 'cannot write' line,
         # exit 2 (re-audit A2-1418), and the old manifest is untouched.
         path.parent.mkdir(parents=True, exist_ok=True)
+        before = sha256_file(path)
         fd, tmp_path = tempfile.mkstemp(
             prefix=f".{path.name}.", suffix='.tmp', dir=str(path.parent),
         )
+        # The bytes written, as the run's journal notes them (TJ-6035).
+        data = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
         try:
-            with os.fdopen(fd, 'w', encoding='utf-8') as f:
-                f.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+            with os.fdopen(fd, 'wb') as f:
+                f.write(data)
             os.replace(tmp_path, path)
         except Exception:
             # Best-effort cleanup of the tempfile if the rename failed.
@@ -3261,6 +3260,8 @@ class Manifest:
             except OSError:
                 pass
             raise
+        # Saved by a run's corp-action stage, the run's own write (TJ-6035).
+        note_run_write(path, before, data)
 
     @classmethod
     def update(cls, path: Path, change) -> "Tuple[Manifest, Any]":
@@ -4580,11 +4581,15 @@ def _cil_evidence(event: CorporateAction) -> float:
 
 def read_tt_sales(paths) -> List[dict]:
     """The BUYSELL sales (negative quantity) of the account's .tt files
-    ({date, symbol, quantity, source}): what warn_unsold_spinoff_cil
-    looks for a by-hand sale of a spin-off's fraction in. A line this
-    reader cannot read is skipped: the run's .tt conversion stage
-    reports it. `BUYSELL DATE TIME SYMBOL QTY ...`; `#` starts a
-    comment (lib/tt_format)."""
+    ({date, symbol, quantity, source}, and `row`, the row key the line
+    books, when it names one), and every other line that carries a row
+    key (a BUYSELL purchase with its date, symbol and quantity too; any
+    other line its source and key alone): what warn_unsold_spinoff_cil
+    looks for a by-hand sale of a spin-off's fraction in, or the line
+    that books its cash in lieu by its key. `source`: the line as the
+    run names it (`_tt_source`). A line this reader cannot read is
+    skipped: the run's .tt conversion stage reports it. `BUYSELL DATE
+    TIME SYMBOL QTY ...`; `#` starts a comment (lib/tt_format)."""
     out: List[dict] = []
     for p in paths or ():
         p = Path(p)
@@ -4592,27 +4597,57 @@ def read_tt_sales(paths) -> List[dict]:
             text = p.read_text(encoding='utf-8-sig')
         except (OSError, UnicodeDecodeError):
             continue
-        from taxjson.lib.tt_format import tt_lines
+        from taxjson.lib.tt_format import take_row_key, tt_lines
         for n, line in enumerate(tt_lines(text), 1):
             i = line.find('#')
             parts = (line if i < 0 else line[:i]).split()
-            if len(parts) < 5 or parts[0] != 'BUYSELL':
-                continue
+            if parts[:1] == ['CASHMOVE']:
+                continue                # its row= names a cash move
             try:
-                qty = float(parts[4].replace(',', ''))
+                key = take_row_key(line)[1]
             except ValueError:
-                continue
-            if qty < 0:
-                # As the .tt reader spells it (a future's `/` or `\` `F:`:
-                # lib/futures_prefixes, backlog TJ-5150).
-                from taxjson.lib.futures_prefixes import \
-                    canonical_futures_symbol
+                key = None
+            entry: Dict[str, Any] = {'source': _tt_source(p, n)}
+            if key:
+                entry['row'] = key      # the row it books (TJ-5663)
+            if len(parts) >= 5 and parts[0] == 'BUYSELL':
                 try:
+                    qty = float(parts[4].replace(',', ''))
+                    # As the .tt reader spells it (a future's `/` or `\`
+                    # `F:`: lib/futures_prefixes, backlog TJ-5150).
+                    from taxjson.lib.futures_prefixes import \
+                        canonical_futures_symbol
                     sym = canonical_futures_symbol(parts[3].upper())
                 except ValueError:
+                    sym = None
+                if sym is not None and (qty < 0 or key):
+                    out.append({'date': parts[1], 'symbol': sym,
+                                'quantity': qty, **entry})
                     continue
-                out.append({'date': parts[1], 'symbol': sym,
-                            'quantity': qty, 'source': f"{p.name}:{n}"})
+            if key:
+                out.append(entry)
+    return out
+
+
+def _tt_source(path: Path, n: int) -> str:
+    """Line `n` of the .tt file `path` as the run's notes name it:
+    inputs/<account>/<file>.tt:N (lib/booked_rows `read_bookings`), the
+    file's name alone outside a project's inputs/."""
+    from taxjson.lib.brokerages.base import shown_name
+    if path.parent.parent.name == 'inputs':
+        return f"inputs/{path.parent.name}/{shown_name(path)}:{n}"
+    return f"{shown_name(path)}:{n}"
+
+
+def tt_row_keys(paths) -> Set[Tuple[str, str]]:
+    """The (file as shown, hash) of every row key the account's .tt files
+    carry (`read_tt_sales`): the rows a line books by hand."""
+    from taxjson.lib.brokerages.base import row_key_parts
+    out: Set[Tuple[str, str]] = set()
+    for r in read_tt_sales(paths):
+        parts = row_key_parts(r.get('row') or '')
+        if parts is not None:
+            out.add((parts[0], parts[2]))
     return out
 
 
@@ -4650,6 +4685,33 @@ def _tt_fraction_sale(event: CorporateAction,
     return None
 
 
+def _cil_keys(event: CorporateAction) -> List[str]:
+    """The keys of the spin-off's cash-in-lieu rows: the one its line
+    names, and the same rows' key in each other export holding them
+    (`cil_row_copies`), any of which a .tt line may carry."""
+    key = str(getattr(event, 'cil_row_key', '') or '')
+    return [k for k in (key, *getattr(event, 'cil_row_copies', ())) if k]
+
+
+def _tt_key_line(event: CorporateAction,
+                 tt_sales: List[dict]) -> Optional[dict]:
+    """The .tt line of the account that carries a key of the spin-off's
+    cash-in-lieu rows (`_cil_keys`, matched on the file and hash), any
+    line and any date: it books the cash by hand (backlog TJ-5663)."""
+    keys = _cil_keys(event)
+    return next((r for r in tt_sales or ()
+                 if any(_same_row(r.get('row'), k) for k in keys)), None)
+
+
+def _tt_fraction_booking(event: CorporateAction,
+                         tt_sales: List[dict]) -> Optional[dict]:
+    """The .tt line that books the spin-off's fraction by hand: the line
+    carrying its cash-in-lieu row's key, else a sale of the fraction in
+    the window (`_tt_fraction_sale`)."""
+    return (_tt_key_line(event, tt_sales)
+            or _tt_fraction_sale(event, tt_sales))
+
+
 def warn_unsold_spinoff_cil(event: CorporateAction, election_key: str,
                             rows: List[dict],
                             tt_sales: Optional[List[dict]] = None) -> None:
@@ -4666,12 +4728,44 @@ def warn_unsold_spinoff_cil(event: CorporateAction, election_key: str,
             or any(r.get('action') == 'BUYSELL'
                    and float(r.get('quantity') or 0.0) < 0 for r in rows)):
         return
+    key = str(getattr(event, 'cil_row_key', '') or '')
     sold = _tt_fraction_sale(event, tt_sales or [])
+    holder = _tt_key_line(event, tt_sales or [])
+    head = (f"spin-off {event.source_symbol}→{event.target_symbol} on "
+            f"{event.date}: the {M.shown(cash, 2):,.2f} "
+            f"{event.cash_in_lieu_currency or ''} cash in lieu is booked by "
+            f"hand")
+    if holder is not None:
+        # A line carries the row's key: booked by hand as a parse's row
+        # is, whichever line it is and whatever its date, so the run finds
+        # the key (lib/booked_rows `matched_in`, TJ-5663).
+        from taxjson.lib.booked_rows import BOOKED_PREFIX
+        from taxjson.lib.brokerages.base import row_token
+        sale = holder if float(holder.get('quantity') or 0) < 0 else sold
+        what = ("" if sale is None else
+                f": a sale of {-float(sale['quantity']):g} "
+                f"{event.target_symbol} on {sale['date']}"
+                + ("" if sale is holder else f" ({sale['source']})"))
+        emit_line(f"{BOOKED_PREFIX} ({row_token(holder['row'])} at "
+                  f"{holder['source']}): {head}{what}.")
+        return
+    facts = (f"{event.cash_in_lieu_date or event.date} spin-off "
+             f"{event.source_symbol}→{event.target_symbol} (on {event.date}) "
+             f"cash in lieu {M.shown(cash, 2):,.2f} "
+             f"{event.cash_in_lieu_currency or ''} of a fractional share")
+    stale = (_tt_stale_key(event, tt_sales or []) if key else None)
+    if stale is not None:
+        # The line that books it names another key: the row changed (or
+        # the key was copied wrong). The run refuses that key; this line
+        # gives the one to put on it (TJ-5663).
+        from taxjson.lib.brokerages.base import row_token, unbooked_text
+        emit_line(unbooked_text(key, (
+            f"{facts}: {stale['source']} names {row_token(stale['row'])}, "
+            f"not this row's key — the export's cash-in-lieu row changed? "
+            f"Put this row= key on that line instead.")))
+        return
     if sold is not None:
-        emit_line(f"note: spin-off {event.source_symbol}→"
-                  f"{event.target_symbol} on {event.date}: the "
-                  f"{M.shown(cash, 2):,.2f} {event.cash_in_lieu_currency or ''} cash "
-                  f"in lieu is booked by hand ({sold['source']}: a sale of "
+        emit_line(f"note: {head} ({sold['source']}: a sale of "
                   f"{-float(sold['quantity']):g} {event.target_symbol} on "
                   f"{sold['date']}).")
         return
@@ -4686,11 +4780,39 @@ def warn_unsold_spinoff_cil(event: CorporateAction, election_key: str,
     else:
         why = f"the {election_key} election books no sale of it"
         fix = (f"add the fractional disposition by hand in a .tt file "
-               f"({when})")
-    emit_line(f"warning: UNBOOKED: spin-off {event.source_symbol}→"
-              f"{event.target_symbol} on {event.date}: {M.shown(cash, 2):,.2f} "
-              f"{event.cash_in_lieu_currency or ''} cash in lieu of a "
-              f"fractional share is NOT booked ({why}) — {fix}.")
+               f"({when}), a SELL line")
+    # The facts first (the day the cash was paid, the spin-off, the
+    # cash), then why and what to do; named by its cash-in-lieu row's key
+    # when the extractor gives one (TJ-5663).
+    msg = (f"{facts}: NOT booked ({why}) — {fix}"
+           + (", the SELL line ending with this row= key." if key else "."))
+    from taxjson.lib.brokerages.base import UNBOOKED_PREFIX, unbooked_text
+    emit_line(unbooked_text(key, msg) if key else f"{UNBOOKED_PREFIX} {msg}")
+
+
+def _tt_stale_key(event: CorporateAction,
+                  tt_sales: List[dict]) -> Optional[dict]:
+    """A BUYSELL line of the spin-off's target in the window (`_tt_fraction
+    _sale`'s) that carries a row key that is none of the cash-in-lieu
+    rows' (`_cil_keys`): the line meant to book it, with an old key."""
+    tgt = str(event.target_symbol or '').upper()
+    last = _tt_fraction_last_day(event)
+    keys = _cil_keys(event)
+    for r in tt_sales or ():
+        if (last and r.get('row') and r.get('symbol') == tgt
+                and event.date <= str(r.get('date') or '') <= last
+                and not any(_same_row(r['row'], k) for k in keys)):
+            return r
+    return None
+
+
+def _same_row(a: Optional[str], b: str) -> bool:
+    """Whether the row keys `a` and `b` name one row: its file and hash
+    (lib/booked_rows matches a booking so, never on the line)."""
+    from taxjson.lib.brokerages.base import row_key_parts, shown_name
+    pa, pb = row_key_parts(a or ''), row_key_parts(b)
+    return (pa is not None and pb is not None
+            and (shown_name(pa[0]), pa[2]) == (shown_name(pb[0]), pb[2]))
 
 
 # The `type` of an s.86.1 spin-off's fraction sale that replaces the
@@ -5490,7 +5612,7 @@ def resolve_event(
         hints[FX_HINT] = fx
     if (_spinoff_cil_row(event)
             and not getattr(event, 'cil_broker_booked', False)
-            and _tt_fraction_sale(event, tt_sales or []) is not None):
+            and _tt_fraction_booking(event, tt_sales or []) is not None):
         hints[HAND_FRACTION_HINT] = True
     rows = rule.apply(event, election_key, hints)
     warn_unsold_spinoff_cil(event, election_key, rows, tt_sales)

@@ -13,7 +13,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Set, Tuple, cast
 
 from taxjson.rules.country import CANADA as _CANADA, check_engine_allowed as _check_engine_allowed
-from taxjson.lib.corporate_timeline import SplitTimeline, event_sort_key, split_in_settle_lag
+from taxjson.lib.corporate_timeline import SplitTimeline, event_sort_key, split_dates_key, split_in_settle_lag
 from decimal import Decimal
 
 from taxjson.model import money as M
@@ -25,7 +25,7 @@ from taxjson.engine.rows import (
     require_computable_rows, _by_account_name, _disambiguate_duplicate_ids,
     _warn_undrained_adjustments, _warn_ticker_reused_after_rename, _verify_share_conservation,
 )
-from taxjson.engine.splits import _fold_per_account_rename_ratios
+from taxjson.engine.splits import SplitBooks, _fold_per_account_rename_ratios
 from taxjson.engine.replacement import (
     detect_right_replacement_matches, detect_unresolved_option_replacement_matches,
     detect_opening_lot_matches,
@@ -45,8 +45,8 @@ from taxjson.engine.ca.router import (
 from taxjson.engine.ca.holders import _SLIndexes, _CanadaRun
 
 from taxjson.engine.ca.walk import (
-    STKDIV_DELIVERED, STKDIV_DELIVERY, STOCK_DIVIDENDS_AFTER_COVER,
-    STOCK_DIVIDENDS_OWED, _conserved_rows, stock_dividend_after_cover_line,
+    SPLITS_GIVEN, STKDIV_DELIVERED, STKDIV_DELIVERY, STOCK_DIVIDENDS_AFTER_COVER,
+    STOCK_DIVIDENDS_OWED, _conserved_rows, splits_given, stock_dividend_after_cover_line,
     stock_dividend_cost_unbooked_line, stock_dividend_near_cover_line)
 from taxjson.lib.stock_dividend_cover import no_share_rows
 from taxjson.lib.row_types import is_stock_dividend
@@ -112,7 +112,7 @@ class CanadaTaxRules(TaxRules):
     country = _CANADA
 
     @M.engine
-    def compute_gains(self, transactions: List[TaxTransaction], sheltered_transactions: Optional[List[TaxTransaction]] = None, affiliated_transactions: Optional[List[TaxTransaction]] = None, cross_asset: bool = False, trace: bool = False, detect_wash_sales: bool = True, option_premium_timing: str = 'close', option_grant_since: Optional[int] = None, option_buyback_loss_superficial: bool = False, option_grant_basis: str = 'settle', loss_overrides: Sequence[Dict[str, Any]] = (), year_end: Optional[str] = None, year_end_basis: Optional[str] = None, cost_timeline: Optional[str] = None, registered_book: bool = False) -> Dict[str, Any]:
+    def compute_gains(self, transactions: List[TaxTransaction], sheltered_transactions: Optional[List[TaxTransaction]] = None, affiliated_transactions: Optional[List[TaxTransaction]] = None, cross_asset: bool = False, trace: bool = False, detect_wash_sales: bool = True, option_premium_timing: str = 'close', option_grant_since: Optional[int] = None, option_buyback_loss_superficial: bool = False, option_grant_basis: str = 'settle', loss_overrides: Sequence[Dict[str, Any]] = (), year_end: Optional[str] = None, year_end_basis: Optional[str] = None, cost_timeline: Optional[str] = None, registered_book: bool = False, pooled_elsewhere: bool = False) -> Dict[str, Any]:
         """
         Detects Superficial Losses (Wash Sales) based on CRA rules and calculates gains.
         Handles multi-account pooling and iterative adjustments.
@@ -140,6 +140,13 @@ class CanadaTaxRules(TaxRules):
         Both `sheltered` and `affiliated` are pure additive context for
         wash detection; passing them only ever increases the set of
         candidate-replacement trades.
+
+        `pooled_elsewhere`: the book is one account's of several whose taxable
+        pool another walk books (`tjs run`'s blend, taxjson-gains
+        --pooled-elsewhere): the walk leaves to that walk the words of the
+        pooled taxable books alone (a SPLIT that scales no units: `pool_words`,
+        TJ-5973). A registered account's own book is the one walk of its pool:
+        it says them. No figure moves.
         """
         _kw: Dict[str, Any] = dict(
             affiliated_transactions=affiliated_transactions,
@@ -155,9 +162,11 @@ class CanadaTaxRules(TaxRules):
             cost_timeline=cost_timeline,
             detect_wash_sales=detect_wash_sales,
             loss_overrides=loss_overrides,
+            pool_words=not pooled_elsewhere,
             trace=trace,
             transactions=transactions, **_kw)
         _run._ev_memo[STOCK_DIVIDENDS_OWED] = frozenset(_owed)
+        _run._ev_memo[SPLITS_GIVEN] = splits_given(transactions)     # (TJ-5945)
         for _id, _f in _gone.items():       # (a covered short's row: its cost joins its cover)
             _run._ev_memo.setdefault(STKDIV_DELIVERY, {}).setdefault(
                 _f['cover'], []).append((_id, max(M.of(_f['cost']), M.of(0.0))))
@@ -167,6 +176,7 @@ class CanadaTaxRules(TaxRules):
         if _owed:       # (the gains document keeps it: the views read these rows as the engine did, TJ-5281)
             res[STOCK_DIVIDENDS_OWED] = _owed
         res.update(_unbacked_openings(_run.transactions))
+        res.update(split_dates_key(_run.transactions))     # (a split applied on another copy's date, TJ-5991)
         if _gone:       # (a key of the gains files: every reader of the rows leaves these out)
             res[STOCK_DIVIDENDS_AFTER_COVER] = sorted(_gone, key=str)
         return res
@@ -213,7 +223,8 @@ class CanadaTaxRules(TaxRules):
                             if is_stock_dividend(t) and t.quantity > 0}):
             with contextlib.redirect_stderr(io.StringIO()):
                 probe = self._prepare(
-                    cost_timeline=None, detect_wash_sales=False, loss_overrides=(), trace=False,
+                    cost_timeline=None, detect_wash_sales=False, loss_overrides=(),
+                    pool_words=False, trace=False,
                     transactions=[t for t in transactions if t.account == acct],
                     **dict(kw, sheltered_transactions=None, affiliated_transactions=None))
                 found: Set[RowId] = set()
@@ -232,20 +243,17 @@ class CanadaTaxRules(TaxRules):
                  for t in transactions],
                 sorted(owed, key=str), gone)
 
-    def _prepare(self, *, affiliated_transactions: Optional[List[TaxTransaction]], cost_timeline: Optional[str], detect_wash_sales: bool, loss_overrides: Sequence[Dict[str, Any]], option_buyback_loss_superficial: bool, option_grant_basis: str, option_grant_since: Optional[int], option_premium_timing: str, sheltered_transactions: Optional[List[TaxTransaction]], trace: bool, transactions: List[TaxTransaction], year_end: Optional[str], year_end_basis: Optional[str]) -> _CanadaRun:
-        """The Canadian engine's preamble: the input contract, the books named, deduped and
-        indexed (`TaxRules`' shared stages), the option legs paired, the futures pools, the
-        rename ratios folded, the helpers bound; returns the run (`_CanadaRun`, what the
-        loop reads but never rebinds)."""
-        _check_engine_allowed(self.country)  # test-only guard (rules/country)
-        # The computation's input contract, main and context books
-        # (issues #14, #16): a trade without its amount, an empty date or
-        # symbol, an action the engine does not book.
-        require_computable_rows(transactions, sheltered_transactions,
-                                affiliated_transactions)
+    def _books_preamble(self, transactions: List[TaxTransaction],
+                        sheltered_transactions: List[TaxTransaction],
+                        affiliated_transactions: List[TaxTransaction], *,
+                        per_account_basis: bool = False) -> SplitBooks:
+        """Canada's preamble over the three books (`TaxRules._books_preamble`):
+        the rows named by account, the own moves' view, the futures pools,
+        the ids made distinct, a merger's per-account ratios folded and each
+        split once. (`per_account_basis`: the US engine's; the pool is one.)"""
         transactions, sheltered_transactions, affiliated_transactions = \
-            cast("Tuple[List[TaxTransaction], Optional[List[TaxTransaction]], Optional[List[TaxTransaction]]]", _by_account_name(transactions, sheltered_transactions,
-                             affiliated_transactions))
+            cast("Tuple[List[TaxTransaction], List[TaxTransaction], List[TaxTransaction]]",
+                 _by_account_name(transactions, sheltered_transactions, affiliated_transactions))
         # A move between two of your own taxable accounts changes nothing
         # in Canada: the ACB is one pool across them (s.47). A book of
         # one account moves its units (CA-ACB-OWN-MOVE). Its legs still
@@ -267,11 +275,28 @@ class CanadaTaxRules(TaxRules):
                                     affiliated_transactions)
         transactions, sheltered_transactions, affiliated_transactions = \
             _fold_per_account_rename_ratios(
-                list(transactions), list(sheltered_transactions or []),
-                list(affiliated_transactions or []), moves=_move_legs)
+                list(transactions), list(sheltered_transactions),
+                list(affiliated_transactions), moves=_move_legs)
         transactions, sheltered_transactions, affiliated_transactions = \
             self._dedupe_splits(transactions, sheltered_transactions,
+                                affiliated_transactions, clock=self.split_clock)
+        return SplitBooks(transactions, sheltered_transactions, affiliated_transactions,
+                          _move_legs, {})
+
+    def _prepare(self, *, affiliated_transactions: Optional[List[TaxTransaction]], cost_timeline: Optional[str], detect_wash_sales: bool, loss_overrides: Sequence[Dict[str, Any]], option_buyback_loss_superficial: bool, option_grant_basis: str, option_grant_since: Optional[int], option_premium_timing: str, pool_words: bool, sheltered_transactions: Optional[List[TaxTransaction]], trace: bool, transactions: List[TaxTransaction], year_end: Optional[str], year_end_basis: Optional[str]) -> _CanadaRun:
+        """The Canadian engine's preamble: the input contract, the books named, deduped and
+        indexed (`TaxRules`' shared stages), the option legs paired, the futures pools, the
+        rename ratios folded, the helpers bound; returns the run (`_CanadaRun`, what the
+        loop reads but never rebinds)."""
+        _check_engine_allowed(self.country)  # test-only guard (rules/country)
+        # The computation's input contract, main and context books
+        # (issues #14, #16): a trade without its amount, an empty date or
+        # symbol, an action the engine does not book.
+        require_computable_rows(transactions, sheltered_transactions,
                                 affiliated_transactions)
+        transactions, sheltered_transactions, affiliated_transactions, _move_legs, _ = \
+            self._books_preamble(transactions, list(sheltered_transactions or []),
+                                 list(affiliated_transactions or []))
 
         all_txs = transactions + (sheltered_transactions or []) + (affiliated_transactions or [])
         sheltered_ids = {t.id for t in sheltered_transactions}
@@ -564,7 +589,7 @@ class CanadaTaxRules(TaxRules):
             loss_to_triggers_multi=loss_to_triggers_multi,
             option_buyback_loss_superficial=option_buyback_loss_superficial,
             option_grant_since=option_grant_since,
-            permanent_by_loss=permanent_by_loss,
+            permanent_by_loss=permanent_by_loss, pool_words=pool_words,
             row_cls=row_cls,
             rules=rules,
             sheltered_ids=sheltered_ids,

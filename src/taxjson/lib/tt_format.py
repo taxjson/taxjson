@@ -20,7 +20,7 @@ import json
 import math
 import re
 import sys
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from datetime import datetime
 from pathlib import Path
 
@@ -36,7 +36,9 @@ from taxjson.lib.row_types import (CASH_LEG_CASH, CASH_LEG_KINDS, CASH_LEG_NONE,
                                    TRANSFER_REWRITE_TYPE)
 from taxjson.model import money as M
 from taxjson.model.transaction import event_identity
-from taxjson.lib.tt_trade_evidence import TRADE_EVIDENCE_KEYS, read_trade_evidence, trade_evidence_tokens
+from taxjson.lib.tt_trade_evidence import (TRADE_EVIDENCE_KEYS, WITHHOLDING_KEY,
+                                           read_trade_evidence, read_withholding_mark,
+                                           trade_evidence_tokens, withholding_tokens)
 
 
 _VALID_ACTIONS = (
@@ -234,7 +236,7 @@ _CASH_LEG_NONE_ACTIONS = ('BUYSELL', 'ASSIGN', 'DIVIDEND', 'DIVIDEND_IN_LIEU',
 _CASH_LEG_REWARD_ACTIONS = ('BUYSELL', 'DIVIDEND')
 _REFUND_ACTIONS = ('BUYSELL', 'ASSIGN')
 # The tokens parse_tt_line takes off a line for _check_corp.
-_TAIL_KEYS = (*_CORP_KEYS, *_CASH_KEYS, *TRADE_EVIDENCE_KEYS)
+_TAIL_KEYS = (*_CORP_KEYS, *_CASH_KEYS, *TRADE_EVIDENCE_KEYS, WITHHOLDING_KEY)
 # Optional `settled=YYYY-MM-DD` at the end of any row line with a time
 # column: the row's settlement date, when it is not the line's date. A
 # line has one date, read as the trade (or pay) date and the settlement
@@ -307,6 +309,65 @@ def strip_tt_comment(line: str) -> str:
     silently granted the attestation token."""
     i = line.find('#')
     return line if i < 0 else line[:i]
+
+
+# `row=<file:line:hash>` on a row line (ACQUIRED included): the UNBOOKED row
+# the line books by hand, its key as the run's UNBOOKED line prints it
+# (lib/brokerages/base `row_key`, lib/booked_rows; backlog TJ-5652). Bare,
+# or in double quotes where the file's name holds a space, a `#` or a quote
+# (`row_token`): the quoted form is taken out before the comment is cut, as
+# a CASHMOVE line's `row=` is (lib/cash_lines). Never part of the row: the
+# run reads it, the row's id and fields are the line's without it.
+ROW_KEY_KEY = 'row'
+_ROW_KEY_QUOTED = re.compile(r'(?:^|(?<=\s))row="((?:[^"\\]|\\.)*)"(?=\s|$)')
+_ROW_KEY_BARE = re.compile(r'(?:^|(?<=\s))row=(\S*)(?=\s|$)')
+
+
+def take_row_key(line: str, source: str = ''):
+    """(the line without its `row=` key, the key as written or None). The
+    key is not checked here (`row_key_of`); one after the line's `#` is part
+    of the comment; two are refused."""
+    found = []
+    m = _ROW_KEY_QUOTED.search(line)
+    if m is not None and '#' not in line[:m.start()]:
+        found.append(re.sub(r'\\(.)', r'\1', m.group(1)))
+        line = line[:m.start()] + ' ' + line[m.end():]
+    text = strip_tt_comment(line)
+    for b in list(_ROW_KEY_BARE.finditer(text))[::-1]:
+        found.append(b.group(1))
+        line = line[:b.start()] + ' ' + line[b.end():]
+    if len(found) > 1:
+        raise ValueError(f"{_where(source)}{ROW_KEY_KEY}= is given twice "
+                         f"— a line books one UNBOOKED row: {line.strip()!r}")
+    return line, (found[0] if found else None)
+
+
+def row_key_of(line: str, source: str = ''):
+    """`take_row_key`, the key checked: a `row=` that is not an UNBOOKED
+    row's key (FILE:LINE:HASH) is refused, naming the form."""
+    from taxjson.lib.brokerages.base import legacy_row_key, row_key_parts
+    rest, key = take_row_key(line, source)
+    if key is not None and row_key_parts(key) is None:
+        if legacy_row_key(key):
+            # A key of 8 hex digits, as builds of main printed them before
+            # TJ-6004: two UNBOOKED rows can share it. Never matched by its
+            # first digits: the line names one row.
+            raise ValueError(
+                f"{_where(source)}{ROW_KEY_KEY}={key!r} is an 8-digit row "
+                f"key from a build before 16-digit keys, a hash two rows can "
+                f"share — put on the line the key its row's UNBOOKED line "
+                f"prints now (16 hex digits: the run's console shows an "
+                f"export's first rows, work/<account>_<broker>.json.diag "
+                f"each; `tjs check-tt` lists every 8-digit key), or remove "
+                f"{ROW_KEY_KEY}= where no UNBOOKED line names the row (the "
+                f"parser books it now): {line.strip()!r}")
+        raise ValueError(
+            f"{_where(source)}{ROW_KEY_KEY}={key!r} is not an UNBOOKED row's "
+            f"key — a row line takes {ROW_KEY_KEY}=<file:line:hash> as the "
+            f"run's UNBOOKED line prints it ({ROW_KEY_KEY}=export.csv:14:"
+            f"0a1b2c3d4e5f6a7b), in double quotes when the file's name "
+            f"holds a space, a `#` or a quote: {line.strip()!r}")
+    return rest, key
 
 
 def tt_lines(text: str) -> list:
@@ -391,8 +452,8 @@ def parse_tt_line(line: str, account_name: str = 'default',
     comment-only line. Raises ValueError on anything else that is not a
     well-formed row: unknown action, bad date/time, short row, bad
     number, stray trailing token. `source` ("file.tt:12") prefixes
-    every error and warning."""
-    line = strip_tt_comment(line)
+    every error and warning; a `row=` key is checked and left out."""
+    line = strip_tt_comment(row_key_of(line, source)[0])
     parts = line.split()
     if not parts:
         return None
@@ -1647,6 +1708,7 @@ def _check_corp(action: str, corp: dict, line: str, source: str,
                            str(tx.get('type') or ''), line, source,
                            'cash' in corp)
     out.update(read_trade_evidence(action, corp, line, source))
+    out.update(read_withholding_mark(action, corp, line, source, tx))
     shown = line.strip()
     if settled is not None:
         _check_date(settled, f'{SETTLED_KEY}=', line, source)
@@ -1916,7 +1978,7 @@ def tt_tail(tx: dict, action: str) -> str:
     if action == 'TRANSFER':
         return _transfer_tokens(tx)
     return (_fact_tokens(tx, action) + _corp_tokens(tx, action)
-            + _cash_tokens(tx, action))
+            + _cash_tokens(tx, action) + withholding_tokens(tx, action))
 
 
 def _interest_tokens(tx: dict) -> str:
@@ -2594,10 +2656,13 @@ def expand_acquired(line: str):
     the balance at real cost) plus a DECLARED counter-TRANSFER dated
     the broker's arrival day (netting the arrival leg out). Returns
     None when the line is not an ACQUIRED line; raises loudly on a
-    malformed one — silent skip would lose the declared history."""
+    malformed one — silent skip would lose the declared history. A
+    `row=` key (`row_key_of`) is checked and left out of both."""
     parts = strip_tt_comment(line).split()
     if not parts or parts[0] != 'ACQUIRED':
         return None
+    line = row_key_of(line)[0]
+    parts = strip_tt_comment(line).split()
     if len(parts) != 10 or parts[8] != 'ARRIVED':
         raise ValueError(
             f"taxjson-convert-tt: malformed ACQUIRED line — expected "
@@ -2657,6 +2722,34 @@ def _warn_bare_equity_symbol(tx: dict, line: str, source: str) -> None:
                   f"crypto = true — it is its own ACB pool, and the broker's "
                   f"rows for the real listing go short: {line.strip()!r}",
                   file=sys.stderr)
+
+
+def _check_dust_trade(tx: dict, line: str, source: str) -> None:
+    """A BUYSELL line under QTY_ZERO units (backlog TJ-6007): at or under
+    its security's own zero (a share's millionth, a coin's float noise:
+    schema `no_direction`) it has no direction and is refused; over it, a
+    coin's fill, it is passed on as written and said (`tjs run` puts the
+    line on the console with what the country's engine does with it, and
+    `--strict` stops on it: pipeline/diagnostics `_echo_tt_dust`)."""
+    if tx.get('action') != 'BUYSELL':
+        return
+    from taxjson.lib.brokerages.schema import QTY_ZERO, dust_words, no_direction
+    from taxjson.lib.pool_eps import pool_qty_eps
+    qty = float(tx.get('quantity') or 0.0)
+    if abs(qty) >= QTY_ZERO:
+        return
+    sym = str(tx.get('symbol') or '')
+    if no_direction(qty, sym):
+        # Both tests named: a share line of 5e-7 units, under the share
+        # pool's zero but not under QTY_ZERO, is booked as written.
+        raise ValueError(
+            f"{_where(source)}a trade of quantity 0 ({qty:g} units of {sym}: "
+            f"under {QTY_ZERO:g} units, and at or under the books' zero for "
+            f"{sym}, {pool_qty_eps(sym, abs(qty)):g}) — it has no direction "
+            f"(buy or sell is the quantity's sign) and cannot be booked: "
+            f"correct the quantity, or delete the line: {line.strip()!r}")
+    emit_line(f"warning: {_where(source)}{dust_words(qty, sym)}: {line.strip()!r}",
+              file=sys.stderr)
 
 
 def tt_to_json(input_path: Path, account_name: str,
@@ -2732,6 +2825,7 @@ def tt_to_json(input_path: Path, account_name: str,
                 tx = parse_tt_line(one, account_name=account_name,
                                    source=source)
                 if tx:
+                    _check_dust_trade(tx, one, source)
                     if equity:
                         _warn_bare_equity_symbol(tx, one, source)
                     # The line the row came from (popped below into the
@@ -2772,6 +2866,9 @@ def tt_to_json(input_path: Path, account_name: str,
             by_id[tx['id']] = tx
         combined.append(tx)
     transactions = combined
+    # A marked dividend's TAX lines (TJ-6177): the first problem stops it.
+    for _ln, why in withholding_mark_problems(transactions)[:1]:
+        raise ValueError(f"{shown_name(input_path)}:{_ln}: {why}")
     _key = source_key(input_path)
     # {id: line}: the line each row came from, as a broker row's id and
     # file trace it — `tjs audit` names it (backlog TJ-0359). In the
@@ -2804,6 +2901,80 @@ def tt_to_json(input_path: Path, account_name: str,
     }
 
 
+def withholding_mark_problems(rows: List[Any]) -> List[Tuple[Any, str]]:
+    """The marked lines of one file's rows (`source_line` each) that do
+    not carry an inferred tax as taxjson writes it (TJ-6177), each
+    (line, why), one per payment day, for `tt_to_json` (the first stops
+    the run) and `tjs check-tt` (every one). By payment day
+    (lib/assumed_withholding `day_legs`, the income views' grouping), the
+    marked TAX lines must add up to the marked dividends' gross less net
+    within a cent (the owner: a cent off is no matter); where they do, a
+    TAX line of the day with no mark is another row (the export's own: a
+    tax adjustment, a refund) and is read as one. Where no TAX line of
+    the day is marked and the inferred tax is a cent or more, the
+    dividend is refused, naming a TAX line of the day with tax and no
+    mark where there is one beside marked dividends and no other. Marked
+    TAX lines with no marked dividend are read as marked."""
+    from taxjson.lib import assumed_withholding as AW
+    out: List[Tuple[Any, str]] = []
+    mark = f"{WITHHOLDING_KEY}={AW.TT_MARK}"
+
+    def at(legs: List[Any]) -> str:
+        return (f"line{'s' if len(legs) > 1 else ''} "
+                + ", ".join(str(r.get('source_line')) for r in legs))
+    for (_a, sym, day, cur, _p), (ds, ts, plain_ds, plain_ts) in sorted(
+            AW.day_legs(rows).items()):
+        if not ds:
+            continue
+        want = sum((M.of(d.get('gross_amount') or 0) - M.of(d.get('net_amount') or 0)
+                    for d in ds), M.of(0))
+        have = sum((M.of(t.get('net_amount') or 0) for t in ts), M.of(0))
+        what = (f"the {'dividend' if len(ds) == 1 else 'dividends'} marked {mark} at "
+                f"{at(ds)} ({sym} {day}) {'was' if len(ds) == 1 else 'were'} "
+                f"inferred with tax {want:,.2f} {cur}")
+        if ts and abs(have - want) <= M.of(0.01):
+            continue
+        taxed = [t for t in plain_ts if abs(M.of(t.get('net_amount') or 0)) >= M.of(0.005)]
+        if taxed and not plain_ds and not ts:
+            out.append((taxed[0].get('source_line'),
+                        f"{what}, but the TAX {at(taxed)} of that day "
+                        f"{'has' if len(taxed) == 1 else 'have'} no mark: mark "
+                        f"{'it' if len(taxed) == 1 else 'them'} if that is the "
+                        f"inferred tax, or delete the dividend's mark if these are "
+                        f"the payer's figures"))
+        elif not ts and abs(want) >= M.of(0.005):
+            out.append((ds[0].get('source_line'),
+                        f"{what}, but no TAX line of that day carries {mark}: add "
+                        f"it, or delete the mark if these are the payer's figures"))
+        elif ts:
+            out.append((ts[0].get('source_line'),
+                        f"{what}, but the TAX {at(ts)} marked {mark} "
+                        f"{'gives' if len(ts) == 1 else 'give'} {have:,.2f}: delete "
+                        f"the marks if these are the payer's figures, or write that "
+                        f"tax"))
+    return out
+
+
+def tt_row_place(tx: Any) -> Optional[str]:
+    """Where a row read from a .tt line is, as a person finds it: `<file>:<line>`, the
+    file's name as the row's `source` shows it (backlog TJ-5971). From the loader's mark
+    (lib/tx_load `_mark_tt_lines`: each converted .tt file whose line map names the row's
+    id, with its line), the one that is the row's own file (lib/brokerages/base
+    `source_identity` of its name and key against the row's `source` and `source_key`): a
+    row of another file with the same content is not that line. None for a row no .tt line
+    holds."""
+    from taxjson.lib.brokerages.base import shown_name, source_identity, source_key
+    from taxjson.lib.tx_load import TT_LINES_MARK
+    hits = getattr(tx, TT_LINES_MARK, None)
+    src = str(getattr(tx, "source", "") or "")
+    if not hits or not src:
+        return None
+    mine = source_identity(src, getattr(tx, "source_key", ""))
+    for path, line in hits:
+        if source_identity(shown_name(path), source_key(path)) == mine:
+            return f"{src}:{line}"
+    return None
+
 def _json_book_rows(input_path: Path) -> list:
     """A JSON book's rows for the .tt writer, read and checked as every
     tool reads a book (lib/tx_load: a BOM, `#` comments, each row's
@@ -2812,6 +2983,7 @@ def _json_book_rows(input_path: Path) -> list:
     .tt line carried a quantity of 0 beside the row's total, or a total
     of 0, read back as a cost or proceeds of 0 (backlog TJ-5035);
     `"net_amount": 0` is a real amount and stays."""
+    from taxjson.lib.assumed_withholding import WithholdingBasisError
     from taxjson.lib.cli_diag import InputContentError
     from taxjson.lib.tx_load import (coerce_transaction_row, fold_row_symbols,
                                      read_book_rows)
@@ -2819,8 +2991,8 @@ def _json_book_rows(input_path: Path) -> list:
         rows = read_book_rows(input_path)
         checked = [coerce_transaction_row(t, i, str(input_path))
                    for i, t in enumerate(rows)]
-    except json.JSONDecodeError:
-        raise
+    except (json.JSONDecodeError, WithholdingBasisError):
+        raise                   # its own exit (2: bin/taxjson_convert_tt)
     except ValueError as e:
         raise InputContentError(str(e)) from None
     missing = [m for m in (getattr(t, '_missing_trade_fields', None)
@@ -3005,10 +3177,14 @@ def _refuse_unwritable_cash(input_path: Path, i: int, tx: dict,
 
 
 def json_to_tt_lines(input_path: Path, date_basis: str = 'settle'):
+    from taxjson.lib.assumed_withholding import stated_rate
     transactions = _json_book_rows(input_path)
     skipped = 0
     mults = []
     for i, tx in enumerate(transactions):
+        # A row's withholding mark checked, naming the row (TJ-5548): its
+        # line carries it (`withholding=assumed_15%`, TJ-6177).
+        stated_rate(tx, f"{input_path}: transaction at index {i}")
         line = tx_to_tt_line(tx, date_basis=date_basis)
         if line is None:
             skipped += 1

@@ -18,6 +18,7 @@ from taxjson.model import money as M
 from taxjson.lib.readiness import UNSETTLED_COMPENSATION_MARK
 from taxjson.lib.row_types import LOT_MOVE_TYPE, POOL_FREE_ACTIONS, is_stock_dividend
 from taxjson.lib.stock_dividend_cover import no_share_rows
+from taxjson.lib.stock_dividend_positions import NetPositions
 from taxjson.engine.assign import _day_gap
 from taxjson.engine.consts import _ZERO, _HALF_CENT, _MINUS_HALF_CENT
 from taxjson.engine.journal import _is_listing_journal
@@ -343,7 +344,7 @@ def _us_no_share_rows(all_events: List[TaxTransaction], sheltered_ids: Set[RowId
                        for e in book if e.action == 'SPLIT'}
                       if _split_covers is not None else None)
     gone, _ = no_share_rows(
-        book, entitled_lots=True, pooled=not per_account_basis, registered=registered_book,
+        book, entitled_lots=True, positions=NetPositions, pooled=not per_account_basis, registered=registered_book,
         split_accounts=split_accounts)
     return {i: dict(f, cost=max(M.of(f['cost']), _ZERO), booked=_ZERO)   # (a cost is above 0)
             for i, f in gone.items()}

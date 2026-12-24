@@ -16,28 +16,12 @@ from tax_rules import rule
 from taxjson.rules import ids as R
 
 from taxjson.lib.country import CANADA as _CA
+from _support.suite_projects import transfers_kept_project as _project
 
 
 _QH = ("Transaction Date,Settlement Date,Action,Symbol,Description,"
        "Quantity,Price,Gross Amount,Commission,Net Amount,Currency,"
        "Activity Type,Account #,Account Type\n")
-
-
-def _project(root, accounts, year=2025, extra=""):
-    """A Canadian project of `accounts` ({name: type}, a sheltered one
-    a TFSA) with transfers kept, and its input folders."""
-    head = ('[settings]\nlocal_timezone = "America/Toronto"\n'
-            f'year = {year}\ncountry = "canada"\nbase_currency = "CAD"\n'
-            'source_currencies = []\n')
-    body = "".join(
-        f'[accounts.{a}]\ntype = "{t}"\n'
-        + ('plan = "tfsa"\ntransfers = true\n' if t == "sheltered" else "")
-        for a, t in accounts.items())
-    (root / "taxjson.toml").write_text(head + body + extra)
-    (root / "ticker.map").write_text("")
-    for a in accounts:
-        (root / "inputs" / a).mkdir(parents=True, exist_ok=True)
-    return root
 
 
 def _transfer(day, sym, qty, num, typ, desc="SYN TRANSFER"):

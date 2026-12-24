@@ -1,4 +1,4 @@
-"""The engine package's layers (PLAN.md step 10; scripts/move_defs.py's layers stage).
+"""The engine package's layers (PLAN.md step 10).
 
 Canadian and US law never mix: no module of engine/ca imports engine/us or
 the reverse; a shared module of engine/ imports neither; only
@@ -36,6 +36,41 @@ def _modules():
     return out
 
 
+# Outside the engine: the modules that import a country's engine, and whose
+# (backlog TJ-5642). OUTSIDE_JOINS: the ones that import both, each picking
+# its side by what the caller names (TJ-5677).
+COUNTRY_READERS = {
+    "taxjson.bin.taxjson_harvest": {"us"},
+    "taxjson.bin.taxjson_t1135": {"ca"},
+    "taxjson.bin.taxjson_wash_radar": {"us"},
+    "taxjson.lib.edge_cases": {"ca"},
+    "taxjson.lib.stock_dividend_cover": {"ca", "us"},
+    "taxjson.lib.trade_stats": {"us"},
+}
+OUTSIDE_JOINS = {"taxjson.lib.stock_dividend_cover"}
+
+
+def _outside_sides():
+    """{dotted name: the countries whose engine it imports} for each module of
+    src/taxjson outside engine/ that imports one (at any depth)."""
+    out = {}
+    for p in sorted((_paths.SRC / "taxjson").rglob("*.py")):
+        if ENGINE in p.parents:
+            continue
+        parts = p.relative_to(_paths.SRC).with_suffix("").parts
+        sides = set()
+        for n in ast.walk(ast.parse(p.read_text(encoding="utf-8"))):
+            names = set()
+            if isinstance(n, ast.ImportFrom) and n.module:
+                names = {n.module} | {f"{n.module}.{a.name}" for a in n.names}
+            elif isinstance(n, ast.Import):
+                names = {a.name for a in n.names}
+            sides |= {_side(i) for i in names} - {None}
+        if sides:
+            out[".".join(parts[:-1] if parts[-1] == "__init__" else parts)] = sides
+    return out
+
+
 def _side(name):
     for side in ("ca", "us"):
         if name == f"taxjson.engine.{side}" or name.startswith(f"taxjson.engine.{side}."):
@@ -63,6 +98,31 @@ class TestTheEngineLayers(unittest.TestCase):
         both = sorted(n for n, imports in _modules().items()
                       if {_side(i) for i in imports} >= {"ca", "us"})
         self.assertLessEqual(set(both), JOINS)
+
+    def test_outside_the_engine_each_countrys_readers_are_named(self):
+        # Backlog TJ-5642, TJ-5677: the modules outside the engine that import
+        # a country's engine, and which. A new one, or one that starts to
+        # import the other country's, is a decision made here.
+        self.assertEqual(_outside_sides(), COUNTRY_READERS)
+
+    def test_only_the_named_join_outside_the_engine_imports_both(self):
+        both = {n for n, sides in _outside_sides().items() if sides == {"ca", "us"}}
+        self.assertEqual(both, OUTSIDE_JOINS)
+
+    def test_the_outside_join_names_its_side_at_every_call(self):
+        # lib/stock_dividend_cover `no_share_rows` prepares the rows the US
+        # way for the US position reader: `positions` has no default, so no
+        # caller gets a country it did not name (TJ-5677), and each engine
+        # import of the module is inside a function (the Canadian engine
+        # imports the module, and must not load the US one).
+        p = _paths.SRC / "taxjson" / "lib" / "stock_dividend_cover.py"
+        tree = ast.parse(p.read_text(encoding="utf-8"))
+        fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "no_share_rows")
+        required = {a.arg for a, d in zip(fn.args.kwonlyargs, fn.args.kw_defaults) if d is None}
+        self.assertIn("positions", required)
+        top = [n.module for n in tree.body if isinstance(n, ast.ImportFrom)
+               and (n.module or "").startswith("taxjson.engine")]
+        self.assertEqual(top, [])
 
     def test_the_rule_reads_a_crossing(self):
         self.assertEqual(_side("taxjson.engine.ca.walk"), "ca")
@@ -155,7 +215,9 @@ class TestTheEngineLoadsNoProject(unittest.TestCase):
     or the shim."""
 
     def test_importing_every_engine_module_loads_no_project_module(self):
-        r = subprocess.run([sys.executable, "-I", "-c", _LOADED, str(_paths.SRC)],
+        # (-B: -I ignores the runner's PYTHONDONTWRITEBYTECODE, and the
+        # tree is the one imported; TJ-5922.)
+        r = subprocess.run([sys.executable, "-I", "-B", "-c", _LOADED, str(_paths.SRC)],
                            capture_output=True, text=True, timeout=300)
         self.assertEqual(r.returncode, 0, r.stderr)
         loaded = r.stdout.split()[1:]

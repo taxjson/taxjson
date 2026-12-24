@@ -430,12 +430,12 @@ class TestStaleMissingHistoryEntries(unittest.TestCase):
     def test_checklist_turns_attention_on_a_stale_entry(self):
         from taxjson.lib import checklist
 
-        out = ("\n## missing_history.json entries that are not missing "
-               "history: 1\n"
-               "REMOVE from missing_history.json - the run applies them "
-               "and they move a real gain or loss off the totals:\n"
-               "QQA.TO margin\n"
-               "    missing_history.json lists QQA.TO / margin, but ...\n")
+        # find-missing-history --json's REMOVE row (its text's heading,
+        # never read: TJ-5694).
+        out = json.dumps({"schema_version": 1, "year": 2024, "accounts": None,
+                          "affects": [], "stale": [], "replaced": [], "not_checked": [],
+                          "remove": [{"symbol": "QQA.TO", "account": "margin",
+                                      "where": None}]})
 
         class _Ctx:
             year = 2024

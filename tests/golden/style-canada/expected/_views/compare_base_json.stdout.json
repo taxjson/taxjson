@@ -1,6 +1,14 @@
 {
   "accounts": [],
   "against": "base",
+  "books_before": {
+    "clean": true,
+    "problems": []
+  },
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "different": false,
   "diffs": {},
   "inputs": {

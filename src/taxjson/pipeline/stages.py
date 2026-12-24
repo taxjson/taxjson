@@ -9,6 +9,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
+from taxjson.lib.exit_codes import EXIT_ELECTIONS_REQUIRED
 from taxjson.project.accounts import (
     AccountSettings, _transfers_accounts, account_of, accounts_of, typed_account, typed_accounts,
 )
@@ -19,14 +20,14 @@ from taxjson.lib.project_layout import _GAINS_ALL_SUFFIX
 from taxjson.lib.cli_diag import write_text_atomic
 from taxjson.lib.in_kind import IN_KIND_FILE
 from taxjson.lib.country import (
-    command_country_problem, plan_kinds as _plan_kinds,
+    basis_pooled_across_accounts, command_country_problem, plan_kinds as _plan_kinds,
 )
 from taxjson.lib.out import exit_text
 from taxjson.lib import out as _outlib
-from taxjson.lib.pipeline import (
-    income_dating_flags, option_timing_flags, tt_json_path,
-)
-from taxjson.lib.safe_write import write_atomic as _write_atomic
+from taxjson.lib.engine_flags import engine_flags, registered_flags, wash_flags
+from taxjson.lib.pipeline import income_dating_flags, tt_json_path
+from taxjson.lib.safe_write import note_unchanged, write_atomic as _write_atomic
+from taxjson.lib.records import drop_note
 from taxjson.model import money as M
 
 from taxjson.pipeline import run_state
@@ -39,7 +40,7 @@ from taxjson.pipeline.config import (
 )
 from taxjson.pipeline.diagnostics import (
     _attention_short_lines, _attention_unbacked_lines, _count_noun, _diag_lines, _echo_tt_bare_symbols,
-    _echo_tt_totals, _split_msg, _wrote, _ZERO_TX_RE, attention_lines,
+    _echo_tt_dust, _echo_tt_totals, _split_msg, _wrote, attention_lines,
     ATTENTION_PREFIX, collect_diagnostics, echo_attention_lines,
     echo_parse_stats, run_capture, unbooked_lines, UNBOOKED_PREFIX,
     build_holdings_toml, fill_moved_cost, say_holdings_toml,
@@ -53,7 +54,7 @@ from taxjson.pipeline.inputs import (
     _normalize_country, _note_sheltered_defaults, _parse_outputs,
     _parse_reads,
     _raw_align_adjust_currency, _raw_book_journals,
-    _raw_mixed_currency_symbols, _raw_net_withholding,
+    _raw_mixed_currency_symbols, _raw_net_withholding, RATES_ASKED_STAMP,
     _refuse_crypto_openings, _report_detection, _reused_parse,
     _sheltered_elections, _split_generic_groups, _tax_date,
     _warn_expired_open_options, _warn_partial_carryovers,
@@ -128,8 +129,7 @@ def stage_declared_renames(cache: Path) -> Path:
     text = "".join(f"{dr.old}\t{dr.new}\t{dr.where}\n"
                    for dr in (decl.tt_declared if decl is not None
                               else ()))
-    if _read_work_stamp(path) != text:
-        _write_work_stamp(path, text)
+    _write_work_stamp(path, text, changed_only=True)
     return path
 
 
@@ -155,9 +155,9 @@ def stage_cross_listings(name: str, settings: Settings, cache: Path,
         apart: set = set()
         _renames: Dict[str, str] = {}
         if ticker_map is not None and ticker_map.is_file():
-            from taxjson.lib.map_file import _parse_map_file
+            from taxjson.lib.map_file import parse_map_file
             try:
-                _tm = _parse_map_file(ticker_map)[0]
+                _tm = parse_map_file(ticker_map)[0]
             except (OSError, ValueError):
                 _tm = None
             if _tm is not None:
@@ -226,8 +226,7 @@ def stage_cross_listings(name: str, settings: Settings, cache: Path,
                                            apart)
         state = cache / XL.STATE
         text = XL.state_text(result)
-        if _read_work_stamp(state) != text:
-            _write_work_stamp(state, text)
+        _write_work_stamp(state, text, changed_only=True)
         # A .tt JOURNAL line between two listings nothing shows are one
         # security stops the run (pre-release review M2): a join of two
         # symbols on the user's word alone is a ticker.map TOBASE line.
@@ -256,8 +255,7 @@ def stage_cross_listings(name: str, settings: Settings, cache: Path,
         if result["joined"] or _ren_lines:
             body = XL.effective_map_text(ticker_map, result["joined"],
                                          _ren_lines)
-            if _read_work_stamp(eff) != body:
-                _write_work_stamp(eff, body)
+            _write_work_stamp(eff, body, changed_only=True)
             path: Optional[Path] = eff
         else:
             # The joins are gone: the books merged with them rebuild, as
@@ -358,15 +356,6 @@ def stage_currency_rates(settings: Settings, cache: Path,
     if rates_path.is_dir():
         # a traceback at st_size / write_text (re-audit A2-1433)
         _die_input(_work_path_problem(rates_path))
-    if not sources:
-        # Only touch the marker when its content is wrong: an
-        # unconditional write bumped the mtime every run, and since
-        # to_base.csv is a merge2/convert dep, --fast re-merged every
-        # account on every invocation for offline (no-source-currency)
-        # configs — the cache never actually cached.
-        if not rates_path.exists() or rates_path.stat().st_size:
-            _write_atomic(rates_path, "")
-        return rates_path
     # `needs_rebuild` here picks up the implicit taxjson.toml dependency
     # (via run_state.config_path), so a change to base_currency or
     # source_currencies invalidates the cached rates file. Without
@@ -374,17 +363,26 @@ def stage_currency_rates(settings: Settings, cache: Path,
     # old rates. The coverage check catches the inverse failure: an
     # mtime-fresh file whose data ends in the past.
     start: Optional[str] = None
-    stamp = cache / RATES_START_STAMP
-    if inputs is not None:
-        from taxjson.lib.rates_window import window_start
-        start = window_start(settings.year, inputs).isoformat()
-    built_from = (_read_work_stamp(stamp) or "").strip() or None
+    built_from: Optional[str] = None
+    need: Optional[str] = None
+    if sources:
+        from taxjson.lib.rates_window import need_end, rates_span
+        if inputs is not None:
+            first, last = rates_span(settings.year, inputs)
+            start, need = first.isoformat(), last.isoformat()
+        else:
+            need = need_end(settings.year, None).isoformat()
+        built_from = (_read_work_stamp(cache / RATES_START_STAMP) or "").strip() or None
     # The stage table's rates row (_rates_build): the record first; the
     # coverage and the window are grounds of its own, asked when the record
     # says fresh. Reused (fetched data, not derived): a run refetches only
-    # stale rates.
+    # stale rates. With no source currency it writes an empty file (no
+    # window, no ground: `_rates_grounds`), rewritten only when its record
+    # says stale (its content wrong, taxjson.toml changed): through the
+    # executor too, so the stages read an output this run ran (TJ-5619).
     ST.execute(_STAGES, ST.StageCtx(work=cache, settings=settings, currencies=sources,
-                               window=start, built_from=built_from), "rates", reuse=True)
+                               window=start, built_from=built_from, rates_need=need),
+               "rates", reuse=True)
     return rates_path
 
 
@@ -438,8 +436,7 @@ def _write_source_stamps(name: str, acct_dir: Path, cache: Path,
         + ([f"moves/{name}{OWN_MOVES_SUFFIX}"]
            if (cache / f"{name}{OWN_MOVES_SUFFIX}").is_file() else []))) \
         + "\n"
-    if _read_work_stamp(src_manifest) != src_txt:
-        _write_work_stamp(src_manifest, src_txt)
+    _write_work_stamp(src_manifest, src_txt, changed_only=True)
     # Content, not just membership: `run --fast` compared mtimes only,
     # so a CSV replaced by a corrected export carrying an OLDER mtime
     # (cp -p, rsync -a, unzip) — or a ticker.map restored the same way
@@ -464,8 +461,7 @@ def _write_source_stamps(name: str, acct_dir: Path, cache: Path,
            if not _is_empty_manifest(_m)]
         + [acct_dir / "sends.json"]
         + ([run_state.config_path] if run_state.config_path is not None else []))
-    if _read_work_stamp(_fp_file) != _fp_txt:
-        _write_work_stamp(_fp_file, _fp_txt)      # a dep of the merge below
+    _write_work_stamp(_fp_file, _fp_txt, changed_only=True)      # a dep of the merge below
 
 
 def _not_folders(paths: Iterable[Path]) -> List[Path]:
@@ -554,33 +550,17 @@ def _resolve_manifest(acct_dir: Path, cache: Path, name: str,
     return user_manifest
 
 
-def _locked_year_flags(root: Path, settings: Settings) -> List[str]:
-    """`--locked-year Y` per filed-year lock (US projects; US-WASH-22)."""
-    from taxjson.lib.filed_locks import locked_year_flags
-    return locked_year_flags(root, settings)
-
-
 def _wash_flags(is_taxable: bool, is_crypto: bool, country: str) -> List[str]:
-    """Wash-detection flags for an account's gains run. US crypto gets
-    --no-wash: the IRS treats digital assets as property, not "securities",
-    so §1091 does not apply — running it denied legitimate crypto losses.
-    Canada's superficial-loss rule covers any identical property, crypto
-    included, so crypto stays wash-checked there."""
-    if not is_taxable:
-        return []
-    flags = ["--taxable"]
-    if is_crypto and country == "usa":
-        flags.append("--no-wash")
-    return flags
+    """Wash-detection flags for an account's gains run: --taxable, and
+    --no-wash for a US crypto account (lib/engine_flags `wash_flags`, a part
+    of `engine_flags`, the one builder of a walk's flags: TJ-5684)."""
+    return wash_flags(is_taxable, is_crypto, country)
 
 
 def _registered_flags(is_taxable: bool) -> List[str]:
-    """The flag that tells a gains run its book is a registered (sheltered)
-    account's, by the account's type in taxjson.toml: --registered-book,
-    the engines' word that the account is never short (a stock dividend
-    there is never a covered short's obligation, TJ-5282). Not the absence
-    of --taxable: a taxable account's native books are run without it too."""
-    return [] if is_taxable else ["--registered-book"]
+    """--registered-book for a registered (sheltered) account's book
+    (lib/engine_flags `registered_flags`)."""
+    return registered_flags(is_taxable)
 
 
 class PendingElectionsError(RuntimeError):
@@ -712,8 +692,155 @@ def _crypto_sends_tt(root: Path, acct: str, report: Dict[str, Any]
               f"{len(entries)} priced line(s).")
         _exc.dups = CS.duplicate_lines(_PL.inputs_dir(root) / acct, entries)
         _exc.status = status
+        # The run names each on a line of its own, by its export row
+        # (`_unpriced_lines`, backlog TJ-5663).
+        _exc.unpriced = unpriced
+        _exc.priced = len(entries)
         raise _exc
     return status, CS.duplicate_lines(_PL.inputs_dir(root) / acct, entries)
+
+
+def _unpriced_lines(root: Path, acct: str, report: Dict[str, Any],
+                    e: Exception, row_keys: Dict[str, str]
+                    ) -> Tuple[List[Tuple[str, str]], List[str]]:
+    """(problems, notes) of the decided sends and network fees the run
+    could not price (crypto_sends.UnpricedSends `e`): one UNBOOKED problem
+    per send, its export row's key first (`row_keys`, base
+    `unbooked_text`) so a .tt line that books the send by hand clears it
+    (lib/booked_rows), the send's facts (date, quantity, coin, decision)
+    before why and what to do; and once, the note of the file written
+    without them (backlog TJ-5663)."""
+    from taxjson.lib import crypto_sends as CS
+    from taxjson.lib.brokerages.base import row_token
+    unpriced = getattr(e, "unpriced", None)
+    if not unpriced:
+        return [(UNBOOKED_PREFIX, str(e))], []
+    base = report["base_currency"]
+    out = []
+    for u in unpriced:
+        key = row_keys.get(u["id"])
+        if u.get("network_fee"):
+            what = f"the network fee {u['id']} hidden in a send that arrived short"
+            fix = f"--set {u['id']}=fee --price P"
+        else:
+            what = f"{u.get('decision') or 'send'} {u['id']}"
+            fix = (f"--set {u['id']}="
+                   f"{_disposing_word(report['country']).replace('/', '|')} "
+                   f"--price P")
+        out.append((
+            f"{UNBOOKED_PREFIX} [{row_token(key)}]" if key else UNBOOKED_PREFIX,
+            f"{u['date']} {u['time']} {CS.fmt_qty(u['quantity'])} "
+            f"{u['symbol']} sent ({what}): no fair value for it — NOT "
+            f"booked. Re-run online, or give the value per coin in {base}: "
+            f"`tjs crypto-sends {acct} {fix}`."))
+    priced, tt = getattr(e, 'priced', 0), _sends_tt_shown(root, acct)
+    note = ("the price lookup failed or TAXJSON_OFFLINE is set and the "
+            "price is not cached: "
+            + (f"{tt} {getattr(e, 'status', '') or 'kept'} with the "
+               f"{priced} priced line(s)" if priced else
+               f"no decided send is priced, so {tt} holds no sale line")
+            + ". A send you book by hand in a .tt file instead: end its "
+              "line with the send's row= key, the one its line names first "
+              "([row=...]).")
+    return out, [note]
+
+
+def _sends_line(prefix: str, name: str, msg: str) -> str:
+    """A crypto-sends stage line as the console and its .diag give it: a
+    send named by its export row's key has its facts right after the key
+    (the key names the export, the .diag the account); another line says
+    whose it is first."""
+    if prefix.startswith(UNBOOKED_PREFIX + " ["):
+        return f"{prefix} {msg}"
+    return f"{prefix} {name}: crypto sends: {msg}"
+
+
+def _sends_booked_by_hand(root: Path, name: str, row_keys: Dict[str, str]
+                          ) -> Dict[str, Tuple[str, str]]:
+    """{send or network-fee id: (its row key, the .tt line that books it)}
+    of the sends of account `name` (`row_keys`: crypto_sends.build_report's)
+    whose export row a .tt row line carries the key of (lib/booked_rows,
+    matched on the file and hash): what `tjs crypto-sends` says is booked
+    by hand, as the run does (`_book_sends_by_hand`, backlog TJ-5663)."""
+    from taxjson.lib import booked_rows as BR
+    from taxjson.lib.brokerages.base import row_key_parts
+    if not row_keys:
+        return {}
+    try:
+        bookings = BR.read_bookings(_account_tt_files(
+            _PL.inputs_dir(root) / name, root / "work", name), name)
+    except BR.BookedRowError:
+        return {}                       # the run refuses those (TJ-5652)
+    where = {(b.file, b.hash): b.where for b in bookings}
+    out = {}
+    for sid, key in row_keys.items():
+        parts = row_key_parts(key)
+        if parts is not None and (parts[0], parts[2]) in where:
+            out[sid] = (key, where[(parts[0], parts[2])])
+    return out
+
+
+def _book_sends_by_hand(root: Path, name: str, problems: List[Tuple[str, str]]
+                        ) -> Tuple[List[Tuple[str, str]], List[str]]:
+    """(the problems left, the notes of those booked): each UNBOOKED send
+    whose row key a .tt row line of the account names (lib/booked_rows)
+    is booked by hand, its line a `note: booked by hand` line, as a
+    parse's row is (`_mark_booked_rows`, backlog TJ-5663)."""
+    from taxjson.lib import booked_rows as BR
+    if not any(p.startswith(UNBOOKED_PREFIX + " [") for p, _m in problems):
+        return problems, []
+    try:
+        bookings = BR.read_bookings(_account_tt_files(
+            _PL.inputs_dir(root) / name, root / "work", name), name)
+    except BR.BookedRowError as e:
+        _die(str(e), *e.details)
+    left, booked = [], []
+    for p, m in problems:
+        new = (BR.booked_text(_sends_line(p, name, m), bookings)
+               if bookings else None)
+        if new is not None and new.startswith(BR.BOOKED_PREFIX):
+            booked.append(new)
+        else:
+            left.append((p, m))
+    return left, booked
+
+
+def _keep_crypto_sends_lines(name: str, diag: Path,
+                             problems: List[Tuple[str, str]],
+                             notes: List[str], booked: List[str],
+                             dups: List[str], id_notes: List[str]
+                             ) -> List[Tuple[str, str]]:
+    """The crypto-sends stage's lines echoed and kept in `diag`
+    (work/<acct>_crypto_sends.diag, for the .sum and run-clean): the
+    problems (UNBOOKED, ATTENTION), the notes kept with them (none once no
+    UNBOOKED line is left), the duplicate sends, the crypto-id notes and
+    the sends booked by hand (`_book_sends_by_hand`). The problems
+    `--strict` stops on, the duplicates among them."""
+    if not any(p.startswith(UNBOOKED_PREFIX) for p, _m in problems):
+        notes = []
+    for _p, w in problems:
+        _echo_captured(_sends_line(_p, name, w), indent="", file=sys.stderr)
+    for w in notes:
+        _echo_captured(f"note: {name}: crypto sends: {w}", indent="",
+                       file=sys.stderr)
+    for w in dups:
+        _echo_captured(f"{ATTENTION_PREFIX} {w}", indent="",
+                       file=sys.stderr)
+    problems = problems + [(ATTENTION_PREFIX, w) for w in dups]
+    for w in id_notes:
+        _echo_captured(f"{ATTENTION_PREFIX} {name}: crypto sends: {w}",
+                       indent="", file=sys.stderr)
+    if problems or id_notes or booked:
+        _write_atomic(diag, "".join(_sends_line(p, name, m) + "\n"
+                                    for p, m in problems + [
+                                        ("note:", w) for w in notes] + [
+                                        (ATTENTION_PREFIX, w)
+                                        for w in id_notes])
+                      + "".join(ln + "\n" for ln in booked),
+                      encoding="utf-8")
+    else:
+        diag.unlink(missing_ok=True)
+    return problems
 
 
 def _send_decisions(country: str) -> List[str]:
@@ -785,9 +912,32 @@ def _crypto_sends_problems(name: str, adoc: Dict[str, Any]) -> List[str]:
     return out
 
 
+def _sends_files(root: Path, cfg: Dict[str, Any]) -> List[Path]:
+    """Every crypto account's sends.json (lib/crypto_sends MANIFEST_NAME):
+    the decisions the crypto-sends stage and the pairing of the moves
+    between your accounts read, and may rewrite (an answer at the prompt,
+    a send's id moved: crypto_sends.migrate_saved_ids)."""
+    from taxjson.lib import crypto_sends as CS
+    return [_PL.inputs_dir(root) / a / CS.MANIFEST_NAME for a in CS.crypto_accounts(cfg)]
+
+
 def _stage_crypto_sends(root: Path, name: str, interactive: bool,
                         strict: bool = False) -> None:
-    """`tjs run` hook for a crypto account, right after the parse:
+    """`tjs run` hook for a crypto account, right after the parse
+    (_crypto_sends_stage), what it writes of the decisions files (every
+    crypto account's sends.json, this account's crypto_sends.tt) the run's
+    own write, no edit (lib/checklist RUN_WRITES, TJ-5994)."""
+    from taxjson.lib import crypto_sends as CS
+    from taxjson.lib.checklist import RUN_WRITES
+    cfg = load_config(root, missing_ok=True)
+    with RUN_WRITES.watch(root, _sends_files(root, cfg) + [CS.tt_path(root, name)]):
+        _crypto_sends_stage(root, name, interactive, strict, cfg)
+
+
+def _crypto_sends_stage(root: Path, name: str, interactive: bool, strict: bool,
+                        cfg: Dict[str, Any]) -> None:
+    """`tjs run` hook for a crypto account, right after the parse (`cfg`:
+    taxjson.toml as _stage_crypto_sends read it):
     prompt for undecided sends at a TTY (else one note line), then
     refresh the generated crypto_sends.tt from the saved decisions.
 
@@ -799,7 +949,6 @@ def _stage_crypto_sends(root: Path, name: str, interactive: bool,
     step read them), and `run --strict` stops on it and on an undecided
     send (A2-0112, A2-0127, A2-0362)."""
     from taxjson.lib import crypto_sends as CS
-    cfg = load_config(root, missing_ok=True)
     cache = root / "work"
     _diag = cache / f"{name}_crypto_sends.diag"
     # Another crypto account not parsed yet, or parsed before its
@@ -814,6 +963,10 @@ def _stage_crypto_sends(root: Path, name: str, interactive: bool,
     # could not book, ATTENTION for the rest — written to
     # work/<acct>_crypto_sends.diag for the .sum and run-clean.
     _problems: List[Tuple[str, str]] = []
+    # Notes kept with them: the file written without an unpriced send.
+    _notes: List[str] = []
+    # {send id: its export row's key} (crypto_sends.build_report).
+    _row_keys: Dict[str, str] = {}
     _dups: List[str] = []
     # Said and kept in the .sum, but not a --strict stop: a coin priced
     # under its default Yahoo id while the price cache holds a numbered
@@ -821,7 +974,8 @@ def _stage_crypto_sends(root: Path, name: str, interactive: bool,
     _price_fn = CS.yahoo_usd_price(root)
     try:
         report = CS.build_report(root, cfg, files, _price_fn,
-                                 want=name, exports_only=True)
+                                 want=name, exports_only=True,
+                                 row_keys=_row_keys)
         adoc = report["accounts"].get(name)
         if adoc is None:
             _diag.unlink(missing_ok=True)
@@ -833,7 +987,8 @@ def _stage_crypto_sends(root: Path, name: str, interactive: bool,
                                        _country(cfg.get("settings")),
                                        "gift") is None):
                 report = CS.build_report(root, cfg, files, _price_fn,
-                                         want=name, exports_only=True)
+                                         want=name, exports_only=True,
+                                         row_keys=_row_keys)
                 adoc = report["accounts"][name]
         if unparsed:
             _problems.append((ATTENTION_PREFIX,
@@ -875,8 +1030,11 @@ def _stage_crypto_sends(root: Path, name: str, interactive: bool,
             status, dups = _crypto_sends_tt(root, name, report)
         except CS.UnpricedSends as e:
             status, dups = getattr(e, "status", ""), getattr(e, "dups", [])
-            # A declared disposition the run could not book (R1-104).
-            _problems.append((UNBOOKED_PREFIX, str(e)))
+            # A declared disposition the run could not book (R1-104),
+            # each named by its export row (TJ-5663).
+            _unp, _n = _unpriced_lines(root, name, report, e, _row_keys)
+            _problems += _unp
+            _notes += _n
         _tt_shown = _sends_tt_shown(root, name)
         if status == "written":
             _step(f"Writing crypto sends {_tt_shown}")
@@ -912,27 +1070,13 @@ def _stage_crypto_sends(root: Path, name: str, interactive: bool,
                   f"still booked as it was" if tt.exists() else "")
                + ". `run --strict` refuses this.")
         _problems.append((UNBOOKED_PREFIX, msg))
-    for _p, w in _problems:
-        _echo_captured(f"{_p} {name}: crypto sends: {w}", indent="",
-                       file=sys.stderr)
-    for w in _dups:
-        _echo_captured(f"{ATTENTION_PREFIX} {w}", indent="",
-                       file=sys.stderr)
-    _problems += [(ATTENTION_PREFIX, w) for w in _dups]
+    # A send a .tt line books by its row key: a note, not a problem.
+    _problems, _booked = _book_sends_by_hand(root, name, _problems)
     # (a stand-in price function, as in tests, has no .attention)
     _id_notes = [f"crypto id: {w}"
                  for w in getattr(_price_fn, "attention", ())]
-    for w in _id_notes:
-        _echo_captured(f"{ATTENTION_PREFIX} {name}: crypto sends: {w}",
-                       indent="", file=sys.stderr)
-    if _problems or _id_notes:
-        _write_atomic(_diag, "".join(f"{p} {name}: crypto sends: {m}\n"
-                                     for p, m in _problems + [
-                                         (ATTENTION_PREFIX, w)
-                                         for w in _id_notes]),
-                      encoding="utf-8")
-    else:
-        _diag.unlink(missing_ok=True)
+    _problems = _keep_crypto_sends_lines(name, _diag, _problems, _notes,
+                                         _booked, _dups, _id_notes)
     if strict and _problems:
         _die(f"--strict: {name}: crypto sends: {len(_problems)} "
              f"problem(s) above would leave the books wrong — aborting")
@@ -1052,12 +1196,32 @@ def _parse_rates(broker: str, rates: Optional[Path]) -> List[Path]:
     return [p] if p.is_file() and p.stat().st_size else []
 
 
-def _books_left(cache: Path, name: str) -> bool:
-    """Whether account `name`'s books from earlier runs stay in work/: there,
-    and not this full run's to remove (the last run listed them: stage_sweep
-    removes them before any report reads them and says so, TJ-4270)."""
-    return (cache / f"{name}_base.json").exists() and not (
-        run_state.current.full_run and bool(ST.swept_accounts(cache, [name])))
+def _books_left(cache: Path, name: str) -> str:
+    """What the run says of account `name`'s books from earlier runs
+    (report_model `account_books`) that stay in work/, "" when none do.
+    Those the last run listed as the account's (stage_table `listed_as`, as
+    the sweep takes them), or a run that stopped or failed wrote, a full
+    run's stage_sweep removes
+    before any report reads them and says so (TJ-4270, TJ-6038); a run with
+    --account leaves them, for the next full run that builds an account's
+    books (one that builds none returns before its sweep). Any other no run
+    removes or vouches for: the views count them, and the filing commands
+    refuse them (lib/checklist `gains_problems`, `unlisted-books`), as this
+    says, with the same fix (TJ-6185)."""
+    from taxjson.lib.report_model import account_books, unlisted_books_do
+    stopped = ST.unfinished(cache, [name])
+    books = account_books(cache, name)
+    if left := [n for n in books
+                if not ST.listed_as(cache, f"work/{n}") and f"work/{n}" not in stopped]:
+        return (f"Its books in work/ from earlier runs STILL EXIST: "
+                f"{', '.join(f'work/{n}' for n in left)}. No run lists them, so this one "
+                f"neither removes them nor vouches for them: the views still count them and "
+                f"the filing commands refuse them until you "
+                f"{unlisted_books_do(cache.parent, {name: left})}.")
+    return (f"Its books in work/ from earlier runs STILL EXIST: "
+            f"{', '.join(f'work/{n}' for n in books)}. The views still count them until a "
+            f"full `tjs run` (no --account) that builds at least one account's books "
+            f"removes them.") if books and not run_state.current.full_run else ""
 
 
 def stage_account(name: str, acfg: Mapping[str, Any], settings: Settings,
@@ -1067,14 +1231,19 @@ def stage_account(name: str, acfg: Mapping[str, Any], settings: Settings,
                   incomplete_history: Optional[Path] = None,
                   no_input: bool = False,
                   strict: bool = False,
-                  parse_only: bool = False,
-                  ) -> Optional[Dict[str, Path]]:
+                  parse_only: bool = False, corp_only: bool = False,
+                  merge_first: bool = False,
+                  ) -> Optional[Dict[str, Any]]:
     """Full per-account pipeline. Returns {base, gains, sum} paths, or None
     when the account has no inputs yet (a configured-but-unpopulated account,
-    e.g. straight after `tjs init`) — that's a warn-and-skip, not a fatal
-    error, so the other accounts still run. `parse_only`: stop after the
-    broker parse (returns None) — cmd_run parses every crypto account
-    first so each one's sends pair against current arrivals."""
+    e.g. straight after `tjs init`): a warn-and-skip, so the other accounts
+    still run. `parse_only`: stop after the broker parse (None; cmd_run parses
+    every crypto account first, for its sends); `corp_only`: after the corporate
+    actions (None, or PendingElectionsError: run._elections_pending);
+    `merge_first`: an account whose [[distributions]] apply stops after its
+    merge, and returns {"books": what builds the rest}, called with the
+    taxable accounts merged and the registered book once every taxable
+    account is merged (run._run_taxable; `_account_books`)."""
     acct_dir = inputs_dir / name
     if not acct_dir.exists():
         # Once per run: the first pass stages the account too. The
@@ -1122,15 +1291,10 @@ def stage_account(name: str, acfg: Mapping[str, Any], settings: Settings,
         if _pos_only:
             _report_detection(name, _pos_only, cache)
         _details = []
-        if _books_left(cache, name):
-            # Inputs emptied but artifacts persist: every aggregate
-            # keeps counting the account's OLD books with only this
-            # line as the signal (2026-09 audit).
-            _details.append(
-                f"Its work/ artifacts from previous runs STILL EXIST and "
-                f"are still counted by sum/fees/reports — delete "
-                f"work/{name}_* and reports/{name}* if the account is "
-                f"truly gone.")
+        if _left := _books_left(cache, name):
+            # Inputs emptied but books persist that no run lists (2026-09
+            # audit, TJ-6185): the views count them, the filing commands refuse them.
+            _details.append(_left)
         # The folder as configured (../inputs/margin with exports shared
         # by every year, never the year folder's own: backlog TJ-0133).
         _say_once(("no-inputs", name),
@@ -1177,7 +1341,7 @@ def stage_account(name: str, acfg: Mapping[str, Any], settings: Settings,
               f"{'sends' if is_crypto else 'transfers'} between your "
               f"accounts)")
     else:
-        _step(f"{name}  ({_kind})")
+        _step(f"{name}  ({_kind}" + (", corporate actions first)" if corp_only else ")"))
     # How each input CSV was routed: one line per file (owner request —
     # detection must be visible, never a silent file-name guess).
     _report_detection(name, _detected, cache)
@@ -1230,17 +1394,14 @@ def stage_account(name: str, acfg: Mapping[str, Any], settings: Settings,
     # whole file from the books. Read from the persisted .diag on EVERY
     # run — cached or not — so the console warning and the --strict
     # gate cannot be skipped by a warm cache (R1-247).
+    from taxjson.lib.sum_lines import empty_exports
     _empty_files: List[str] = []
     for _out in parsed:
         _d = _out.with_name(_out.name + ".diag")
         try:
-            _lines = _d.read_text(errors="replace").splitlines()
+            _empty_files += empty_exports(_d.read_text(errors="replace"))
         except OSError:
             continue
-        for _ln in _lines:
-            _m = _ZERO_TX_RE.match(_ln.strip())
-            if _m:
-                _empty_files.append(_m.group(1))
     if _empty_files:
         _which = ", ".join(f"inputs/{name}/{f}" for f in _empty_files)
         if strict:
@@ -1259,15 +1420,7 @@ def stage_account(name: str, acfg: Mapping[str, Any], settings: Settings,
                       "`run --strict` refuses this.", prog=_PROG)
 
     if parse_only:
-        # The transfer evidence of an export REMOVED from inputs/ must
-        # not pair or book anything in this run (re-audit A2-1026; the
-        # sweep below removes the rest of its artifacts).
-        for _b in ("kraken", "coinbase"):
-            _side = cache / f"{name}_{_b}_transfers.json"
-            if _b not in grouped and _side.exists():
-                _side.unlink()
-                _say("note", f"removed stale work/{_side.name} (its input "
-                     f"files are gone)", indent="  ", file=sys.stdout)
+        _drop_gone_exchange_evidence(name, cache, grouped, acct_dir)
         return None
 
     # 1a. Two listings of one security joined by their transfer journal
@@ -1304,8 +1457,7 @@ def stage_account(name: str, acfg: Mapping[str, Any], settings: Settings,
         # No election rules for this jurisdiction, so the stage below is
         # skipped — but broker parsers (RBC in particular) still SKIP
         # merger/CIL rows on the assumption that corp-actions consumes
-        # them. With neither owner, those share movements would silently
-        # vanish from the books. Say so loudly.
+        # them: with neither owner, those share movements would vanish.
         _say("warning", f"country={country!r} has no corp-action "
              f"election rules — merger/reorg rows in "
              f"{', '.join(corp_brokers)} files for account {name!r} are "
@@ -1317,8 +1469,7 @@ def stage_account(name: str, acfg: Mapping[str, Any], settings: Settings,
     if not is_crypto and _country_has_corp_rules(country):
         manifest_path = _resolve_manifest(acct_dir, cache, name, create=True)
         _ctx.manifest = manifest_path
-        # The corp row: its UNBOOKED and two-statement ATTENTION lines
-        # echoed on every run and refused by --strict.
+        # The corp row (its UNBOOKED / ATTENTION lines echoed; --strict refuses).
         corp_files = [ST.output(j)
                       for j in ST.execute(_STAGES, _ctx, "corp")]
         from taxjson.lib.corp_actions import declared_zero_value_ids
@@ -1327,6 +1478,8 @@ def stage_account(name: str, acfg: Mapping[str, Any], settings: Settings,
             declared_zero_value_ids(manifest_path))
         if not is_taxable:
             _note_sheltered_defaults(name, corp_files)
+    if corp_only:       # (no book of the account is built)
+        return None
 
     # 3. starting-position .tt files. Their converted JSON lives in its
     # own `<acct>_tt_<stem>` namespace: `<acct>_<stem>` collided with
@@ -1401,7 +1554,6 @@ def stage_account(name: str, acfg: Mapping[str, Any], settings: Settings,
 
     # 4. merge → base.json (crypto path differs: needs fill-crypto mid-stream)
     _ctx.own.sources = sources
-    base_json = cache / f"{name}_base.json"
     if is_crypto:
         _refuse_crypto_openings(name, tt_jsons, _parsed_by)
         # The crypto chain's rows: merged, sorted, mapped through the
@@ -1419,11 +1571,44 @@ def stage_account(name: str, acfg: Mapping[str, Any], settings: Settings,
         # late-published ROC factors) never appear in broker CSVs;
         # taxjson.toml's [[distributions]] turn them into ADJUST rows.
         # Taxable books only — sheltered ACB is moot. (taxjson.toml is
-        # every stage's implicit dep — needs_rebuild.) The base row: a
+        # every stage's implicit dep — needs_rebuild.) With them, the
+        # merged row merges and the base row applies them once every
+        # taxable account is merged (`_account_books`). The base row: a
         # validation ERROR in its .diag said on every run, refused by
         # --strict.
         _ctx.dists = is_taxable and _config_has_distributions()
-        ST.execute(_STAGES, _ctx, "base")
+        ST.execute(_STAGES, _ctx, "merged" if _ctx.dists else "base")
+
+    def books(peers: Sequence[str] = (), sheltered: Optional[Path] = None,
+              again: str = "") -> Dict[str, Any]:
+        return _account_books(_ctx, corp_files, reports_dir, peers=peers,
+                              sheltered=sheltered, again=again)
+    if merge_first and _ctx.dists:
+        return {"books": lambda p, s: books(p, s, f"{name}  ({_kind}, [[distributions]] and gains)")}
+    return books()
+
+
+def _account_books(_ctx: ST.StageCtx, corp_files: List[Path], reports_dir: Path, *,
+                   peers: Sequence[str] = (), sheltered: Optional[Path] = None,
+                   again: str = "") -> Dict[str, Any]:
+    """An account's books from its merge on (stage_account): the
+    [[distributions]] applied where they apply (the base row, on a context
+    whose peers are the taxable accounts merged and whose registered book
+    is `sheltered`), the merge's echoes, the gains, the native books and
+    the renders. Returns stage_account's paths. `again`: the account's
+    header, said again where every taxable equity account was merged since
+    its own header (`merge_first`), so its steps never run under another
+    account's."""
+    if again:
+        _step(again)
+    name, cache, is_crypto = _ctx.account, _ctx.work, _ctx.crypto
+    a = _ctx.own
+    country, base_currency, ticker_map, grouped = (a.country, a.base_currency,
+                                                   _ctx.ticker_map, _ctx.grouped)
+    base_json = cache / f"{name}_base.json"
+    if _ctx.dists:
+        from dataclasses import replace as _replace
+        ST.execute(_STAGES, _replace(_ctx, peers=tuple(peers), sheltered=sheltered), "base")
 
     # Cross-file dedup ambiguities (bin/taxjson_sort.plan_dedup, audit
     # R1-296): echoed from the persisted .diag on EVERY run, cached or
@@ -1528,15 +1713,81 @@ def stage_account(name: str, acfg: Mapping[str, Any], settings: Settings,
             "--trades", str(base_json), str(gains_json)]
 
     # 6. the renders (TJ-1828): the holdings handoff and the summary, each
-    # built and its step said every run. The report
+    # built and its step said every run (the summary after the box 18
+    # split: stage_sums). The report
     # model is rendered once the passes across accounts ran (stage_report).
     _ctx.own.holdings_cmd = holdings_cmd
-    ST.execute(_STAGES, _ctx, "crypto_holdings" if is_crypto else "holdings",
-               "sum")
+    ST.execute(_STAGES, _ctx, *_account_renders(is_crypto))
     sum_path = reports_dir / f"{name}.sum"
 
     return {"base": base_json, "gains": gains_json, "sum": sum_path,
             "holdings_cmd": holdings_cmd, "stage_ctx": _ctx}
+
+
+def _account_renders(is_crypto: bool) -> Tuple[str, ...]:
+    """The rows stage_account renders last: the holdings handoff, and the
+    summary unless taxjson.toml names T5 box 18 capital-gains dividends
+    (run_state `box18`): the summary reads their split, made once every
+    account's books are built, and is rendered then (stage_sums,
+    TJ-5651)."""
+    return (("crypto_holdings" if is_crypto else "holdings",)
+            + (() if run_state.current.box18 else ("sum",)))
+
+
+def stage_sums(outputs: Iterable[Dict[str, Any]]) -> None:
+    """Each account's .sum stage_account left for the box 18 split
+    (`_account_renders`), from what it returned, in the run's order."""
+    for out in outputs:
+        ST.execute(_STAGES, out["stage_ctx"], "sum")
+
+
+def _box18_flags(i: ST.Inst) -> List[str]:
+    """The summary tools' flags for the run's box 18 split (the box18
+    row's output, when taxjson.toml names entries): each payment's T5 box
+    18 part of the account's dividends, shown beside them (TJ-5651)."""
+    if not ST.box18(i):
+        return []
+    return ["--box18", str(ST.output(ST.Inst("box18", i.ctx))),
+            "--account", i.account]
+
+
+def _box18_of(i: ST.Inst) -> Optional[Dict[str, float]]:
+    """{row id: its box 18 part} of the account's dividends from the run's
+    split (the box18 row), None when taxjson.toml names no entry."""
+    if not ST.box18(i):
+        return None
+    from taxjson.lib import cg_dividends as CGD
+    return CGD.read_split(ST.output(ST.Inst("box18", i.ctx))).of_account(i.account)
+
+
+def _drop_gone_exchange_evidence(name: str, cache: Path, grouped: Mapping[str, Any],
+                                 acct_dir: Path) -> None:
+    """The transfer evidence of an exchange export REMOVED from inputs/
+    must not pair or book anything in this run (re-audit A2-1026; the
+    stale-parse sweep removes the rest of its artifacts): removed only as
+    its own record says taxjson wrote it, else moved to work/kept/ and
+    named, never removed (TJ-6194)."""
+    for _b in ("kraken", "coinbase"):
+        _side = cache / f"{name}_{_b}_transfers.json"
+        if _b in grouped or not _side.exists():
+            continue
+        if ST.vouched_for(_side):
+            _side.unlink()
+            _say("note", f"removed stale work/{_side.name} (its input "
+                 f"files are gone)", indent="  ", file=sys.stdout)
+            continue
+        try:
+            _to = ST.move_aside(cache, _side)
+        except OSError as e:
+            _die(f"cannot move work/{_side.name} to work/{ST.KEPT_DIR}/: "
+                 f"{e.strerror or e}",
+                 f"Its exports are gone from {_PL.shown(acct_dir, cache.parent)}/ "
+                 f"and no record shows taxjson wrote it as it is: move it out "
+                 f"of work/, then run again.")
+        _say("note", f"moved work/{_side.name} (its input files are gone; "
+             f"no record shows taxjson wrote it as it is) to "
+             f"work/{ST.KEPT_DIR}/{_to.name}; taxjson reads nothing there "
+             f"and deletes nothing there", indent="  ", file=sys.stdout)
 
 
 def _sweep_stale_parses(name: str, cache: Path, present: Set[str],
@@ -1569,6 +1820,7 @@ def _sweep_stale_parses(name: str, cache: Path, present: Set[str],
              and not p.name[len(name):].endswith(not_parses)]
     moved: List[str] = []
     left: List[str] = []
+    _records = ST._has_records(cache)
 
     def _say_moved() -> None:
         if moved:
@@ -1594,11 +1846,30 @@ def _sweep_stale_parses(name: str, cache: Path, present: Set[str],
             moved.append(f"{_rel} -> work/{ST.KEPT_DIR}/{_to.name} ({_why})")
         else:
             for _victim in (_stale, _stale.with_name(_stale.name + ".diag")):
-                if _victim.exists():
-                    _victim.unlink()
-                    _say("note", f"removed stale work/{_victim.name} (its "
-                         f"input files are gone)", indent="  ",
-                         file=sys.stdout)
+                if not _victim.exists():
+                    continue
+                if _victim != _stale and _records and not ST.vouched_for(_victim):
+                    # The parse's .diag only by its own record, never the
+                    # parse's: one of yours there goes aside (TJ-6194). (A
+                    # work/ with no records at all, an older taxjson's, goes
+                    # by the names: stage_table `stale_parse_fates`.)
+                    from taxjson.lib.records import read_record
+                    _vwhy = ST.OTHER_BYTES if read_record(_victim) is not None else ST.NO_RECORD
+                    try:
+                        _to = ST.move_aside(cache, _victim)
+                    except OSError as e:
+                        _say_moved()
+                        _die(f"cannot move work/{_victim.name} to work/{ST.KEPT_DIR}/: "
+                             f"{e.strerror or e}",
+                             f"No export in {inputs}/ makes it now and no record shows "
+                             f"taxjson wrote it as it is: taxjson reads and deletes only "
+                             f"what it wrote. Move it out of work/, then run again.")
+                    moved.append(f"work/{_victim.name} -> work/{ST.KEPT_DIR}/{_to.name} ({_vwhy})")
+                    continue
+                _victim.unlink()
+                _say("note", f"removed stale work/{_victim.name} (its "
+                     f"input files are gone)", indent="  ",
+                     file=sys.stdout)
     _say_moved()
     if left:
         _say("note", f"left {_count_noun(len(left), 'entry', 'entries')} "
@@ -1648,11 +1919,104 @@ class _AccountRun:
     fills: bool = False
 
 
+def _rates_kept(rates_path: Path, failed: str) -> None:
+    """A refresh of the rates failed (`failed`: why): the file there is kept
+    only when the record of the run that completed and wrote it holds its
+    bytes (lib/records `vouched`, completed: its `out`; never the note of a
+    run that stopped, `pending`). Other bytes (edited, restored or copied in
+    since, or an older taxjson's with no record) would reach every converted
+    figure with only a warning: the run stops, exit 2, naming the file
+    (TJ-6184); a run whose refresh succeeds moves it to work/kept/
+    (`_rates_ours`). Bytes a run's note holds alone (STOPPED: a run that
+    stopped wrote them, or an older taxjson noted those it kept after its
+    own refresh failed) are said so, and a run online writes the rates over
+    them, its note vouching for them (TJ-6188, TJ-6213)."""
+    from taxjson.lib import records as _R
+    got = _R.vouched(rates_path, completed=True)
+    if got == _R.OK:
+        return
+    shown = _PL.shown(rates_path, rates_path.parent.parent)
+    if got == _R.STOPPED:
+        _die_input(f"FX rate refresh failed ({failed}), and {shown} is noted only by a "
+                   f"`tjs run` that did not complete: its rates are not used",
+                   "A refresh that fails keeps only the rates of a run that completed: "
+                   "these a run that stopped wrote (or an older taxjson kept after its own "
+                   "refresh failed).",
+                   "Run `tjs run` again online: it writes the rates anew.")
+    _die_input(f"FX rate refresh failed ({failed}), and {shown} is not the file taxjson "
+               f"wrote: its rates are not used",
+               "No record of taxjson's holds its bytes as a completed run's: edited, "
+               "restored or copied in since, written by a taxjson that kept no record, or "
+               "by a run that stopped.",
+               f"Run `tjs run` again online: it moves the file to work/{ST.KEPT_DIR}/ "
+               "and writes the rates anew.")
+
+
+def _rates_ours(rates_path: Path) -> None:
+    """Before a refresh writes work/to_base.csv: a file there whose bytes no
+    record of taxjson's holds (lib/records `vouched`, the reading `tjs clean`
+    and the filing commands give it: a completed run's `out`, or the note of a
+    run that stopped after writing it, `pending`; a record read as a regular
+    file, a sha256 each), a link, or no regular file is moved to work/kept/,
+    as the sweeps move what they cannot vouch for (stage_table `move_aside`,
+    TJ-5274), named with where it went in the words of a report the run
+    moves from its place (stage_table `moved_aside_text`, `aside_why`): the
+    rates are written beside it, and no bytes of yours are written over
+    (TJ-6212). An empty file holds nothing
+    to keep. A move that fails stops the run, naming the file."""
+    from taxjson.lib import records as _R
+    got = _R.vouched(rates_path)
+    if got in (_R.OK, _R.ABSENT) or (got != _R.LINK and rates_path.is_file()
+                                    and rates_path.stat().st_size == 0):
+        return
+    root = rates_path.parent.parent
+    shown, why = _PL.shown(rates_path, root), ST.aside_why(got, rates_path)
+    try:
+        to = ST.move_aside(rates_path.parent, rates_path)
+    except OSError as e:
+        _die(f"cannot move {shown} to work/{ST.KEPT_DIR}/: {e.strerror or e}",
+             f"No record of taxjson's holds its bytes ({why}): the run writes the rates "
+             f"only over its own. Move it out of work/, then run again.")
+    # (said as the run says a report it moves from its place: one sayer)
+    _say("note", ST.moved_aside_text(shown, _PL.shown(to, root), why),
+         indent="  ", file=sys.stdout)
+
+
+def _rates_shorter(rates_path: Path, currencies: Sequence[str], parts: Sequence[bytes]) -> str:
+    """Why the helper's answer (`parts`, one block per currency) is shorter
+    than taxjson's own rates file there ("" when it is not, or when the file
+    is no file a record of taxjson's holds: `_rates_ours` moves that aside):
+    a currency's rows, or the source's own rates (lib/exchange_rates
+    `rate_ends`), end before the file's (TJ-6213)."""
+    from taxjson.lib import records as _R
+    from taxjson.lib.exchange_rates import rate_ends
+    if _R.vouched(rates_path) != _R.OK:
+        return ""
+    file_ends = rate_ends(rates_path.read_text(encoding="utf-8", errors="replace"))
+    for cur, block in zip(currencies, parts):
+        was = file_ends.get(cur.upper())
+        now = rate_ends(block.decode("utf-8", errors="replace")).get(cur.upper())
+        now_last, now_pub = (now.last, now.published or "") if now else ("", "")
+        if was and (now_last < was.last or now_pub < (was.published or "")):
+            return (f"its {cur} rates end on {now_last or 'no day'}, published to "
+                    f"{now_pub or 'none'}; the file's on {was.last}, published to "
+                    f"{was.published}")
+    return ""
+
+
 def _rates_build(i: ST.Inst, _r: ST.Ready) -> bool:
     """The rates row (stage_currency_rates): each source currency's rates
-    into to_base.csv, and the window they start at stamped. False: a file
-    built with no window, or kept after a refresh failed (unmarked here),
-    is not vouched for on the row's own grounds."""
+    into to_base.csv (none: an empty file, the mark that the project
+    converts nothing), and the window they start at stamped. With a file
+    there that holds rates, an answer that ends before taxjson's own file
+    (`_rates_shorter`, TJ-6213) never replaces it, and a refresh that fails (a
+    helper that stops) keeps the whole file, as before, only when taxjson wrote it
+    (`_rates_kept`), and marks the books not clean until a
+    run refreshes the rates (run_state `rates_kept`, in this run's list:
+    they are an earlier run's, and may end before the dates the books need,
+    TJ-6184; their record stays as the run that wrote them left it). False: a file
+    built with no window, or kept after a refresh failed (unmarked: no note
+    of its bytes, `execute`), is not vouched for on the row's own grounds."""
     c = i.ctx
     rates_path = ST.output(i)
     base, start = c.settings.base_currency, c.window
@@ -1661,6 +2025,7 @@ def _rates_build(i: ST.Inst, _r: ST.Ready) -> bool:
     from taxjson.lib.offline import offline_enabled
     # Offline the helper reads its cache only: no download to announce.
     _fetch = ("Loading cached" if offline_enabled() else "Downloading")
+    src = ""
     try:
         for src in c.currencies:
             _step(f"{_fetch} {src} → {base} rates")
@@ -1669,22 +2034,47 @@ def _rates_build(i: ST.Inst, _r: ST.Ready) -> bool:
                 + (["--start", start] if start else [])))
     except Exception as exc:
         # A refresh attempt (e.g. offline, yfinance hiccup) must not turn a
-        # usable-if-aging rates file into a hard failure — but say so
-        # loudly: rows past the file's coverage convert at --default-rate.
-        if had_previous:
-            _say("warning", f"FX rate refresh failed ({exc}); keeping the "
-                 f"existing to_base.csv",
-                 "Transactions dated after its coverage (beyond its last "
-                 "rate and the look-back) have no rate and stop the "
-                 "conversion — re-run online to refresh.", prog=_PROG)
-            unmark(rates_path)        # the old file is not vouched for
-            return False
-        raise
+        # usable rates file into a hard failure, nor an edited one into
+        # figures (`_rates_kept`). With no rates there: the failure.
+        if not had_previous:
+            raise
+        why = (f"{src}: taxjson-to-base-curr {src} {base} exited {exc.returncode}"
+               if isinstance(exc, subprocess.CalledProcessError) else f"{src}: {exc}")
+        _rates_kept(rates_path, why)
+        run_state.current.rates_kept = why
+        _say("warning", f"FX rate refresh failed ({why}); keeping the existing to_base.csv",
+             "Its rates are an earlier run's and may end before the dates the books "
+             "need: the filing commands refuse the books until a run refreshes them — "
+             "re-run online.", prog=_PROG)
+        unmark(rates_path)        # the old file is not vouched for again
+        return False
+    # Offline, or after a download that failed (a warning, exit 0), the helper
+    # answers from its rate cache: an answer that ends before taxjson's own
+    # file never replaces it (TJ-6213). The books are as that file's last run
+    # left them: clean, unless a row is dated after its last published rate
+    # (lib/report_model `rates_after_published`, read by every check of the
+    # books, its year's); a file a run that stopped left is refused as a failed refresh's
+    # (`_rates_kept`).
+    shorter = _rates_shorter(rates_path, c.currencies, parts) if had_previous else ""
+    if shorter:
+        _rates_kept(rates_path, shorter)
+        _say("note", f"kept {_PL.shown(rates_path, rates_path.parent.parent)}: the refresh "
+             f"gave less ({shorter}); offline, or after a download that failed, the "
+             f"rates come from the rate cache", indent="  ", file=sys.stdout)
+        unmark(rates_path)
+        return False
     # Atomic: to_base.csv is mtime-cached, so a kill mid-write must never
     # leave a fresh-looking empty/partial rates file (every later run would
     # silently fall back to the default FX rate).
     from taxjson.lib.safe_write import write_atomic
+    _rates_ours(rates_path)
     write_atomic(rates_path, b"".join(parts))
+    if not offline_enabled():
+        # When each source answered: asked again for a published rate only
+        # after RATES_ASK_AGAIN (pipeline/inputs `_rates_asked`, TJ-6213).
+        import time
+        _write_work_stamp(c.work / RATES_ASKED_STAMP, "".join(
+            f"{cur.upper()} {int(time.time())}\n" for cur in c.currencies))
     stamp = c.work / RATES_START_STAMP
     if start:
         _write_work_stamp(stamp, start + "\n")
@@ -1809,12 +2199,144 @@ def _parse_build(i: ST.Inst, r: ST.Ready) -> None:
             missing_ok=True)
     run_state.current.parsed.pop(out, None)
     run_to_file(cmd, out)
+    _mark_booked_rows(c, out, of_parse=True)
     run_state.current.parsed[out] = (_reads, _parse_outputs(out))
     # Surface per-file transaction counts (and any 0-tx
     # warnings) inline so the user can sanity-check at a
     # glance that each CSV contributed the expected number
     # of rows.
     echo_parse_stats(out, csvs)
+
+
+def _mark_booked_rows(c: ST.StageCtx, out: Path, *, of_parse: bool = False) -> None:
+    """The rows of the parse `out` (`of_parse`) or of the corporate-action
+    stage `out` that a .tt row line of the account books by hand (its
+    `row=` key, lib/booked_rows): their UNBOOKED lines become `note: booked
+    by hand` lines in the stage's .diag before
+    anything reads it (the console, `--strict`, the .sum, the checklist's
+    run-clean step, close-year). A parse's row of another export with the
+    booked row's cells is booked by the line too where the parse's dedup
+    reads the two exports as copies of one account's statement
+    (bin/taxjson_sort `export_pairs`), and the console says so; any other
+    stays UNBOOKED (TJ-6004), a line under it naming the booked row where
+    the two are one broker account's exports, and two lines that book such
+    a pair are an ATTENTION line unless the statements' periods do not
+    meet (lib/booked_rows `twin_text`, `twice_text`; the periods
+    `_export_periods`). Two lines that book one row, or a row and
+    its copy, stop the run (backlog TJ-5652), and so does a line that
+    books a commission refund's row with another action, amount, sign or
+    currency (TJ-5689)."""
+    from taxjson.lib import booked_rows as BR
+    from taxjson.lib.cash_events import unbooked_refunds
+    try:
+        bookings = BR.read_bookings(
+            _account_tt_files(c.own.acct_dir, c.work, c.account), c.account)
+    except BR.BookedRowError as e:
+        _die(str(e), *e.details)
+    if not bookings:
+        return
+    diag = out.with_name(out.name + ".diag")
+    try:
+        text = diag.read_text(errors="replace")
+    except OSError:
+        return
+    bad = BR.misbooked_refunds(bookings, unbooked_refunds(out))
+    if bad:
+        _die(f"{len(bad)} .tt line(s) book a commission refund with another action, "
+             f"amount, sign or currency — aborting", *bad,
+             "Correct each line (`ADJUST <date> <time> <SYMBOL> <CUR> <minus the "
+             "refund> row=<key>`) and run `tjs run` again.",
+             "A rebate that refunds several trades: keep one line with the row's key "
+             "and the whole amount, on one of the trades, and add lines without `row=` "
+             "that move the other trades' shares of it: `ADJUST <date> <time> <THAT "
+             "SYMBOL> <CUR> <share>` (a plus) and `ADJUST <date> <time> <OTHER SYMBOL> "
+             "<CUR> -<share>` for each other trade.")
+    pairs = None
+    if of_parse:
+        from taxjson.bin.taxjson_sort import export_pairs
+        try:
+            doc_text = out.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            doc_text = None
+        if doc_text is not None:
+            pairs = export_pairs(doc_text, _export_periods(doc_text))
+    try:
+        new = BR.booked_text(text, bookings, pairs)
+    except BR.BookedRowError as e:
+        _die(str(e), *e.details)
+    if new is not None:
+        _write_work_stamp(diag, new, changed_only=True)
+        for said in BR.booked_copies(new):
+            _say_once(("booked-copy", c.account, said), "note", said, indent="  ")
+
+
+def _export_periods(doc_text: str) -> Dict[str, Tuple[str, str]]:
+    """{input path: (first, last) ISO day} of the parse's exports that name
+    their period (lib/export_coverage `export_period`), its stage document
+    `doc_text` naming the broker and the inputs (TJ-6004)."""
+    import json
+    from taxjson.lib.export_coverage import export_period
+    from taxjson.lib.tx_load import strip_json_comments
+    try:
+        meta = json.loads(strip_json_comments(doc_text)).get("metadata") or {}
+    except (ValueError, AttributeError):
+        return {}
+    broker = str(meta.get("source_brokerage") or "")
+    out: Dict[str, Tuple[str, str]] = {}
+    for p in meta.get("input_files") or ():
+        span = export_period(broker, Path(str(p)))
+        if span is not None:
+            out[str(p)] = (span[0].isoformat(), span[1].isoformat())
+    return out
+
+
+def _booking_diags(c: ST.StageCtx) -> List[Path]:
+    """The .diag files whose UNBOOKED lines a .tt `row=` key may book: the
+    account's parses, its corporate-action stages and its crypto sends
+    (backlog TJ-5652, TJ-5663)."""
+    outs = [ST.output(ST.Inst("parse", c, broker=b)) for b in c.grouped]
+    if not c.crypto and _country_has_corp_rules(c.settings.country):
+        outs += [ST.output(ST.Inst("corp", c, broker=b)) for b in c.grouped
+                 if b in CORP_ACTION_BROKERS]
+    return ([d.with_name(d.name + ".diag") for d in outs]
+            + [c.work / f"{c.account}_crypto_sends.diag"])
+
+
+def _refuse_unmatched_bookings(i: ST.Inst) -> None:
+    """A `row=` key of the .tt file `i.tt` that names no row this run's
+    parses (or corporate actions, or crypto sends: `_booking_diags`) of
+    the account left UNBOOKED (lib/booked_rows `unmatched`)
+    stops the run, naming the key and its line: the export's row changed
+    or is gone, or the parser books it now, and the line would book it
+    a second time or book a row that is not there (backlog TJ-5652)."""
+    from taxjson.lib import booked_rows as BR
+    from taxjson.lib.brokerages.base import row_token
+    c = i.ctx
+    assert i.tt is not None
+    try:
+        bookings = BR.read_bookings([i.tt], c.account)
+    except BR.BookedRowError as e:
+        _die(str(e), *e.details)
+    if not bookings:
+        return
+    lost = BR.unmatched(bookings, BR.matched_in(_booking_diags(c)))
+    if not lost:
+        return
+    head = (f"{lost[0].where}: {row_token(lost[0].key)} names no UNBOOKED "
+            f"row of this run" if len(lost) == 1 else
+            f"{len(lost)} .tt row keys name no UNBOOKED row of this run")
+    _die(head, *([f"- {b.where}: {row_token(b.key)}" for b in lost]
+                 if len(lost) > 1 else []),
+         "The export's row changed or is gone: a key is its file and a "
+         "hash of the row's cells, so a row edited or downloaded again "
+         "with another amount, date or action has another key, and a "
+         "row the parser books now has none. Exports whose names show "
+         "alike (an account number masked) are `<name>`, `<name>#2`, ... "
+         "in the order of their file names: adding, removing or renaming "
+         "one renumbers those after it. If the row is still "
+         "UNBOOKED, put the key its UNBOOKED line now prints on the "
+         "line; if the export books it now or it is gone, remove the "
+         "line (or its row=).")
 
 
 def _parse_every_run(i: ST.Inst, _r: ST.Ready) -> None:
@@ -1834,6 +2356,7 @@ def _corp_build(i: ST.Inst, _r: ST.Ready) -> None:
     name, cache, csvs, out = c.account, c.work, c.grouped[broker], ST.output(i)
     manifest_path, ticker_map = c.manifest, c.ticker_map
     assert manifest_path is not None
+    shared = _PL.shared_inputs(cache.parent)
     _codes_state = cache / f"{name}{_symbol_codes_suffix()}"
     _corp_codes = (_codes_state if broker == "questrade"
                    and _codes_state.is_file() else None)
@@ -1858,8 +2381,7 @@ def _corp_build(i: ST.Inst, _r: ST.Ready) -> None:
         # Shared exports: only an answer typed at the prompt
         # is saved there, never a rekey or an auto-election
         # as a side effect of this year's run.
-        ["--decisions-only"] if _PL.shared_inputs(cache.parent)
-        else []) + [
+        ["--decisions-only"] if shared else []) + [
         "--rates", str(a.rates),
         "--base-currency", a.base_currency,
     ] + (["--ticker-map", str(ticker_map)] if ticker_map
@@ -1896,13 +2418,59 @@ def _corp_build(i: ST.Inst, _r: ST.Ready) -> None:
         cmd += ["--no-input"]
     cmd += [str(p) for p in csvs]
     pending_path.unlink(missing_ok=True)   # stale from last run
+    # An answer typed at the prompt is saved into exports every year
+    # shares (--decisions-only: nothing else is saved there).
+    asked_shared = shared and not non_interactive
+    before = _file_bytes(manifest_path) if asked_shared else None
+    # What the tool writes of the elections file (an answer, an
+    # auto-election) is the run's own write, no edit (TJ-5994).
+    from taxjson.lib.checklist import RUN_WRITES
     try:
-        run_to_file(cmd, out,
-                    interactive=not non_interactive)
+        with RUN_WRITES.watch(cache.parent, [manifest_path]):
+            run_to_file(cmd, out, interactive=not non_interactive)
     except subprocess.CalledProcessError as e:
-        if e.returncode == 3 and pending_path.exists():
+        if e.returncode == EXIT_ELECTIONS_REQUIRED and pending_path.exists():
             raise PendingElectionsError(name, pending_path)
         raise
+    finally:
+        # Its UNBOOKED lines name their rows too (a Questrade
+        # distribution chain, a spin-off's cash in lieu): a .tt line
+        # books one by its key, as a parse's row (TJ-5663).
+        _mark_booked_rows(c, out)
+        if asked_shared:
+            _note_prompt_saved(cache.parent, manifest_path, before)
+
+
+def _file_bytes(path: Path) -> Optional[bytes]:
+    """The bytes of `path`, None when it cannot be read (none yet)."""
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+def _note_prompt_saved(root: Path, manifest_path: Path,
+                       before: Optional[bytes]) -> None:
+    """After the corporate-action stage asked at the prompt in a project
+    whose exports every year shares: when an answer was saved there (the
+    elections file changed: the stage's --decisions-only saves nothing
+    else), the note `tjs elections --set` says of the same save (lib/
+    project_layout `shared_decision_note`), once a run (TJ-5951). The
+    tool's own "Elections saved to <file>" named only the file, so the
+    run's one line without --details (`_SHARED_DECISION_SHORT`) says what
+    the save does, not where it is."""
+    if _file_bytes(manifest_path) == before:
+        return
+    note = _PL.shared_decision_note(root, elections=True)
+    if note is not None:
+        _say_once(("shared-decision",), "note", note[0], *note[1],
+                  short=_SHARED_DECISION_SHORT)
+
+
+# The note's one line on the run's console without --details: the line
+# above it, the tool's "Elections saved to <file>", says where (TJ-5951).
+_SHARED_DECISION_SHORT = ("every year reading these exports applies the election "
+                          "saved there on its next run")
 
 
 def _corp_every_run(i: ST.Inst, _r: ST.Ready) -> None:
@@ -1979,6 +2547,9 @@ def _tt_every_run(i: ST.Inst, _r: ST.Ready) -> None:
     # the .sum DIAGNOSTICS).
     assert i.tt is not None
     _echo_tt_totals(i.ctx.account, i.tt, ST.output(i), i.ctx.own.strict)
+    _echo_tt_dust(i.ctx.account, i.tt, ST.output(i), i.ctx.own.strict,
+                  i.ctx.own.country, i.ctx.root)
+    _refuse_unmatched_bookings(i)
 
 
 def _crypto_merged_build(i: ST.Inst, _r: ST.Ready) -> None:
@@ -2048,8 +2619,7 @@ def _crypto_filled_prepare(i: ST.Inst) -> None:
     _cstate = (_cparts[0] if _cparts[1] == "absent"
                else " ".join(_cparts))
     _cstamp = ST.output(ST.Inst("crypto_map", c))
-    if (_read_work_stamp(_cstamp) or "").strip() != _cstate:
-        _write_work_stamp(_cstamp, _cstate + "\n")
+    _write_work_stamp(_cstamp, _cstate + "\n", changed_only=True)
 
 
 def _crypto_filled_build(i: ST.Inst, _r: ST.Ready) -> None:
@@ -2101,11 +2671,9 @@ def _held_openings_arg(i: ST.Inst) -> List[str]:
             if i.ctx.mh is not None else [])
 
 
-def _base_build(i: ST.Inst, _r: ST.Ready) -> None:
-    """The equity merge (taxjson-merge2), and the [[distributions]] applied
-    to it in one atomic publish."""
+def _merge_cmd(i: ST.Inst) -> List[str]:
+    """The equity merge's command (taxjson-merge2), said as a step."""
     c, a = i.ctx, i.ctx.own
-    name, ticker_map, base_json = c.account, c.ticker_map, ST.output(i)
     cmd = _cmd("taxjson-merge2") + [
         "--sort", "--dedup", "--require-inputs",
         "--to", a.base_currency, "--rates", str(a.rates), "--validate",
@@ -2116,24 +2684,65 @@ def _base_build(i: ST.Inst, _r: ST.Ready) -> None:
         # tax year is refused (lib/opening, CA-OPEN-03), dated on
         # the project's tax_date basis (backlog TJ-0961).
         cmd += ["--year", str(a.year), "--tax-date", a.tax_date]
-    if ticker_map:
-        cmd += ["--map", str(ticker_map)]
+    if c.ticker_map:
+        cmd += ["--map", str(c.ticker_map)]
     cmd += _held_openings_arg(i)
     cmd += [str(p) for p in a.sources]
     _step("Sorting, de-duplicating, mapping tickers, converting "
           "currency")
-    if not c.dists:
-        run_to_file(cmd, base_json)
-        return
-    # ONE atomic publish for merge2 + apply-distributions:
-    # publishing merge2's output first and adjusting
-    # in-place meant a failed/interrupted apply left a
-    # fresh-but-unadjusted base that every later --fast
-    # run trusted — the ADJUST rows silently vanished
-    # until an unrelated rebuild (2026-09 audit).
+    return cmd
+
+
+def _merged_build(i: ST.Inst, _r: ST.Ready) -> None:
+    """The equity merge of an account whose [[distributions]] the base row
+    applies once every taxable equity account is merged (the merged row)."""
+    run_to_file(_merge_cmd(i), ST.output(i))
+
+
+def _base_build(i: ST.Inst, r: ST.Ready) -> None:
+    """The equity merge (taxjson-merge2), or, where [[distributions]]
+    apply, the merged row's books with them applied (`_distributions_build`)."""
+    if i.ctx.dists:
+        _distributions_build(i, r)
+    else:
+        run_to_file(_merge_cmd(i), ST.output(i))
+
+
+def _distributions_build(i: ST.Inst, _r: ST.Ready) -> None:
+    """The account's merged books (the merged row's) with taxjson.toml's
+    [[distributions]] applied, in one atomic publish: the record-date count
+    is sized on them with every other taxable equity account's merged
+    books (the context's peers) and the registered ones beside them, so a
+    split another account reports is dated as the gains run across accounts
+    dates it (CA-CORP-12 / US-CORP-13; backlog TJ-6029: sized on the
+    account's own date, 70 shares where the books held 50). The merge's
+    verdict (its .diag) is the base's, as every reader names it."""
+    import shutil
+    c, a = i.ctx, i.ctx.own
+    name, ticker_map, base_json = c.account, c.ticker_map, ST.output(i)
+    merged = ST.output(ST.Inst("merged", c, member=name))
+    others = [m for m in c.peers if m != name]
+    books = ST.beside_books(c, name)
+    _built = {str(Path(p).absolute()) for p in run_state.current.stage_outputs}
+    _old = [b for b in books if str(b.absolute()) not in _built]
+    if run_state.current.full_run and _old:
+        # A full run sizes on books it built itself (TJ-5619, as the
+        # executor refuses an Out of another row it has not built).
+        raise LookupError(f"the base row of {name} reads {', '.join(map(str, _old))}, "
+                          f"which this run has not merged")
+    # The registered accounts' book as the sheltered merge wrote it: read
+    # here before run.stage_in_kind_context marks its in-kind purchases
+    # (the base record names those bytes). No date moves by them: the
+    # marks are BUYSELL rows, and the rename rules read the taxable book.
+    sheltered = c.sheltered if c.sheltered is not None and c.sheltered.is_file() else None
+    # ONE atomic publish of the books with their adjustments: a book
+    # published first and adjusted in place, by a failed or interrupted
+    # apply, left a fresh-but-unadjusted base that every later --fast run
+    # trusted — the ADJUST rows silently vanished until an unrelated
+    # rebuild (2026-09 audit).
     _stage = base_json.with_name(base_json.name + ".stage")
     try:
-        run_to_file(cmd, _stage)
+        shutil.copyfile(merged, _stage)
         _step("Applying [[distributions]] from taxjson.toml")
         from taxjson.pipeline.dispatch import run_cmd as _run_cmd_d
         _dres = _run_cmd_d(
@@ -2156,7 +2765,12 @@ def _base_build(i: ST.Inst, _r: ST.Ready) -> None:
             # missing-history openings the gains stage synthesizes (S000-08).
             + (["--incomplete-history",
                 str(c.mh)]
-               if c.mh else []),
+               if c.mh else [])
+            # The books the gains run across accounts reads beside this
+            # one, its lots as that run keeps them (US: per account).
+            + [x for b in books if b.is_file() for x in ("--book", str(b))]
+            + (["--sheltered", str(sheltered)] if sheltered is not None else [])
+            + (["--per-account-basis"] if _per_account_basis(a.country) else []),
             capture_output=True)
         if _dres.stderr:
             _echo_stage_stderr(_dres.stderr)
@@ -2164,22 +2778,145 @@ def _base_build(i: ST.Inst, _r: ST.Ready) -> None:
             sys.exit(exit_text(f"tjs run: apply-distributions "
                                f"failed for {name} (see above)."))
         _stage.replace(base_json)
-        # Publish the stage's diagnostics under the name
-        # every reader uses — the --strict gate and the
-        # .sum banner read <name>_base.json.diag, and a
-        # validation ERROR hidden in the .stage.diag
-        # sailed past --strict (2026-09 audit).
-        _sdiag = _stage.with_name(_stage.name + ".diag")
-        _bdiag = base_json.with_name(base_json.name
-                                     + ".diag")
-        if _sdiag.exists():
-            _sdiag.replace(_bdiag)
+        # The merge's diagnostics under the name every reader uses —
+        # the --strict gate and the .sum banner read
+        # <name>_base.json.diag, and a validation ERROR hidden in
+        # another file sailed past --strict (2026-09 audit).
+        _mdiag = merged.with_name(merged.name + ".diag")
+        _bdiag = base_json.with_name(base_json.name + ".diag")
+        if _mdiag.exists():
+            # Published, so noted as the run's (TJ-6186: a copy made
+            # beside the writers had no record, and `tjs clean` refused it).
+            _write_atomic(_bdiag, _mdiag.read_bytes())
         else:
             _bdiag.unlink(missing_ok=True)
     finally:
         _stage.unlink(missing_ok=True)
-        _stage.with_name(_stage.name + ".diag").unlink(
-            missing_ok=True)
+        drop_note(_stage)       # (the tool's note of the staged copy: TJ-6186)
+    if not run_state.current.full_run:
+        # The books this run did not build (`tjs run --account`): the other
+        # taxable accounts' merged books and the registered accounts' book.
+        last = [(m, b) for m, b in zip(others, books) if str(b.absolute()) not in _built]
+        if c.sheltered is not None and str(c.sheltered.absolute()) not in _built:
+            last.append(("the registered accounts", c.sheltered))
+        if last:
+            _say_books_of_the_last_run(name, base_json, [m for m, _b in last],
+                                       [b for _m, b in last])
+
+
+def _say_books_of_the_last_run(name: str, base_json: Path, others: Sequence[str],
+                               books: Sequence[Path]) -> None:
+    """`tjs run --account`: the books beside the account's that the
+    record-date count was sized with (`others`, named, and their `books`)
+    are the last run's (this run did not build them), naming those that
+    hold a split that moves the count, and one no run built yet was left
+    out. A book moves it where it holds a copy of one of the account's own
+    splits (or renames) of a security an entry counts (it dates it:
+    `_split_copy_in`), or where the count added a split of its account's
+    (the applier's record in the account's books, `base_json`, its
+    [[distributions]] applied: taxjson_apply_distributions
+    SPLITS_COUNTED_FROM; backlog TJ-6058) (`_distributions_build`). Said
+    where one of those books moves it, or where a book no run built yet
+    was left out and the account's books hold such a security or split;
+    else nothing they hold changes the count."""
+    from taxjson.bin.taxjson_apply_distributions import SPLITS_COUNTED_FROM
+    rows = _book_rows(base_json)
+    counted = set(_distribution_keys()) | {
+        str(t.get("symbol") or "") for t in rows if str(t.get("id") or "").startswith("DIST-")}
+    own = [t for t in rows if t.get("action") == "SPLIT" and _split_symbols(t) & counted]
+    held = bool(own) or any(str(t.get("symbol") or "") in counted for t in rows)
+    added = set(_book_meta(base_json).get(SPLITS_COUNTED_FROM) or [])
+    read = [m for m, b in zip(others, books) if b.is_file()]
+    copies = [m for m, b in zip(others, books) if b.is_file() and (
+        _split_copy_in(own, b) or (added and any(
+            str(t.get("account") or "") in added for t in _book_rows(b))))]
+    unread = [m for m, b in zip(others, books) if not b.is_file()]
+    if not (copies or (unread and held)):
+        return
+    # The books named are those holding a split that moves the count (a
+    # copy of one of its own, TJ-6029, or one it lacks, TJ-6058), not every
+    # book read.
+    _say("warning", f"single-account run ({name}): its [[distributions]] were "
+         f"sized with " + (f"the books of {_and(copies)} as the last run left "
+                           f"them" if copies else "its own splits alone" if read and own
+                           else "its own books alone")
+         + (f" ({_and(unread)}: no book yet, left out)" if unread else ""),
+         "A split another account reports dates or adds to the record-date count. Run "
+         "`tjs run` with no --account before filing.", indent="  ",
+         short=f"single-account run ({name}): [[distributions]] sized with the "
+               f"last run's books of the other accounts, so `tjs run` fully "
+               f"before filing")
+
+
+def _distribution_keys() -> List[str]:
+    """The securities taxjson.toml's [[distributions]] entries name, as
+    written (lib/project_tables `distribution_rows`); [] where it does not
+    read."""
+    from taxjson.lib.project_tables import distribution_rows
+    if run_state.config_path is None:
+        return []
+    try:
+        return [k for k, _d, _p in distribution_rows(
+            parse_toml(_read_config_text(run_state.config_path)))[0]]
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def _book_rows(path: Path) -> List[Dict[str, Any]]:
+    """The rows of the books at `path`; [] where they do not read."""
+    import json as _json
+    try:
+        doc = _json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    rows = doc.get("transactions") if isinstance(doc, dict) else None
+    return [t for t in rows if isinstance(t, dict)] if isinstance(rows, list) else []
+
+
+def _split_symbols(t: Mapping[str, Any]) -> Set[str]:
+    """A SPLIT row's security and the one it renames to."""
+    from taxjson.lib.corporate_timeline import normalize_symbol_new
+    sym = str(t.get("symbol") or "")
+    return {sym, normalize_symbol_new(sym, t.get("symbol_new")) or sym}
+
+
+def _book_meta(path: Path) -> Dict[str, Any]:
+    """The metadata of the books at `path`; {} where it does not read."""
+    import json as _json
+    try:
+        doc = _json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    meta = doc.get("metadata") if isinstance(doc, dict) else None
+    return meta if isinstance(meta, dict) else {}
+
+
+def _split_copy_in(own: Sequence[Mapping[str, Any]], book: Path) -> bool:
+    """Whether the books at `book` hold a copy of one of the split rows
+    `own` (the same security and new one, dated within
+    SPLIT_DATE_WINDOW_DAYS: lib/positions_check `pool_splits`' event)."""
+    from taxjson.lib.corporate_timeline import SPLIT_DATE_WINDOW_DAYS
+
+    def _day(t: Mapping[str, Any]) -> Optional[datetime]:
+        try:
+            return datetime.fromisoformat(str(t.get("date") or "")[:10])
+        except ValueError:
+            return None
+    for t in _book_rows(book):
+        if t.get("action") != "SPLIT":
+            continue
+        for o in own:
+            d, od = _day(t), _day(o)
+            if (str(t.get("symbol") or "") == str(o.get("symbol") or "")
+                    and _split_symbols(t) == _split_symbols(o) and d and od
+                    and abs((d - od).days) <= SPLIT_DATE_WINDOW_DAYS):
+                return True
+    return False
+
+
+def _and(names: Sequence[str]) -> str:
+    """`a`, `a and b`, `a, b and c`."""
+    return ", ".join(names[:-1]) + (" and " if len(names) > 1 else "") + names[-1]
 
 
 def _base_every_run(i: ST.Inst, _r: ST.Ready) -> None:
@@ -2190,24 +2927,34 @@ def _base_every_run(i: ST.Inst, _r: ST.Ready) -> None:
     # rebuild let `run --strict --fast` on unchanged-but-invalid
     # books skip the gate entirely and publish reports at exit 0
     # (the crypto path's unconditional validate never had the
-    # hole). The warn-only default still completes the run.
+    # hole). The warn-only default still completes the run. merge2
+    # --validate always writes its verdict there (lib/sum_lines): with
+    # none, the count is unknown, never 0.
     name, base_json = i.ctx.account, ST.output(i)
     _diag = base_json.with_name(base_json.name + ".diag")
-    if _diag.exists():
-        _dtxt = _diag.read_text(errors="replace")
-        _m = re.search(r"validation: (\d+) error", _dtxt)
-        if _m and int(_m.group(1)) > 0:
-            if i.ctx.own.strict:
-                # --strict (KNOWN_ISSUES "per-account validation is
-                # non-fatal"): a CI/cron run must not publish a
-                # wrong .sum at exit 0.
-                _die(f"--strict: {name}: {_m.group(1)} validation "
-                     f"ERROR(s) in the merged books — aborting",
-                     f"Details: work/{_diag.name}.")
-            _say("warning", f"{name}: {_m.group(1)} validation "
-                 f"ERROR(s) in the merged books — numbers may be "
-                 f"wrong", f"Details: reports/{name}.sum DIAGNOSTICS "
-                 f"(or work/{_diag.name}).", indent="  ")
+    from taxjson.lib.sum_lines import validation_errors
+    try:
+        _n = validation_errors(_diag.read_text(errors="replace"))
+    except OSError:
+        _n = None
+    if _n is None:
+        _what = (f"{name}: no validation verdict in work/{_diag.name} — the merged "
+                 f"books' validation errors are unknown")
+        if i.ctx.own.strict:
+            _die(f"--strict: {_what} — aborting", "Run `tjs run` again.")
+        _say("warning", _what, "Run `tjs run` again.", indent="  ")
+    elif _n:
+        if i.ctx.own.strict:
+            # --strict (KNOWN_ISSUES "per-account validation is
+            # non-fatal"): a CI/cron run must not publish a
+            # wrong .sum at exit 0.
+            _die(f"--strict: {name}: {_n} validation "
+                 f"ERROR(s) in the merged books — aborting",
+                 f"Details: work/{_diag.name}.")
+        _say("warning", f"{name}: {_n} validation "
+             f"ERROR(s) in the merged books — numbers may be "
+             f"wrong", f"Details: reports/{name}.sum DIAGNOSTICS "
+             f"(or work/{_diag.name}).", indent="  ")
 
 
 def _gains_prepare(i: ST.Inst) -> List[str]:
@@ -2221,9 +2968,22 @@ def _gains_prepare(i: ST.Inst) -> List[str]:
         "--tax-date", a.tax_date,
         "--full-traces", str(traces),
     ]
-    wash_flags = _wash_flags(c.taxable, c.crypto, a.country)
-    cmd += wash_flags + _registered_flags(c.taxable)
-    if "--no-wash" in wash_flags:
+    # Project-wide missing-history opening balances (from
+    # `find-missing-history --write-missing-history`). load_missing_history filters by (symbol, account), so passing
+    # the whole file to every account's gains run is safe — non-matching pairs
+    # are ignored. A rebuild dependency so editing the file re-runs gains.
+    _mh_prepare(i)
+    # The account's flags (lib/engine_flags `engine_flags`, the one builder):
+    # the loss rule, the registered book, the option timing, the income
+    # dating, the filed years, the ALLOWLOSS positions, --spot-crypto
+    # (spot coins cannot be short: a sale with nothing held is missing
+    # history, said as ATTENTION, re-audit A2-0137) and the missing
+    # history. Nothing left out.
+    flags = engine_flags(settings, c, root=cache.parent, cache=cache, mh=c.mh)
+    cmd += flags
+    if _pooled_elsewhere(c, a.country):
+        cmd.append("--pooled-elsewhere")
+    if "--no-wash" in flags:
         # A rule of the run, not of the account: said once.
         _say_once("no-crypto-wash", "note",
                   "wash-sale rule NOT applied to crypto",
@@ -2232,25 +2992,57 @@ def _gains_prepare(i: ST.Inst) -> List[str]:
                   indent="  ", file=sys.stdout,
                   short="wash-sale rule NOT applied to crypto (property, "
                         "not a security): losses allowed in full")
-    cmd += option_timing_flags(settings)
-    cmd += income_dating_flags(settings)
-    cmd += _locked_year_flags(cache.parent, settings)
-    cmd += _loss_override_flags(cache)
-    if c.crypto:
-        # Spot coins cannot be short: a sale with nothing held is
-        # missing history, said as ATTENTION (re-audit A2-0137).
-        cmd.append("--spot-crypto")
-    # Project-wide missing-history opening balances (from
-    # `find-missing-history --write-missing-history`). load_missing_history filters by (symbol, account), so passing
-    # the whole file to every account's gains run is safe — non-matching pairs
-    # are ignored. A rebuild dependency so editing the file re-runs gains.
-    _mh_prepare(i)
-    if c.mh is not None:
-        cmd += ["--incomplete-history", str(c.mh)]
     # The pools per day beside the gains (`list --date`; backlog TJ-0417).
     cmd += ["--cost-timeline", str(timeline_beside(gains_json))]
     cmd.append(str(cache / f"{c.account}_base.json"))
     return cmd
+
+
+def _pooled_elsewhere(c: ST.StageCtx, country: str) -> bool:
+    """Whether an account's own gains pass is one of several whose books another walk books
+    together (taxjson-gains --pooled-elsewhere): a taxable account of a project that passes
+    several of its kind across together (`_pools_several`), and one of those passed (a US
+    crypto account that keeps its TRANSFER rows is not: `tjs run`'s own membership). The
+    words only the books together show (a SPLIT that scales no units, TJ-5945, TJ-5970) are
+    then the pass across the accounts' alone (TJ-5973: one fact, one answer in a run; both
+    countries)."""
+    if c.crypto and c.transfers and not basis_pooled_across_accounts(country):
+        return False
+    return bool(c.taxable) and _pools_several(c.work, bool(c.crypto), country)
+
+
+def us_crypto_carried(accounts: Mapping[str, Any], cache: Path) -> bool:
+    """Whether a US project's run carries lots across its taxable crypto accounts: a move of
+    coins between two of them, for which `stage_own_account_moves` wrote an account's moves
+    file (US-CRYPTO-05). Then those that keep no TRANSFER rows are passed across together in
+    one walk (FIFO per account, no wash-sale rule), else each alone. `tjs run`'s test
+    (pipeline/run `_run_taxable`) and the empty split's hand-off (`_pools_several`) read
+    this one."""
+    return any(a.taxable and a.crypto and not a.transfers
+               and (cache / f"{n}{OWN_MOVES_SUFFIX}").is_file()
+               for n, a in accounts.items())
+
+
+def _pools_several(cache: Path, crypto: bool, country: str) -> bool:
+    """Whether the project passes more than one taxable account of a kind (equity, or
+    crypto: `crypto`) across together, in one walk: the pass across them
+    (`stage_blended_wash_pass`, the blend or the crypto blend) then says what only the books
+    together show (a split the walk of one account's own book finds nothing of, which
+    another account's units take: Canada's one pool across the accounts, the US's split
+    reaching every account's lots), and each one's own pass does not (`_pooled_elsewhere`;
+    TJ-5973, TJ-5970). Every project's taxable equity accounts are passed across together;
+    crypto accounts where the cost is one pool across them (Canada,
+    `basis_pooled_across_accounts`), and in a US project those that keep no TRANSFER rows
+    once a move of coins joins them (`us_crypto_carried`, the run's own test), else each
+    one's own pass says its own. Decided on the accounts the project configures (`cache`:
+    its work folder), the same for both, not on this run's: `tjs run --account` runs no
+    pass across the accounts and its own pass says nothing of it; the full run does,
+    once."""
+    accounts = accounts_of(load_config(cache.parent, missing_ok=True))
+    if crypto and not basis_pooled_across_accounts(country):
+        return us_crypto_carried(accounts, cache) and sum(
+            1 for x in accounts.values() if x.taxable and x.crypto and not x.transfers) > 1
+    return sum(1 for x in accounts.values() if x.taxable and bool(x.crypto) == crypto) > 1
 
 
 def _gains_build(i: ST.Inst, r: ST.Ready) -> None:
@@ -2421,10 +3213,13 @@ def _native_gains_build(i: ST.Inst, _r: ST.Ready) -> None:
     # raw-holdings inventory would aggregate FIFO lots as a
     # Canadian-style ACB blended pool — wrong total_cost per
     # symbol on the holdings.toml handoff.
+    # The native books' walk books no loss rule (no --taxable, whatever
+    # the account: `account=None`), so no filed year's comparison
+    # (`root=None`) and no ALLOWLOSS position (`cache=None`) applies; its
+    # missing history is given with --native-books (`mh=None`: `_ph_raw`).
     run_to_file(_cmd("taxjson-gains") + [
         "--country", a.country,
-    ] + option_timing_flags(c.settings)
-        + income_dating_flags(c.settings) + _ph_raw
+    ] + engine_flags(c.settings, None, root=None, cache=None, mh=None) + _ph_raw
         + _registered_flags(c.taxable) + [str(book)],
                 ST.output(i), capture_diag=False)
 
@@ -2474,6 +3269,13 @@ def _blend_base_build(i: ST.Inst, r: ST.Ready) -> None:
         "--tax-date", _tax_date(settings)] + [str(p) for p in r.inputs], ST.output(i))
 
 
+def _per_account_basis(country: str) -> bool:
+    """The gains run across accounts keeps its lots per account (US
+    FIFO basis, --per-account-basis): its blended prepare, and the
+    [[distributions]] sized on the books it reads (`_distributions_build`)."""
+    return _normalize_country(country) in ("us", "usa")
+
+
 def _blend_gains_prepare(i: ST.Inst) -> List[str]:
     """The blended gains run's command; the missing history's stamp first."""
     c, b = i.ctx, i.ctx.own
@@ -2487,7 +3289,7 @@ def _blend_gains_prepare(i: ST.Inst) -> List[str]:
         "--tax-date", _tax_date(settings),
         "--full-traces", str(cache / f".{c.tag}_gains_wash.traces"),
     ]
-    if _normalize_country(country) in ("us", "usa"):
+    if _per_account_basis(country):
         cmd.append("--per-account-basis")
     if b.no_wash:
         # A US project's crypto accounts (§1091 does not reach digital
@@ -2497,12 +3299,9 @@ def _blend_gains_prepare(i: ST.Inst) -> List[str]:
         cmd.append("--spot-crypto")
     if c.sheltered is not None:
         cmd += ["--sheltered", str(c.sheltered)]
-    cmd += option_timing_flags(settings)
-    cmd += income_dating_flags(settings)
-    cmd += _locked_year_flags(cache.parent, settings)
-    cmd += _loss_override_flags(cache)
-    if c.mh is not None:
-        cmd += ["--incomplete-history", str(c.mh)]
+    # (`account=None`: the taxable accounts' books together; the loss rule
+    # and a crypto blend's flags are said above)
+    cmd += engine_flags(settings, None, root=cache.parent, cache=cache, mh=c.mh)
     # The pools per day, pooled (Canada) or per account (US): what
     # `list --date` shows each account (backlog TJ-0417).
     cmd += ["--cost-timeline", str(timeline_beside(combined_wash))]
@@ -2847,15 +3646,13 @@ def _wash_prepare(i: ST.Inst) -> List[str]:
         "--sheltered", str(c.sheltered),
         "--full-traces", str(ST.wash_traces(i)),
     ]
-    cmd += option_timing_flags(settings)
-    cmd += income_dating_flags(settings)
-    cmd += _locked_year_flags(cache.parent, settings)
-    cmd += _loss_override_flags(cache)
-    # Same missing-history opening balances as the main gains pass — without
-    # this the wash-adjusted books (which `tjs wash-sales` PREFERS when
-    # present) were computed on different books than <account>.sum.
-    if c.mh is not None:
-        cmd += ["--incomplete-history", str(c.mh)]
+    # The main gains pass's flags (`engine_flags`), the missing history
+    # among them: without it the wash-adjusted books (which `tjs wash-sales`
+    # PREFERS when present) were computed on different books than
+    # <account>.sum. (`account=None`: this pass is a taxable equity
+    # account's with the registered books as context, --taxable above; the
+    # account's own gains pass says --spot-crypto.)
+    cmd += engine_flags(settings, None, root=cache.parent, cache=cache, mh=c.mh)
     cmd += ["--cost-timeline", str(timeline_beside(wash_gains))]
     cmd.append(str(cache / f"{i.account}_base.json"))
     return cmd
@@ -2982,11 +3779,11 @@ def _sum_build(i: ST.Inst, _r: ST.Ready) -> None:
         out.write(_diagnostics_banner(c.work, name, post_pass=False))
         out.write(run_capture(_cmd("taxjson-sum-gains")
                               + (["--staking"] if c.crypto else [])
-                              + ["--country", country]
+                              + ["--country", country] + _box18_flags(i)
                               + [str(gains_json)]))
         out.write(run_capture(_cmd("taxjson-sum-income") + [
             "--year", str(c.own.year), "--country", country,
-        ] + income_dating_flags(c.settings) + [
+        ] + income_dating_flags(c.settings) + _box18_flags(i) + [
             "--gains", str(gains_json), str(base_json)]))
         if not c.crypto:
             # The portfolio-snapshot report is equity-specific; crypto skips it.
@@ -3013,12 +3810,12 @@ def _wash_sum_build(i: ST.Inst, _r: ST.Ready) -> None:
         out.write(run_capture(_cmd("taxjson-sum-gains")
                               + (["--staking"] if c.crypto else [])
                               + ["--country", _normalize_country(
-                                  settings.country)]
+                                  settings.country)] + _box18_flags(i)
                               + [str(wash_gains)]))
         out.write(run_capture(_cmd("taxjson-sum-income") + [
             "--year", str(settings.year),
             "--country", _normalize_country(settings.country),
-        ] + income_dating_flags(settings) + [
+        ] + income_dating_flags(settings) + _box18_flags(i) + [
             "--gains", str(wash_gains), str(base_json)]))
         out.write(run_capture(_cmd("taxjson-export") + [
             "--report", "--futures", str(wash_gains),
@@ -3049,7 +3846,7 @@ def _report_build(i: ST.Inst, _r: ST.Ready) -> None:
                 load_report_json(gains), name,
                 basis="wash-adjusted" if washed else "pre-wash",
                 base_transactions=_base_rows,
-                rules=_income_rules(c.settings))))
+                rules=_income_rules(c.settings), box18=_box18_of(i))))
     except Exception as e:                      # advisory artifact only
         _say("warning", f"could not write {name}_report.json: {e}",
              prog=_PROG)
@@ -3113,8 +3910,7 @@ def _write_today(work: Path) -> None:
     from (taxjson-wash-radar's default --date), rewritten when it turns."""
     stamp = work / "radar_today.state"
     day = datetime.now().strftime("%Y-%m-%d") + "\n"
-    if _read_work_stamp(stamp) != day:
-        _write_work_stamp(stamp, day)
+    _write_work_stamp(stamp, day, changed_only=True)
 
 
 def _radar_prepare(i: ST.Inst) -> List[str]:
@@ -3173,9 +3969,13 @@ def _fees_prepare(i: ST.Inst) -> None:
     parse or a .tt file wrote (`metadata.source_brokerage`, the report's
     own rule), named to it; with none, every work/*.json (its --cache:
     the honest empty report). The others never move it (backlog TJ-0434),
-    and a view's book built on demand must not rebuild it."""
+    and a view's book built on demand must not rebuild it. A wash file no
+    record vouches for is never opened (lib/report_model `stray_wash`,
+    TJ-6185)."""
+    from taxjson.lib.report_model import stray_wash
     _wrote(ST.output(i), ST.output(i).parent.parent, "fees report")
-    every = [p for p in sorted(i.ctx.work.glob("*.json")) if not p.name.startswith(".")]
+    every = [p for p in sorted(i.ctx.work.glob("*.json"))
+             if not p.name.startswith(".") and not stray_wash(p)]
     tagged = [p for p in every if _broker_tagged(p)]
     i.ctx.own.books, i.ctx.own.named = tagged or every, bool(tagged)
 
@@ -3205,6 +4005,7 @@ _STAGES = ST.bound({
     "crypto_filled": ST.Steps(_crypto_filled_build, _crypto_filled_prepare,
                               _crypto_filled_every_run),
     "crypto_base": ST.Steps(_crypto_base_build),
+    "merged": ST.Steps(_merged_build, _base_prepare),
     "base": ST.Steps(_base_build, _base_prepare, _base_every_run),
     "gains": ST.Steps(_gains_build, _gains_prepare, _gains_every_run),
     "raw": ST.Steps(_raw_build, _mh_prepare, every_run=_raw_every_run),
@@ -3391,8 +4192,7 @@ def stage_ib_project(name: str, root: Path, cache: Path
             deps.extend(found)
     text = _json.dumps({"account": name, "accounts": others}, indent=1,
                       sort_keys=True) + "\n"
-    if _read_work_stamp(out) != text:
-        _write_work_stamp(out, text)
+    _write_work_stamp(out, text, changed_only=True)
     return out, deps
 
 
@@ -3407,8 +4207,7 @@ def _ib_tt_state(name: str, csvs: List[Path], cache: Path) -> Path:
     from taxjson.lib.brokerages.ib_extractor import tt_reads_text
     out = cache / f"{name}_ib_tt.state"
     text = tt_reads_text(csvs)
-    if _read_work_stamp(out) != text:
-        _write_work_stamp(out, text)
+    _write_work_stamp(out, text, changed_only=True)
     return out
 
 
@@ -3471,8 +4270,7 @@ def stage_symbol_codes(name: str, csvs: List[Path], root: Path,
             else:
                 result["resolved"][code] = dict(r)
     text = SC.state_text(name, result)
-    if _read_work_stamp(out) != text:
-        _write_work_stamp(out, text)
+    _write_work_stamp(out, text, changed_only=True)
     return out
 
 
@@ -3526,8 +4324,7 @@ def stage_listing_suffix(name: str, broker: str, csvs: List[Path],
     run_state.current.listing_groups.setdefault(
         (cache.resolve(), name), {})[broker] = list(csvs)
     text = _listing_suffix_text(name, broker, csvs, root, cache)
-    if _read_work_stamp(out) != text:
-        _write_work_stamp(out, text)
+    _write_work_stamp(out, text, changed_only=True)
     return out
 
 
@@ -3556,9 +4353,9 @@ def _ticker_map_named(root: Path, lookups: bool = False) -> frozenset:
     if not tm.is_file():
         return frozenset()
     from taxjson.lib.ticker_map_rules import named_symbols
-    from taxjson.lib.map_file import _parse_map_file
+    from taxjson.lib.map_file import parse_map_file
     try:
-        return named_symbols(_parse_map_file(tm)[0], lookups=lookups)
+        return named_symbols(parse_map_file(tm)[0], lookups=lookups)
     except (OSError, ValueError):
         return frozenset()
 
@@ -3572,9 +4369,9 @@ def _ticker_map_renames(root: Path) -> Dict[str, str]:
     if not tm.is_file():
         return {}
     from taxjson.lib.ticker_map_rules import merge_renames
-    from taxjson.lib.map_file import _parse_map_file
+    from taxjson.lib.map_file import parse_map_file
     try:
-        return merge_renames(_parse_map_file(tm)[0], to_base=True)
+        return merge_renames(parse_map_file(tm)[0], to_base=True)
     except (OSError, ValueError):
         return {}
 
@@ -3972,6 +4769,7 @@ def stage_transfer_arrivals(name: str, root: Path, cache: Path,
         _echo_captured(f"{ATTENTION_PREFIX} {ln}")
     if not rows:
         out.unlink(missing_ok=True)
+        drop_note(out)
         return None
     import json as _json
     text = _json.dumps({"transactions": rows,
@@ -3980,11 +4778,7 @@ def stage_transfer_arrivals(name: str, root: Path, cache: Path,
                         "metadata": {"kind": "transfer_book_value",
                                      "account": name}},
                        indent=2, sort_keys=True) + "\n"
-    try:
-        same = out.read_text(encoding="utf-8") == text
-    except OSError:
-        same = False
-    if not same:
+    if not note_unchanged(out, text):     # (unchanged: noted, TJ-6186)
         write_text_atomic(out, text)
     return out
 
@@ -4228,15 +5022,12 @@ def in_kind_state(root: Path, cache: Path, settings: Settings
                                                for h in hs]}
                                 for g, hs in st.parts]},
                            indent=2, sort_keys=True) + "\n"
-        try:
-            same = p.read_text(encoding="utf-8") == text
-        except OSError:
-            same = False
-        if not same:
+        if not note_unchanged(p, text):   # (unchanged: noted, TJ-6186)
             cache.mkdir(parents=True, exist_ok=True)
             write_text_atomic(p, text)
     else:
         p.unlink(missing_ok=True)
+        drop_note(p)
     offline = [m for m in moves if m.problem == "offline"]
     if offline:
         _die(f"{len(offline)} in-kind move(s) between your taxable and "
@@ -4452,8 +5243,7 @@ def _say_xlist_losses(root: Path, cfg: Dict[str, Any], cache: Path, *,
         return
     state = cache / XST.STATE
     text = XR.state_text(found, country)
-    if _read_work_stamp(state) != text:
-        _write_work_stamp(state, text)
+    _write_work_stamp(state, text, changed_only=True)
     if not found:
         return
     for f in found[:XR.RADAR_SHOWN]:
@@ -4495,8 +5285,7 @@ def _say_similar_losses(root: Path, cfg: Dict[str, Any], cache: Path
         return
     state = cache / SIM.STATE
     text = SIM.state_text(found, country)
-    if _read_work_stamp(state) != text:
-        _write_work_stamp(state, text)
+    _write_work_stamp(state, text, changed_only=True)
     for f in found[:SIM.SHOWN]:
         head, details = SIM.message(f.record(), country)
         _say_once(("similar-loss", f.loss_symbol, f.other_symbol),
@@ -4797,17 +5586,14 @@ def _stage_pooled_own_moves(name: str, root: Path, cache: Path,
     p = cache / f"{name}{OWN_MOVES_SUFFIX}"
     if not legs:
         p.unlink(missing_ok=True)
+        drop_note(p)
         return
     import json as _json
     text = _json.dumps({"transactions": legs,
                         "metadata": {"kind": "own_account_moves",
                                      "account": name}},
                        indent=2, sort_keys=True) + "\n"
-    try:
-        same = p.read_text(encoding="utf-8") == text
-    except OSError:
-        same = False
-    if not same:
+    if not note_unchanged(p, text):       # (unchanged: noted, TJ-6186)
         cache.mkdir(parents=True, exist_ok=True)
         _write_atomic(p, text, encoding="utf-8")
 
@@ -4867,9 +5653,10 @@ def stage_own_account_moves(root: Path, cfg: Dict[str, Any],
             moves += em
     if len(crypto) >= 2:
         from taxjson.lib import crypto_sends as CS
+        from taxjson.lib.checklist import RUN_WRITES
         try:
-            moves += CS.own_moves(root, cfg, crypto,
-                                  _crypto_broker_files(root, cfg))
+            with RUN_WRITES.watch(root, _sends_files(root, cfg)):     # (TJ-5994)
+                moves += CS.own_moves(root, cfg, crypto, _crypto_broker_files(root, cfg))
         except ValueError as e:
             _say("warning", f"crypto moves between your accounts not "
                  f"paired: {e}", indent="  ")
@@ -4889,16 +5676,13 @@ def stage_own_account_moves(root: Path, cfg: Dict[str, Any],
         if not rows:
             if p.exists():
                 p.unlink()
+                drop_note(p)
             continue
         text = _json.dumps({"transactions": rows,
                             "metadata": {"kind": "own_account_moves",
                                          "account": n}},
                            indent=2, sort_keys=True) + "\n"
-        try:
-            same = p.read_text(encoding="utf-8") == text
-        except OSError:
-            same = False
-        if not same:
+        if not note_unchanged(p, text):   # (unchanged: noted, TJ-6186)
             cache.mkdir(parents=True, exist_ok=True)
             _write_atomic(p, text, encoding="utf-8")
     from taxjson.lib.out import width as _ow
@@ -5041,6 +5825,23 @@ def stage_blended_wash_pass(names: List[str],
     # delivered cost is not in the figures filed. Said only by this pass
     # (CA-STKDIV-02; backlog TJ-5308): on the console.
     echo_attention_lines(combined_wash, prefix="pooled short: ", once=True)
+    # A merger folded at the holdings-weighted ratio whose pool receives other
+    # shares than the accounts' positions give (CA-CORP-13, backlog TJ-6087):
+    # said by the pass that folds it, this one: on the console.
+    echo_attention_lines(combined_wash, prefix="merger: ", once=True)
+    # A cost row the US engine did not apply in this pass, the one filed
+    # (an account's own pass may have applied it: another account's rename
+    # retired its ticker here): on the console, as the own passes' lines are
+    # (backlog TJ-6125; the readiness reads both, lib/readiness).
+    echo_attention_lines(combined_wash, prefix="unapplied basis adjustment: ", once=True)
+    # A SPLIT that scales no units in the books passed across the accounts
+    # (TJ-5945, TJ-5970): said by this pass where the project passes several
+    # accounts across together (each one's own pass leaves it here,
+    # `_pooled_elsewhere`, TJ-5973: one rule for both, so an account with no
+    # inputs yet changes neither), naming the account; a single account's own
+    # pass says it.
+    if _pools_several(cache, tag == "cryptoblend", _country(settings)):
+        echo_attention_lines(combined_wash, prefix="split: ", once=True)
     _mv = [ln for ln in _diag_lines(combined_wash)
            if ln.startswith(ATTENTION_PREFIX + " own-account move: ")]
     if _mv and strict:
@@ -5141,38 +5942,52 @@ def _blend_conservation_gaps(blended_doc: Dict[str, Any],
 # The watchlist exports (Seeking Alpha *_SA.csv, FastGraph *_FG.csv,
 # TradingView *_TV.txt) an earlier version wrote to reports/exports/ and
 # this one no longer does: an outdated copy would read as current, so a
-# full run removes them, and the folder once nothing else is in it.
+# full run moves them out of reports/ (no record can show taxjson wrote
+# one: to work/kept/, named, TJ-6194), and removes the folder once nothing
+# else is in it.
 _RETIRED_EXPORTS: Tuple[str, ...] = ("*_SA.csv", "*_FG.csv", "*_TV.txt")
 
 
 def _sweep_retired_exports(reports_dir: Path) -> None:
-    """Remove the retired watchlist exports (_RETIRED_EXPORTS) an earlier
-    run left in reports/exports/, then the folder if that empties it — in
-    one line. A file of the user's own there (another name) is kept, and
-    so is the folder."""
+    """Move the retired watchlist exports (_RETIRED_EXPORTS) an earlier
+    run left in reports/exports/ to work/kept/ (stage_table `move_aside`:
+    no record shows taxjson wrote them, so they are never removed,
+    TJ-6194), then remove the folder if that empties it — in one line (the
+    list behind `--details`). A file of the user's own there (another
+    name) is kept, and so is the folder. A move that fails stops the run,
+    naming the file."""
     exports_dir = reports_dir / "exports"
     if not exports_dir.is_dir() or exports_dir.is_symlink():
         return
-    gone = 0
+    work = reports_dir.parent / "work"
+    moved: List[str] = []
     for pattern in _RETIRED_EXPORTS:
         for p in sorted(exports_dir.glob(pattern)):
             if p.is_file() or p.is_symlink():
-                p.unlink()
-                gone += 1
+                rel = f"{reports_dir.name}/exports/{p.name}"
+                try:
+                    work.mkdir(mode=0o700, exist_ok=True)
+                    to = ST.move_aside(work, p)
+                except OSError as e:
+                    _die(f"cannot move {rel} to work/{ST.KEPT_DIR}/: {e.strerror or e}",
+                         "It is a watchlist an older taxjson wrote, or yours, and no "
+                         "command reads it now: move it out of reports/, then run again.")
+                moved.append(f"{rel} -> work/{ST.KEPT_DIR}/{to.name}")
     try:
         exports_dir.rmdir()
         removed_dir = True
     except OSError:          # not empty: the user's own files stay
         removed_dir = False
-    if not gone and not removed_dir:
-        return
-    what = (f"{gone} old watchlist file(s) in "
-            f"{reports_dir.name}/exports/")
-    if removed_dir:
-        what += " and the folder"
-    _say("note", f"removed {what} (the Seeking Alpha / FastGraph / "
-         f"TradingView exports were removed)", indent="  ",
-         file=sys.stdout)
+    if moved:
+        _say("note", f"moved {len(moved)} old watchlist file(s) in "
+             f"{reports_dir.name}/exports/ (the Seeking Alpha / FastGraph / "
+             f"TradingView exports an older taxjson wrote, or yours: no record "
+             f"shows taxjson wrote them) to work/{ST.KEPT_DIR}/"
+             f"{', and removed the folder' if removed_dir else ''}; delete them "
+             f"there if they are not yours", *moved, indent="  ", file=sys.stdout)
+    elif removed_dir:
+        _say("note", f"removed the empty {reports_dir.name}/exports/ folder (the "
+             f"old watchlist exports' folder)", indent="  ", file=sys.stdout)
 
 
 def stage_sweep(cache: Path, reports_dir: Path, *, late: bool = False,
@@ -5181,7 +5996,8 @@ def stage_sweep(cache: Path, reports_dir: Path, *, late: bool = False,
     the retired exports go (`_sweep_retired_exports`), and what the last
     run's row instances built and this run's do not (an account, a
     broker's export or a kind gone from the project: the stage table's
-    `sweep_vanished`, TJ-4265), with the own files of an account not in
+    `sweep_vanished`, TJ-4265; a skipped or removed account's from a run
+    that stopped or failed too, TJ-6038), with the own files of an account not in
     `accounts` (taxjson.toml's: TJ-4264), said in one line; what it cannot
     vouch for (edited since taxjson wrote it, or with no record of
     taxjson's: TJ-4274) moved to work/kept/, where no command that reads
@@ -5191,9 +6007,11 @@ def stage_sweep(cache: Path, reports_dir: Path, *, late: bool = False,
     longer taxable)."""
     if not late:
         _sweep_retired_exports(reports_dir)
+    from taxjson.lib.checklist import orphan_work_accounts
     try:
         swept = ST.sweep_vanished(cache, spare=() if late else ST.LATE_ROWS,
-                                  configured=list(accounts))
+                                  configured=list(accounts),
+                                  unnamed=orphan_work_accounts(cache.parent, accounts))
         stuck = None
     except ST.SweepMoveError as e:
         swept, stuck = e.swept, e
@@ -5425,16 +6243,22 @@ def _wash_preferred_gains(p: Path) -> Path:
     disagree whenever a wash adjustment touched an option disposition.
     Freshness-guarded so a stale wash file from an older run (e.g. an
     account the wash pass no longer covers) can't shadow the
-    just-rebuilt gains."""
+    just-rebuilt gains. A wash file no record shows taxjson wrote (one put
+    there by hand) is never read, as no reader of the run's books reads it
+    (lib/report_model `vouched_gains`): the plain gains instead, and the filing
+    commands refuse it (TJ-6185)."""
     w = p.with_name(p.name.replace("_gains.json", "_gains_wash.json"))
     name = p.name[:-len("_gains.json")]
     # Current when this run's wash pass covered the account (TJ-1820: a
     # rebuilt book of the same bytes is not "newer"); else the file-time
     # rule, for a reader outside a run.
     if name in run_state.current.wash_current:
-        return w if w.exists() else p
-    return w if (w.exists() and p.exists()
-                 and w.stat().st_mtime >= p.stat().st_mtime) else p
+        got = w if w.exists() else p
+    else:
+        got = w if (w.exists() and p.exists()
+                    and w.stat().st_mtime >= p.stat().st_mtime) else p
+    from taxjson.lib.report_model import stray_wash
+    return p if got == w and stray_wash(w) else got
 
 
 def stage_cross_reports(all_gains: List[Path],
@@ -5527,9 +6351,8 @@ def _missing_history_deps(incomplete_history: Optional[Path]) -> List[Path]:
     root = Path(incomplete_history)
     text, files = missing_history_reads(root)
     stamp = root / "work" / MISSING_HISTORY_STATE
-    if _read_work_stamp(stamp) != text:
-        stamp.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        _write_work_stamp(stamp, text)
+    stamp.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _write_work_stamp(stamp, text, changed_only=True)
     return [stamp, *files]
 
 
@@ -5550,7 +6373,8 @@ _IN_KIND_FIELDS = ("date", "gain", "denied_contribution", "disallowed_amount",
 
 def _checked_gains_docs(cache: Path) -> Tuple[List[Dict[str, Any]], List[str]]:
     """(documents, refusals): each account's gains document (report_model
-    resolve_gains_files) for in_kind contribution_results, its in-kind
+    resolve_gains_files, as the run reads them: `vouched_gains_files`, TJ-6185)
+    for in_kind contribution_results, its in-kind
     contribution rows' `_IN_KIND_FIELDS` (what the views read) through
     the row checks (json_input read_rows_doc; backlog TJ-2984). Only
     those: a damaged field nothing reads here leaves the document in
@@ -5560,9 +6384,9 @@ def _checked_gains_docs(cache: Path) -> Tuple[List[Dict[str, Any]], List[str]]:
     documents only (backlog TJ-4301)."""
     from taxjson.lib import in_kind as IK
     from taxjson.lib.json_input import read_rows_doc
-    from taxjson.lib.report_model import resolve_gains_files
+    from taxjson.lib.report_model import vouched_gains_files
     docs, refused = [], []
-    for p in resolve_gains_files(cache, accounts=accounts_of(
+    for p in vouched_gains_files(cache, accounts=accounts_of(
             load_config(cache.parent, missing_ok=True))).values():
         try:
             doc = read_rows_doc(p, fields=_IN_KIND_FIELDS, shown=f"{p.parent.name}/{p.name}",
@@ -5658,7 +6482,8 @@ def _radar_engine_args(bases: List[Path],
             continue
         name = b.name[:-len("_base.json")]
         found = by_dir.setdefault(b.parent, resolve_gains_files(b.parent))
-        g = found.get(name)
+        # (a wash file no record shows taxjson wrote: the plain gains, TJ-6185)
+        g = ST.radar_gains(found, b.parent, name)
         if g is not None:
             out += ["--gains", str(g)]
     if project is not None and _has_tt_openings(Path(project)):

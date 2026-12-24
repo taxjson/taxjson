@@ -8,7 +8,10 @@ refused naming the account, exit 1. wash-sales leaves a sheltered
 account, and a US project's crypto account, out of a list in both modes
 alike, an Info: line naming it (exit 0); a list of only such accounts
 is what one of them gives. audit names a listed account no disposition
-matched (Info:). A single name as before.
+matched (Info:). A single name as before. A name that is no account is
+never traced: `sheltered` (the combined registered-account book's name)
+whatever taxjson.toml says, and one other name not in [accounts] whose
+book work/ has (`TestANameThatIsNoAccount`).
 
 Every fixture is SYNTHETIC (tests/_support/cli_account_list_books.py).
 """
@@ -17,8 +20,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from _support.cli_account_list_books import account_list_books
+from taxjson.cli import explain
+
+from _support.cli_account_list_books import account_list_books, unbuilt_project
 from _support.cli_command_runs import _tjs
+from _support.cli_inproc import tool_inproc
 
 
 class _Books(unittest.TestCase):
@@ -135,6 +141,103 @@ class TestWashSalesExplain(_Books):
     def test_a_listed_account_with_no_base_book_is_refused(self):
         r = self.tjs("wash-sales", "margin,idle", "--explain", code=1)
         self.assertIn("no base book for account 'idle' in work/", r.stderr)
+
+    def test_the_name_sheltered_is_refused_though_work_has_its_book(self):
+        # `sheltered` is no account: work/sheltered_base.json is the
+        # registered accounts' combined book. It was handed to the trace as
+        # a taxable account's book (backlog TJ-5690). Exit 2, the accounts
+        # named, and nothing traced.
+        self.assertTrue((self.root / "work" / "sheltered_base.json").is_file())
+        r = self.tjs("wash-sales", "sheltered", "--explain", code=2)
+        said = " ".join(r.stderr.split())
+        self.assertIn("tjs wash-sales: error: 'sheltered' is not an account: "
+                      "work/sheltered_base.json is the combined registered-account book — "
+                      "use an account name from [accounts] in taxjson.toml (configured: ", said)
+        self.assertIn("margin", said[said.index("(configured: "):])
+        self.assertNotIn("TRANSFER", said)
+        self.assertEqual(r.stdout, "")
+        # In a list: the list's refusal, exit 1.
+        r = self.tjs("wash-sales", "margin,sheltered", "--explain", code=1)
+        self.assertIn("no [accounts.sheltered] in taxjson.toml", r.stderr)
+        # A name with no book in work/: what it said before.
+        r = self.tjs("wash-sales", "nope", "--explain", code=2)
+        self.assertIn("no nope_base.json in work/", r.stderr)
+
+
+_SETTINGS = ('[settings]\nyear = 2025\ncountry = "canada"\nbase_currency = "CAD"\n'
+             'local_timezone = "America/Toronto"\n')
+_ACCOUNTS = ('\n[accounts.margin]\ntype = "taxable"\n'
+             '\n[accounts.rrsp]\ntype = "sheltered"\n')
+
+
+class TestANameThatIsNoAccount(unittest.TestCase):
+    """`tjs wash-sales NAME --explain`: the check that keeps the book of a
+    NAME that is no account from the trace (cli/explain
+    `_refuse_book_of_no_account`, through `_explain_scope`), on made-up
+    project folders: a taxjson.toml and empty books in work/, no run
+    (tests/_support/cli_account_list_books.py `unbuilt_project`).
+
+    `sheltered` is reserved (the config check refuses an account of that
+    name): refused whatever taxjson.toml says. With no [accounts] it was
+    let through, and the registered accounts' combined book was traced as
+    a taxable account's (backlog TJ-5690). Any other name is refused only
+    in a project that has [accounts], when it is not among them and work/
+    has a book of that name."""
+
+    RESERVED = ("'sheltered' is not an account: work/sheltered_base.json is the combined "
+                "registered-account book — use an account name from [accounts] in taxjson.toml")
+
+    def _scope(self, toml, names, books=("margin", "rrsp", "sheltered", "old")):
+        """(exit code, stderr on one line) of the scope check for `names`;
+        exit code 0: nothing refused, the names given back."""
+        with tempfile.TemporaryDirectory() as td:
+            root = unbuilt_project(Path(td), toml, books)
+            given = []
+            code, _out, err = tool_inproc(
+                lambda _argv: given.append(explain._explain_scope(root, root / "work", names)))
+        if code == 0:
+            self.assertEqual(given, [names])
+        return code, " ".join(err.split())
+
+    def test_sheltered_is_refused_in_a_project_with_accounts(self):
+        code, err = self._scope(_SETTINGS + _ACCOUNTS, ("sheltered",))
+        self.assertEqual(code, 2, err)
+        self.assertIn(self.RESERVED + " (configured: margin, rrsp).", err)
+        # ...whether or not work/ has the book (no "run `tjs run` first").
+        code, err = self._scope(_SETTINGS + _ACCOUNTS, ("sheltered",), books=("margin",))
+        self.assertEqual(code, 2, err)
+        self.assertIn(self.RESERVED, err)
+
+    def test_sheltered_is_refused_in_a_project_with_no_accounts(self):
+        # taxjson.toml without [accounts] (work/ still holds a run's books).
+        for names, exit_ in ((("sheltered",), 2), (("Sheltered",), 2),
+                             (("sheltered", "margin"), 1), (("margin", "sheltered"), 1)):
+            with self.subTest(names):
+                code, err = self._scope(_SETTINGS, names)
+                self.assertEqual(code, exit_, err)
+                given = next(n for n in names if n.lower() == "sheltered")
+                self.assertIn(self.RESERVED.replace("'sheltered'", repr(given), 1), err)
+                self.assertTrue(err.endswith("in taxjson.toml."), err)
+                self.assertNotIn("(configured:", err)
+
+    def test_no_other_name_is_refused_in_a_project_with_no_accounts(self):
+        # Whose books work/ holds is not known there: the name goes on to
+        # the trace's own checks, as before.
+        for names in (("margin",), ("old",), ("rrsp",), ("margin", "old")):
+            with self.subTest(names):
+                self.assertEqual(self._scope(_SETTINGS, names), (0, ""))
+
+    def test_another_name_is_refused_when_accounts_lack_it_and_work_has_its_book(self):
+        # A removed account's books, left in work/.
+        code, err = self._scope(_SETTINGS + _ACCOUNTS, ("old",))
+        self.assertEqual(code, 2, err)
+        self.assertIn("no [accounts.old] in taxjson.toml — check the name "
+                      "(configured: margin, rrsp).", err)
+        # With no book of that name: the trace's own "no old_base.json in
+        # work/" says it. An account of the project: nothing to refuse.
+        self.assertEqual(self._scope(_SETTINGS + _ACCOUNTS, ("old",), books=("margin",)),
+                         (0, ""))
+        self.assertEqual(self._scope(_SETTINGS + _ACCOUNTS, ("margin",)), (0, ""))
 
 
 class TestAuditAccountList(_Books):

@@ -29,6 +29,7 @@ from _tmpfiles import private_dir
 from _support.years_multi_projects import multi, run_ok, tjs
 
 from taxjson.lib import project_layout as PL
+from taxjson.lib.run_problems import RunProblem
 from taxjson.project.accounts import typed_accounts
 
 # The assertions read captured output, unwrapped: TAXJSON_WIDTH=0.
@@ -45,16 +46,44 @@ def tearDownModule():
 
 class TestFiledYearHint(unittest.TestCase):
     def test_only_when_the_inputs_changed(self):
-        from taxjson.cli.common import _filed_year_stale_hint
+        from taxjson.cli.books_checks import _filed_year_stale_hint
         root = Path(private_dir())
         (root / "filed").mkdir()
         (root / "filed" / "2024.json").write_text("{}")
         cfg = {"settings": {"year": 2024}}
+        # (by the problem's kind, never its words: TJ-5853)
         self.assertEqual(_filed_year_stale_hint(
-            root, cfg, ["the last `tjs run` did not finish: ..."]), "")
+            root, cfg, [RunProblem("run-stopped", "the last `tjs run` did not finish: ...")]), "")
         self.assertIn("2024 is filed", _filed_year_stale_hint(
-            root, cfg, ["inputs changed since the last full run "
-                        "(added: inputs/margin/x.tt)"]))
+            root, cfg, [RunProblem("inputs-changed", "inputs changed since the last full run "
+                                                     "(added: inputs/margin/x.tt)")]))
+
+    def test_over_several_years_each_names_its_folder(self):
+        # The warning over the books of several years (`tjs
+        # update-tobase-map` in the folder holding them): a filed year's
+        # sentence names that year's folder, as its check does, from where
+        # the command was typed; "`tjs run` here" ran it in the wrong
+        # folder, or one that refuses it (TJ-5852).
+        from taxjson.cli.books_checks import _say_years_run_state
+        top = Path(private_dir()) / "years"
+        changed = [RunProblem("inputs-changed",
+                              "inputs changed since the last full run (added: inputs/margin/x.tt)")]
+        years = []
+        for y in (2023, 2024):
+            (top / str(y) / "filed").mkdir(parents=True)
+            (top / str(y) / "filed" / f"{y}.json").write_text("{}")
+            years.append((top / str(y), {"settings": {"year": y}}, changed))
+        for typed in (str(top), str(top / "2024")):
+            with self.subTest(typed=typed):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    _say_years_run_state(years, typed)
+                said = " ".join(err.getvalue().split())
+                for y in (2023, 2024):
+                    self.assertIn(f"{y} is filed (filed/{y}.json) and its inputs changed since "
+                                  f"the last run: `tjs -C {top / str(y)} run` recomputes the "
+                                  f"year", said)
+                self.assertNotIn("`tjs run` here", said)
 
 
 class TestYearFolderWithoutInputsDir(unittest.TestCase):
@@ -140,9 +169,16 @@ class TestSharedInputsNote(unittest.TestCase):
         self.assertNotIn("ticker.map", err.getvalue())
 
     def test_write_purchases_says_so(self):
-        from taxjson.bin import taxjson_missing_history as M
-        self.assertTrue(M._inside(Path("/a/b/c"), Path("/a/b")))
-        self.assertFalse(M._inside(Path("/a/x"), Path("/a/b")))
+        # The drafts' note is the one note's, a draft applying once renamed
+        # (lib/project_layout `shared_write_note`; TJ-5914): a draft in the
+        # shared folder only.
+        y = _shared_year(Path(private_dir()))
+        draft = y.parent / "inputs" / "margin" / "purchases_draft.tt.txt"
+        head, details = PL.shared_write_note(y, draft, draft=True)
+        self.assertEqual(head, "../inputs/margin/purchases_draft.tt.txt is in the exports folder "
+                               "every year's project shares: renamed to .tt, it applies to every year")
+        self.assertTrue(details[0].startswith("Each year's run reads it once renamed; "), details)
+        self.assertIsNone(PL.shared_write_note(y, y / "purchases_draft.tt.txt", draft=True))
 
 
 class TestNewYear(unittest.TestCase):

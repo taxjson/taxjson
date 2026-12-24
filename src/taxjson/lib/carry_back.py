@@ -3,7 +3,7 @@
 One rule for what reads the ledger: the estimate, `close-year`'s stop, handoff's
 note and the checklist's carryover step (backlog TJ-1453, TJ-1455, TJ-1469). It
 reads a `tjs carryover --json` document, and takes a damaged one: the checklist
-reads the child's output as it comes, and `cli.common._ledger_doc` refuses it.
+reads the child's output as it comes, and `cli.carry_ledger._ledger_doc` refuses it.
 """
 from __future__ import annotations
 

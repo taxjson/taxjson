@@ -4,6 +4,7 @@ import re
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
+from taxjson.lib.exit_codes import EXIT_FAILURE, EXIT_OK
 from taxjson.project.accounts import account_of, accounts_of, typed_account, typed_accounts
 from taxjson.project.toml_io import read_toml
 from taxjson.project.settings import settings_of
@@ -14,11 +15,12 @@ from taxjson.lib.account_list import (
     refusal as account_list_refusal,
 )
 from taxjson.lib.futures_prefixes import FUTURES_PREFIX_GROUP, canonical_futures_symbol
-from taxjson.lib.json_contract import versioned
+from taxjson.lib.json_contract import said_by
+from taxjson.lib.json_out import json_out
 from taxjson.lib.report_model import format_report_table
 from taxjson.model.result import Holding
 
-from taxjson.pipeline.config import _country, input_files, load_config
+from taxjson.pipeline.config import _country, load_config
 from taxjson.pipeline.inputs import _home_currency
 from taxjson.pipeline.messages import (
     _details, _die, _die_input, _out_relpath, _out_wrap,
@@ -39,22 +41,6 @@ def _print_report_table(rows: List[str], padding: str = "   ",
     d.rows(format_report_table(rows, padding=padding,
                                rule_before_last=rule_before_last, **fit))
     _out.render(d)
-
-
-def _json_out(doc: Dict[str, Any], schema: Optional[str] = None) -> None:
-    """Machine output: pure JSON on stdout (notes/warnings stay on
-    stderr) — the GUI's data source; never screen-scraped text: a Doc's
-    JSON, out.render (lib/out.JSON_SPEC: indent 2, sorted keys,
-    default=str). `schema`: the output's id in lib/json_contract.SCHEMAS,
-    whose `schema_version` the doc is given (json_contract.versioned).
-
-    STRICT JSON: non-finite floats are emitted as null (out.clean_json).
-    json.dumps' default allow_nan=True wrote bare NaN/Infinity tokens,
-    which are invalid JSON — node's JSON.parse throws and jq silently
-    corrupts them (REVIEW #41)."""
-    d = _out.Doc(width_=0)
-    d.json = doc if schema is None else versioned(doc, schema)
-    _out.render(d, as_json=True)
 
 
 def _sanity_items_from_config(accounts_cfg: Dict[str, Any],
@@ -310,7 +296,10 @@ def _renames(root: Path) -> Tuple[Optional[Dict[str, str]], Optional[Dict[str, s
 def _nothing_to_compare_json(*, basis: str, cost_tol: float, _inc: List[Dict[str, Any]],
                              _unchk: List[str], _unread: List[str]) -> Dict[str, Any]:
     """`tjs sanity --json` when no account has a holdings file: a document
-    like the compare's, nothing compared."""
+    like the compare's, nothing compared; its `incomplete` counts the
+    files in the holdings folder that are not read, the notes that leave
+    something unchecked here (the text has no INCOMPLETE line: it says
+    there is nothing to compare with)."""
     return {
         "basis": basis, "accounts": [], "files": [],
         "groups": [],
@@ -321,7 +310,8 @@ def _nothing_to_compare_json(*, basis: str, cost_tol: float, _inc: List[Dict[str
         "discrepancies": [], "uncovered_accounts": _unchk,
         "accounts_not_checked": [], "notes": _unread,
         "clean": True,
-        "complete": not _unchk and not _unread}
+        "complete": not _unchk and not _unread,
+        "incomplete": {"notes": len(_unread), "accounts": 0, "unread": len(_unread)}}
 
 
 def _sanity_json_doc(*, basis: str, accounts: List[str], files: List[Path],
@@ -330,9 +320,12 @@ def _sanity_json_doc(*, basis: str, accounts: List[str], files: List[Path],
                      cost_skipped: List[str], cost_tol: float, cost_all: List[Dict[str, Any]],
                      income_all: List[Dict[str, Any]], all_rows: List[Dict[str, Any]],
                      uncovered: List[str], cfg_unchecked: List[str], config_notes: List[str],
-                     open_notes: List[str], items: List[str]) -> Dict[str, Any]:
+                     open_notes: List[str], items: List[str], unread: int) -> Dict[str, Any]:
     """`tjs sanity --json`'s document: the groups, the costs, the income
-    share counts and the verdict (`clean`, `complete`)."""
+    share counts and the verdict (`clean`, `complete`; `incomplete`, an
+    added key: the counts its text's INCOMPLETE line says,
+    lib/positions_check `incomplete_line`, which the checklist's sanity
+    step shows: TJ-5676)."""
     return {
         "basis": basis,
         "accounts": accounts,
@@ -380,6 +373,8 @@ def _sanity_json_doc(*, basis: str, accounts: List[str], files: List[Path],
         # other groups only.
         "complete": not open_notes and not (uncovered
                                             and not items),
+        "incomplete": {"notes": len(open_notes), "accounts": len(cfg_unchecked),
+                       "unread": unread},
     }
 
 
@@ -553,6 +548,9 @@ class _Files:
         from taxjson.lib.country import stablecoin_model
         self.stable_cash = bool(country) and stablecoin_model(country) == "cash"
         self.cash_coins: Dict[Path, Dict[str, float]] = {}
+        # (the project's accounts: whose books hold another copy of a
+        # split, `_compare_unit`)
+        self.config_accounts: List[str] = []
         # (the accounts each file is compared with; the books' positions)
         self._accounts_of: Dict[Path, List[str]] = {}
         self.tax: Dict[str, Dict[str, float]] = {}
@@ -1196,10 +1194,16 @@ def _compare_unit(fl: "_Files", grp: Dict[str, Any], units: List[List[Path]],
     # own books end: the pooled cost may have moved since,
     # backlog TJ-0817)
     sub["file_day"] = _one_day
+    _between: Dict[str, Dict[str, Any]] = {}
     if _one_day and _books_end and _one_day < _books_end:
         sub["as_of"] = _one_day
         tax_book = PC.positions_on(_grows, sub["as_of"],
                                    clock=_clock)
+        # (a split the run applied at another account's copy on or
+        # before the date: the books hold either figure that day, up to
+        # their end, backlog TJ-6029)
+        _between = PC.dated_between_copies(cache, sub["accounts"], _grows, sub["as_of"],
+                                           others=fl.config_accounts, clock=_clock)
     elif (_one_day and _books_end and _one_day > _books_end
           and any(_p.parent in fl._snap_dirs for _p in _files)):
         _sanity_note(f"{'+'.join(sub['accounts'])}: the snapshot "
@@ -1267,6 +1271,7 @@ def _compare_unit(fl: "_Files", grp: Dict[str, Any], units: List[List[Path]],
     _await = (PC.fractions_awaiting_cash(_grows, sub["as_of"])
               if sub["as_of"] else {})
     sub["awaiting_cash"] = []
+    sub["split_between"] = {}
     rows: List[Dict[str, Any]] = []
     for sym in sorted(set(tax_book) | set(ext_book)):
         tq = tax_book.get(sym, 0.0)
@@ -1286,10 +1291,40 @@ def _compare_unit(fl: "_Files", grp: Dict[str, Any], units: List[List[Path]],
         rows.append({"symbol": sym, "issue": issue,
                      "taxjson_qty": tq, "holdings_qty": eq,
                      "accounts": sorted(sub["accounts"])})
+        _bw = _between.get(sym)
+        if _bw and abs(_bw["engine_qty"] - eq) <= tol:
+            sub["split_between"][sym] = _bw
+            _say_between(sub["accounts"], sym, _bw, [_mask_ids_in_path(_p.name) for _p in _files])
     sub["rows"] = rows
     sub["labels"] = file_labels
     sub["positions"] = len(tax_book)
     return sub
+
+
+def _say_between(accounts: Iterable[str], sym: str, bw: Dict[str, Any],
+                 files: List[str]) -> None:
+    """The note for a statement dated on or after the date the run applied
+    a split at another account's copy, whose figure is the books' as the
+    run applied it (lib/positions_check `dated_between_copies`): the
+    compare stays on the accounts' own copy, the broker's paper, and the
+    difference is not missing history. "Between the two copies" where
+    its date lies strictly between them."""
+    def _who(names: Iterable[str]) -> str:
+        names = [n for n in names if n]
+        return f" ({', '.join(names)})" if names else ""
+    own = sorted({w for w, _a in bw["own"]})
+    whose = _who(sorted({a for _w, a in bw["own"]}))
+    applied = f"{bw['applied_at']}{_who(bw['applied_by'])}"
+    if bw["applied"] < bw["day"] < min(own)[:10]:
+        where = f"between the two copies of a split of {sym}: {applied} and {', '.join(own)}{whose}"
+    else:
+        where = (f"on or after the date the run applied a split of {sym}, {applied}; the "
+                 f"account's own copy is dated {', '.join(own)}{whose}")
+    _sanity_note(
+        f"{'+'.join(sorted(accounts))}: {', '.join(files)} is dated {bw['day']}, {where}. Walked on "
+        f"the account's own copy, as compared here, the books hold {bw['own_qty']:g} that day; "
+        f"walked as the run applied the split, on {bw['applied_at']}, {bw['engine_qty']:g}, "
+        f"as the file says. Not shares bought before your data: `tjs splits` lists the copies.")
 
 
 def _ext_costs(fl: "_Files", grp: Dict[str, Any], _shel: List[str], _mapped: Any,
@@ -1506,8 +1541,8 @@ def _sanity_nothing_to_compare(pl: "_Placement", root: Path, config_notes: List[
                 PC.book_rows(cache, a), a, tol,
                 clock=_is_us(load_config(root, missing_ok=True))))
     if getattr(args, "json", False):
-        _json_out(_nothing_to_compare_json(basis=basis, cost_tol=cost_tol, _inc=_inc,
-                                           _unchk=_unchk, _unread=_unread), schema="sanity")
+        json_out(_nothing_to_compare_json(basis=basis, cost_tol=cost_tol, _inc=_inc,
+                                           _unchk=_unchk, _unread=_unread), schema="sanity", said=said_by(args))
         return
     # The text: a live exact Doc, each line printed when it is added,
     # as the print() it replaces printed it.
@@ -1518,11 +1553,7 @@ def _sanity_nothing_to_compare(pl: "_Placement", root: Path, config_notes: List[
                    f"({len(tax[a])} position(s) unchecked)")
         d.blank()
     if _unchk:
-        d.line(f"UNCHECKED: {len(_unchk)} account(s) with positions "
-               f"and no holdings file: " + ", ".join(_unchk[:3])
-               + (f" +{len(_unchk) - 3} more" if len(_unchk) > 3
-                  else "")
-               + " — nothing to compare with")
+        d.line(PC.unchecked_line(_unchk, " — nothing to compare with"))
     else:
         d.line("No account holds a position in the books, and no "
                "holdings file — nothing to compare with.")
@@ -1715,11 +1746,8 @@ def _sanity_unchecked_text(d: _out.Doc,
         # The checklist's sanity step reads this line: "done" while
         # whole accounts were never tied was a false certificate
         # (S044-19).
-        _named = list(uncovered)
-        d.line(f"UNCHECKED: {len(uncovered)} account(s) with positions and "
-               f"no holdings file: " + ", ".join(_named[:3])
-               + (f" +{len(_named) - 3} more" if len(_named) > 3 else "")
-               + ("" if _det else " — tjs sanity --details"))
+        from taxjson.lib.positions_check import unchecked_line
+        d.line(unchecked_line(list(uncovered), "" if _det else " — tjs sanity --details"))
     if open_notes:
         # A configured holdings file that could not be read drops its
         # whole account from the compare: never let that read as a
@@ -1727,30 +1755,24 @@ def _sanity_unchecked_text(d: _out.Doc,
         # audit R1-324). It counts what the notes say
         # (a holdings/ snapshot is not a path in taxjson.toml: backlog
         # TJ-0020).
-        _nunread = len(config_kinds.get("unread") or ())
-        _nsnap = len(open_notes) - len(cfg_unchecked) - _nunread
-        _hshown = _PL.shown(_PL.holdings_folder(root), root)
-        d.line("INCOMPLETE: " + "; ".join(
-            ([f"{len(cfg_unchecked)} account(s) with `holdings` in "
-              f"taxjson.toml not checked"] if cfg_unchecked else [])
-            + ([f"{_nsnap} snapshot(s) in {_hshown}/ not compared"]
-               if _nsnap > 0 else [])
-            + ([f"{_nunread} file(s) in {_hshown}/ not read"]
-               if _nunread else []))
-               + " (the notes on stderr): fix "
-               + ("them" if _nsnap > 0 or _nunread else "the paths")
-               + ", then re-run")
+        # (lib/positions_check incomplete_line: the checklist's step shows
+        # the same line from --json)
+        from taxjson.lib.positions_check import incomplete_line
+        d.line(incomplete_line(len(open_notes), len(cfg_unchecked),
+                               len(config_kinds.get("unread") or ()),
+                               _PL.shown(_PL.holdings_folder(root), root)))
 
 
 def _sanity_verdict_text(d: _out.Doc,
                          all_rows: List[Dict[str, Any]], open_notes: List[str], multi: bool,
                          uncovered: List[str], items: List[str], _det: bool, root: Path,
-                         distinct: Any) -> None:
+                         distinct: Any, between: Iterable[int] = ()) -> None:
     """The OK line, or the differences' legend and table with a `! ` line
     per kind (with --details, their count and the missing-history note)
     (cmd_sanity)."""
     from taxjson.lib.out import wrap as _wrap
     from taxjson.lib.out import act as _act
+    between = set(between)
     if not all_rows:
         d.line("OK: tickers and quantities agree"
                + (" in every checked group." if open_notes
@@ -1779,8 +1801,10 @@ def _sanity_verdict_text(d: _out.Doc,
             out_lines.append(" ".join(cells))
         _print_report_table(out_lines, fit=True, key=(0, 1) if multi
                             else 0)
+        # (a statement dated on or after a split applied at another
+        # account's copy is no missing history: its note says so)
         _fewer = any(r["holdings_qty"] - r["taxjson_qty"] > 0
-                     for r in all_rows)
+                     and id(r) not in between for r in all_rows)
         if not _det:
             d.blank()
             # One `! ` line per kind of difference, each naming the fix
@@ -1788,7 +1812,8 @@ def _sanity_verdict_text(d: _out.Doc,
             # the books hold short, never one bought before the data or
             # typed under another spelling (backlog TJ-0423).
             for _text, _cmd in _sanity_pointers(root, all_rows,
-                                                distinct=distinct):
+                                                distinct=distinct,
+                                                between=between):
                 d.line(_act(_text, _cmd))
         else:
             d.line(f"\n{len(all_rows)} discrepancy(ies).")
@@ -1895,6 +1920,7 @@ def cmd_sanity(args: argparse.Namespace) -> None:
     _cfg_accts, _settings, _ctry, _clock = _sanity_country(root)
     fl = _Files(root, cache, _mapped, _ctry)
     fl.tax = tax
+    fl.config_accounts = sorted(_cfg_accts)
 
     expanded: List[Dict[str, Any]] = []
     for grp in ordered:
@@ -1924,14 +1950,15 @@ def cmd_sanity(args: argparse.Namespace) -> None:
     cfg_unchecked = list(config_kinds.get("accounts") or ())
 
     if getattr(args, "json", False):
-        _json_out(_sanity_json_doc(
+        json_out(_sanity_json_doc(
             basis=basis, accounts=accounts, files=files, file_labels=file_labels,
             ordered=ordered, cost_matched=cost_matched, cost_diffs=cost_diffs,
             cost_na=cost_na, cost_skipped=cost_skipped, cost_tol=cost_tol,
             cost_all=cost_all, income_all=income_all, all_rows=all_rows,
             uncovered=uncovered, cfg_unchecked=cfg_unchecked, config_notes=config_notes,
-            open_notes=open_notes, items=items), schema="sanity")
-        raise SystemExit(0 if not all_rows else 1)
+            open_notes=open_notes, items=items,
+            unread=len(config_kinds.get("unread") or ())), schema="sanity", said=said_by(args))
+        raise SystemExit(EXIT_OK if not all_rows else EXIT_FAILURE)
 
     # Essentials first (docs/output-style.md): --details adds the
     # explanations, the cost/income tables and the not-compared list.
@@ -1945,11 +1972,14 @@ def cmd_sanity(args: argparse.Namespace) -> None:
     _sanity_groups_text(d, ordered, basis, multi, _det, root)
     _sanity_unchecked_text(d, uncovered, _det, tax, items, open_notes, config_kinds, cfg_unchecked,
                            root)
-    _sanity_verdict_text(d, all_rows, open_notes, multi, uncovered, items, _det, root, distinct)
+    _between = {id(r) for g in ordered for r in g["rows"]
+                if r["symbol"] in (g.get("split_between") or {})}
+    _sanity_verdict_text(d, all_rows, open_notes, multi, uncovered, items, _det, root, distinct,
+                         _between)
     _sanity_print_extras(ordered, cost_all, cost_diffs, cost_matched,
                          cost_na, income_all, multi,
                          concise=not _det)
-    raise SystemExit(0 if not all_rows else 1)
+    raise SystemExit(EXIT_OK if not all_rows else EXIT_FAILURE)
 
 
 def _sanity_spellings(rows: List[Dict[str, Any]],
@@ -1986,7 +2016,8 @@ def _sanity_spellings(rows: List[Dict[str, Any]],
 
 
 def _sanity_pointers(root: Path, rows: List[Dict[str, Any]],
-                     distinct: Iterable[frozenset] = ()
+                     distinct: Iterable[frozenset] = (),
+                     between: Iterable[int] = ()
                      ) -> List[Tuple[str, str]]:
     """The `! ` lines closing `tjs sanity`'s table: (text, command)
     per kind of difference, each naming the fix that works for it
@@ -1998,7 +2029,11 @@ def _sanity_pointers(root: Path, rows: List[Dict[str, Any]],
     another (booked in the wrong account), fewer shares in the books and none short (bought before
     the data: an opening balance, `tjs opening`; find-missing-history
     sees nothing there and said "No missing-cost-basis issues found",
-    backlog TJ-0423), more shares in the books (`tjs audit`)."""
+    backlog TJ-0423), more shares in the books (`tjs audit`). A row of
+    `between` (ids: a statement dated on or after a split the run applied
+    at another account's copy, the books' figure as the run applied it the
+    statement's) is its own kind, never missing history (`tjs splits`;
+    backlog TJ-6029)."""
     def names(rs: List[Dict[str, Any]]) -> str:
         syms = list(dict.fromkeys(r["symbol"] for r in rs))
         return ", ".join(syms[:2]) + (f" +{len(syms) - 2} more"
@@ -2032,11 +2067,14 @@ def _sanity_pointers(root: Path, rows: List[Dict[str, Any]],
                 paired |= {id(a), id(b)}
                 moved += [a, b]
                 break
-    transfer, short, before, more = [], [], [], []
+    transfer, short, before, more, split_day = [], [], [], [], []
+    between = set(between)
     for r in rows:
         if id(r) in paired:
             continue
-        if r["holdings_qty"] - r["taxjson_qty"] <= 0:
+        if id(r) in between:
+            split_day.append(r)
+        elif r["holdings_qty"] - r["taxjson_qty"] <= 0:
             more.append(r)
         elif any((r["symbol"], a) in no_cost for a in r["accounts"]):
             transfer.append(r)
@@ -2067,6 +2105,11 @@ def _sanity_pointers(root: Path, rows: List[Dict[str, Any]],
         kinds.append((f"{len(short)} short in the books", names(short),
                       ": a sale with no purchase in your files",
                       "tjs find-missing-history"))
+    if split_day:
+        accts = sorted({a for r in split_day for a in r["accounts"]})
+        kinds.append((f"{len(split_day)} held as the run applied a split",
+                      names(split_day), ": not missing history (note above)",
+                      f"tjs splits {accts[0] if len(accts) == 1 else ''}".rstrip()))
     if before:
         accts = sorted({a for r in before for a in r["accounts"]})
         kinds.append((f"{len(before)} with fewer shares",
@@ -2184,6 +2227,9 @@ def _sanity_print_extras(groups, cost_all, cost_diffs, cost_matched,
 
 
 def _has_inputs(root: Path, name: str) -> bool:
-    """inputs/<name>/ holds an activity file `tjs run` reads."""
-    d = _PL.inputs_dir(root) / name
-    return bool(input_files(d, ".csv") or input_files(d, ".tt"))
+    """inputs/<name>/ holds a file `tjs run` builds books from: the run's
+    own test (lib/rename_migration `_has_inputs`), a positions report never
+    one, so a missing book is not blamed on a run that could not build it
+    (the filing commands' refusal and run-clean read the same: TJ-6002)."""
+    from taxjson.lib.rename_migration import _has_inputs as _builds_books
+    return _builds_books(root, name)

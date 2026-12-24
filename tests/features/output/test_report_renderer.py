@@ -1,7 +1,8 @@
 """lib/out's report renderer (PLAN step 15 commit 1): the Doc recorded as
 ops, `exact`, the long form as data, the named parts, the JSON twin;
 out.render and out.put. The reference is the code before the step:
-pipeline/sanity's _json_out and _print_report_table as they were, the eager
+pipeline/sanity's _json_out (lib/json_out's `json_out` now: backlog
+TJ-5696, TJ-5913) and _print_report_table as they were, the eager
 Doc as it was, and the raw print() calls an exact Doc replaces. Compared as
 bytes with every flush marked, at widths 0, 40 and 120, written plainly,
 through the top of a process's settling streams with a blank line owed, and
@@ -19,6 +20,8 @@ from pathlib import PurePosixPath
 from unittest import mock
 
 from taxjson.lib import out
+from taxjson.lib.json_input import NonFiniteOutputError
+from taxjson.lib.json_out import json_out
 from taxjson.lib.report_model import format_report_table
 from taxjson.pipeline import sanity
 
@@ -381,19 +384,27 @@ class TestJson(unittest.TestCase):
         {"n": 1e300 * 10},
     )
 
+    def _one_writer(self, p, check):
+        """`check` of the one writer's bytes, for a payload JSON can hold;
+        for one with a NaN or an infinity, the writer's refusal, nothing
+        written (the owner's decision of 2026-12-10, backlog TJ-5889: it
+        wrote null, as the old writer did)."""
+        if p is not self.PAYLOADS[0]:
+            check()
+            return
+        buf = io.StringIO()
+        with self.assertRaises(NonFiniteOutputError):
+            json_out(p, said=None, file=buf)
+        self.assertEqual(buf.getvalue(), "")
+
     def test_the_bytes_of_the_old_json_out(self):
         for p in self.PAYLOADS:
             for w in WIDTHS:
                 for settling in (False, True):
                     with self.subTest(payload=p, width=w, settling=settling):
                         want = captured(lambda: old_json_out(p), w, settling)
-                        self.assertEqual(captured(lambda: sanity._json_out(p), w, settling), want)
-
-                        def rendered():
-                            d = out.Doc()
-                            d.json = p
-                            out.render(d, as_json=True)
-                        self.assertEqual(captured(rendered, w, settling), want)
+                        self._one_writer(p, lambda: self.assertEqual(
+                            captured(lambda: json_out(p, said=None), w, settling), want))
 
     def test_a_captured_stream_keeps_the_blank_line_owed(self):
         """The old _json_out was a raw print: it never settled."""
@@ -402,38 +413,18 @@ class TestJson(unittest.TestCase):
                 with self.subTest(payload=p, width=w):
                     want = owing(lambda: old_json_out(p), w)
                     self.assertEqual(want[1], w > 0)
-                    self.assertEqual(owing(lambda: sanity._json_out(p), w), want)
+                    self._one_writer(p, lambda: self.assertEqual(
+                        owing(lambda: json_out(p, said=None), w), want))
 
-                    def rendered():
-                        d = out.Doc()
-                        d.json = p
-                        out.render(d, as_json=True)
-                    self.assertEqual(owing(rendered, w), want)
-
-    def test_a_site_keeps_its_own_keywords(self):
-        p = self.PAYLOADS[0]
-        d = out.Doc()
-        d.json, d.json_spec = p, {"indent": 2, "clean": False}
-        shown = captured(lambda: out.render(d, as_json=True), 0)
-        self.assertEqual(shown, json.dumps(p, indent=2) + "\n")
-        self.assertIn('"b": NaN', shown)                 # not cleaned: NaN stays NaN
-        self.assertIn("Infinity", shown)
-        self.assertEqual(out.clean_json(p), json.loads(captured(lambda: old_json_out(p), 0)))
-
-    def test_a_spec_without_clean_is_refused(self):
-        """No default: True would turn a site's NaN into null, False a
-        _json_out site's null into NaN; and `clean` is True or False, not
-        a value that reads as one."""
-        for spec in ({"indent": 2, "sort_keys": True}, {}, {"clean": None}, {"clean": 1},
-                     {"clean": 0}, {"clean": "yes"}, {"indent": 2, "clean": "False"}):
-            with self.subTest(spec=spec):
-                d = out.Doc(width_=0)
-                d.json, d.json_spec = {"n": float("nan")}, spec
-                buf = io.StringIO()
-                with self.assertRaisesRegex(ValueError, "clean"):
-                    out.render(d, as_json=True, file=buf)
-                self.assertEqual(buf.getvalue(), "")
-        self.assertIs(out.JSON_SPEC["clean"], True)
+    def test_a_document_is_the_one_writers_only(self):
+        # The renderer's own JSON path (render(as_json=True), a Doc's `json`
+        # and `json_spec`, clean_json, JSON_SPEC) had no caller and wrote a
+        # non-finite figure as null: gone (the review of 2026-12-10, TJ-5889).
+        for name in ("clean_json", "JSON_SPEC"):
+            self.assertFalse(hasattr(out, name), name)
+        self.assertFalse(hasattr(out.Doc(), "json"))
+        with self.assertRaises(TypeError):
+            out.render(out.Doc(), as_json=True)
 
 
 class TestTheReportTable(unittest.TestCase):

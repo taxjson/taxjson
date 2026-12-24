@@ -14,6 +14,8 @@ from taxjson.model import money as M
 from taxjson.lib.report_fmt import align_columns, fmt_money, fmt_qty
 from taxjson.lib import out as _out
 
+from taxjson.cli.books_checks import _die_cash_ids, _refuse_cash_older_than_inputs
+from taxjson.cli.books_state import CASH_CHECKED
 from taxjson.cli.common import (
     _accounts, _accounts_shown, _accounts_skipped_for_no_inputs, _act_item,
     _base_currency,
@@ -21,7 +23,7 @@ from taxjson.cli.common import (
     _discover_tx_accounts, _dist_adjust_rows, _gains_row_date, _ISO_DATE_RE,
     _leaps_closed, _leaps_contracts, _leaps_empty_doc, _leaps_rule,
     _leaps_scope_guard, _load_json_or_die, _print_scope_split,
-    _die_cash_ids, _real_world_legs, _refuse_cash_older_than_inputs, _require_books,
+    _real_world_legs, _require_books,
     _require_listed, _scope_split,
     _settle_basis,
     _staking_view, _TRADE_ACTIONS, _trade_total, _tx_fee,
@@ -32,11 +34,14 @@ from taxjson.cli.common import (
 from taxjson.pipeline.inputs import _tax_date
 from taxjson.pipeline.messages import _details, _die, _die_input
 from taxjson.pipeline.run import _fx_cash_native, _native_tx_file
-from taxjson.pipeline.sanity import _has_inputs, _json_out, _print_report_table
+from taxjson.pipeline.sanity import _has_inputs, _print_report_table
+from taxjson.lib.json_contract import said_by
+from taxjson.lib.json_out import json_out
 from taxjson.pipeline.stages import (
     _read_work_doc,
     transfer_arrivals,
 )
+from taxjson.lib.exit_codes import EXIT_FAILURE
 
 # The views' print() calls (PLAN step 15): a one-line message is `out.put`;
 # the rest are the ops of a live exact Doc, `out.Doc(exact=True, width_=0,
@@ -272,6 +277,7 @@ def _tx_view_rows(root: Path, accounts: List[str], cache: Path, actions: Any,
                 continue
             if symbol_filter is not None and not symbol_filter(tx.get("symbol") or ""):
                 continue
+            _check_withholding_basis(tx, native.name)
             d = tx.get("date") or ""
             if not _ISO_DATE_RE.match(d):    # can't place it in the window
                 bad_dates += 1
@@ -303,6 +309,45 @@ def _tx_view_rows(root: Path, accounts: List[str], cache: Path, actions: Any,
                   "dividend (`tjs tax-logic`), as in divs-sum / "
                   "roc-sum.")
     return rows, bad_dates, _rules
+
+
+def _check_withholding_basis(tx: Dict[str, Any], name: str) -> bool:
+    """A view's row's `withholding_basis`, read by the one helper
+    (lib/assumed_withholding `is_assumed`): any other value stops the
+    view (exit 2), naming the file (TJ-5548)."""
+    from taxjson.lib.assumed_withholding import is_assumed
+    try:
+        return is_assumed(tx, f"{name}: {tx.get('symbol') or '?'} "
+                              f"{tx.get('date') or '?'}")
+    except ValueError as e:
+        _die_input(str(e), "Re-run `tjs run` to rebuild the books.")
+        raise
+
+
+def _say_assumed_rows(rows: List[Tuple[str, str, str, Dict[str, Any]]]) -> None:
+    """The row views' word on the rows shown whose figures were inferred
+    at an assumed withholding rate, a dividend's and its TAX row's alike
+    (a TAX row the books keep in another window than its dividend is
+    shown alone): one warning, the rows named in its detail, and what
+    gives the payer's rate (lib/assumed_withholding `give_rate`;
+    backlog TJ-5548). Each such line carries its mark
+    (`withholding=assumed_15%`, TJ-6177), so a copied line keeps it."""
+    from taxjson.lib import assumed_withholding as _AW
+    marked = [tx for _d, _t, _a, tx in rows
+              if (tx.get("action") in _AW.INCOME_ACTIONS or tx.get("action") == "TAX")
+              and _AW.is_assumed(tx)]
+    if not marked:
+        return
+    _view_msg("warning", _AW.fact(len(marked), "row"),
+              ", ".join(f"{tx.get('action')} {tx.get('symbol')} {tx.get('date')}"
+                        for tx in marked[:5])
+              + (f", +{len(marked) - 5} more" if len(marked) > 5 else "")
+              + ". " + _AW.give_rate(
+                  [{"symbol": tx.get("symbol"), "source": tx.get("source"),
+                    "read_as": tx.get("withholding_symbol")}
+                   for tx in marked if tx.get("action") != "TAX"]
+                  or [{"symbol": tx.get("symbol"), "source": tx.get("source"),
+                       "read_as": tx.get("withholding_symbol")} for tx in marked]))
 
 
 def _tx_view_text(accounts: List[str], root: Path,
@@ -400,6 +445,7 @@ def _tx_view_text(accounts: List[str], root: Path,
     if skipped:
         _view_msg("note", f"skipped {skipped} row(s) with no taxtext "
                   f"representation (e.g. OPENING_BALANCE).")
+    _say_assumed_rows(rows)
     _warn_bad_dates(bad_dates)
 
 
@@ -417,7 +463,7 @@ def _listed_tx_accounts(cache: Path, named: Tuple[str, ...]) -> List[str]:
     else:
         _require_listed(named, [a for a in named
                                 if _native_tx_file(cache, a) is not None],
-                        "native transaction file", code=1,
+                        "native transaction file", code=EXIT_FAILURE,
                         fix="Run `tjs run` first, or check the names.")
     return list(named)
 
@@ -506,7 +552,7 @@ def _run_tx_view(args: argparse.Namespace, actions, label: str,
 def cmd_transactions(args: argparse.Namespace) -> None:      # `events` view
     doc = _run_tx_view(args, actions=None, label="events")
     if doc is not None:
-        _json_out(doc, schema="events")
+        json_out(doc, schema="events", said=said_by(args))
 
 
 _BOOK_VALUE_DESC_RE = re.compile(
@@ -951,9 +997,9 @@ def cmd_transfers_view(args: argparse.Namespace) -> None:
                                       "as that rule says"})
     if getattr(args, "json", False):
         # (--json unchanged: `type` is the row's full text)
-        _json_out({"transfers": [{k: v for k, v in r.items()
+        json_out({"transfers": [{k: v for k, v in r.items()
                                   if not k.startswith("_")} for r in rows],
-                   "count": len(rows), "symbol_codes": codes}, schema="transfers")
+                   "count": len(rows), "symbol_codes": codes}, schema="transfers", said=said_by(args))
         return
     _transfers_text(codes, args, rows, want)
 
@@ -961,26 +1007,26 @@ def cmd_transfers_view(args: argparse.Namespace) -> None:
 def cmd_dividends(args: argparse.Namespace) -> None:         # `divs` view
     doc = _run_tx_view(args, actions={"DIVIDEND", "DIVIDEND_IN_LIEU"}, label="divs")
     if doc is not None:
-        _json_out(doc, schema="divs")
+        json_out(doc, schema="divs", said=said_by(args))
 
 
 def cmd_dil(args: argparse.Namespace) -> None:               # `dil` view
     doc = _run_tx_view(args, actions={"DIVIDEND_IN_LIEU"}, label="dil")
     if doc is not None:
-        _json_out(doc, schema="dil")
+        json_out(doc, schema="dil", said=said_by(args))
 
 
 def cmd_buysell(args: argparse.Namespace) -> None:           # `trades` view
     doc = _run_tx_view(args, actions={"BUYSELL", "ASSIGN"}, label="trades",
                        symbol_filter=_instrument_filter(args))
     if doc is not None:
-        _json_out(doc, schema="trades")
+        json_out(doc, schema="trades", said=said_by(args))
 
 
 def cmd_roc(args: argparse.Namespace) -> None:               # `roc` view
     doc = _run_tx_view(args, actions={"ADJUST"}, label="roc")
     if doc is not None:
-        _json_out(doc, schema="roc")
+        json_out(doc, schema="roc", said=said_by(args))
 
 
 def cmd_leaps(args: argparse.Namespace) -> None:             # `leaps` view
@@ -996,7 +1042,7 @@ def cmd_leaps(args: argparse.Namespace) -> None:             # `leaps` view
     leaps = _leaps_contracts(root, account, "leaps")
     if not leaps:
         if getattr(args, "json", False):
-            _json_out(_leaps_empty_doc(root, account, files=_files), schema="leaps")
+            json_out(_leaps_empty_doc(root, account, files=_files), schema="leaps", said=said_by(args))
             return
         _out.put(f"No LEAPS contracts found ({_leaps_rule(root)}).")
         return
@@ -1007,7 +1053,7 @@ def cmd_leaps(args: argparse.Namespace) -> None:             # `leaps` view
                    "Closed positions come from the gains engine.")
     if not entries:
         if getattr(args, "json", False):
-            _json_out(_leaps_empty_doc(root, account, basis), schema="leaps")
+            json_out(_leaps_empty_doc(root, account, basis), schema="leaps", said=said_by(args))
             return
         _out.put(f"No closed LEAPS positions in {scope}.")
         return
@@ -1020,12 +1066,12 @@ def cmd_leaps(args: argparse.Namespace) -> None:             # `leaps` view
     views = [(a, GainRow(e)) for a, e in entries]
     _split = _scope_split(root, [(a, v.gain) for a, v in views])
     if getattr(args, "json", False):
-        _json_out({"rows": [dict(v.fields, account=acct) for acct, v in views],
+        json_out({"rows": [dict(v.fields, account=acct) for acct, v in views],
                    "total_gain": M.shown(sum(float(v.gain or 0)
                                              for _a, v in views), 2),
                    "taxable_gain": _split["taxable"],
                    "sheltered_gain": _split["sheltered"],
-                   "currency": base_cur, "basis": basis}, schema="leaps")
+                   "currency": base_cur, "basis": basis}, schema="leaps", said=said_by(args))
         return
     out_lines = ["DATE CONTRACT QTY PROCEEDS COST GAIN DAYS_HELD"]
     total = 0.0
@@ -1090,7 +1136,7 @@ def cmd_fees(args: argparse.Namespace) -> None:
     entries.sort(key=lambda e: (e[0], e[1]))
     if getattr(args, "json", False):
         _warn_bad_dates(bad)
-        _json_out({"rows": [{"account": acct, "date": date,
+        json_out({"rows": [{"account": acct, "date": date,
                              "symbol": tx.get("symbol"),
                              "action": tx.get("action"),
                              "fee": M.shown(fee, 2), "currency": cur}
@@ -1100,7 +1146,7 @@ def cmd_fees(args: argparse.Namespace) -> None:
                    # The fees under half a cent: in `totals`, not in
                    # `rows` (backlog TJ-0328).
                    "unlisted_small_fees": n_small,
-                   "scope": scope}, schema="fees")
+                   "scope": scope}, schema="fees", said=said_by(args))
         return
     for date, acct, tx, fee, cur in entries:
         out_lines.append(" ".join([acct, date or "-",
@@ -1129,7 +1175,7 @@ def cmd_staking(args: argparse.Namespace) -> None:
     """One reward per row, with commissions and the recorded income."""
     report = _staking_view(args, summary=False)
     if report is not None:
-        _json_out(report, schema="staking")
+        json_out(report, schema="staking", said=said_by(args))
 
 
 def _gain_display_line(g: GainRow) -> str:
@@ -1299,9 +1345,9 @@ def cmd_gains(args: argparse.Namespace) -> None:
         for _d, _acct, g in rows:
             cur = g.get("currency") or "?"
             jt[cur] = jt.get(cur, Decimal(0)) + M.of(GainRow(g).gain or 0.0)
-        _json_out({"rows": [dict(g, account=acct) for _d, acct, g in rows],
+        json_out({"rows": [dict(g, account=acct) for _d, acct, g in rows],
                    "totals": {c: M.json_money(t, M.GAINS_PLACES)
-                              for c, t in jt.items()}}, schema="gains")
+                              for c, t in jt.items()}}, schema="gains", said=said_by(args))
         return
     if not rows:
         _out.put("(no realized gains in this window)")
@@ -1386,7 +1432,8 @@ def cmd_cash(args: argparse.Namespace) -> None:
     taxable = sorted(n for n, c in accounts_of(cfg).items()
                      if c.taxable)
     _refuse_cash_accounts(root, named, accounts_of(cfg), taxable)
-    _refuse_cash_older_than_inputs(root, cfg)
+    if not getattr(args, CASH_CHECKED, False):     # (the dispatcher's, once: TJ-5664)
+        _refuse_cash_older_than_inputs(root, cfg)
     txs, _base, _year, country, _fx = _fx_cash_native(root, cache,
                                                        prog="tjs cash")
     by_label: Dict[str, List[Dict[str, Any]]] = {}
@@ -1455,7 +1502,7 @@ def cmd_cash(args: argparse.Namespace) -> None:
         # "account": the text given ("" / None / the name), as before
         # lists, a list's names joined; "account_names" the names in
         # order (lib/account_list's JSON convention).
-        _json_out({"scope": scope,
+        json_out({"scope": scope,
                    "account": (",".join(named) if named is not None and len(named) > 1
                                else given),
                    "account_names": None if named is None else list(named),
@@ -1465,7 +1512,7 @@ def cmd_cash(args: argparse.Namespace) -> None:
                    "totals": {"deposits": dep, "withdrawals": wd,
                               "converted": conv, "fees": fees,
                               "credits": credits},
-                   "problems": list(cash["problems"]) + said}, schema="cash")
+                   "problems": list(cash["problems"]) + said}, schema="cash", said=said_by(args))
         return
     if not rows:
         _out.put("(no cash events in this window)")

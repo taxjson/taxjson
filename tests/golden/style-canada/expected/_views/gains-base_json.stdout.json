@@ -1,6 +1,10 @@
 {
   "account_names": null,
   "basis": "wash-adjusted",
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "columns": [
     "proceeds",
     "cost",
@@ -34,7 +38,8 @@
       "qty": 75.0,
       "symbol": "AAPL.US",
       "taxable": false,
-      "total_cost": 18231.68
+      "total_cost": 18231.68,
+      "unfooted": ""
     },
     {
       "acb": 18231.68,
@@ -58,7 +63,8 @@
       "qty": 75.0,
       "symbol": "AAPL.US",
       "taxable": true,
-      "total_cost": 18238.36
+      "total_cost": 18238.36,
+      "unfooted": ""
     },
     {
       "acb": 27001.35,
@@ -82,7 +88,8 @@
       "qty": 50.0,
       "symbol": "MSFT.US",
       "taxable": true,
-      "total_cost": 27002.7
+      "total_cost": 27002.7,
+      "unfooted": ""
     },
     {
       "acb": 812.7,
@@ -106,7 +113,8 @@
       "qty": 2.0,
       "symbol": "QZQ240920C00030000.US",
       "taxable": true,
-      "total_cost": 815.4
+      "total_cost": 815.4,
+      "unfooted": ""
     },
     {
       "acb": 488.07,
@@ -130,7 +138,8 @@
       "qty": 0.1,
       "symbol": "ETH",
       "taxable": true,
-      "total_cost": 488.07
+      "total_cost": 488.07,
+      "unfooted": ""
     },
     {
       "acb": 7795.58,
@@ -154,7 +163,8 @@
       "qty": 200.0,
       "symbol": "QZQ.US",
       "taxable": true,
-      "total_cost": 7796.93
+      "total_cost": 7796.93,
+      "unfooted": ""
     },
     {
       "acb": 13346.6,
@@ -178,7 +188,8 @@
       "qty": 100.0,
       "symbol": "RY.TO",
       "taxable": false,
-      "total_cost": 13356.55
+      "total_cost": 13356.55,
+      "unfooted": ""
     },
     {
       "acb": 0.0,
@@ -202,7 +213,8 @@
       "qty": 1.0,
       "symbol": "QZQ241220C00035000.US",
       "taxable": true,
-      "total_cost": 1.35
+      "total_cost": 1.35,
+      "unfooted": ""
     },
     {
       "acb": 3250.83,
@@ -226,7 +238,8 @@
       "qty": 0.05,
       "symbol": "BTC",
       "taxable": true,
-      "total_cost": 3277.29
+      "total_cost": 3277.29,
+      "unfooted": ""
     },
     {
       "acb": 3490.05,
@@ -250,7 +263,8 @@
       "qty": 100.0,
       "symbol": "SAMPA.TO",
       "taxable": true,
-      "total_cost": 3500.0
+      "total_cost": 3500.0,
+      "unfooted": ""
     },
     {
       "acb": 18231.69,
@@ -274,7 +288,8 @@
       "qty": 75.0,
       "symbol": "AAPL.US",
       "taxable": true,
-      "total_cost": 18238.37
+      "total_cost": 18238.37,
+      "unfooted": ""
     },
     {
       "acb": 6501.66,
@@ -298,7 +313,8 @@
       "qty": 0.1,
       "symbol": "BTC",
       "taxable": true,
-      "total_cost": 6515.03
+      "total_cost": 6515.03,
+      "unfooted": ""
     },
     {
       "acb": 0.0,
@@ -322,7 +338,8 @@
       "qty": 1.0,
       "symbol": "QZQ250117C00040000.US",
       "taxable": true,
-      "total_cost": 1.35
+      "total_cost": 1.35,
+      "unfooted": ""
     },
     {
       "acb": 1881.9,
@@ -346,7 +363,8 @@
       "qty": 10.0,
       "symbol": "NVDA.US",
       "taxable": true,
-      "total_cost": 1883.25
+      "total_cost": 1883.25,
+      "unfooted": ""
     },
     {
       "acb": 2440.33,
@@ -370,7 +388,8 @@
       "qty": 0.5,
       "symbol": "ETH",
       "taxable": true,
-      "total_cost": 2447.7
+      "total_cost": 2447.7,
+      "unfooted": ""
     },
     {
       "acb": 1220.16,
@@ -394,7 +413,8 @@
       "qty": 0.25,
       "symbol": "ETH",
       "taxable": true,
-      "total_cost": 1230.69
+      "total_cost": 1230.69,
+      "unfooted": ""
     },
     {
       "acb": 2105.66,
@@ -418,7 +438,8 @@
       "qty": 10.0,
       "symbol": "ABCD270219C00045000.US",
       "taxable": false,
-      "total_cost": 2119.16
+      "total_cost": 2119.16,
+      "unfooted": ""
     }
   ],
   "schema_version": 1,

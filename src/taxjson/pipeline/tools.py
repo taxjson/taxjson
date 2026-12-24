@@ -276,11 +276,11 @@ def _write_work_stamp(path: Path, text: str, *,
     `changed_only`: a regular file there that holds `text` already is left
     as it is, neither written nor synced (lib/safe_write `holds`)."""
     from taxjson.lib.cli_diag import OutputWriteError
-    from taxjson.lib.safe_write import holds
+    from taxjson.lib.safe_write import note_unchanged
     if path.is_dir():
         _die_input(_work_path_problem(path))
-    if changed_only and holds(path, text):
-        return
+    if changed_only and note_unchanged(path, text):
+        return                          # (its bytes: taxjson's, TJ-6186)
     try:
         write_text_atomic(path, text)
     except OutputWriteError as e:
@@ -289,8 +289,9 @@ def _write_work_stamp(path: Path, text: str, *,
 
 
 def _drop_work_file(path: Path) -> None:
-    """Remove a work/ bookkeeping file if present; a directory in its
-    place is one line naming it, not an IsADirectoryError (A2-1433)."""
+    """Remove a work/ bookkeeping file if present, and its record; a
+    directory in its place is one line naming it, not an IsADirectoryError
+    (A2-1433)."""
     if path.is_dir() and not path.is_symlink():
         _die_input(_work_path_problem(path))
     try:
@@ -298,3 +299,5 @@ def _drop_work_file(path: Path) -> None:
     except OSError as e:
         _die_input(f"cannot remove {path}: {e.strerror or e} — delete it "
                    f"and re-run.")
+    from taxjson.lib.records import drop_note
+    drop_note(path)                     # (its writer's note goes with it: TJ-6186)

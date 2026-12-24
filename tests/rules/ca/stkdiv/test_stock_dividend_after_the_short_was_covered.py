@@ -376,7 +376,7 @@ class TestAMarkedShortBesideSharesHeld(unittest.TestCase):
         # RBC marks its covers: an unmarked purchase is a long purchase, so
         # the marked short is still open at the row (the engine's reading).
         # By the net position the account was flat and the row was dropped.
-        from taxjson.lib.stock_dividend_cover import no_share_rows
+        from taxjson.lib.stock_dividend_cover import NetPositions, no_share_rows
         book = [self._rbc('s', '2025-03-03', -50, 250, 'SHORT. SOLD'),
                 self._rbc('c', '2025-03-25', 50, -220, 'BOUGHT'),
                 self._rbc('d', '2025-04-01', 10, 0, type='stock_dividend',
@@ -384,7 +384,8 @@ class TestAMarkedShortBesideSharesHeld(unittest.TestCase):
         held, gone, owed, near, said = self._both(book)
         self.assertEqual((held, gone, owed, near), ([-50.0, 60.0], None, None, []))
         self.assertIn("holds the security and is also short 50 of it", said)
-        self.assertEqual(sorted(no_share_rows(book, entitled_lots=False)[0]), ['d'])
+        self.assertEqual(sorted(no_share_rows(book, entitled_lots=False,
+                                              positions=NetPositions)[0]), ['d'])
 
     @rule(R.CA_STKDIV_02)
     def test_an_ib_account_with_o_and_c_codes_in_the_same_shapes(self):

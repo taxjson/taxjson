@@ -8,6 +8,7 @@ Formerly: test_fix_l_filing_b
 import json
 import unittest
 from taxjson.project.settings import Settings
+from _support.filing_checklist_docs import t1135_doc
 
 
 if __name__ == "__main__":
@@ -30,8 +31,8 @@ class TestT1135Checklist(unittest.TestCase):
     def test_open_year_below_threshold_is_not_done(self):
         from datetime import date
         from taxjson.lib import checklist as CL
-        rep = {"filing_required": False, "year_complete": False,
-               "as_of": "2026-09-22", "max_total_cost": 61500.0}
+        rep = t1135_doc(filing_required=False, year_complete=False,
+                        as_of="2026-09-22", max_total_cost=61500.0)
         ctx = mock.Mock()
         ctx.settings = Settings.from_table({"country": "canada"})
         ctx.year = 2026

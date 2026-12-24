@@ -68,8 +68,8 @@ class TestFilingCommandsRefuseBooksOlderThanTheInputs(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root, lock = self._closed(td)
             (root / "inputs" / "margin" / "m2.tt").write_text(self._EDIT)
-            self._refused(root, lock, "the books in work/ are older than the "
-                                      "inputs (added: inputs/margin/m2.tt)")
+            self._refused(root, lock, "inputs changed since the last full run "
+                                      "(added: inputs/margin/m2.tt)")
             self.assertEqual(_cli(root, "run", "--no-input").returncode, 0)
             for cmd in ("form-export", "check-filed"):     # a buy: no drift
                 r = _cli(root, cmd)
@@ -82,16 +82,16 @@ class TestFilingCommandsRefuseBooksOlderThanTheInputs(unittest.TestCase):
             m.write_text(m.read_text() + self._EDIT)
             self.assertEqual(_cli(root, "run", "--account", "margin",
                                   "--no-input").returncode, 0)
-            # The scoped run dropped the last full run's record (TJ-4356):
+            # The scoped run set the last full run's record aside (TJ-4356):
             # close-year names the stale pass first (its --force never passed
-            # it), the others the record (TJ-4309).
+            # it), the others the unfinished run (TJ-4309, TJ-5664).
             self.assertFalse((root / "work" / ".inputs_fingerprint.json").exists())
-            self._refused(root, lock, _NO_RECORD, close_said="are STALE")
+            self._refused(root, lock, _UNFINISHED, close_said="are STALE")
             # The edit taken back, the inputs are the last full run's again:
             # still refused, the books are the scoped run's (TJ-4356: before,
             # the record vouched for them).
             m.write_text(m.read_text().replace(self._EDIT, ""))
-            self._refused(root, lock, _NO_RECORD, close_said="are STALE")
+            self._refused(root, lock, _UNFINISHED, close_said="are STALE")
 
     def test_no_record_of_the_last_full_run(self):
         # TJ-4309: every full run writes the record; without it nothing says
@@ -126,6 +126,8 @@ class TestFilingCommandsRefuseBooksOlderThanTheInputs(unittest.TestCase):
 
 _NO_RECORD = ("no full `tjs run` recorded what the books in work/ were built from "
               "(work/.inputs_fingerprint.json)")
+# A record a run set aside (cli/common `_books_older_than_inputs`, TJ-5664).
+_UNFINISHED = "the last `tjs run` did not finish a full run"
 
 
 def _us_project(root):
@@ -191,7 +193,7 @@ class TestALockSinceTheRunIsNoChangeOnlyFromTheseBooks(unittest.TestCase):
             with self.subTest(argv=argv):
                 r = _cli(self.root, *argv)
                 self.assertEqual(r.returncode, 1, r.stdout[-500:])
-                self.assertIn(f"the books in work/ are older than the inputs ({said}: "
+                self.assertIn(f"inputs changed since the last full run ({said}: "
                               f"filed/ (locked years))", r.stderr)
                 self.assertIn("`tjs run`", r.stderr)
         self.assertEqual(self.filed.read_bytes() if self.filed.exists() else None, lock)

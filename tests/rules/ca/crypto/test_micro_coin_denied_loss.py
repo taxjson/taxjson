@@ -32,7 +32,7 @@ def compute(book, country, **kw):
     err = io.StringIO()
     with contextlib.redirect_stderr(err):
         result = run_gains(book, req=GainsRequest(country=country,
-                                                  taxable=True, **kw))
+                                                  taxable=True, **kw), unconverged='caller')
     return result, err.getvalue()
 
 

@@ -1,5 +1,9 @@
 {
   "as_of_date": "<stamp>",
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "currency": "USD",
   "months": 12,
   "no_fx": [],
@@ -29,6 +33,7 @@
   "rows": [
     {
       "account": "margin",
+      "assumed_withholding": [],
       "currency": "USD",
       "flags": [
         "single payment"
@@ -55,11 +60,13 @@
       "window_amount": 20.0,
       "window_amount_base": 20.0,
       "withholding_rate": 0.15,
+      "withholding_rate_assumed": false,
       "withholding_rest_of_year_base": 0.0,
       "withholding_window_base": 3.0
     },
     {
       "account": "roth",
+      "assumed_withholding": [],
       "currency": "USD",
       "flags": [
         "single payment"
@@ -86,11 +93,13 @@
       "window_amount": 10.0,
       "window_amount_base": 10.0,
       "withholding_rate": null,
+      "withholding_rate_assumed": false,
       "withholding_rest_of_year_base": null,
       "withholding_window_base": null
     },
     {
       "account": "margin",
+      "assumed_withholding": [],
       "currency": "USD",
       "flags": [
         "single payment"
@@ -117,6 +126,7 @@
       "window_amount": 50.0,
       "window_amount_base": 50.0,
       "withholding_rate": null,
+      "withholding_rate_assumed": false,
       "withholding_rest_of_year_base": null,
       "withholding_window_base": null
     }

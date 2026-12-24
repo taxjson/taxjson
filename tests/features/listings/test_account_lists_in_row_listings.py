@@ -12,7 +12,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from _support.view_account_lists import Views, added, canon, crypto_project, tt_project
+from _support.view_account_lists import (Views, added, canon, crypto_project, tt_project,
+                                         without_idle)
 
 # (command, the rows' key, the keys of its totals) on the .tt project.
 _UNIONS = (
@@ -154,12 +155,12 @@ class TestAListedAccountWithNoBooksIsRefused(_Project):
         self.assertIn("no native transaction file for account 'idle' in work/", err)
         self.assertIn("check the name\n", err)
         code, out, err = self.tt.run("transfers", "idle")       # an empty state
-        self.assertEqual((code, err), (0, ""))
+        self.assertEqual((code, without_idle(err)), (0, ""))
         self.assertIn("No transfer rows for account 'idle' in the books.", out)
 
     def test_transfers_names_a_list_with_no_rows(self):
         code, out, err = self.tt.run("transfers", "alpha,beta")
-        self.assertEqual((code, err), (0, ""))
+        self.assertEqual((code, without_idle(err)), (0, ""))
         self.assertIn("No transfer rows for accounts 'alpha', 'beta' in the books.", out)
 
 

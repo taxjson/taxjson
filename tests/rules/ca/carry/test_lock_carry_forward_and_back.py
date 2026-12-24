@@ -7,7 +7,6 @@ Every fixture is SYNTHETIC: made-up years and amounts, no accounts.
 Formerly: test_fix_audit_1023_carry
 """
 import json
-import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,6 +14,7 @@ from unittest import mock
 
 from tax_rules import rule
 from taxjson.rules import ids as R
+from _support.cli_captured_runs import handed
 
 
 def _nets(**by_year):
@@ -104,9 +104,13 @@ class TestFiledDispositionsCarryForward(unittest.TestCase):
         ledger = {"rows": [{"year": 2023, "carried_back": 0.0},
                            {"year": 2024, "carried_back": carried_back}]}
 
-        def fake(argv, capture_output=False, **_k):
-            out = ledger if "carryover" in argv else doc
-            return subprocess.CompletedProcess(argv, 0, json.dumps(out), "")
+        def fake(root, **_k):
+            # The estimate is a function call too (TJ-5915).
+            return handed(doc)
+
+        def fake_ledger(root, **_k):
+            # The ledger is a function call, its net an argument (TJ-5639).
+            return handed(ledger)
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             (root / "taxjson.toml").write_text(
@@ -114,7 +118,8 @@ class TestFiledDispositionsCarryForward(unittest.TestCase):
                 'province = "ON"\n[accounts.margin]\ntype = "taxable"\n'
                 f'[carryover]\nclaimed = {{ 2023 = {carried_back!r} }}\n')
             cfg = pipeline_config.load_config(root)
-            with mock.patch("taxjson.pipeline.dispatch.run_cmd", fake):
+            with mock.patch("taxjson.cli.estimate._estimate_run", fake), \
+                    mock.patch("taxjson.cli.carry_ledger._ledger_run", fake_ledger):
                 return cli_file._carryforwards_for_lock(
                     root, cfg, filed_totals={"gain": filed_gain,
                                              "dispositions": 2})

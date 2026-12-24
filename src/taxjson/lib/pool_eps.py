@@ -24,6 +24,13 @@ def _is_coin_symbol(symbol: str) -> bool:
     return is_crypto_symbol(symbol or '')
 
 
+def qty_noise(scale: float) -> float:
+    """Float-arithmetic noise in a quantity the size of `scale`, whatever
+    the symbol: a coin pool's relative zero (`pool_qty_eps`), with no
+    floor, so a quantity of 1e-16 units still has noise under it."""
+    return _COIN_QTY_REL_EPS * abs(float(scale))
+
+
 def pool_qty_eps(symbol: str, *scales: float) -> float:
     """The quantity under which a Canada pool position (or a leftover)
     is zero: 1e-6 for shares and options; for a coin, float noise
@@ -31,4 +38,4 @@ def pool_qty_eps(symbol: str, *scales: float) -> float:
     if not _is_coin_symbol(symbol):
         return _SHARE_QTY_EPS
     scale = max((abs(float(x)) for x in scales), default=0.0)
-    return max(_COIN_QTY_ABS_EPS, _COIN_QTY_REL_EPS * scale)
+    return max(_COIN_QTY_ABS_EPS, qty_noise(scale))

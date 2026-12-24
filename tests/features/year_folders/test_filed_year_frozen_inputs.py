@@ -180,6 +180,79 @@ class TestSharedWriteNamesFrozenYears(unittest.TestCase):
         self.assertIn("applies to every year", err.getvalue())
         self.assertIn("Not 2024 (filed, inputs frozen)", err.getvalue())
 
+    def test_missing_history_lines_name_the_filed_year(self):
+        """TJ-5739: `find-missing-history --write-missing-history` writes into
+        the shared inputs/<account>/ and said "the lines apply to every year",
+        though the frozen 2024 reads its own copy. It says the one note of a
+        file written there (cli/common `_shared_inputs_note`)."""
+        top = _closed_2024()
+        (top / "inputs" / "margin" / "zz_short.tt").write_text(
+            "# synthetic: a sale with no purchase in these files\n"
+            "BUYSELL 2025-03-03 10:00:00 ZZQT.TO -10 CAD 20.00 190.05 9.95\n")
+        y25 = top / "2025"
+        run_ok(self, y25)
+        r = tjs("-C", str(y25), "find-missing-history", "margin",
+                "--write-missing-history")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        tt = (top / "inputs" / "margin" / "missing_history.tt").read_text()
+        self.assertIn("ZZQT.TO", tt)
+        # Its header says it too (the review of TJ-5739, 2026-12-11).
+        self.assertIn("# these lines apply to every year but a filed one whose\n"
+                      "# inputs close-year froze, which reads its own copy.", tt)
+        err = " ".join(r.stderr.split())
+        self.assertIn("../inputs/margin/missing_history.tt is in the exports folder every "
+                      "year's project shares: it applies to every year", err)
+        self.assertIn("Not 2024 (filed, inputs frozen)", err)
+        self.assertNotIn("the lines apply to every year", err)
+        self.assertFalse((top / "2024" / "inputs" / "margin" / "missing_history.tt").exists())
+
+    def test_purchase_drafts_and_downloads_name_the_filed_year(self):
+        """TJ-5914: `find-missing-history --write-purchases` said its drafts
+        "apply to every year" (renamed to .tt), and `tjs fetch` its downloads,
+        though the frozen 2024 reads its own copy. Each says the one note
+        (lib/project_layout `shared_write_note`): the drafts' once renamed,
+        the downloads' through the request's `shared_write`, which the core
+        says (cli/common `_shared_inputs_note`)."""
+        from _support.filing_run_record import record_full_run
+        from _support.ib_basis_drafts import SINGLE, _parsed
+        from taxjson.cli import common as cli_common
+        from taxjson.lib import project_layout as PL
+        from taxjson.lib.missing_history import DRAFT_NAME
+        from taxjson.pipeline import run_state
+        top = _closed_2024()
+        y25 = top / "2025"
+        (y25 / "work").mkdir(exist_ok=True)
+        (y25 / "work" / "margin_base.json").write_text(
+            json.dumps({"transactions": _parsed(SINGLE)}))
+        record_full_run(y25)
+        r = tjs("-C", str(y25), "find-missing-history", "--write-purchases")
+        # Exit 1: the tfsa account has no books, not checked.
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("account tfsa has no work/tfsa_base.json", r.stderr)
+        draft = top / "inputs" / "margin" / DRAFT_NAME
+        self.assertTrue(draft.is_file())
+        err = " ".join(r.stderr.split())
+        self.assertIn(f"../inputs/margin/{DRAFT_NAME} is in the exports folder every year's "
+                      f"project shares: renamed to .tt, it applies to every year", err)
+        self.assertIn("Each year's run reads it once renamed;", err)
+        self.assertIn("Not 2024 (filed, inputs frozen)", err)
+        self.assertNotIn("a purchase applies to every year", r.stdout + r.stderr)
+        csv = top / "inputs" / "margin" / "questrade_2025.csv"
+        head, details = PL.shared_write_note(y25, csv)
+        self.assertEqual(head, "../inputs/margin/questrade_2025.csv is in the exports folder "
+                               "every year's project shares: it applies to every year")
+        self.assertIn("Not 2024 (filed, inputs frozen)", details[-1])
+        self.assertIsNone(PL.shared_write_note(y25, y25 / "ticker.map"))
+        self.assertIsNone(PL.shared_write_note(top / "2024", top / "2024" / "inputs" / "x.csv"))
+        out = io.StringIO()
+        with contextlib.redirect_stderr(out), contextlib.redirect_stdout(out):
+            run_state.current.shown.clear()
+            cli_common._shared_inputs_note(y25, csv, "tjs fetch")
+            cli_common._shared_inputs_note(y25, csv, "tjs fetch")
+        said = " ".join(out.getvalue().split())
+        self.assertEqual(said.count("is in the exports folder"), 1, said)
+        self.assertIn("Not 2024 (filed, inputs frozen)", said)
+
     def test_docs_no_longer_promise_drift_from_shared_inputs(self):
         gs = (REPO / "docs" / "getting-started.md").read_text()
         self.assertNotIn("A new export in `inputs/` can\n  change a filed "

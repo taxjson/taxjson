@@ -133,9 +133,9 @@ class TestTickerMapKeywords(_MapCase):
         self.assertEqual(len(r.problems), 4, r.problems)
 
     def test_rename_parser_refuses_a_bad_market_line(self):
-        from taxjson.lib.map_file import _parse_map_file
+        from taxjson.lib.map_file import parse_map_file
         p = self.use_map("GLOBAL ZZA.US ZZB.US\nMULT ZZ1 zero\n")
-        problems = _parse_map_file(p)[1]
+        problems = parse_map_file(p)[1]
         self.assertTrue(any("MULT" in m for m in problems), problems)
 
     def test_overrides_apply(self):

@@ -12,6 +12,10 @@
   "sessions": 300,
   "symbol": "^ZZQX"
  },
+ "books_state": {
+  "clean": true,
+  "problems": []
+ },
  "latest_close_date": "2025-01-02",
  "left_out": {
   "crypto": [

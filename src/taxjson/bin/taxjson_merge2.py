@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from taxjson.lib.cli_diag import guard_main
+from taxjson.lib import sum_lines as SL
 from taxjson.lib.tx_load import coerce_transaction_row, strip_json_comments
 from taxjson.bin.taxjson_sort import (RenameDestinationConflict, deduplicate,
                                       rename_conflicts, sort_transactions,
@@ -61,6 +62,7 @@ from taxjson.lib.trade_cancel import (pair_cancellations, retained_fee,
 from taxjson.lib.corp_actions import drop_broker_cil_pairs
 from taxjson.model import money as M
 from taxjson.lib import out as _out
+from taxjson.lib.exit_codes import EXIT_FAILURE, EXIT_INPUT
 
 
 def warn_duplicate_splits(txs, conflicts=None) -> int:
@@ -273,13 +275,17 @@ def reconcile_dividend_tax(txs, rate=None):
 
       - DIVIDEND.net_amount becomes gross_amount minus the matched
         withholding. A dividend with no withholding row (typically a
-        Canadian .TO holding) keeps net_amount equal to gross_amount.
+        Canadian .TO holding) keeps net_amount equal to gross_amount, and
+        one grossed from its net (`withholding_basis`) keeps its net.
       - each matched TAX row inherits the dividend's share count and a
         per-share withholding rate in `price` (in its own currency).
 
-    Matching is on (symbol, date, description-core), so a regular
-    dividend and a same-day Payment-in-Lieu reconcile independently,
-    and within that on the account when the rows name it
+    Matching is on (symbol, date, description-core, withholding mark), so
+    a regular dividend and a same-day Payment-in-Lieu reconcile
+    independently, and so do a dividend whose gross and tax were inferred
+    from its net (`withholding_basis`) and a same-day one with its own
+    figures: a `.tt` file's lines have no description to keep them apart
+    (backlog TJ-6177); and within that on the account when the rows name it
     (_split_by_account: two accounts' same-day dividends each keep
     their own withholding).
     Totals are unaffected: downstream tools read gross_amount for
@@ -298,7 +304,8 @@ def reconcile_dividend_tax(txs, rate=None):
     for t in txs:
         action = (_fld(t, 'action', '') or '').upper()
         key = (_fld(t, 'symbol'), _fld(t, 'date'),
-               _pairing_core(_fld(t, 'description', '') or ''))
+               _pairing_core(_fld(t, 'description', '') or ''),
+               str(_fld(t, 'withholding_basis', '') or ''))
         if action == 'DIVIDEND':
             divs[key].append(t)
         elif action == 'TAX' or (_fld(t, 'type', '') or '').lower() == 'tax':
@@ -346,8 +353,13 @@ def reconcile_dividend_tax(txs, rate=None):
                         converted += 1
                 total_tax += amount
             g = _fld(d, 'gross_amount', 0.0) or 0.0
-            _set_fld(d, 'net_amount',
-                     M.units(g - total_tax * (g / total_gross), 8))
+            # A dividend grossed from its net (`withholding_basis`) keeps
+            # the net it was grossed from: each has its own TAX row, and
+            # sharing a day's tax out by gross moves it off the figures a
+            # `.tt` line of it is checked by (TJ-6177).
+            if not _fld(d, 'withholding_basis', ''):
+                _set_fld(d, 'net_amount',
+                         M.units(g - total_tax * (g / total_gross), 8))
         total_qty = sum(_fld(d, 'quantity', 0.0) or 0.0 for d in dlist)
         if total_qty > 0:
             for t in tlist:
@@ -463,17 +475,17 @@ def _load_json_files(paths, require_inputs=False):
     if require_inputs and had_error:
         emit_line("error: --require-inputs is set and one or more inputs were "
               "missing or unreadable; refusing to emit a partial merge.")
-        sys.exit(2)                 # an unreadable input (A2-0164)
+        sys.exit(EXIT_INPUT)                 # an unreadable input (A2-0164)
     if fatal:
         emit_line("error: one or more inputs exist but could not be read; "
               "refusing to emit a partial merge.")
-        sys.exit(2)
+        sys.exit(EXIT_INPUT)
     if paths and not sources:
         # Every input was missing: an empty merge at exit 0 is the
         # silent-empty-merge hazard in another costume.
         emit_line("error: none of the input files could be read; refusing "
               "to emit an empty merge.")
-        sys.exit(2)
+        sys.exit(EXIT_INPUT)
     return merged, sources
 
 
@@ -504,7 +516,7 @@ def _hold_openings(args, txs):
         return hold_declared_openings(txs, Path(args.incomplete_history))
     except TtOpeningError as e:
         emit_line(f"error: {e}")
-        sys.exit(1)
+        sys.exit(EXIT_FAILURE)
 
 
 def _release_openings(txs, opening_cut, held):
@@ -551,7 +563,7 @@ def main():
     if args.map_file:
         mapped, written = _map_stage(args, txs)
         if mapped is None:
-            return 1
+            return EXIT_FAILURE
         txs = mapped
 
     # --- Stage 3b: opening-balance cut-off -----------------------------
@@ -570,7 +582,7 @@ def main():
             tax_date=args.tax_date, cut=opening_cut)
     except OpeningError as e:
         emit_line(f"error: {e}")
-        return 1
+        return EXIT_FAILURE
     txs = _release_openings(txs, opening_cut, held_openings)
 
     # Post-mapping (a DELETE'd or renamed row is judged as the engine will
@@ -611,7 +623,7 @@ def main():
     if args.validate_strict and error_count:
         emit_line(f"error: --validate-strict aborted output emit due to "
             f"{error_count} validation error(s) above.")
-        sys.exit(1)
+        sys.exit(EXIT_FAILURE)
 
     output = {
         'transactions': [t.to_dict() for t in txs],
@@ -861,19 +873,19 @@ def _convert_stage(args: argparse.Namespace, txs: list[Any]) -> tuple[Any, ...]:
         except ValueError as e:
             # A refused rates row is a refused input: exit 2.
             emit_line(f"error: {e}")
-            return True, 2, None, None, None
+            return True, EXIT_INPUT, None, None, None
         default_rate = resolve_default_rate(args.default_rate)
         try:
             txs = convert_transactions(txs, target_currency, history,
                                        default_rate, country=args.country)
         except ValueError as e:
             emit_line(f"error: {e}")
-            return True, 1, None, None, None
+            return True, EXIT_FAILURE, None, None, None
         emit_fallback_summary(default_rate)
         if abort_if_currency_uncovered(
                 rates_given=bool(args.rates_file),
                 default_rate_explicit=args.default_rate is not None):
-            return True, 1, None, None, None
+            return True, EXIT_FAILURE, None, None, None
         emit_source_summary(load_rate_sources(
             Path(args.rates_file) if args.rates_file else None,
             target_currency))
@@ -906,7 +918,7 @@ def _convert_stage(args: argparse.Namespace, txs: list[Any]) -> tuple[Any, ...]:
                    f"coverage and re-run.")
             if args.validate or args.validate_strict:
                 emit_line(f"error: {msg}")
-                return True, 1, None, None, None
+                return True, EXIT_FAILURE, None, None, None
             emit_line(f"warning: {msg}")
     return False, None, target_currency, fx_issues, txs
 
@@ -928,14 +940,14 @@ def _validate_stage(args: argparse.Namespace, txs: list[Any], fx_issues: dict[st
             issues[_ctx].append(_msg)
         error_count = sum(len(v) for v in issues.values())
         if error_count:
-            emit_line(f"validation: {error_count} error(s) across {len(issues)} transaction(s):")
+            emit_line(SL.errors_line(error_count, len(issues)))
             for ctx, errs in sorted(issues.items()):
                 for err in errs:
                     emit_line(f"  {ctx}: {err}")
         else:
             # Positive confirmation so the diagnostics section of a .sum
             # report records that validation actually ran and passed.
-            emit_line(f"OK: <merged>: {len(txs)} transactions validated.")
+            emit_line(SL.passed_line("<merged>", len(txs)))
     return error_count
 
 

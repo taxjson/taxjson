@@ -26,6 +26,16 @@ window starts at the earliest date written in them:
 A file that cannot be read gives no date (the conversion stage still
 names any row without a rate). The window's end stays today: a later
 export brings rows up to the day it is downloaded.
+
+The last day the books need a rate for (`need_end`) is the project
+year's last day, or today while that year runs, or the latest date in
+the same files on or before today when it is later (a past year's
+project holding a row of a later one; a date after today, an option's
+expiry, is none), never after today: a run asks for the rates again only
+while a currency's published rates end before it (pipeline/inputs
+`_rates_coverage_stale`, TJ-6213). A number that only looks like a date
+can make it later, never earlier: an ask too many, never a row left at a
+rate a later ask moves.
 """
 from __future__ import annotations
 
@@ -33,7 +43,7 @@ import csv
 import re
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Iterable, List, Optional
+from typing import Iterable, List, Optional, Tuple
 
 # Days before the earliest date: the weekend / holiday fill (7) and the
 # conversion's look-back (5), with room for a long holiday.
@@ -149,6 +159,13 @@ def _compact_in_date_columns(data: bytes, last_year: int) -> List[date]:
 def earliest_in_text(data: bytes, last_year: int) -> Optional[date]:
     """The earliest date written in `data` (module docstring), or
     None."""
+    found = _dates_in_text(data, last_year)
+    return min(found) if found else None
+
+
+def _dates_in_text(data: bytes, last_year: int) -> List[date]:
+    """Every date written in `data`, by the shapes of the module
+    docstring."""
     found: List[date] = []
 
     def add(x: Optional[date]) -> None:
@@ -179,15 +196,26 @@ def earliest_in_text(data: bytes, last_year: int) -> Optional[date]:
         for m in _COMPACT.finditer(data):
             add(_date(int(m[1]), int(m[2]), int(m[3]), last_year))
     found.extend(_compact_in_date_columns(data, last_year))
-    return min(found) if found else None
+    return found
 
 
 def earliest_in_files(paths: Iterable[Path],
                       today: Optional[date] = None) -> Optional[date]:
     """The earliest date written in any of `paths` (unreadable files
     skipped), or None."""
-    last_year = (today or date.today()).year + 1
+    return span_in_files(paths, today)[0]
+
+
+def span_in_files(paths: Iterable[Path], today: Optional[date] = None
+                  ) -> Tuple[Optional[date], Optional[date]]:
+    """The earliest date written in any of `paths`, and the latest on or
+    before `today` (a later one, an option's expiry, is no row of the
+    books: a trade settling after today is dated today too), unreadable
+    files skipped; each None with no date."""
+    today = today or date.today()
+    last_year = today.year + 1
     best: Optional[date] = None
+    latest: Optional[date] = None
     for p in paths:
         try:
             data = Path(p).read_bytes()
@@ -202,10 +230,20 @@ def earliest_in_files(paths: Iterable[Path],
                 data = data.decode("utf-16").encode("utf-8")
             except UnicodeDecodeError:
                 continue
-        d = earliest_in_text(data, last_year)
-        if d is not None and (best is None or d < best):
-            best = d
-    return best
+        found = _dates_in_text(data, last_year)
+        if found:
+            lo = min(found)
+            best = lo if best is None or lo < best else best
+        hi = max((d for d in found if d <= today), default=None)
+        if hi is not None and (latest is None or hi > latest):
+            latest = hi
+    return best, latest
+
+
+def _a_year(year: object, today: date) -> Optional[int]:
+    """`year` when it is a project year (an int, not after next year)."""
+    return year if isinstance(year, int) and not isinstance(year, bool) \
+        and _FIRST_YEAR <= year <= today.year + 1 else None
 
 
 def window_start(year: Optional[int], paths: Iterable[Path],
@@ -213,12 +251,41 @@ def window_start(year: Optional[int], paths: Iterable[Path],
     """The first date the rates must cover: the earliest date in
     `paths`, or January 1 of `year` when that is earlier, less
     PAD_DAYS."""
+    return rates_span(year, paths, today)[0]
+
+
+def need_end(year: Optional[int], latest: Optional[date],
+             today: Optional[date] = None) -> date:
+    """The last day a project's books need a rate for (module docstring):
+    `year`'s last day, or today while it runs (no year: today), or
+    `latest`, the latest date in its files, when later; never after today
+    (TJ-6213)."""
     today = today or date.today()
-    first = earliest_in_files(paths, today)
-    if isinstance(year, int) and not isinstance(year, bool) \
-            and _FIRST_YEAR <= year <= today.year + 1:
-        jan1 = date(year, 1, 1)
+    y = _a_year(year, today)
+    end = today if y is None else min(today, date(y, 12, 31))
+    if latest is not None and latest > end:
+        end = min(latest, today)
+    return end
+
+
+def year_running(year: Optional[int], today: Optional[date] = None) -> bool:
+    """`year`, a project's tax year, holds today (`need_end`'s clock): the
+    year still running, whose late rows `tjs sum` and `tjs estimate` say
+    and answer, where the filing commands refuse them (the owner's decision
+    of 2026-12-23, TJ-6213). No year: False."""
+    today = today or date.today()
+    return _a_year(year, today) == today.year
+
+
+def rates_span(year: Optional[int], paths: Iterable[Path],
+               today: Optional[date] = None) -> Tuple[date, date]:
+    """(`window_start`, `need_end`) of a project, its files read once."""
+    today = today or date.today()
+    first, latest = span_in_files(paths, today)
+    y = _a_year(year, today)
+    if y is not None:
+        jan1 = date(y, 1, 1)
         first = jan1 if first is None or jan1 < first else first
     if first is None:
         first = date(today.year, 1, 1)
-    return first - timedelta(days=PAD_DAYS)
+    return first - timedelta(days=PAD_DAYS), need_end(year, latest, today)

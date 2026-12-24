@@ -21,6 +21,8 @@ import unittest
 from datetime import date
 from pathlib import Path
 
+from _support.filing_checklist_docs import option_boundary_doc
+
 
 class TestGrantTimingOnlyWithWrittenOptions(unittest.TestCase):
     """Item 10: the checklist follows option-boundary's own warning.
@@ -36,7 +38,7 @@ class TestGrantTimingOnlyWithWrittenOptions(unittest.TestCase):
                                              "type": "taxable"}}},
                          year=2025, today=date(2026, 9, 1),
                          run_sub=lambda argv, timeout=900:
-                         (0, json.dumps(doc), ""))
+                         (0, json.dumps(option_boundary_doc(**doc)), ""))
             return cl.d_option_boundary(ctx)
 
     def test_no_written_option_is_done(self):

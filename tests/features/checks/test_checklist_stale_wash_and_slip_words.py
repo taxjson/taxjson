@@ -56,7 +56,7 @@ class TestChecklistPins(unittest.TestCase):
 
     @rule(R.CA_SL_09)
     def test_stale_wash_file_is_attention_for_audit_and_form_export(self):
-        # A2-0865: _books_state's `stale_wash_inputs` guard.
+        # A2-0865: _books_for_this_year's `stale_wash_inputs` guard.
         from taxjson.lib import checklist as cl
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -68,9 +68,11 @@ class TestChecklistPins(unittest.TestCase):
             plain.write_text(doc)
             later = time.time() + 10
             os.utime(plain, (later, later))
-            ctx = _cl_ctx(root, table={"audit": (
-                0, "pipeline tie-out 2 tied, 0 MISMATCHED, 0 not found",
-                "")})
+            # (`tjs audit --json` that would read as done: the guard answers
+            # first.)
+            tied = json.dumps({"schema_version": 1, "failed": False, "events": [
+                {"id": f"g{i}", "tie_out": {"records": 1, "ties": True}} for i in range(2)]})
+            ctx = _cl_ctx(root, table={"audit": (0, tied, "")})
             for fn in (cl.d_audit, cl.d_form_export):
                 r = fn(ctx)
                 self.assertEqual(r.status, "attention", (fn.__name__, r))

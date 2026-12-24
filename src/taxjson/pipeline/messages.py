@@ -117,8 +117,9 @@ def _die(msg: str, *details: str) -> None:
     `msg` a short headline — what was refused, about what — and put the
     why and the fix in `details`. SystemExit carries the text, as
     sys.exit(msg) did."""
+    from taxjson.lib.exit_codes import EXIT_FAILURE
     from taxjson.lib.out import fail
-    fail(msg, prog=_cmd_prog(), details=details, code=1)
+    fail(msg, prog=_cmd_prog(), details=details, code=EXIT_FAILURE)
 
 
 def _die_input(msg: str, *details: str) -> None:
@@ -128,8 +129,9 @@ def _die_input(msg: str, *details: str) -> None:
     so cron and the checklist can tell 'broken input' from 'finding' —
     the cli_diag convention every console script follows (re-audit
     A2-0164)."""
+    from taxjson.lib.exit_codes import EXIT_INPUT
     from taxjson.lib.out import fail
-    fail(msg, prog=_cmd_prog(), details=details, code=2)
+    fail(msg, prog=_cmd_prog(), details=details, code=EXIT_INPUT)
 
 
 def _say_once(key: Any, kind: str, text: str, *details: str,

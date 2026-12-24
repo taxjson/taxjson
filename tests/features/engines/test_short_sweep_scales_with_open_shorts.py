@@ -78,7 +78,7 @@ def engine(rows):
     with contextlib.redirect_stderr(io.StringIO()):
         return run_gains(list(rows), [], [], GainsRequest(
             country="canada", taxable=True, year=2024, cost_timeline=True,
-            phantom_hint=False))
+            phantom_hint=False), unconverged='caller')
 
 
 class _Counted:

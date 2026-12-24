@@ -8,6 +8,7 @@ them from here.
 """
 from taxjson.lib.out import exit_text
 from datetime import datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from taxjson.lib.option_symbols import is_option_symbol
 from taxjson.model.result import GainRow
@@ -68,12 +69,14 @@ def _column_b(e: Dict[str, Any], direction: str, sold: str) -> str:
 
 # ---------------------------------------------------------------- 8949
 
-def _cents(x: float) -> float:
+def _cents(x: Any) -> float:
     """One money cell: half-up to the cent on the stored value (model/
     money round_half_up — the project's presentation rounding). The
     binary round() put a half-cent denial on (g) as 530.42 while the
-    allowed gain elsewhere read -530.42 (A2-1105). `+ 0.0` kills -0.00."""
-    return round_half_up(float(x or 0.0), 2) + 0.0
+    allowed gain elsewhere read -530.42 (A2-1105). A Decimal, an exact
+    sum of figures (Schedule 3's: TJ-5334, TJ-5056), is cut as it is,
+    never through a float. `+ 0.0` kills -0.00."""
+    return round_half_up(x if isinstance(x, Decimal) else float(x or 0.0), 2) + 0.0
 
 
 # Form 8949 checkboxes by part: securities on A/B/C (short-term) and
@@ -87,42 +90,70 @@ _BOXES = {("I", False): "A/B/C", ("II", False): "D/E/F",
           ("I", True): "G/H/I", ("II", True): "J/K/L"}
 
 
-def _filing_position(e: Dict[str, Any], country: str
+def _filing_position(e: Dict[str, Any], country: str, exact: bool = False
                      ) -> Optional[Dict[str, Any]]:
     """The row's `loss_override` (a .tt ALLOWLOSS filing position,
     lib/loss_overrides: CA-SL-18 / US-WASH-25) with its sentence, or
     None. The gain on the row is the claimed (allowed) loss; the note
-    says what the rule would have denied."""
+    says what the rule would have denied. `exact`: the would-be denials
+    as the gains file holds them (Decimal), the row's and its sale's
+    (`sale`: None in a file written before the sale's), for
+    _merge_positions; else the row's at the cent."""
     n = e.get("loss_override")
     if not isinstance(n, dict) or not n.get("where"):
         return None
     from taxjson.lib.loss_override_note import note_text
-    return {"where": n.get("where"), "reason": n.get("reason") or "",
-            "would_disallow": _cents(n.get("would_disallow") or 0.0),
-            "would_permanent": _cents(n.get("would_permanent") or 0.0),
-            "note": note_text(n, country)}
+    amount = M.of if exact else _cents
+    out = {"where": n.get("where"), "reason": n.get("reason") or "",
+           "would_disallow": amount(n.get("would_disallow") or 0),
+           "would_permanent": amount(n.get("would_permanent") or 0),
+           "note": note_text(n, country)}
+    if exact:
+        out["sale"] = (None if n.get("sale_would_disallow") is None else
+                       (M.of(n["sale_would_disallow"]), M.of(n.get("sale_would_permanent") or 0)))
+    return out
 
 
 def _merge_positions(rows_fp: List[Dict[str, Any]], country: str
                      ) -> List[Dict[str, Any]]:
-    """Several rows' positions summed per ALLOWLOSS line (a Schedule 3
-    row aggregates a symbol's sales), each with its sentence."""
+    """Several rows' positions per ALLOWLOSS line (a Schedule 3 row
+    aggregates a symbol's sales), each with its sentence, cut once: the
+    sale's figure as the gains file holds it when the rows are its whole
+    sale (_whole_sale), the figure `tjs sum`'s filing positions cut (fills
+    of 0.0125 each, the sale's 0.0249, are 0.02); else the rows' own added
+    exactly (two fills of 0.015 are 0.03, where each cut first made 0.04:
+    TJ-5056)."""
     from taxjson.lib.loss_override_note import note_text
-    by: Dict[str, Dict[str, Any]] = {}
+    by: Dict[str, List[Dict[str, Any]]] = {}
     for fp in rows_fp:
-        cur = by.setdefault(fp["where"], {"where": fp["where"],
-                                          "reason": fp["reason"],
-                                          "would_disallow": 0.0,
-                                          "would_permanent": 0.0})
-        cur["would_disallow"] += fp["would_disallow"]
-        cur["would_permanent"] += fp["would_permanent"]
+        by.setdefault(fp["where"], []).append(fp)
     out = []
-    for cur in by.values():
-        cur["would_disallow"] = _cents(cur["would_disallow"])
-        cur["would_permanent"] = _cents(cur["would_permanent"])
+    for where, fps in by.items():
+        dis, perm = _whole_sale(fps) or (
+            M.exact_sum(fp["would_disallow"] for fp in fps),
+            M.exact_sum(fp["would_permanent"] for fp in fps))
+        cur = {"where": where, "reason": fps[0]["reason"],
+               "would_disallow": _cents(dis), "would_permanent": _cents(perm)}
         cur["note"] = note_text(cur, country)
         out.append(cur)
     return out
+
+
+def _whole_sale(fps: List[Dict[str, Any]]) -> Optional[Tuple[Decimal, Decimal]]:
+    """The sale's would-be denials (denied, for good) when the rows `fps`
+    of one ALLOWLOSS line are its whole sale: each carries them (a line
+    applied names one sale), the same, and the rows' own add to them
+    within each figure's cut to the gains file's four places. None for a
+    file written before the sale's figure, or a part of the sale."""
+    sales = {fp.get("sale") for fp in fps}
+    if len(sales) != 1 or None in sales:
+        return None
+    sale = sales.pop()
+    slack = Decimal("0.0001") * (len(fps) + 1)
+    if any(abs(M.exact_sum(fp[k] for fp in fps) - s) > slack
+           for k, s in zip(("would_disallow", "would_permanent"), sale)):
+        return None
+    return sale
 
 
 def short_carried_loss(e: Dict[str, Any]) -> float:
@@ -268,6 +299,24 @@ def form8949_row(e: Dict[str, Any], da_boxes: bool) -> Dict[str, Any]:
     }
 
 
+def unrounded_totals(entries: List[Dict[str, Any]], form: str) -> Dict[str, Decimal]:
+    """The rows' figures before the per-row cut, added exactly (the gains
+    files' four places): Schedule 3's `gain` and `denied`, Form 8949's
+    `gain` and `adjustment` (no section 1256 contract; a positive
+    disallowance only). The export's `<key>_unrounded` fields are their
+    floats; its rounding note cuts these, never a float of a sum a float
+    cannot hold (1099511627776.0049 is the float 1099511627776.005, whose
+    cut is a cent above: TJ-5056)."""
+    if form == "schedule3":
+        return {"gain": M.exact_sum(GainRow(e).gain for e in entries),
+                "denied": M.exact_sum(GainRow(e).disallowed_amount for e in entries)}
+    rows = [GainRow(e) for e in entries
+            if not section_1256_kind(str(e.get("symbol") or ""))]
+    return {"gain": M.exact_sum(v.gain for v in rows),
+            "adjustment": M.exact_sum(d for d in (M.of(v.disallowed_amount or 0) for v in rows)
+                                      if d > _EPS)}
+
+
 def build_8949(entries: List[Dict[str, Any]],
                year: Optional[int] = None) -> Dict[str, Any]:
     """Form 8949 rows by part. `year` (default: the latest year among
@@ -302,12 +351,11 @@ def build_8949(entries: List[Dict[str, Any]],
     sec1256.sort(key=lambda r: (r["date_sold"], r["description"]))
 
     def totals(rows: List[Dict[str, Any]]) -> Dict[str, float]:
-        return {
-            "proceeds": M.shown(sum(r["proceeds"] for r in rows), 2),
-            "cost": M.shown(sum(r["cost"] for r in rows), 2),
-            "adjustment": M.shown(sum(r["adjustment"] for r in rows), 2),
-            "gain": M.shown(sum(r["gain"] for r in rows), 2),
-        }
+        # Each a float, never -0.0 (`+ 0.0`): a part with no row, and one
+        # whose rows add to a hair below zero, print 0.0 as the FOR THE
+        # RETURN rows do (lib/filing_figures `money_cell`, TJ-5932).
+        return {k: M.shown(sum(r[k] for r in rows), 2) + 0.0
+                for k in ("proceeds", "cost", "adjustment", "gain")}
     groups = []
     for part in ("I", "II"):
         for _da in (False, True):
@@ -328,13 +376,8 @@ def build_8949(entries: List[Dict[str, Any]],
         # rounds per row, as filed — A2-1108's note compares them), added
         # exactly: the gains files' four places, as v0.41.0 printed them
         # (a float sum printed a binary tail, TJ-4930).
-        "gain_unrounded": M.exact_total(
-            GainRow(e).gain for e in entries
-            if not section_1256_kind(str(e.get("symbol") or ""))),
-        "adjustment_unrounded": M.exact_total(
-            v for v in (GainRow(e).disallowed_amount for e in entries
-                        if not section_1256_kind(str(e.get("symbol") or "")))
-            if float(v or 0.0) > _EPS),
+        **{f"{k}_unrounded": float(v)
+           for k, v in unrounded_totals(entries, "8949").items()},
         "section_1256": sec1256,
         "section_1256_totals": {
             "gain": M.shown(sum(r["gain"] for r in sec1256), 2) + 0.0,
@@ -473,27 +516,57 @@ def _infer_year(entries: List[Dict[str, Any]],
     return max(ys) if ys else None
 
 
-def _foot_cells(proceeds_u: float, outlays_u: float,
-                gain_u: float) -> Tuple[float, float, float, float]:
-    """(proceeds, acb, outlays, gain) cents for one Schedule 3 row that
-    FOOT exactly: PROCEEDS − ACB − OUTLAYS = GAIN. Each cell is rounded
-    half-up on its own value (the .sum's convention — binary round()
-    put a 1,469.575 ACB at 1,469.57 here and 1,469.58 there, A2-1104);
-    the ACB is the residual. When the separately rounded cells leave the
-    residual a cent below zero (a premium-only write: 27.672 / 13.836 /
-    13.836 showed ACB -0.01, A2-0649), the ACB is 0.00 and the cent is
-    absorbed by OUTLAYS (else by the gain) — no cell goes negative."""
-    proceeds, outlays, gain = (_cents(proceeds_u), _cents(outlays_u),
-                               _cents(gain_u))
-    acb = M.shown(proceeds - outlays - gain, 2) + 0.0
-    acb_u = proceeds_u - outlays_u - gain_u
-    if acb < 0 and acb_u > -_EPS:
-        acb = 0.0
-        if proceeds - gain >= 0:
-            outlays = M.shown(proceeds - gain, 2) + 0.0
-        else:
-            gain = M.shown(proceeds - outlays, 2) + 0.0
-    return proceeds, acb, outlays, gain
+def _foot_cells(proceeds_u: Any, outlays_u: Any, gain_u: Any,
+                floor_u: Any = 0) -> Tuple[float, float, float, float]:
+    """(proceeds, acb, outlays, gain) cents for one Schedule 3 row (the
+    disposition cells' rule of `tjs tax-logic`). PROCEEDS and GAIN, the
+    figures the line codes carry,
+    are each the held figure cut half up, always: the exact sum of the
+    gains files' figures (TJ-5334, TJ-5056), whose four places are the
+    figure as taxjson holds it (TJ-3408). OUTLAYS is its own cut and the
+    ACB the residual, PROCEEDS − OUTLAYS − GAIN, so the row foots: a row
+    whose ACB and OUTLAYS each sit a quarter cent below a cent (7.56 /
+    4.9275 / 0.6075: gain 2.025) shows 7.56 / 4.92 / 0.61 / 2.03, the ACB
+    a cent from its own cut (the .sum's half up — binary round() put a
+    1,469.575 ACB at 1,469.57 here and 1,469.58 there, A2-1104). The ACB
+    is never below `floor_u`'s cut: 0.00 for a sale, a deemed gain's
+    nil-reset shown as its negative ACB (ITA s.40(3), CA-ACB-07; a row's
+    deemed gains' residual added, schedule3_disposition `deemed_acb`).
+    Below it, OUTLAYS gives what the ACB lacks: a premium-only write's
+    27.672 / 13.836 / 13.836 is 27.67 / 0.00 / 13.83 / 13.84 (A2-0649),
+    a fully denied sale whose commission is over its price 2.00 / 0.00 /
+    2.00 / 0.00 for a commission of 2.005. Where OUTLAYS has nothing to
+    give, it is 0.00 and the row does not foot (a pool left at -0.001,
+    sold for 1.004 at a gain of 1.005: 1.00 / 0.00 / 0.00 / 1.01), said
+    by _unfooted's note: GAIN never moves to make it foot."""
+    proceeds, outlays, gain = (M.of(_cents(proceeds_u)), M.of(_cents(outlays_u)),
+                               M.of(_cents(gain_u)))
+    floor = min(M.of(_cents(floor_u)), Decimal(0))
+    acb = proceeds - outlays - gain
+    if acb < floor:
+        acb = floor
+        outlays = max(proceeds - gain - floor, Decimal(0))
+    return (float(proceeds) + 0.0, float(acb) + 0.0, float(outlays) + 0.0,
+            float(gain) + 0.0)
+
+
+def _unfooted(proceeds: float, acb: float, outlays: float, gain: float) -> str:
+    """The rounding note of a row whose cells do not foot (_foot_cells:
+    GAIN above PROCEEDS by a cut, no ACB or OUTLAYS to give), or ''. Its
+    ACB is then the floor: 0.00, or below it a deemed gain's ACB, which
+    the note names (a row of a deemed gain and a sale: TJ-5334)."""
+    rest = M.of(proceeds) - M.of(acb) - M.of(outlays)
+    gap = rest - M.of(gain)
+    if not gap:
+        return ""
+    floor = (f"the ACB is not shown below the deemed gain's {acb:,.2f} (a negative "
+             f"ACB, ITA s.40(3)) nor OUTLAYS below 0.00" if acb < 0 else
+             "neither the ACB nor OUTLAYS is shown below 0.00 on a sale")
+    return (f"rounding: the cells do not foot by {float(gap):,.2f} (PROCEEDS − ACB − "
+            f"OUTLAYS is {float(rest):,.2f}, GAIN {gain:,.2f}): PROCEEDS and GAIN are "
+            f"each the figure cut half up to the cent, and {floor}")
+
+
 def grant_buyback_units(e: Dict[str, Any], year: Optional[int]) -> float:
     """Units of a (non-grant) SHORT close row that buy back a grant-
     timing WRITE of the same year `year`: those contracts were disposed
@@ -523,13 +596,19 @@ def schedule3_disposition(e: Dict[str, Any], year: Optional[int],
     close-timing write's buy-back or expiry and in an assigned call's
     shares; a short sale's proceeds the short sale's, netted, and a call
     assigned into a short of the shares the same; a futures contract's
-    settled P/L as proceeds when a gain), the allowed gain, the denials, and its
-    units (`units`; a grant-timing write's in `grant_units`, a buy-back of
-    a same-year write in `short_close_units`: grant_buyback_units). Each
-    figure is 0.0 where the disposition adds nothing. build_schedule3 sums
-    them per security; `tjs gains-cra` foots one disposition's alone
-    (_foot_cells). The gain is the stored allowed gain, so PROCEEDS −
-    OUTLAYS − GAIN is the ACB less any denied loss."""
+    settled P/L as proceeds when a gain), the allowed gain, the denials, a
+    deemed gain's ACB (`deemed_acb`: its nil-reset, ITA s.40(3), the floor
+    under its row's ACB in _foot_cells; 0 for a sale), and its units
+    (`units`; a grant-timing write's in `grant_units`, a buy-back of a
+    same-year write in `short_close_units`: grant_buyback_units). Each
+    money figure (_S3_MONEY) is a Decimal, the exact sum of the gains
+    file's figures (818.6139 + 1.4911 is 820.105, whose cent is 820.11: a
+    float sum, 820.10499..., cut to 820.10, TJ-5334; a float of
+    549755813888.0003 is 549755813888.0002), 0 where the disposition adds
+    nothing; a reader converts at its output. build_schedule3 sums them per
+    security; `tjs gains-cra` foots one disposition's alone (_foot_cells).
+    The gain is the stored allowed gain, so PROCEEDS − OUTLAYS − GAIN is
+    the ACB less any denied loss."""
     g = GainRow(e)
     symbol = e.get("symbol") or "?"
     pclass = property_class(e)
@@ -537,28 +616,28 @@ def schedule3_disposition(e: Dict[str, Any], year: Optional[int],
                           schedule3_period(e, year, date_key))["key"]
     d: Dict[str, Any] = {
         "symbol": symbol, "line_key": lkey, "property": pclass,
-        "position": _filing_position(e, "canada"),
-        "proceeds": 0.0, "outlays": 0.0, "short": False,
+        "position": _filing_position(e, "canada", exact=True),
+        "proceeds": Decimal(0), "outlays": Decimal(0), "short": False,
         "grant": bool(e.get("grant")),
         "units": 0.0, "grant_units": 0.0, "short_close_units": 0.0,
     }
     qty = abs(float(g.quantity or 0.0))
-    proceeds = float(g.proceeds or 0.0)
-    cost = float(g.cost or 0.0)
-    gain = float(g.gain or 0.0)
-    outlays = float(g.commission or 0.0) + float(g.fee or 0.0)
+    gain = M.of(g.gain or 0)
+    # The parts a cell adds, exact (TJ-5334).
+    proceeds, cost = M.of(g.proceeds or 0), M.of(g.cost or 0)
+    outlays = M.exact_sum((g.commission, g.fee))
     # A written option's commission and fee netted in the proceeds (an
     # assigned call's shares, a close-timing write's close: the engine's
     # `write_outlay`, never below 0): an outlay, its premium gross
     # (CA-OPT-06, CA-DISP-06; backlog TJ-5381, TJ-5460).
-    _wo = float(g.write_outlay or 0.0)
+    _wo = M.of(g.write_outlay or 0)
     if outlays < 0:
         # A net REBATE (IB, Questrade: a negative commission/fee)
         # is not an outlay or expense: it stays netted in the
         # proceeds, so the OUTLAYS cell is never negative (A2-0653,
         # A2-1053; tax software can reject a negative outlay). The
         # gain is unchanged.
-        outlays = 0.0
+        outlays = Decimal(0)
     direction = e.get("direction") or "LONG"
     if pclass == "futures" and is_plain_future(symbol):
         # A futures contract is booked on its settled P/L
@@ -568,9 +647,9 @@ def schedule3_disposition(e: Dict[str, Any], year: Optional[int],
         # (the P/L before any superficial-loss denial; the footing
         # ACB below absorbs a denial the usual way). Commissions are
         # inside the P/L, so no separate outlays.
-        pl = (float(e["raw_gain"]) if e.get("raw_gain") is not None
+        pl = (M.of(GainRow(e).raw_gain) if e.get("raw_gain") is not None
               else gain)
-        d["proceeds"] = max(pl, 0.0)
+        d["proceeds"] = max(pl, Decimal(0))
     elif direction == "SHORT":
         # Engine signed short convention (FUZZ #E): `cost` is the
         # NEGATED opening short-sale proceeds and `proceeds` the
@@ -622,12 +701,16 @@ def schedule3_disposition(e: Dict[str, Any], year: Optional[int],
             d["short_close_units"] = grant_buyback_units(e, year)
         d["units"] = qty
     d["gain"] = gain
-    d["denied"] = float(g.disallowed_amount or 0.0)
-    d["perm_denied"] = float(g.permanently_disallowed or 0.0)
+    d["denied"] = M.of(g.disallowed_amount or 0)
+    d["perm_denied"] = M.of(g.permanently_disallowed or 0)
     # An in-kind contribution's loss (s.40(2)(g)(iv), CA-INKIND-03):
     # nil, like a denied superficial loss the footing ACB absorbs it
     # — but its own figure, never in DENIED.
-    d["denied_contrib"] = float(g.denied_contribution or 0.0)
+    d["denied_contrib"] = M.of(g.denied_contribution or 0)
+    # A return of capital's deemed gain (ITA s.40(3), the engine's qty-0
+    # `deemed` row): its ACB, the nil-reset, is negative on purpose.
+    d["deemed_acb"] = (d["proceeds"] - d["outlays"] - gain if e.get("deemed")
+                       else Decimal(0))
     d["acquired"] = _acquired_date(e)
     return d
 
@@ -639,12 +722,80 @@ def disposition_cells(e: Dict[str, Any], year: Optional[int],
     schedule3_disposition (`d`) footed alone by _foot_cells (`proceeds`,
     `acb`, `outlays`, `gain`, the allowed gain: PROCEEDS − ACB − OUTLAYS =
     GAIN, the ACB reduced by a denied loss) and the denials at the cent
-    (`denied`, `perm_denied`, `denied_contrib`)."""
+    (`denied`, `perm_denied`, `denied_contrib`), and the rounding note of
+    cells that cannot foot (`unfooted`, _unfooted; '' when they do)."""
     d = schedule3_disposition(e, year, date_key)
-    proceeds, acb, outlays, gain = _foot_cells(d["proceeds"], d["outlays"], d["gain"])
+    proceeds, acb, outlays, gain = _foot_cells(d["proceeds"], d["outlays"], d["gain"],
+                                               d["deemed_acb"])
     return {"d": d, "proceeds": proceeds, "acb": acb, "outlays": outlays, "gain": gain,
             "denied": _cents(d["denied"]), "perm_denied": _cents(d["perm_denied"]),
-            "denied_contrib": _cents(d["denied_contrib"])}
+            "denied_contrib": _cents(d["denied_contrib"]),
+            "unfooted": _unfooted(proceeds, acb, outlays, gain)}
+
+
+def denial_breakdown(denied: Any, perm: Any, contrib: Any) -> Dict[str, Decimal]:
+    """A denied loss by kind, as every report states it (a Schedule 3 row's
+    notes, `tjs gains-cra`'s notes and sentences; TJ-5056): `denied` (the
+    deferred part: the denial less the part denied for good, subtracted
+    before any cut), `denied_permanent`, `denied_contribution`, each kind
+    above 0.00. Each is its unrounded amount (the gains files' figures)
+    cut half up to the cent; where the superficial loss's two parts so cut
+    would not add to its own cut (0.005 and 0.005 beside a denial of 0.01,
+    0.003 and 0.003 beside 0.01), each part is its unrounded amount, which
+    `denial_text` shows at its own places."""
+    denied, perm, contrib = M.of(denied or 0), M.of(perm or 0), M.of(contrib or 0)
+    split = {"denied": denied - perm, "denied_permanent": perm}
+    cuts = {k: M.present(v, 2) for k, v in split.items()}
+    shown = cuts if sum(cuts.values()) == M.present(denied, 2) else split
+    out = {k: v for k, v in shown.items() if v > 0}
+    if M.present(contrib, 2) > 0:
+        out["denied_contribution"] = M.present(contrib, 2)
+    return out
+
+
+def denial_text(x: Any) -> str:
+    """A figure of `denial_breakdown`: at two places, or more where it has
+    them (0.005)."""
+    d = M.of(x)
+    places = max(2, -min(0, int(d.normalize().as_tuple().exponent)))
+    return f"{d:,.{places}f}"
+
+
+def _denial_notes(r: Dict[str, Any]) -> List[str]:
+    """A Schedule 3 row's denial notes (build_schedule3's sums `r`), each
+    kind `denial_breakdown` states (lib/gains_cra `_denial_notes` the
+    same)."""
+    notes = []
+    parts = denial_breakdown(r["denied"], r["perm_denied"], r["denied_contrib"])
+    if "denied" in parts:
+        notes.append(f"superficial loss {denial_text(parts['denied'])} denied: ACB "
+                     f"shown reduced by it; add it to the ACB of "
+                     f"the replacement property")
+    if "denied_permanent" in parts:
+        # A registered-account acquisition denies for GOOD — there
+        # is no ACB anywhere to bump; the old single note told
+        # users to add it to a future rebuy's ACB (2026-09 audit).
+        # An affiliated person's purchase is permanent for THIS
+        # return too, but that person adds it to their own ACB
+        # (s.53(1)(f)) — the note no longer says nobody does
+        # (S033-03).
+        notes.append(f"superficial loss {denial_text(parts['denied_permanent'])} PERMANENTLY "
+                     f"denied (replacement in a registered account "
+                     f"or bought by an affiliated person — no ACB "
+                     f"addition on this return; an affiliated "
+                     f"person adds it to their own ACB)")
+    if "denied_contribution" in parts:
+        notes.append(f"loss {denial_text(parts['denied_contribution'])} on an in-kind "
+                     f"contribution to a registered plan DENIED for "
+                     f"good (s.40(2)(g)(iv)): ACB shown reduced by "
+                     f"it; no ACB addition anywhere")
+    return notes
+
+
+# The money figures build_schedule3 adds per row, each from
+# schedule3_disposition's own (Decimals, added exactly: TJ-5056).
+_S3_MONEY = ("proceeds", "outlays", "gain", "denied", "perm_denied", "denied_contrib",
+             "deemed_acb")
 
 
 def build_schedule3(entries: List[Dict[str, Any]],
@@ -657,7 +808,10 @@ def build_schedule3(entries: List[Dict[str, Any]],
     `date_key`: the date the gains files were scoped on (date_settle,
     or date under tax_date = "trade"); on the 2024 form it also picks
     the Period 1 / Period 2 line codes (A2-0166), so a symbol sold in
-    both periods is two rows."""
+    both periods is two rows. Every money figure is added exactly
+    (Decimal) before its cent cut: a row's sales, a line's rows, the
+    totals (TJ-5056: gains of 0.1, 0.7 and 0.005 added as floats made
+    0.8049999..., a row of 0.80 where 0.805 is 0.81)."""
     if year is None:
         year = _infer_year(entries)
     recs: Dict[Tuple[str, str], Dict[str, Any]] = {}
@@ -665,8 +819,7 @@ def build_schedule3(entries: List[Dict[str, Any]],
         d = schedule3_disposition(e, year, date_key)
         rec = recs.setdefault((d["line_key"], d["symbol"]), {
             "symbol": d["symbol"], "units": 0.0, "acq_year": None,
-            "proceeds": 0.0, "outlays": 0.0, "gain": 0.0,
-            "denied": 0.0, "perm_denied": 0.0, "denied_contrib": 0.0,
+            **{k: Decimal(0) for k in _S3_MONEY},
             "short": False,
             "classes": set(), "n": 0, "grant_units": 0.0,
             "short_close_units": 0.0, "positions": [],
@@ -679,9 +832,10 @@ def build_schedule3(entries: List[Dict[str, Any]],
             rec["short"] = True
         # Each cell is the disposition's own contribution (0.0 where its
         # branch adds nothing: a sum that starts at 0.0 is never -0.0, so
-        # adding 0.0 leaves it as it was).
-        for k in ("proceeds", "outlays", "grant_units", "short_close_units", "units", "gain",
-                  "denied", "perm_denied", "denied_contrib"):
+        # adding 0.0 leaves it as it was); the money exactly (TJ-5056).
+        for k in ("grant_units", "short_close_units", "units"):
+            rec[k] += d[k]
+        for k in _S3_MONEY:
             rec[k] += d[k]
         acq = d["acquired"]
         if acq:
@@ -695,31 +849,7 @@ def build_schedule3(entries: List[Dict[str, Any]],
         r = recs[(lkey, symbol)]
         r["units"] += max(0.0, r["grant_units"] - r["short_close_units"])
         spec = schedule3_line(lkey, year, 2)
-        notes = []
-        _perm = r["perm_denied"]
-        _defer = r["denied"] - _perm
-        if _defer > _EPS:
-            notes.append(f"superficial loss {M.shown(_defer, 2):,.2f} denied: ACB "
-                         f"shown reduced by it; add it to the ACB of "
-                         f"the replacement property")
-        if _perm > _EPS:
-            # A registered-account acquisition denies for GOOD — there
-            # is no ACB anywhere to bump; the old single note told
-            # users to add it to a future rebuy's ACB (2026-09 audit).
-            # An affiliated person's purchase is permanent for THIS
-            # return too, but that person adds it to their own ACB
-            # (s.53(1)(f)) — the note no longer says nobody does
-            # (S033-03).
-            notes.append(f"superficial loss {M.shown(_perm, 2):,.2f} PERMANENTLY "
-                         f"denied (replacement in a registered account "
-                         f"or bought by an affiliated person — no ACB "
-                         f"addition on this return; an affiliated "
-                         f"person adds it to their own ACB)")
-        if r["denied_contrib"] > _EPS:
-            notes.append(f"loss {M.shown(r['denied_contrib'], 2):,.2f} on an in-kind "
-                         f"contribution to a registered plan DENIED for "
-                         f"good (s.40(2)(g)(iv)): ACB shown reduced by "
-                         f"it; no ACB addition anywhere")
+        notes = _denial_notes(r)
         if "futures" in r["classes"]:
             notes.append("futures / option on futures — reported with "
                          "the other properties (options, T4037)"
@@ -735,7 +865,8 @@ def build_schedule3(entries: List[Dict[str, Any]],
         _positions = _merge_positions(r["positions"], "canada")
         notes += [fp["note"] for fp in _positions]
         proceeds, acb, outlays, gain = _foot_cells(
-            r["proceeds"], r["outlays"], r["gain"])
+            r["proceeds"], r["outlays"], r["gain"], r["deemed_acb"])
+        notes += [n for n in (_unfooted(proceeds, acb, outlays, gain),) if n]
         pclass = sorted(r["classes"])[0] if len(r["classes"]) == 1 \
             else "mixed"
         rows.append({
@@ -769,7 +900,7 @@ def build_schedule3(entries: List[Dict[str, Any]],
         if not lrows:
             continue
         spec = schedule3_line(lkey, year, 2)
-        agg = {k: M.shown(sum(r[k] for r in lrows), 2) + 0.0
+        agg = {k: _cents(M.exact_sum(r[k] for r in lrows))
                for k in ("proceeds", "acb", "outlays", "gain", "denied",
                          "denied_contribution")}
         lines.append({**spec, "title": line_title(spec), **agg,
@@ -781,8 +912,8 @@ def build_schedule3(entries: List[Dict[str, Any]],
     # consumer keyed on 13199/13200 never KeyErrors.
     totals.setdefault("proceeds_13199", 0.0)
     totals.setdefault("gain_13200", 0.0)
-    totals["proceeds_all"] = M.shown(sum(r["proceeds"] for r in rows), 2)
-    totals["gain_all"] = M.shown(sum(r["gain"] for r in rows), 2)
+    totals["proceeds_all"] = _cents(M.exact_sum(r["proceeds"] for r in rows))
+    totals["gain_all"] = _cents(M.exact_sum(r["gain"] for r in rows))
     # The same rows' gain summed BEFORE the per-row rounding, exactly (a
     # float sum's binary tail, TJ-4930): what the engine (and the .sum)
     # totals. The rows must add up to the line, so the form rounds per row;
@@ -790,5 +921,5 @@ def build_schedule3(entries: List[Dict[str, Any]],
     # (R1-210: 100 rows of 100.004 export 10,000.00 against 10,000.40).  # pii-ok
     return {"form": "schedule3", "year": year, "rows": rows,
             "lines": lines, "totals": totals,
-            "gain_unrounded": M.exact_total(GainRow(e).gain for e in entries),
-            "denied_unrounded": M.exact_total(GainRow(e).disallowed_amount for e in entries)}
+            **{f"{k}_unrounded": float(v)
+               for k, v in unrounded_totals(entries, "schedule3").items()}}

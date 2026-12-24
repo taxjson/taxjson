@@ -31,7 +31,6 @@ Or through the project wrapper: `tjs harvest [SYMBOL]`.
 """
 
 import argparse
-import json
 import sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -41,7 +40,8 @@ from taxjson.lib import out as _out
 from taxjson.lib.cli_diag import error, warn
 from taxjson.lib.exchange_rates import norm_currency
 from taxjson.lib.country import add_country_argument
-from taxjson.lib.json_contract import versioned
+from taxjson.lib.json_contract import Said, said_by, with_said
+from taxjson.lib.json_out import SORTED, json_out
 from taxjson.lib.json_input import (InputFileError, check_row_types, read_json_doc, rerun_advice,
                                     require_object_lists)
 from taxjson.lib.option_symbols import (is_option_symbol, parse_option_expiry,
@@ -57,6 +57,7 @@ from taxjson.lib.ticker_map import is_future_ticker
 from taxjson.lib.report_fmt import fmt_money
 from taxjson.model.result import Holding
 from taxjson.model import money as M
+from taxjson.lib.exit_codes import EXIT_FAILURE, EXIT_INPUT, EXIT_OK
 
 # Equity options premium-quote in per-share terms; a standard contract
 # covers 100 shares and the books carry the x100 amounts. A contract
@@ -103,7 +104,7 @@ def _read_input(p: Path, what: str) -> Dict[str, Any]:
     except InputFileError as e:
         from taxjson.lib.cli_diag import error
         error(PROG, rerun_advice(f"{what} {e}"))
-        sys.exit(2)
+        sys.exit(EXIT_INPUT)
 
 
 def _inventory(doc: Dict[str, Any], p: Path) -> List[Dict[str, Any]]:
@@ -120,18 +121,18 @@ def _inventory(doc: Dict[str, Any], p: Path) -> List[Dict[str, Any]]:
         error(PROG, f'{p}: no "inventory" list ({why}): not a gains file '
                     f"— pass work/<account>_gains_wash.json (or "
                     f"_gains.json)")
-        sys.exit(2)
+        sys.exit(EXIT_INPUT)
     if not isinstance(inv, list) or any(not isinstance(h, dict)
                                          for h in inv):
         error(PROG, f'{p}: "inventory" must be a list of JSON objects')
-        sys.exit(2)
+        sys.exit(EXIT_INPUT)
     # A text qty / total_cost is one line naming the file and row, like
     # every other reader of a gains file (re-audit A2-0793).
     try:
         check_row_types(inv, p, "inventory")
     except InputFileError as e:
         error(PROG, str(e))
-        sys.exit(2)
+        sys.exit(EXIT_INPUT)
     return inv
 
 
@@ -240,7 +241,7 @@ def load_positions(files: List[Path],
                             f"base currency {base} — pass the canonical "
                             f"work/<acct>_gains_wash.json (or _gains.json), "
                             f"not a native-currency (_raw) file.")
-                sys.exit(2)
+                sys.exit(EXIT_INPUT)
             is_opt = is_option_symbol(sym)
             if is_opt and not include_options:
                 if skipped_options is not None:
@@ -812,11 +813,14 @@ def _act_item(text: str, cmd: Optional[str] = None):
     return out.act(text, cmd)[len(out.ACT):], "", out.ACT
 
 
-def _json_text(doc: Dict[str, Any]) -> str:
+def _print_json(doc: Dict[str, Any], args: argparse.Namespace) -> None:
     """The --json document as harvest prints it (`harvest`,
-    lib/json_contract): sorted, indented, a non-finite figure (a NaN)
-    null, as `_json_out` writes it (lib/out.clean_json)."""
-    return json.dumps(_out.clean_json(versioned(doc, "harvest")), indent=2, sort_keys=True)
+    lib/json_contract), through the one writer (lib/json_out `json_out`):
+    sorted, indented, a non-finite figure refused, the command's
+    `books_state` when `tjs harvest` runs it. Written by the writer itself,
+    not as a Doc's line of its text: the same bytes, and a document `tjs
+    watch --harvest` takes as an object (cli/plan `_harvest_doc`, TJ-5921)."""
+    json_out(doc, schema="harvest", said=said_by(args), form=SORTED)
 
 
 def _project_map(files: List[Path]) -> Optional[Path]:
@@ -853,15 +857,15 @@ def _booked_as(symbols, ticker_map: Optional[Path]) -> Dict[str, str]:
 
 def main(argv: Optional[List[str]] = None,
          fetchers: Optional[List] = None,
-         option_fetchers: Optional[List] = None) -> int:
+         option_fetchers: Optional[List] = None, *, said: Optional[Said] = None) -> int:
     p = _harvest_parser()
-    args = p.parse_args(argv)
+    args = with_said(p.parse_args(argv), said)
     if args.ticker_map is not None and not Path(args.ticker_map).exists():
         # A named input that does not exist is refused, not silently
         # skipped (re-audit A2-1436).
         from taxjson.lib.cli_diag import error as _error
         _error(PROG, f"no such file: --ticker-map {args.ticker_map}")
-        return 2
+        return EXIT_INPUT
 
     is_usa, wash_exempt_accounts = _harvest_country(args)
     from taxjson.lib.wash_scope import scope_more, scope_note
@@ -871,7 +875,7 @@ def main(argv: Optional[List[str]] = None,
     refused = _input_problem(files, [Path(f) for f in args.sheltered])
     if refused:
         error(PROG, refused)
-        return 2
+        return EXIT_INPUT
     skipped_options: List[str] = []
     positions = load_positions(files, include_options=args.options,
                                base_currency=args.base_currency,
@@ -908,18 +912,17 @@ def main(argv: Optional[List[str]] = None,
                 details=["harvest takes listed symbols such as AAA.TO / "
                          "BBB.US (not account names)."])
             if not positions:
-                return 1
+                return EXIT_FAILURE
     _harvest_skipped_note(args, skipped_options)
     if not positions:
         scope = (f" for {', '.join(args.symbol)}" if args.symbol else "")
-        # A live exact Doc: the line written where the print() was.
-        jd = _out.Doc(exact=True, width_=0, live=True)
         if args.json:
-            jd.line(_json_text({"rows": [], "totals": {}, "omitted": [],
-                                "scope_note": _scope}))
+            _print_json({"rows": [], "totals": {}, "omitted": [],
+                         "scope_note": _scope}, args)
         else:
-            jd.line(f"No open positions{scope}.")
-        return 0
+            # A live exact Doc: the line written where the print() was.
+            _out.Doc(exact=True, width_=0, live=True).line(f"No open positions{scope}.")
+        return EXIT_OK
 
     radar = load_radar([Path(r) for r in args.radar])
     # TX_ADD: last acquisition across the TAXABLE inputs themselves — a
@@ -964,7 +967,7 @@ def main(argv: Optional[List[str]] = None,
             _side = read_side_rules(args.ticker_map)
         except (OSError, ValueError) as e:
             error(PROG, f"cannot read --ticker-map {args.ticker_map}: {e}")
-            return 2
+            return EXIT_INPUT
         for _msg in _side.problems:
             say_map_message(map_problem_line(_msg))
         external_map = dict(_side.quote)
@@ -992,7 +995,7 @@ def main(argv: Optional[List[str]] = None,
         # An unreadable or damaged to_base.csv: one line, whether run
         # as taxjson-harvest or `tjs harvest` (re-audit A2-0790).
         error(PROG, str(e))
-        return 2
+        return EXIT_INPUT
     rows, omitted, tot_cost, tot_gross, tot_value = _harvest_rows(
         positions, quotes, opt_quote, quote_ratio, yf_map, base, fx_history,
         rates_path, radar, taxable_agg, sheltered, show_sheltered, is_usa,
@@ -1226,11 +1229,9 @@ def _harvest_report(args: argparse.Namespace, rows: List[Dict[str, Any]],
         "harvestable": schedule,
     }
     if args.json:
-        # CA-PLAN-04 / US-PLAN-04 in the JSON too (audit A2-1171). A
-        # live exact Doc: the document written where the print() was.
-        jd = _out.Doc(exact=True, width_=0, live=True)
-        jd.line(_json_text({"rows": rows, "totals": totals,
-                            "omitted": omitted, "scope_note": _scope}))
+        # CA-PLAN-04 / US-PLAN-04 in the JSON too (audit A2-1171).
+        _print_json({"rows": rows, "totals": totals,
+                     "omitted": omitted, "scope_note": _scope}, args)
         return 0
 
     show_options, _bc, header, aligns, body, total_cells = \

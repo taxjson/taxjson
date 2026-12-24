@@ -39,6 +39,7 @@ from _style import CapturedWidth
 
 from taxjson.lib.dispatch import python_module_argv
 import _paths
+from _support.qt_projects import qt_moved_project as _moved_project
 
 REPO_ROOT = _paths.REPO
 SRC = REPO_ROOT / "src"
@@ -72,44 +73,6 @@ def _flat(text: str) -> str:
 # The per-account .sum and units moved in from your own account
 # (TJ-0279)
 # --------------------------------------------------------------------
-
-_QH = ("Transaction Date,Settlement Date,Action,Symbol,Description,"
-       "Quantity,Price,Gross Amount,Commission,Net Amount,Currency,"
-       "Activity Type,Account #,Account Type\n")
-
-
-def _qt(acct_no: str, cur: str, *rows) -> str:
-    """A Questrade activity export: rows of (date, action, description,
-    quantity, price, net amount, activity type)."""
-    out = _QH
-    for d, act, desc, q, px, net, kind in rows:
-        out += (f"{d},{d},{act},ZZQ,{desc},{q},{px:.2f},{net:.2f},0.00,"
-                f"{net:.2f},{cur},{kind},{acct_no},Margin\n")
-    return out
-
-
-def _moved_project(root: Path, country: str, *qb_rows) -> Path:
-    """qa buys 100 ZZQ at 2.00 and moves them out on 2024-03-01; qb
-    receives them the next day (a move of your own), then `qb_rows`."""
-    from tax_rules.dual import settings_for
-    cur = "CAD" if country == "canada" else "USD"
-    accounts = {
-        "qa": _qt("99900001", cur,
-                  ("2024-01-10", "Buy", "ZZQ CORP", 100, 2.0, -200.0,
-                   "Trades"),
-                  ("2024-03-01", "TF6", "ZZQ CORP TRANSFER OUT", -100,
-                   0.0, 0.0, "Transfers")),
-        "qb": _qt("99900002", cur,
-                  ("2024-03-02", "TF6", "ZZQ CORP TRANSFER IN", 100, 0.0,
-                   0.0, "Transfers"), *qb_rows)}
-    root.mkdir(parents=True)
-    (root / "taxjson.toml").write_text(
-        settings_for(country, year=2024, source_currencies=[])
-        + "".join(f'[accounts.{n}]\ntype = "taxable"\n' for n in accounts))
-    for n, text in accounts.items():
-        (root / "inputs" / n).mkdir(parents=True)
-        (root / "inputs" / n / "questrade_2024.csv").write_text(text)
-    return root
 
 
 _SALE = ("2024-06-03", "Sell", "ZZQ CORP", -40, 3.0, 120.0, "Trades")

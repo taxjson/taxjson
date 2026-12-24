@@ -722,14 +722,12 @@ def input_files(dirpath: Path, suffix: str) -> List[Path]:
     # Hidden files (macOS '._x.csv' AppleDouble) and Office lock files
     # ('~$x.csv') are never inputs; the checklist's input fingerprint
     # skips them too, so the two agree on the input set (A2-1145,
-    # A2-1166).
+    # A2-1166). Nor is `tjs redact FILE`'s copy beside its export: booked
+    # twice (backlog TJ-0476); group_inputs_detailed says so. One rule
+    # (lib/project_layout `input_file_skipped`), check-tt's too.
     out = []
     for p in sorted(dirpath.iterdir()):
-        if p.suffix.lower() != suffix or p.name.startswith((".", "~$")):
-            continue
-        if _PL.redacted_copy_beside_exports(p):
-            # `tjs redact FILE`'s copy beside its export: booked
-            # twice (backlog TJ-0476); group_inputs_detailed says so.
+        if p.suffix.lower() != suffix or _PL.input_file_skipped(p):
             continue
         if p.is_file():
             out.append(p)

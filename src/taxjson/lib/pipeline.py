@@ -22,12 +22,14 @@ taxjson_gains.py main() is now argparse + load + run_gains + json.dump;
 explain and audit call the same functions, so they cannot drift.
 """
 
+import dataclasses
 import math
+import sys
 import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping, Any, Callable, Dict, List, Optional, Tuple
+from typing import Mapping, Any, Callable, Dict, List, NamedTuple, NoReturn, Optional, Sequence, Tuple
 
 from taxjson.project.settings import as_settings
 from taxjson.engine.by_country import get_tax_rules
@@ -52,6 +54,7 @@ from taxjson.lib.missing_history import (
     synthesize_openings,
 )
 from taxjson.model import money as M
+from taxjson.lib.exit_codes import EXIT_FAILURE, VIEW_REFUSED
 
 
 def _trade_gain_total(rows) -> float:
@@ -851,12 +854,73 @@ def _net_cross_account_transfers(transactions, main_transactions=(),
     return [t for i, t in enumerate(transactions) if i not in drop_idx]
 
 
+class TransfersLeft(NamedTuple):
+    """What the refusal of a taxable book left with TRANSFER rows says
+    (`_handle_transfers`), recorded beside its message: how many rows,
+    their accounts, and the rows as the message lists them."""
+    count: int
+    accounts: List[str]
+    listing: str
+
+
 class TransferValidationError(ValueError):
     """A taxable input contains TRANSFER rows the engine must not book.
 
     Raised (never sys.exit) so library consumers — tests, future
     embedders — decide the failure mode. CLI entry points catch it
-    and exit 1 with the message on stderr."""
+    and exit 1 with the message on stderr.
+
+    `left`: the TransfersLeft of a taxable book left with TRANSFER rows,
+    for a caller that says the refusal in words of its own
+    (`view_refusal_text`: read from the record, never from the message);
+    None for every other refusal."""
+
+    def __init__(self, message: str, *,
+                 left: Optional[TransfersLeft] = None) -> None:
+        super().__init__(message)
+        self.left = left
+
+
+def view_refusal_text(err: ValueError, prog: str) -> str:
+    """A view's words (`prog`: taxjson-audit, taxjson-explain) for a
+    refusal of the walk. A book left with TRANSFER rows: a view reads a
+    book as a taxable account's unless --registered-book says otherwise,
+    and it cannot know which it was given, so it calls the book neither;
+    it says what `tjs run` does with a taxable account's (it stops: the
+    view refuses what the run refuses, backlog TJ-5690) and names its
+    own flag for a registered account's. The run's message, which names
+    the account as taxable and taxjson-gains' flag, stays the run's.
+    Any other refusal: its own text."""
+    left = getattr(err, "left", None)
+    if left is None:
+        return str(err)
+    accounts = f" (account {', '.join(left.accounts)})" if left.accounts else ""
+    return (f"the book holds {left.count} TRANSFER row(s){accounts}. "
+            f"TRANSFER is not allowed in a taxable account's book: "
+            f"`tjs run` stops on it — replace each with the actual "
+            f"buy/sell history that established the position (standalone "
+            f"`{prog}`, a registered account's book: pass "
+            f"--registered-book).\n" + left.listing)
+
+
+# The exit code of a view's refusal of a book the run refuses (a taxable
+# book left with TRANSFER rows: `view_refusal_text`; a transfer dated in a
+# loss window the engine cannot place, AmbiguousTransferDateError): the
+# run's own for it (taxjson-gains and `tjs run` exit 1), never the guard's 2
+# for an input it cannot read, one of the codes of the table (lib/exit_codes).
+# taxjson-audit and taxjson-explain both refuse through `refuse_view`, so `tjs
+# audit` and `tjs wash-sales --explain` exit with this one code (the owner's
+# decision of 2026-12-09, backlog TJ-5645).
+# (VIEW_REFUSED, imported above from lib/exit_codes: the one table.)
+
+
+def refuse_view(err: ValueError, prog: str) -> NoReturn:
+    """Stop a view (`prog`: taxjson-audit, taxjson-explain) on a refusal
+    of the walk: its words (`view_refusal_text`) as an error, then exit
+    VIEW_REFUSED. Never returns."""
+    from taxjson.lib.cli_diag import error
+    error(prog, view_refusal_text(err, prog))
+    raise SystemExit(VIEW_REFUSED)
 
 
 # The project's own terms in the books' notes (re-audit A2-1255 /
@@ -1084,8 +1148,8 @@ def _handle_transfers(transactions, sheltered_transactions, *, taxable,
             f"the actual buy/sell history that established the position "
             f"(standalone `taxjson-gains`: drop --taxable for a sheltered "
             f"book).\n"
-            + "\n".join(sample) + more
-        )
+            + "\n".join(sample) + more,
+            left=TransfersLeft(n_main, _accts, "\n".join(sample) + more))
 
     # Sheltered main file: rewrite TRANSFER → BUYSELL so the engine
     # treats net_amount as cost basis and the sheltered run still
@@ -1402,6 +1466,11 @@ class GainsRequest:
     # taxjson.toml. Not `not taxable`: a taxable account's native-currency
     # books are run without --taxable too.
     registered_book: bool = False
+    # The main book is one taxable account's of several that another walk
+    # books together (`tjs run`'s blend; taxjson-gains --pooled-elsewhere):
+    # the words only the books together show are that walk's (TJ-5973,
+    # TJ-5970; both countries).
+    pooled_elsewhere: bool = False
     tax_date: Optional[str] = None            # None → country-aware default
     incomplete_history: Optional[Path] = None
     # The books are a native-currency view (taxjson-gains --native-books).
@@ -1821,6 +1890,12 @@ def engine_options(req: GainsRequest) -> Dict[str, Any]:
         # taxjson.toml, taxjson-gains --registered-book): never short, so a
         # stock dividend is never a covered short's obligation (TJ-5282).
         extra['registered_book'] = True
+    if req.pooled_elsewhere:
+        # One account's own pass of several the blend books together (Canada's
+        # one pool across the accounts; the US's split reaching every account's
+        # lots): the words of the books together alone (an empty split's) are
+        # the blend's (TJ-5973, TJ-5970).
+        extra['pooled_elsewhere'] = True
     if req.loss_overrides:
         extra['loss_overrides'] = tuple(req.loss_overrides)
     if req.per_account_basis and req.country == 'usa':
@@ -1848,6 +1923,224 @@ def engine_options(req: GainsRequest) -> Dict[str, Any]:
         extra['lots_at'] = str(req.lots_at)
         extra['lots_at_basis'] = req.effective_tax_date()
     return extra
+
+
+# The engine request's fields, each from the engine flag every engine CLI
+# spells the same way (argparse dest; taxjson-gains defines them all, the
+# others the ones their wrapper passes). `engine_request` reads them.
+_REQUEST_FLAGS: Tuple[Tuple[str, str], ...] = (
+    ('year', 'year'), ('taxable', 'taxable'),
+    ('registered_book', 'registered_book'), ('pooled_elsewhere', 'pooled_elsewhere'),
+    ('tax_date', 'tax_date'),
+    ('incomplete_history', 'incomplete_history'),
+    ('native_books', 'native_books'), ('trace', 'full_traces'),
+    ('no_wash', 'no_wash'), ('per_account_basis', 'per_account_basis'),
+    ('option_premium_timing', 'option_premium_timing'),
+    ('option_grant_since', 'option_grant_since'),
+    ('option_buyback_loss_superficial', 'option_buyback_wash'),
+    ('corporate_distributions', 'corporate_distribution'),
+    ('ric_january_dividends', 'ric_january_dividend'),
+    ('spot_crypto', 'spot_crypto'), ('locked_years', 'locked_year'),
+    ('locked_records', 'locked_record'),
+    ('transfers_as_acquisitions', 'transfers_as_acquisitions'),
+    ('cost_timeline', 'cost_timeline'), ('lots_at', 'lots_at'),
+)
+_REQUEST_BOOLS = frozenset({
+    'taxable', 'registered_book', 'pooled_elsewhere', 'native_books', 'trace', 'no_wash',
+    'option_buyback_loss_superficial', 'spot_crypto',
+    'transfers_as_acquisitions', 'cost_timeline'})
+_REQUEST_TUPLES = frozenset({
+    'corporate_distributions', 'ric_january_dividends', 'locked_years',
+    'locked_records'})
+
+# The engine keywords that add output to the result and move no figure of
+# a disposition: the traces, the year-end inventory, the cost timeline,
+# the lots at a date; and the one that leaves a word to another walk
+# (`pooled_elsewhere`: an account's own pass, TJ-5973). A command that
+# re-runs the engine may differ from the run in these alone
+# (tests/features/run/test_engine_request_one_builder.py).
+OUTPUT_ONLY_KEYWORDS = frozenset({
+    'trace', 'year_end', 'year_end_basis', 'cost_timeline', 'lots_at',
+    'lots_at_basis', 'pooled_elsewhere'})
+
+
+def engine_request(args: Any = None, /, **named: Any) -> GainsRequest:
+    """The engine request of a command's parsed engine flags: the one
+    builder (backlog TJ-5616). `tjs run` hands an account's settings to
+    taxjson-gains as flags (pipeline/stages `_gains_prepare`); every
+    command that walks the engine again (taxjson-audit, -explain,
+    -carryover, -t1135, the wash radar) is handed the same flags and
+    reads them here, each field from the one flag name (_REQUEST_FLAGS),
+    so the same flags give the same engine keywords (`engine_keywords`)
+    everywhere. A flag the command does not define reads as not given.
+
+    `named`: what the command walks with by its own decision and not from
+    a flag, said at the call (a whole-history walk's `year=None`, a view
+    that shows no traces): a GainsRequest field each, taken over the
+    flag's. An unknown name raises TypeError. An invalid income-dating
+    override or an unreadable --loss-overrides file raises ValueError."""
+    fields: Dict[str, Any] = {}
+    if args is not None:
+        fields['country'] = getattr(args, 'country', None)
+        for field, dest in _REQUEST_FLAGS:
+            v = getattr(args, dest, None)
+            if field in _REQUEST_BOOLS:
+                v = bool(v)
+            elif field in _REQUEST_TUPLES:
+                v = tuple(v or ())
+            fields[field] = v
+        # (close timing: the engine CLIs' default, said by their
+        # `_timing_default_note`)
+        fields['option_premium_timing'] = \
+            fields['option_premium_timing'] or 'close'
+        if fields['incomplete_history']:
+            fields['incomplete_history'] = Path(fields['incomplete_history'])
+        else:
+            fields['incomplete_history'] = None
+        fields['loss_overrides'] = loss_overrides_from_args(args)
+    known = {f.name for f in dataclasses.fields(GainsRequest)}
+    unknown = sorted(set(named) - known)
+    if unknown:
+        raise TypeError(f"engine_request: not a GainsRequest field: "
+                        f"{', '.join(unknown)}")
+    fields.update(named)
+    return GainsRequest(**fields)
+
+
+def engine_keywords(req: GainsRequest) -> Dict[str, Any]:
+    """Every keyword `req` gives the country's `compute_gains` beyond the
+    books: the wash switch, the traces and `engine_options`. What
+    run_gains passes, and what a command that calls the engine itself
+    passes (taxjson-audit, taxjson-explain, the US wash radar)."""
+    return dict(cross_asset=req.cross_asset, trace=req.trace,
+                detect_wash_sales=req.effective_detect_wash(),
+                **engine_options(req))
+
+
+def solver_converged(results: Any) -> bool:
+    """Whether the engine's result is one the superficial-loss solver
+    converged on (model/result `solver_converged`, the one reading: False
+    only when its summary says so; the US engine has no solver)."""
+    from taxjson.model.result import solver_converged as _read
+    return _read(results)
+
+
+def run_gains_or_refuse(transactions, sheltered_transactions, req: GainsRequest,
+                        prog: str) -> dict:
+    """`run_gains` for a filing command that walks the engine itself: a walk
+    the superficial-loss solver did not converge on is refused
+    (`check_solver`, exit 1) in one statement. The walk's own lines are held
+    while it runs and said after it as they were (one call: a line's
+    indented detail stays with it), less the engine's line about the
+    solver when the command's Error says it; on an error every line is
+    said first."""
+    import contextlib
+    import io
+    from taxjson.lib.fingerprint_record import SOLVER_NOT_CONVERGED_ENGINE_LINE
+    held, results = io.StringIO(), None
+    try:
+        with contextlib.redirect_stderr(held):
+            # (handed back: the walk's stderr is held here, so the refusal
+            # is said below, after the held lines, to the real stderr)
+            results = run_gains(transactions, sheltered_transactions, (), req,
+                                unconverged=UNCONVERGED_CALLER)
+    finally:
+        lines = [ln for ln in held.getvalue().splitlines()
+                 if results is None or solver_converged(results)
+                 or not ln.startswith(SOLVER_NOT_CONVERGED_ENGINE_LINE)]
+        if lines:
+            emit_line("\n".join(lines))
+    check_solver(results, prog, refuse=True)
+    return results
+
+
+class SolverNotConverged(ValueError):
+    """A gains file the superficial-loss solver built without converging
+    (`unconverged_file_text`): its text is the run's words."""
+
+
+def unconverged_file_text(path: Any) -> str:
+    """The run's words (`unconverged_text`) for a gains file the engine
+    wrote without the solver converging, "" for one it converged on. A
+    file that does not read is left to the checks that read it ("")."""
+    import json as _json
+    try:
+        doc = _json.loads(Path(path).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return ""
+    return "" if solver_converged(doc) else unconverged_text(doc)
+
+
+def solver_converged_in(path: Any) -> bool:
+    """Whether a gains file is one the solver converged on
+    (`unconverged_file_text`)."""
+    return not unconverged_file_text(path)
+
+
+def unconverged_text(results: Any = None, accounts: Sequence[str] = ()) -> str:
+    """The run's own words for books the solver built without converging
+    (lib/fingerprint_record `solver_not_converged_text`), naming the
+    accounts of the result's rows (or `accounts`)."""
+    from taxjson.lib.fingerprint_record import solver_not_converged_text
+    names = sorted({str(t.get('account')) for t in
+                    (results or {}).get('transactions') or ()
+                    if isinstance(t, dict) and t.get('account')}
+                   | {str(a) for a in accounts})
+    return solver_not_converged_text(names or ["this walk"])
+
+
+# What a walk of the engine does with a result the superficial-loss solver
+# did not converge on (`walk_engine`'s and `run_gains`'s required
+# `unconverged`): refuse it (a filing command: an error, exit 1), warn and
+# go on (a view), or hand it back to a caller that says it itself (the run,
+# which records the verdict in the gains file it writes and stops on it; a
+# command that holds the walk's stderr and calls `check_solver` after).
+# tests/features/run/test_every_walker_names_its_choice.py lists every
+# walker in src with its choice.
+UNCONVERGED_REFUSE = "refuse"
+UNCONVERGED_WARN = "warn"
+UNCONVERGED_CALLER = "caller"
+UNCONVERGED_CHOICES = (UNCONVERGED_REFUSE, UNCONVERGED_WARN, UNCONVERGED_CALLER)
+
+
+def _unconverged_choice(unconverged: str, prog: Optional[str]) -> None:
+    """A walker's choice, checked before the walk: one of
+    UNCONVERGED_CHOICES, and the command's name (`prog`) with the two that
+    say something."""
+    if unconverged not in UNCONVERGED_CHOICES:
+        raise TypeError(f"unconverged= is one of {', '.join(UNCONVERGED_CHOICES)}, "
+                        f"not {unconverged!r}")
+    if unconverged != UNCONVERGED_CALLER and not prog:
+        raise TypeError(f"unconverged={unconverged!r} needs prog= (the command "
+                        f"that says it)")
+
+
+def _apply_unconverged(results: Any, unconverged: str, prog: Optional[str]) -> None:
+    """The walk's own check of the solver's verdict, by the walker's
+    choice (`check_solver`; nothing for a result handed back)."""
+    if unconverged != UNCONVERGED_CALLER:
+        check_solver(results, str(prog), refuse=unconverged == UNCONVERGED_REFUSE)
+
+
+def check_solver(results: Any, prog: str, *, refuse: bool) -> None:
+    """The one check of an engine result outside `tjs run` (backlog
+    TJ-5656): a result the superficial-loss solver built without
+    converging (`solver_converged`) is said in the run's words, as the
+    command's entry in cli/books_state says books that cannot be used: a
+    filing command refuses (`refuse`: an error, exit 1, before any
+    figure), a view warns and goes on. Nothing on a converged result.
+    `walk_engine` calls it by the walker's `unconverged`; a walker that
+    takes the result back (UNCONVERGED_CALLER) calls it itself."""
+    if solver_converged(results):
+        return
+    from taxjson.lib.fingerprint_record import SOLVER_NOT_CONVERGED_FIX
+    text = unconverged_text(results)
+    if refuse:
+        emit_line(f"{prog}: error: {text}. {SOLVER_NOT_CONVERGED_FIX}",
+                  file=sys.stderr)
+        raise SystemExit(EXIT_FAILURE)
+    emit_line(f"{prog}: warning: {text}. {SOLVER_NOT_CONVERGED_FIX}",
+              file=sys.stderr)
 
 
 def _manual_row(t: Dict[str, Any]) -> Dict[str, Any]:
@@ -1954,8 +2247,147 @@ def _gains_with_stock_dividend_lines(rules, sd_lines, transactions, order_reques
     return results
 
 
+class EngineWalk(NamedTuple):
+    """What `walk_engine` gives back: the books as the engine walked them
+    (`books`: main, sheltered, affiliated), the missing history applied,
+    the sheltered transfers netted out, the request's income rules (the
+    run's; None for a view) and the engine's result, every year in it."""
+    books: Tuple[list, list, list]
+    missing_history_log: list
+    netted_moves: list
+    income_rules: Any
+    results: dict
+
+
+def walk_engine(transactions, sheltered_transactions, affiliated_transactions,
+                req: GainsRequest, *, view: bool, unconverged: str,
+                prog: Optional[str] = None,
+                books_prepared: bool = False) -> EngineWalk:
+    """The one walk of the engine for `req` (backlog TJ-5684): the books
+    prepared (`prepare_books`), a Canadian trust's return of capital moved
+    to its record date (`apply_roc_record_dates`), the country's
+    `compute_gains` with the request's keywords (`engine_keywords`) and, in
+    the US, the filed years' comparisons (`place_retro_wash_adjustments`).
+    `run_gains` walks through here, and so do the commands that read the
+    engine's rows before the run's year filter (taxjson-audit,
+    taxjson-explain): none of them copies these steps.
+
+    `view`: the walk is a view's of books the run has already walked. It
+    prepares them exactly as the run does, with the request's keywords
+    (the owner's ruling of 2026-12-05, backlog TJ-5690: one trade gives
+    one figure everywhere), and it refuses what the run refuses: a
+    taxable book left with TRANSFER rows got no figure from the run, so
+    a view gives it none. That TransferValidationError (a ValueError) is
+    the caller's to report: a view in its own words (`view_refusal_text`),
+    the run in the message's. What a view does its own way in the walk is
+    here, in one place:
+    - the run's advice is not said again: the missing-history hint
+      (`prepare_books`' `phantom_hint`, the one keyword of the
+      preparation a view sets itself), the income-dating warnings, the
+      $0-cost stock dividend lines, the untimed-order check, the note for a
+      return of capital moved into a prior year, and the filed years' notes
+      (the comparisons are still made);
+    - the engine prints its own option-replacement lines (the run holds
+      them for after its year filter).
+    No keyword of the engine differs between the two, and none of the
+    preparation but that one.
+
+    `unconverged` (required: no walker can forget it): what to do with a
+    result the superficial-loss solver did not converge on, checked here
+    before the result is given back. UNCONVERGED_REFUSE: an error in the
+    run's words and exit 1 (a filing command); UNCONVERGED_WARN: a
+    warning, and the walk goes on (a view); UNCONVERGED_CALLER: handed
+    back to a caller that says it itself. `prog` names the command in the
+    first two.
+
+    `books_prepared`: the caller ran `prepare_books` (the run's
+    --suggest-missing-history path)."""
+    _unconverged_choice(unconverged, prog)
+    netted_moves: list = []         # (sheltered netted transfers, for the loss windows)
+    missing_history_log: list = []
+    if not books_prepared:
+        from taxjson.lib.country import HOME_CURRENCY
+        # One preparation for the run and a view, from the one request: a
+        # view refuses the book the run refuses. The last keyword is all a
+        # view prepares its own way: it does not say the run's hint again.
+        (transactions, sheltered_transactions, affiliated_transactions,
+         missing_history_log) = prepare_books(
+            transactions, sheltered_transactions, affiliated_transactions,
+            taxable=req.taxable, incomplete_history=req.incomplete_history,
+            spot_crypto=req.spot_crypto,
+            base_currency=HOME_CURRENCY.get(req.country),
+            country=req.country,
+            transfers_as_acquisitions=req.transfers_as_acquisitions,
+            moves_out=netted_moves, year=req.year,
+            native_books=req.native_books,
+            phantom_hint=req.phantom_hint and not view)
+
+    rules = get_tax_rules(req.country)
+    # (the run's income rules: its advice, and the income rows' dates after
+    # the walk; a view reads neither)
+    income_rules = None if view else req.income_rules()
+    tax_date = req.effective_tax_date()
+    warn_year = int(req.year) if req.year else None
+    # Income-dating advice is about a return's income and ACB: none of
+    # it applies to a sheltered (registered) book (re-audit A2-1218).
+    for _w in (income_rules.warnings(transactions, warn_year)
+               if income_rules is not None and req.taxable else ()):
+        emit_line(f"warning: {_w}")
+    # A dividend whose gross and foreign tax the parse inferred from the
+    # net at an assumed rate, of the year its income or its tax is counted
+    # in (the same rules), one message per account (TJ-5548).
+    from taxjson.lib import assumed_withholding as _AW
+    _wh = income_rules.withholding_dates(transactions) if income_rules is not None else {}
+    for _w in (_AW.attention(transactions, year=warn_year, country=req.country,
+                             income_date=income_rules.income_date,
+                             tax_date=lambda t: _wh.get(id(t)))
+               if income_rules is not None and req.taxable else ()):
+        emit_line(_w)
+    roc_moved = apply_roc_record_dates(transactions, req)
+    books = dict(sheltered_transactions=sheltered_transactions,
+                 affiliated_transactions=affiliated_transactions)
+    if view:
+        # An AmbiguousTransferDateError (a ValueError) is the caller's to
+        # report, as the preparation's refusal above is.
+        results = rules.compute_gains(transactions, **books,
+                                      **engine_keywords(req))
+    else:
+        sd_lines = _ca_stock_dividend_cost_lines(transactions, req, warn_year)
+        # The engine's option/right-replacement warnings are printed by
+        # run_gains, after the year filter: printed by the engine they put
+        # a prior year's warning in this year's .sum DIAGNOSTICS (audit
+        # S070-04).
+        rules.emit_replacement_stderr = False
+        results = _gains_with_stock_dividend_lines(
+            rules, sd_lines, transactions, order_request=req, **books,
+            **engine_keywords(req))
+        annotate_inventory_multipliers(results, transactions)
+        _warn_roc_moved_into_prior_year(results, roc_moved, tax_date,
+                                        warn_year)
+    # The income entries keep the mark: the reports reading the gains
+    # files (the T1135's INCOME, the lock) say it (TJ-5548).
+    _AW.stamp_gains(results, transactions)
+    if req.country == 'usa':
+        # US-WASH-22: a wash-sale basis add to a replacement sold in a
+        # filed (locked) year stays in that year and is compared with the
+        # lock. It moves no figure of a row. A view's rows are then the
+        # saved ones (backlog TJ-0313); the run has said the notes and the
+        # ATTENTION lines already.
+        import contextlib
+        import io
+        quiet = contextlib.redirect_stderr(io.StringIO()) if view else contextlib.nullcontext()
+        with quiet:
+            place_retro_wash_adjustments(results, tax_date, req.locked_years,
+                                         warn_year, req.locked_records)
+    _apply_unconverged(results, unconverged, prog)
+    return EngineWalk((transactions, sheltered_transactions,
+                       affiliated_transactions), missing_history_log,
+                      netted_moves, income_rules, results)
+
+
 def run_gains(transactions, sheltered_transactions=(),
               affiliated_transactions=(), req: GainsRequest = None, *,
+              unconverged: str, prog: Optional[str] = None,
               trace_sink: Optional[Callable[[dict], None]] = None,
               books_prepared: bool = False) -> dict:
     """The full gains run — the dict this returns is byte-identical to
@@ -1968,61 +2400,20 @@ def run_gains(transactions, sheltered_transactions=(),
 
     `books_prepared=True` skips prepare_books for callers that already
     ran it (the CLI's --suggest-missing-history path preprocesses first).
+    `unconverged` (required), `prog`: the walker's choice (`walk_engine`).
     """
     if req is None:
         raise TypeError("run_gains needs a GainsRequest (its country is "
                         "required)")
     tax_date = req.effective_tax_date()
-
-    # Sheltered netted transfers are listed when inside a loss's window.
-    _netted_moves: list = []
-    if books_prepared:
-        missing_history_log = []
-    else:
-        from taxjson.lib.country import HOME_CURRENCY
-        (transactions, sheltered_transactions, affiliated_transactions,
-         missing_history_log) = prepare_books(
-            transactions, sheltered_transactions, affiliated_transactions,
-            taxable=req.taxable, incomplete_history=req.incomplete_history,
-            phantom_hint=req.phantom_hint, spot_crypto=req.spot_crypto,
-            base_currency=HOME_CURRENCY.get(req.country),
-            country=req.country,
-            transfers_as_acquisitions=req.transfers_as_acquisitions,
-            moves_out=_netted_moves, year=req.year,
-            native_books=req.native_books)
-
-    rules = get_tax_rules(req.country)
-    income_rules = req.income_rules()
     _warn_year = int(req.year) if req.year else None
-    # Income-dating advice is about a return's income and ACB: none of
-    # it applies to a sheltered (registered) book (re-audit A2-1218).
-    for _w in (income_rules.warnings(transactions, _warn_year)
-               if req.taxable else ()):
-        emit_line(f"warning: {_w}")
-    _roc_moved = apply_roc_record_dates(transactions, req)
-    _sd_lines = _ca_stock_dividend_cost_lines(transactions, req, _warn_year)
-    _extra = engine_options(req)
-    # The engine's option/right-replacement warnings are printed below,
-    # after the year filter: printed by the engine they put a prior
-    # year's warning in this year's .sum DIAGNOSTICS (audit S070-04).
-    rules.emit_replacement_stderr = False
-    results = _gains_with_stock_dividend_lines(
-        rules, _sd_lines, transactions, order_request=req,
-        sheltered_transactions=sheltered_transactions,
-        affiliated_transactions=affiliated_transactions,
-        cross_asset=req.cross_asset,
-        trace=req.trace,
-        detect_wash_sales=req.effective_detect_wash(),
-        **_extra,
-    )
-
-    annotate_inventory_multipliers(results, transactions)
-    _warn_roc_moved_into_prior_year(results, _roc_moved, tax_date,
-                                    _warn_year)
-    if req.country == 'usa':
-        place_retro_wash_adjustments(results, tax_date,
-                                     req.locked_years, _warn_year,
-                                     req.locked_records)
+    # The one walk (`walk_engine`), which checks the solver's verdict.
+    walk = walk_engine(transactions, sheltered_transactions,
+                       affiliated_transactions, req, view=False, unconverged=unconverged,
+                       prog=prog, books_prepared=books_prepared)
+    transactions, sheltered_transactions, affiliated_transactions = walk.books
+    missing_history_log, _netted_moves = walk.missing_history_log, walk.netted_moves
+    income_rules, results = walk.income_rules, walk.results
 
     # Capture tainted dispositions across ALL years before the year filter
     # strips them. The superficial-loss warning below pairs in-year clean
@@ -2242,7 +2633,9 @@ def run_gains(transactions, sheltered_transactions=(),
     # The engine's option/right-replacement warnings, printed here after
     # the year filter above (audit S070-04).
     if results.get('option_replacement_warnings'):
-        from taxjson.engine.replacement import _emit_option_replacement_stderr
+        from taxjson.engine.readers import (
+            emit_option_replacement_stderr as _emit_option_replacement_stderr,
+        )
         _emit_option_replacement_stderr(
             results['option_replacement_warnings'], country=req.country)
 

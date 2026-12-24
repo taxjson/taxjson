@@ -32,6 +32,7 @@ from __future__ import annotations
 
 from taxjson.lib.once import said_set
 from taxjson.lib.stage_msg import emit_line
+import re
 from enum import IntEnum
 from math import isclose
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
@@ -380,8 +381,11 @@ def renames_at_open(lists: Iterable[List[Any]]) -> List[List[Any]]:
     20:25) doing its job: it stays before the rename, and a day with no
     earlier row of the target keeps the clock order, as a plain split
     does. A day with earlier rows of both tickers cannot be told apart:
-    the stamp is kept and the person is told."""
+    the stamp is kept and the person is told. A copy keeps the loader's
+    marks `replace` leaves behind (the row's file and index, its .tt line:
+    lib/tx_load `TT_LINES_MARK`), which a warning names (backlog TJ-5971)."""
     from dataclasses import replace
+    from taxjson.lib.tx_load import TT_LINES_MARK
     lists = [list(rows) for rows in lists]
     earliest: Dict[Tuple[str, str], str] = {}
     for rows in lists:
@@ -401,6 +405,9 @@ def renames_at_open(lists: Iterable[List[Any]]) -> List[List[Any]]:
                 _note_rename_stamp_kept(t, new)
                 continue
             rows[i] = replace(t, time='00:00:00')
+            for k in ('_row_ctx', TT_LINES_MARK):
+                if hasattr(t, k):
+                    setattr(rows[i], k, getattr(t, k))
     return lists
 
 
@@ -424,6 +431,37 @@ def normalize_symbol_new(symbol: str, symbol_new: Any) -> str:
     leave it '' — same event, different spelling. '' means "no rename"."""
     new_sym = (symbol_new or '').strip()
     return '' if new_sym == symbol else new_sym
+
+
+# A merger whose accounts received different ratios is folded into one row
+# at the holdings-weighted ratio for the symbol-wide pool
+# (engine/splits `_fold_per_account_rename_ratios`, CA-CORP-13); the row
+# keeps each account's own delivered ratio under this attribute,
+# {account: ratio}, for the holders that are not the pool.
+DELIVERED_RATIOS = '_delivered_ratios'
+
+
+def delivered_ratio(row: Any, account: str) -> float:
+    """The ratio `account` received in `row`'s event: its own delivered
+    ratio when `row` is a folded merger and the account had a row of its
+    own (CA-SL-07: the units actually received; backlog TJ-5996), else the
+    row's ratio."""
+    own = getattr(row, DELIVERED_RATIOS, None) or {}
+    return float(own.get(account, row.quantity) or 0)
+
+
+# The copies of one corporate event are booked once, on the taxable book's
+# row (engine/splits `_dedupe_corporate_splits_across`, `_folded_row`): where
+# another account's own row names another election, the row keeps each
+# account's under this attribute, {account: election} (backlog TJ-6030).
+DELIVERED_ELECTIONS = '_delivered_elections'
+
+
+def delivered_election(row: Any, account: str) -> str:
+    """The election `account`'s own row of `row`'s event names; the row's
+    own where it names none or the account had no row (backlog TJ-6030)."""
+    own = getattr(row, DELIVERED_ELECTIONS, None) or {}
+    return own.get(account) or getattr(row, 'corp_election', '') or ''
 
 
 def split_in_settle_lag(trade_date: Any, trade_time: Any, trade_settle: Any,
@@ -480,12 +518,15 @@ def _shift_date(date: str, days: int) -> Optional[str]:
 
 def split_seen(seen: Set, symbol: str, date: str, ratio: Any,
                symbol_new: Any, account: Optional[str] = None,
-               *, window: int = SPLIT_DATE_WINDOW_DAYS) -> Optional[str]:
+               *, window: int = SPLIT_DATE_WINDOW_DAYS,
+               note: bool = True) -> Optional[str]:
     """Split-event membership with a date tolerance. Returns None and
     records the event when no copy of it is in `seen` yet; returns the
     date of the copy already recorded (possibly `date` itself) when this
     row repeats an event within `window` days. `seen` is a plain set of
-    split_event_key tuples, so shared-set call sites keep working."""
+    split_event_key tuples, so shared-set call sites keep working.
+    `note=False`: the caller says the rounded-ratio note itself (it knows
+    the ratio and date it applies)."""
     key = split_event_key(symbol, date, ratio, symbol_new, account=account)
     if key in seen:
         return date
@@ -501,8 +542,9 @@ def split_seen(seen: Set, symbol: str, date: str, ratio: Any,
     # same event too: it scaled the pool twice (A2-0070).
     prior = _near_ratio_copy(seen, key, account is not None, window)
     if prior is not None:
-        note_split_ratio_conflict(symbol, prior[0], date, prior[1],
-                                  float(ratio or 0))
+        if note:
+            note_split_ratio_conflict(symbol, prior[0], date, prior[1],
+                                      float(ratio or 0))
         return prior[0]
     seen.add(key)
     return None
@@ -571,6 +613,407 @@ def dedupe_split_events(rows: Iterable[Any], seen: Optional[Set] = None, *,
     return [t for t in rows if id(t) not in drop]
 
 
+def split_events_across_books(books: Iterable[Iterable[Any]], *, note: bool = False
+                              ) -> Tuple[Set[int], List[Tuple[Any, List[Any], Any]]]:
+    """`split_copies` over an engine's books together (taxable, sheltered,
+    affiliated: that order), keyed per security. Which copies are one
+    event is decided as the books were always deduped: book by book,
+    taxable first, one shared `seen`, so the copy kept is the first book's
+    earliest (the taxable book's own row: the one its pool scales by and
+    whose election is read) and a copy joins the event within the week of
+    that kept copy. The event is then applied once, on the EARLIEST date
+    of all its copies, whichever book holds it (CA-CORP-12 / US-CORP-13;
+    backlog TJ-5991: the taxable copy kept its own later date), except a
+    rename or merger that the taxable book's own rows still trade under
+    the old ticker between that date and its own (`rename_keeps_own_date`:
+    those rows say when it was renamed there), or between that date and a
+    later taxable copy's (`renamed_later`). Returns (id() of each copy
+    to drop, [(the kept copy, every copy of its event, the copy whose date
+    the event is applied on)]): the engine moves the kept copy to that
+    date. `note` says each copy's other date or rounded ratio, naming the
+    ratio and the date applied."""
+    books = [list(book) for book in books]
+    seen: Set = set()
+    events: Dict[Tuple, List[Any]] = {}     # recorded key -> [kept, [its copies]]
+    drop: Set[int] = set()
+    for book in books:
+        splits = [t for t in book if _field(t, 'action') == 'SPLIT']
+        for t in sorted(splits, key=lambda t: str(_field(t, 'date') or '')):
+            sym = _field(t, 'symbol') or ''
+            date = str(_field(t, 'date') or '')
+            ratio, new = _field(t, 'quantity'), _field(t, 'symbol_new') or ''
+            try:
+                float(ratio or 0)
+            except (TypeError, ValueError):
+                continue                    # malformed: the walk reports it
+            prior = split_seen(seen, sym, date, ratio, new, note=False)
+            if prior is None:
+                events[split_event_key(sym, date, ratio, new)] = [t, [t]]
+                continue
+            drop.add(id(t))
+            ev = _recorded_event(events, sym, prior, ratio, new)
+            if ev is not None:
+                ev[1].append(t)
+    taxable = books[0] if books else []
+    in_taxable = {id(t) for t in taxable}
+    out: List[Tuple[Any, List[Any], Any]] = []
+    for kept, copies in events.values():
+        first = min(copies, key=lambda c: str(_field(c, 'date') or ''))
+        at = (kept if rename_keeps_own_date(kept, first, taxable) else first)
+        at = renamed_later(at, [c for c in copies if id(c) in in_taxable], taxable, note=note)
+        if note:
+            _note_copies(kept, copies, str(_field(at, 'date') or ''))
+        out.append((kept, copies, at))
+    return drop, out
+
+
+def _note_copies(kept: Any, copies: List[Any], day: str) -> None:
+    """The one-line notes of an event booked by several copies: each copy
+    whose ratio differs only by rounding, or whose date differs, against
+    the ratio applied (the kept copy's) and the date applied (`day`)."""
+    sym = _field(kept, 'symbol') or ''
+    ratio = float(_field(kept, 'quantity') or 0)
+    own = str(_field(kept, 'date') or '')
+    rounded = [c for c in copies if c is not kept
+               and M.units(float(_field(c, 'quantity') or 0), 9) != M.units(ratio, 9)]
+    for c in rounded:
+        note_split_ratio_conflict(sym, own, str(_field(c, 'date') or ''), ratio,
+                                  float(_field(c, 'quantity') or 0), on=day)
+    said = {id(c) for c in rounded}
+    for c in copies:
+        if id(c) not in said and str(_field(c, 'date') or '') != day:
+            note_split_date_conflict(sym, day, str(_field(c, 'date') or ''), ratio)
+
+
+def rename_keeps_own_date(row: Any, first: Any, taxable: Iterable[Any]) -> bool:
+    """Is `row`, a rename or merger copy (a new symbol other than its own)
+    dated after `first`, still the moment of its event because the taxable
+    book trades the old ticker in between: a row of it (any but a SPLIT)
+    traded on or after `first`'s date, or settling after it, up to `row`'s
+    own date? Those rows show the account still held the old ticker there:
+    moved to `first`'s date, the rename stranded them under the old ticker
+    and the sale of the new one went short. A plain split is moved
+    whatever trades between (CA-CORP-12, US-CORP-13)."""
+    sym = _field(row, 'symbol') or ''
+    if not normalize_symbol_new(sym, _field(row, 'symbol_new')):
+        return False
+    lo = str(_field(first, 'date') or '')[:10]
+    hi = str(_field(row, 'date') or '')[:10]
+    if not lo < hi:
+        return False
+    for t in taxable:
+        if _field(t, 'symbol') != sym or _field(t, 'action') == 'SPLIT':
+            continue
+        d = str(_field(t, 'date') or '')[:10]
+        ds = str(_field(t, 'date_settle') or '')[:10]
+        if lo <= d <= hi or (ds and lo < ds <= hi):
+            return True
+    return False
+
+
+def renamed_later(at: Any, copies: Iterable[Any], taxable: Iterable[Any], *,
+                  note: bool = False) -> Any:
+    """The copy whose moment a rename or merger (a new symbol other than
+    its own) is applied at, given `at`, the one chosen so far, and the
+    taxable book's copies of the event: where the taxable book trades the
+    old ticker from `at`'s date on, up to a later taxable copy's date
+    (traded on or after `at`'s date, or settling after it, the bounds of
+    `rename_keeps_own_date`), the earliest taxable copy on or after the
+    last such row. Those rows say the shares were not renamed yet: on
+    `at`'s date the rename stranded them under the old ticker and a sale
+    of the new one went short (backlog TJ-5991). Only a row dated before
+    its own account's earliest copy counts (its trade date for the trade
+    bound, its settlement for the settle bound; every row of an account
+    with no copy): a row on or after the account's own rename row is that
+    account's late row, which a RENAME line's `late=` governs (a separate
+    security while undeclared), not evidence. Where the taxable book
+    also trades the NEW ticker from `at`'s date on, before that copy's
+    (it was renamed there already), the evidence conflicts: `at` stands,
+    and with `note` an ATTENTION line says so (the run shows it).
+    Anything else: `at`."""
+    sym = _field(at, 'symbol') or ''
+    new = normalize_symbol_new(sym, _field(at, 'symbol_new'))
+    if not new:
+        return at
+
+    def day(t: Any) -> str:
+        return str(_field(t, 'date') or '')[:10]
+    lo = day(at)
+    copies = list(copies)
+    later = sorted((c for c in copies if day(c) > lo), key=day)
+    if not later:
+        return at
+    taxable = list(taxable)
+    own: Dict[str, str] = {}            # account -> its earliest copy's date
+    for c in copies:
+        a = str(_field(c, 'account') or '')
+        own[a] = min(own.get(a, day(c)), day(c))
+    hi = day(later[-1])
+    last = ''
+    for a, d, ds in _trade_days(taxable, sym):
+        before = own.get(a)
+        if lo <= d <= hi and (before is None or d < before):
+            last = max(last, d)
+        if ds and lo < ds <= hi and (before is None or ds < before):
+            last = max(last, ds)
+    if not last:
+        return at
+    to = next(c for c in later if day(c) >= last)
+    if any(lo <= d < day(to) or (ds and lo <= ds < day(to))
+           for _a, d, ds in _trade_days(taxable, new)):
+        if note:
+            note_rename_evidence_conflict(sym, new, at, to)
+        return at
+    return to
+
+
+def _trade_days(rows: Iterable[Any], symbol: str) -> List[Tuple[str, str, str]]:
+    """(account, trade date, settle date) of each row of `symbol` in
+    `rows` (any but a SPLIT)."""
+    return [(str(_field(t, 'account') or ''), str(_field(t, 'date') or '')[:10],
+             str(_field(t, 'date_settle') or '')[:10])
+            for t in rows
+            if _field(t, 'symbol') == symbol and _field(t, 'action') != 'SPLIT']
+
+
+def note_rename_evidence_conflict(symbol: str, new: str, at: Any, later: Any) -> None:
+    """One ATTENTION line per event (said once): a rename booked on two
+    dates by the taxable accounts, with both tickers traded between them,
+    is applied on the earlier date."""
+    d1, d2 = str(_field(at, 'date') or '')[:10], str(_field(later, 'date') or '')[:10]
+    k = ('rename-evidence', symbol, new, d1, d2)
+    if k in _SPLIT_DATE_NOTES:
+        return
+    _SPLIT_DATE_NOTES.add(k)
+
+    def acct(t: Any) -> str:
+        a = _field(t, 'account') or ''
+        return f" ({a})" if a else ""
+    emit_line(f"warning: ATTENTION: split: {symbol}: the rename to {new} is booked on {d1}{acct(at)} "
+              f"and on {d2}{acct(later)}, and the taxable accounts trade both {symbol} and {new} "
+              f"between: applied on {d1}\n  The {symbol} rows after {d1} stay a separate security "
+              f"from {new}, and a sale of {new} can go short. Check the two rename rows and the "
+              f"trades between them against the broker's statements: one is misdated, or a trade "
+              f"carries the other ticker.")
+
+
+def _moment(t: Any) -> Tuple[str, str]:
+    """A row's (date, clock time): 00:00:00 where it has none."""
+    return str(_field(t, 'date') or ''), str(_field(t, 'time') or '') or '00:00:00'
+
+
+def moved_copies(copies: Iterable[Any], day: str, time: Optional[str] = None
+                 ) -> Dict[Any, Tuple[str, str]]:
+    """{row id: its own (date, clock time)} of the taxable `copies` of an
+    event applied on `day` that an account's own walk would place
+    otherwise: every copy of an account whose earliest copy is not on
+    `day` (an account's walk keeps its earliest copy; one whose earliest
+    is on `day` needs no record, and its later copies none either).
+    `time`, the clock time applied, for the US engine, which takes a day
+    by the clock (US-CORP-13): a copy at another time of `day` is placed
+    otherwise too (Canada takes a split at the day's open, CA-DATE-14: such
+    a copy only where the settle-lag test reads its time,
+    `lag_timed_copies`)."""
+    copies = list(copies)
+
+    def at(c: Any) -> Tuple[str, str]:
+        d, tm = _moment(c)
+        return (d, tm) if time is not None else (d, '')
+    applied = (day, time or '00:00:00') if time is not None else (day, '')
+    first: Dict[str, Tuple[str, str]] = {}
+    for c in copies:
+        a = str(_field(c, 'account') or '')
+        first[a] = min(first.get(a, at(c)), at(c))
+    return {_field(c, 'id'): _moment(c) for c in copies
+            if at(c) != applied and first[str(_field(c, 'account') or '')] != applied}
+
+
+def lag_timed_copies(copies: Iterable[Any], day: str, time: str, rows: Iterable[Any]
+                     ) -> Dict[Any, Tuple[str, str]]:
+    """{row id: its own (date, clock time)} of the taxable `copies` of a
+    plain split applied on `day` at `time` (the kept copy's clock time) that
+    sit on `day` at another time the settle-lag test reads: a trade of
+    `rows` (a BUYSELL or ASSIGN of the split's security) executed between
+    the two times that settles after `day` is re-denominated through the
+    split at one time and not at the other (`split_in_settle_lag`). Canada
+    takes a split at the open whatever its stamp (CA-DATE-14), so a copy's
+    time is read in that test alone, and there the engine reads the kept
+    copy's (CA-CORP-12): a walk of an account's own rows on its own copy's
+    time took such a trade through the split where the engine did not, or
+    the other way (backlog TJ-6061). A rename's copies: none (a rename
+    inside a settle lag is refused)."""
+    rows = list(rows)
+    return {_field(c, 'id'): _moment(c) for c in copies
+            if lag_read_trades(c, day, time, rows)}
+
+
+def lag_read_trades(copy: Any, day: str, time: str, rows: Iterable[Any]) -> List[Any]:
+    """The trades of `rows` (a BUYSELL or ASSIGN of the split's security)
+    the settle-lag test reads otherwise at `copy`'s clock time than at
+    `time`, where `copy` is a plain split on `day` stamped at another time
+    (`lag_timed_copies`); [] otherwise."""
+    d, tm = _moment(copy)
+    sym = _field(copy, 'symbol') or ''
+    if (d != day or tm == time or normalize_symbol_new(sym, _field(copy, 'symbol_new'))
+            or float(_field(copy, 'quantity') or 0) in (0.0, 1.0)):
+        return []
+    return [t for t in rows
+            if _field(t, 'action') in ('BUYSELL', 'ASSIGN') and _field(t, 'symbol') == sym
+            and split_in_settle_lag(_field(t, 'date'), _field(t, 'time'),
+                                    _field(t, 'date_settle'), day, tm)
+            != split_in_settle_lag(_field(t, 'date'), _field(t, 'time'),
+                                   _field(t, 'date_settle'), day, time)]
+
+
+def note_split_time_conflict(kept: Any, copies: Iterable[Any], rows: Iterable[Any]) -> None:
+    """One ATTENTION block per event (said once): a split booked on one day
+    at two or more clock times, applied at the kept copy's (`kept`,
+    CA-CORP-12: the first taxable account's), where a trade of `rows` that
+    day settling later is taken through the split at one time and not at
+    another (`lag_read_trades`; the settle lag, CA-DATE-14): the other
+    `copies` by their time (two of one account, or two at one time, in the
+    one block), and each such trade's units under each reading. Which
+    copy's time the test reads is not decided, and no line written beside
+    the books changes it (backlog TJ-6061, TJ-6082)."""
+    def who(t: Any) -> str:
+        return str(_field(t, 'account') or '') or 'an account'
+    sym = str(_field(kept, 'symbol') or '')
+    day, at = _moment(kept)
+    ratio = float(_field(kept, 'quantity') or 0)
+    rows = list(rows)
+    times: Dict[str, List[str]] = {}
+    trades: List[Any] = []
+    for c in copies:
+        times.setdefault(_moment(c)[1], []).append(who(c))
+        trades += [t for t in lag_read_trades(c, day, at, rows) if all(t is not u for u in trades)]
+    k = ('split-time', sym, day, at, tuple(times))
+    if not times or k in _SPLIT_DATE_NOTES:
+        return
+    _SPLIT_DATE_NOTES.add(k)
+
+    def reads(t: Any, tm: str) -> str:
+        q = abs(float(_field(t, 'quantity') or 0))
+        if split_in_settle_lag(_field(t, 'date'), _field(t, 'time'), _field(t, 'date_settle'),
+                               day, tm):
+            return f"before it at {tm} ({q * ratio:g} units)"
+        return f"after it at {tm} ({q:g} units)"
+    def not_held(t: Any) -> float:
+        # The trade's units in the reading the books do not take: they read
+        # it at the kept copy's time (`at`); a time that reads it alike
+        # gives the books' units (backlog TJ-6082).
+        q = abs(float(_field(t, 'quantity') or 0))
+        return q if split_in_settle_lag(_field(t, 'date'), _field(t, 'time'),
+                                        _field(t, 'date_settle'), day, at) else q * ratio
+    lines = [f"{who(t)}'s trade of {abs(float(_field(t, 'quantity') or 0)):g} executed "
+             f"{_field(t, 'date')} {_field(t, 'time') or '00:00:00'}, settling "
+             f"{_field(t, 'date_settle')}: " + ", ".join(reads(t, tm) for tm in [at, *times])
+             for t in trades]
+    # Each trade as the reading the books do not take gives it: a purchase
+    # or a sale of so many units (a statement holds no units of a sale).
+    held = [f"{who(t)}'s {'sale' if float(_field(t, 'quantity') or 0) < 0 else 'purchase'} "
+            f"of {_field(t, 'time') or '00:00:00'} as {not_held(t):g} units" for t in trades]
+    emit_line(f"warning: ATTENTION: split: {sym} x{ratio:g} is booked on {day} at {at} "
+              f"({who(kept)}) and at "
+              + " and at ".join(f"{tm} ({_names(names, 'and')})" for tm, names in times.items())
+              + f": applied ONCE, at {at} (the copy kept)\n  " + "\n  ".join(lines)
+              + "\n  Where a statement reads " + ", or ".join(held) + ", the books do not: "
+                "which copy's time is read is not decided yet, and no line beside the "
+                "books changes it (backlog TJ-6082).")
+
+
+def _names(names: Iterable[str], word: str = "or") -> str:
+    """`a`, `a or b`, `a, b or c` (each once, in order; `word` for "or")."""
+    out = list(dict.fromkeys(names))
+    return ", ".join(out[:-1]) + (f" {word} " if len(out) > 1 else "") + (out[-1] if out else "")
+
+# The rows of an event the engine applied on another copy's date: each
+# kept SPLIT row carries {row id: its own (date, time)} of the copies it
+# stands for (engine/splits `_at_copy`, `_folded_row`), and the gains files
+# keep {row id: the moment applied} of those placed otherwise
+# (`split_dates_key`).
+SPLIT_COPIES = '_split_copies'
+SPLIT_DATES = 'split_dates'
+
+_DATE_RE = re.compile(r'\d{4}-\d{2}-\d{2}')
+_TIME_RE = re.compile(r'\d{2}:\d{2}:\d{2}')
+
+
+def split_dates_key(rows: Iterable[Any]) -> Dict[str, Dict[str, Dict[str, str]]]:
+    """The result's `split_dates` (a key of the gains files, written only
+    with such a row): {id of a SPLIT copy: {"date", "time"}, the moment
+    the engine applied its event at (the kept row's date and clock time
+    after `_at_copy`)} for each copy of the taxable book's events the
+    engine's preamble recorded as placed otherwise (SPLIT_COPIES): dated
+    otherwise (CA-CORP-12 / US-CORP-13: the earliest copy's), and timed
+    otherwise on that date, every such copy in the US, whose engine takes a
+    day by the clock (`moved_copies`), and in Canada one whose time the
+    settle-lag test reads (`lag_timed_copies`). A walk of one account's own
+    rows reads it (`at_split_dates`) and places the copy as the pool did
+    (backlog TJ-5991, TJ-6029, TJ-6061)."""
+    out: Dict[str, Dict[str, str]] = {}
+    for t in rows:
+        if _field(t, 'action') != 'SPLIT':
+            continue
+        day, tm = _moment(t)
+        for rid, (own, own_tm) in (getattr(t, SPLIT_COPIES, None) or {}).items():
+            if (own, own_tm) != (day, tm):
+                out[str(rid)] = {"date": day, "time": tm}
+    return {SPLIT_DATES: dict(sorted(out.items()))} if out else {}
+
+
+def split_moments(dates: Any) -> Dict[str, Dict[str, str]]:
+    """The entries of a gains file's `split_dates` that name a moment:
+    {row id: {"date": YYYY-MM-DD, "time": HH:MM:SS}}. Anything else (not
+    a mapping, a value without a date, an older file's bare date) is left
+    out, and that copy is walked on its own row's date."""
+    if not isinstance(dates, dict):
+        return {}
+    out: Dict[str, Dict[str, str]] = {}
+    for rid, v in dates.items():
+        if not isinstance(v, dict):
+            continue
+        d, tm = v.get("date"), v.get("time")
+        if not (isinstance(d, str) and _DATE_RE.fullmatch(d)):
+            continue
+        out[str(rid)] = {"date": d, "time": tm if isinstance(tm, str)
+                         and _TIME_RE.fullmatch(tm) else "00:00:00"}
+    return out
+
+
+def at_split_dates(rows: Optional[List[Dict[str, Any]]], dates: Any
+                   ) -> Optional[List[Dict[str, Any]]]:
+    """`rows` (dict rows) with each SPLIT copy the gains file names in its
+    `split_dates` (`split_moments`) placed at the moment the engine
+    applied it (its trade and settle date, and its clock time): an
+    account's walk then splits its shares when the pool did."""
+    moments = split_moments(dates)
+    if rows is None or not moments:
+        return rows
+    return [dict(t, date=moments[str(t.get('id'))]["date"],
+                 date_settle=moments[str(t.get('id'))]["date"],
+                 time=moments[str(t.get('id'))]["time"])
+            if t.get('action') == 'SPLIT' and str(t.get('id')) in moments else t
+            for t in rows]
+
+
+def _recorded_event(events: Dict[Tuple, List[Any]], symbol: str, date: str,
+                    ratio: Any, symbol_new: Any) -> Optional[List[Any]]:
+    """The event `split_seen` matched a copy to: recorded on `date` (the
+    date it returned) for the same symbol and rename target, at the same
+    ratio or one that differs only by rounding."""
+    new_sym = normalize_symbol_new(symbol, symbol_new)
+    rounded = M.units(float(ratio or 0), 9)
+    close = None
+    for (s, d, r, n), ev in events.items():
+        if s != symbol or d != date or n != new_sym:
+            continue
+        if r == rounded:
+            return ev
+        if close is None and split_ratios_close(r, rounded):
+            close = ev
+    return close
+
+
 # Two copies of one split agree on the ratio to this RELATIVE tolerance
 # (rounding to 6 decimals or more); genuine distinct splits differ by far
 # more.
@@ -623,9 +1066,10 @@ def _near_ratio_copy(seen: Set, key: Tuple, per_account: bool,
 
 def note_split_ratio_conflict(symbol: str, kept: str, dropped: str,
                              kept_ratio: float, dropped_ratio: float,
-                             stream=None) -> None:
+                             stream=None, *, on: Optional[str] = None) -> None:
     """One stderr note per event: the same split was booked twice with
-    ratios that differ only by rounding, and is applied once."""
+    ratios that differ only by rounding, and is applied once, at the kept
+    copy's ratio, on `on` (default: the kept copy's date)."""
     import sys
     k = ('ratio', symbol, M.units(kept_ratio, 6), min(kept, dropped),
          max(kept, dropped))
@@ -636,8 +1080,8 @@ def note_split_ratio_conflict(symbol: str, kept: str, dropped: str,
             else f"on {min(kept, dropped)} and {max(kept, dropped)}")
     emit_line(f"note: split {symbol} is booked twice {when} with ratios "
               f"{kept_ratio:.9g} and {dropped_ratio:.9g} (one rounded) — one "
-              f"corporate event; applied ONCE, x{kept_ratio:.9g} on {kept}.",
-              file=stream or sys.stderr)
+              f"corporate event; applied ONCE, x{kept_ratio:.9g} on "
+              f"{on or kept}.", file=stream or sys.stderr)
 
 
 def note_split_date_conflict(symbol: str, kept: str, dropped: str,

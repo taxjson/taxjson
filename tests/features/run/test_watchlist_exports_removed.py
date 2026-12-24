@@ -6,8 +6,10 @@ decision; the TradingView one went first, see features.reports.test_tradingview_
   one of its remaining modes, `--report` or `--holdings-toml` (no mode
   used to print a bare ticker list, the watchlist path).
 - `tjs run` has no exports stage (no "==> exports"); a full run
-  removes the *_SA.csv / *_FG.csv / *_TV.txt files an earlier run left in
-  reports/exports/ and the folder once it is empty, in one line.
+  moves the *_SA.csv / *_FG.csv / *_TV.txt files an earlier run left in
+  reports/exports/ to work/kept/ (no record shows taxjson wrote them: never
+  removed, backlog TJ-6194) and removes the folder once it is empty, in
+  one line (the list behind `--details`; captured, width 0, under it).
 - `--report`, `--holdings-toml` and the holdings TOMLs `tjs run`
   writes are unchanged.
 
@@ -28,6 +30,8 @@ from pathlib import Path
 from tax_rules.dual import cli
 from _style import CapturedWidth
 import _paths
+import functools
+from _support.qt_projects import qt_margin_project
 
 
 # Captured output (TAXJSON_WIDTH=0, as scripts/ci.sh runs the suite):
@@ -44,11 +48,7 @@ def tearDownModule():
 
 REPO = _paths.REPO
 SRC = REPO / "src"
-ACCT = "55500001"  # pii-ok
 
-_QT = ("Transaction Date,Settlement Date,Action,Symbol,Description,Quantity,"
-       "Price,Gross Amount,Commission,Net Amount,Currency,Account #,"
-       "Activity Type,Account Type\n")
 _ROWS = [
     "2025-01-15 09:30:00 AM,2025-01-16 12:00:00 AM,Buy,XAW.TO,XAW ETF,"
     "100,10.00,-1000.00,0.00,-1000.00,CAD,{a},Trades,Individual margin",
@@ -59,17 +59,12 @@ _TOML = ('[settings]\nyear = 2025\ncountry = "canada"\n'
          'base_currency = "CAD"\nsource_currencies = []\nprovince = "ON"\n\n'
          '[accounts.margin]\ntype = "taxable"\n')
 
+# (the shared builder with this module's taxjson.toml and rows)
+_project = functools.partial(qt_margin_project, toml=_TOML, rows=_ROWS)
+
 _OLD_EXPORTS = (
     "AAll_SA.csv", "ALongUSD_SA.csv", "AOptionsShortCAD_SA.csv",
     "AAll_FG.csv", "AOptionsLong_FG.csv", "AAll_TV.txt", "ALong_TV.txt")
-
-
-def _project(root: Path) -> Path:
-    (root / "inputs" / "margin").mkdir(parents=True)
-    (root / "inputs" / "margin" / "questrade.csv").write_text(
-        _QT + "\n".join(r.format(a=ACCT) for r in _ROWS) + "\n")
-    (root / "taxjson.toml").write_text(_TOML)
-    return root
 
 
 def _export(*args, cwd=REPO):
@@ -172,15 +167,20 @@ class TestRunHasNoExportsStage(unittest.TestCase):
                 pipeline_stages._sweep_retired_exports(reports)
             self.assertFalse((reports / "exports").exists())
             self.assertTrue(reports.is_dir())
+            kept = Path(td) / "work" / "kept"
+            self.assertEqual(sorted(p.name for p in kept.iterdir()), sorted(_OLD_EXPORTS))
             # Nothing to sweep: silent.
             out2 = io.StringIO()
             with contextlib.redirect_stdout(out2):
                 pipeline_stages._sweep_retired_exports(reports)
         lines = out.getvalue().splitlines()
-        self.assertEqual(len(lines), 1, out.getvalue())
+        # One message: its headline, and (captured) the list under it.
+        self.assertEqual(len(lines), 1 + len(_OLD_EXPORTS), out.getvalue())
         self.assertIn("reports/exports", lines[0])
-        self.assertIn(str(len(_OLD_EXPORTS)), lines[0])
-        self.assertIn("removed", lines[0])
+        self.assertIn(f"moved {len(_OLD_EXPORTS)} old watchlist", lines[0])
+        self.assertIn("removed the folder", lines[0])
+        for n in _OLD_EXPORTS:
+            self.assertIn(f"reports/exports/{n} -> work/kept/{n}", out.getvalue())
         self.assertEqual(out2.getvalue(), "")
 
     def test_sweep_keeps_a_users_own_files(self):
@@ -196,7 +196,9 @@ class TestRunHasNoExportsStage(unittest.TestCase):
                 pipeline_stages._sweep_retired_exports(reports)
             left = sorted(p.name for p in ex.iterdir())
         self.assertEqual(left, ["AAll_SA.csv.bak", "my_notes.txt"])
-        self.assertEqual(len(out.getvalue().splitlines()), 1, out.getvalue())
+        lines = out.getvalue().splitlines()
+        self.assertEqual(len(lines), 1 + len(_OLD_EXPORTS), out.getvalue())
+        self.assertNotIn("removed the folder", lines[0])
 
     def test_full_run_sweeps_and_prints_no_exports_stage(self):
         with tempfile.TemporaryDirectory() as td:
@@ -215,7 +217,9 @@ class TestRunHasNoExportsStage(unittest.TestCase):
         self.assertTrue(holdings)
         self.assertFalse(again)
         self.assertNotIn("==> exports", out)
-        self.assertEqual(out.count("reports/exports"), 1, out[-3000:])
+        # One message, the list under it (captured: width 0).
+        self.assertEqual(out.count("old watchlist file(s) in reports/exports/"), 1, out[-3000:])
+        self.assertEqual(out.count("reports/exports"), 1 + len(_OLD_EXPORTS), out[-3000:])
         self.assertNotIn("reports/exports", r2.stdout + r2.stderr)
 
     def test_single_account_run_names_no_exports(self):

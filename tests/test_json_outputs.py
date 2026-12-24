@@ -14,9 +14,26 @@ from datetime import date, timedelta
 from pathlib import Path
 import _paths
 from _support.filing_run_record import record_full_run
+from _support.planning_toml import _year_of
 
 REPO_ROOT = _paths.REPO
-RECENT = (date.today() - timedelta(days=3)).isoformat()
+# The sale three days back is what the `1y` windows read as recent. The
+# project's year is the year it counts in (a late-December sale that
+# settles in January is moved back a day at a time, so the sale is the
+# year's), and the year's other rows are dated inside it, before the sale:
+# a fixed 2026 had left the sale out of the roll-ups from the first
+# business day of January, and the buy out of the windows from March
+# (backlog TJ-5629).
+SOLD = date.today() - timedelta(days=3)
+while _year_of(SOLD.isoformat()) != SOLD.year:
+    SOLD -= timedelta(days=1)
+RECENT = SOLD.isoformat()
+YEAR = SOLD.year
+
+
+def _day(n):
+    """`n` days before the sale, but not before the project's year."""
+    return max(SOLD - timedelta(days=n), date(YEAR, 1, 1)).isoformat()
 
 
 def _run(root, *args):
@@ -30,46 +47,46 @@ def _project(tmp):
     root = Path(tmp)
     (root / "work").mkdir()
     (root / "taxjson.toml").write_text(
-        '[settings]\nyear = 2026\ncountry = "canada"\n'
+        f'[settings]\nyear = {YEAR}\ncountry = "canada"\n'
         'base_currency = "CAD"\nprovince = "ON"\n'
         '[accounts.margin]\ntype = "taxable"\n')
     (root / "work" / "margin_raw.json").write_text(json.dumps(
         {"transactions": [
-            {"action": "BUYSELL", "date": "2026-03-01", "time": "09:30:00",
+            {"action": "BUYSELL", "date": _day(90), "time": "09:30:00",
              "symbol": "AAA.TO", "quantity": 100, "price": 10.0,
              "net_amount": 1000.0, "fee": 5.0, "currency": "CAD"},
             {"action": "BUYSELL", "date": RECENT, "time": "10:00:00",
              "symbol": "AAA.TO", "quantity": -40, "price": 12.0,
              "net_amount": 480.0, "commission": 3.0, "currency": "CAD"},
-            {"action": "DIVIDEND", "date": "2026-05-01", "time": "09:30:00",
+            {"action": "DIVIDEND", "date": _day(30), "time": "09:30:00",
              "symbol": "AAA.TO", "quantity": 60, "price": 0.5,
              "gross_amount": 30.0, "net_amount": 30.0, "currency": "CAD"},
-            {"action": "DIVIDEND_IN_LIEU", "date": "2026-05-15",
+            {"action": "DIVIDEND_IN_LIEU", "date": _day(20),
              "time": "09:30:00", "symbol": "AAA.TO", "quantity": 60,
              "price": 0.25, "gross_amount": 15.0, "net_amount": 15.0,
              "currency": "CAD"},
-            {"action": "ADJUST", "date": "2026-05-20", "time": "09:30:00",
+            {"action": "ADJUST", "date": _day(15), "time": "09:30:00",
              "symbol": "AAA.TO", "net_amount": -25.0, "currency": "CAD",
              "type": "roc"}]}))
     (root / "work" / "margin_raw_gains.json").write_text(json.dumps(
         {"transactions": [
-            {"date": "2026-04-01", "symbol": "AAA.TO", "qty": 40,
+            {"date": _day(60), "symbol": "AAA.TO", "qty": 40,
              "currency": "CAD", "proceeds": 480.0, "cost": 400.0,
              "gain": 80.0, "days_held": 31}]}))
     (root / "work" / "margin_gains.json").write_text(json.dumps(
-        {"summary": {"year": "2026"}, "transactions": [
-            {"symbol": "AAA.TO", "date": "2026-04-01", "qty": 40,
+        {"summary": {"year": str(YEAR)}, "transactions": [
+            {"symbol": "AAA.TO", "date": _day(60), "qty": 40,
              "gain": 80.0, "cost": 400.0, "proceeds": 480.0,
              "currency": "CAD", "days_held": 31,
              "raw_gain": -100.0, "is_wash_sale": True,
              "disallowed_amount": 100.0},
-            {"action": "DIVIDEND", "date": "2026-04-15", "symbol": "AAA.TO",
+            {"action": "DIVIDEND", "date": _day(45), "symbol": "AAA.TO",
              "dividend": 30.0,
              "currency": "CAD"}],
          "inventory": [
             {"symbol": "AAA.TO", "qty": 60, "total_cost": 600.0,
-             "position_start_date": "2026-03-01",
-             "last_acq_date": "2026-03-01"}]}))
+             "position_start_date": _day(90),
+             "last_acq_date": _day(90)}]}))
     record_full_run(root)
     return root
 

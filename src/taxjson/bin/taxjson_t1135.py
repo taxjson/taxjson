@@ -85,6 +85,7 @@ import sys
 from decimal import Decimal
 from pathlib import Path
 from taxjson.lib.cli_diag import guard_main, tax_year
+from taxjson.lib.corporate_timeline import SPLIT_DATES, at_split_dates, split_copies
 from taxjson.lib.futures import is_plain_future
 from taxjson.lib.numeric import positive_float_arg, round_half_up
 from taxjson.lib.report_fmt import fmt_money
@@ -94,6 +95,8 @@ from taxjson.lib.exchange_rates import norm_currency
 from taxjson.lib import out as _out
 from taxjson.lib import t1135_issuer as _TI
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from taxjson.lib.exit_codes import EXIT_INPUT, EXIT_OK
+from taxjson.lib.json_contract import Said, with_said
 
 # Filing threshold: ITA 233.3(1) "reporting entity" — SFP total cost more
 # than $100,000 CAD at any time in the year requires the form. The
@@ -204,7 +207,7 @@ def load_transactions(paths: List[Path],
             # traceback (S042-18). OSError keeps guard_main's message.
             from taxjson.lib.cli_diag import error as _error
             _error("taxjson-t1135", str(e))
-            raise SystemExit(2)
+            raise SystemExit(EXIT_INPUT)
         rows = raw.get("transactions", []) if isinstance(raw, dict) else raw
         rows = [t for t in rows if isinstance(t, dict)]
         cut = _pool_cut_ids(p, rows)
@@ -428,13 +431,19 @@ class Custody:
     books as `tjs list --date` apportions a pool) times the pool's
     cost per unit, under a key of its own, SYMBOL@ACCOUNT (`keys`:
     {key: (symbol, account, country)}; walk_costs). Options and futures
-    keep their symbols."""
+    keep their symbols.
+
+    A split the engine applied on another copy's earlier date (another
+    account's, a registered account's: CA-CORP-12) is walked on that date
+    (`split_dates`: the engine's {row id: moment applied}, `at_split_dates`),
+    as `tjs list --date` walks it (backlog TJ-6029)."""
 
     SEP = "@"
 
     def __init__(self, custody: Optional[Dict[str, Optional[str]]],
                  overrides: Dict[str, Optional[str]],
-                 rows: List[Dict[str, Any]] = ()) -> None:
+                 rows: List[Dict[str, Any]] = (),
+                 split_dates: Optional[Dict[str, Any]] = None) -> None:
         self.custody = {str(a): c for a, c in (custody or {}).items() if c}
         self.overrides = overrides
         self.keys: Dict[str, Tuple[str, str, str]] = {}
@@ -446,7 +455,7 @@ class Custody:
         self.cash_coins: Dict[Tuple[str, str], str] = {}
         # (`rows`: less the stock dividend rows the gains run booked as no
         # shares, build_report's `booked_rows`: CA-STKDIV-02, TJ-5282)
-        self._rows = list(rows)
+        self._rows = at_split_dates(list(rows), dict(split_dates or {})) or []
         self._books: Dict[str, List[Dict[str, Any]]] = {}
         # (account, symbol, basis) -> (the rows that move those units,
         # their days); (account, symbol, day, basis) -> units.
@@ -581,8 +590,9 @@ class Custody:
         return self._units[uk]
 
     # The rows whose units a day's step can be placed between: a trade
-    # or a move of the symbol itself (a split, an opening, a rename's
-    # earlier symbol on the day: the day's end is used).
+    # or a move of the symbol itself (an opening, a rename's earlier
+    # symbol on the day: the day's end is used; the symbol's own split:
+    # `units_at`).
     _PLACEABLE = ("BUYSELL", "ASSIGN", "TRANSFER")
 
     def units_at(self, account: str, symbol: str, date: str,
@@ -595,33 +605,78 @@ class Custody:
         one day are held between them: the day's end (none) applied to
         the step that holds them put their cost in the excluded
         remainder, and the at-any-time threshold test missed it
-        (backlog TJ-0646). The day's end where the step or one of the
-        day's rows cannot be placed."""
+        (backlog TJ-0646). On a day the symbol splits (no rename), a step
+        before the split's (`_split_step`: the copy the engine walked,
+        whichever account's) is the units of the day before and the day's
+        rows walked up to it (one settling that day, traded earlier:
+        CA-DATE-14); the day's end stood for the split's step too. An
+        account's later copy of a split (`split_copies` per account, as
+        its walk takes it) is none of the day's. The day's end where the
+        step, the split or one of the day's rows cannot be placed."""
         u = self.units(account, symbol, date, basis)
         if seq is None or not seq_of:
             return u
-        rows, _days = self._held_rows(account, symbol, basis)
+        rows, days = self._held_rows(account, symbol, basis)
         day = [t for t in rows if _tx_date(t, basis) == date]
         if not day:
             return u
         first = min(str(t.get("date") or date) for t in day)
-        later = 0.0
-        for t in rows:
-            if ((t.get("action") or "").upper() == "SPLIT"
-                    and first <= _tx_date(t, basis) <= date):
-                return u            # a settle-lagged row's split
+        splits = [t for t in rows if (t.get("action") or "").upper() == "SPLIT"
+                  and first <= _tx_date(t, basis) <= date]
+        if splits:
+            # A later copy of an event the account's walk applies once, on
+            # its earliest copy, is no split of its day (TJ-6059).
+            dup = split_copies(rows, per_account=True)
+            splits = [t for t in splits if id(t) not in dup]
+        if any(not (_tx_date(t, basis) == date == str(t.get("date") or "")
+                    and self._plain_split(t, symbol)) for t in splits):
+            return u                # a settle-lagged row's split, a rename's
+        split = self._split_step(symbol, date, basis, seq_of) if splits else None
+        if splits and split is None:
+            return u                # no copy of the day placed
+        before = split is not None and seq < split
+        moved = 0.0
         for t in day:
+            if (t.get("action") or "").upper() == "SPLIT":
+                continue            # (the day's split: `split`)
             s = seq_of.get(str(t.get("id") or ""))
             if (s is None or str(t.get("symbol") or "") != symbol
                     or (t.get("action") or "").upper()
                     not in self._PLACEABLE):
                 return u
-            if s > seq:
-                try:
-                    later += float(t.get("quantity") or 0.0)
-                except (TypeError, ValueError):
-                    return u
-        return u - later
+            if split is not None and (s < split) != (str(t.get("date") or "") < date):
+                return u            # walked on the other side of the split
+            try:
+                q = float(t.get("quantity") or 0.0)
+            except (TypeError, ValueError):
+                return u
+            if before and s <= seq:
+                moved += q
+            elif not before and s > seq:
+                moved -= q
+        if before:
+            from bisect import bisect_left
+            i = bisect_left(days, date) - 1
+            return (self.units(account, symbol, days[i], basis) if i >= 0 else 0.0) + moved
+        return u + moved
+
+    @staticmethod
+    def _plain_split(t: Dict[str, Any], symbol: str) -> bool:
+        """`t` is a SPLIT of `symbol` that keeps its symbol (no rename)."""
+        return ((t.get("action") or "").upper() == "SPLIT"
+                and str(t.get("symbol") or "") == symbol
+                and str(t.get("symbol_new") or "").strip() in ("", symbol))
+
+    def _split_step(self, symbol: str, date: str, basis: str,
+                    seq_of: Dict[str, int]) -> Optional[int]:
+        """The engine's step of `symbol`'s split on `date`: that of the
+        copy it walked, any taxable account's (the first account's by
+        name among copies of one date, CA-CORP-12; each placed on the
+        date the engine applied it, `at_split_dates`). None where no copy
+        of the day is one of its steps."""
+        return min((seq_of[str(c.get("id"))] for c in self._rows
+                    if self._plain_split(c, symbol) and _tx_date(c, basis) == date
+                    and str(c.get("id") or "") in seq_of), default=None)
 
     def change_dates(self, basis: str = "settle") -> Dict[str, set]:
         """{date: the Canadian symbols a custody account's rows move
@@ -728,26 +783,36 @@ def _engine_timeline(transactions: List[Dict[str, Any]],
     registered context. build_report passes the project pass's own
     timeline instead (full_history_pass)."""
     from taxjson.lib.tx_load import coerce_transaction_row
-    from taxjson.lib.pipeline import GainsRequest, run_gains
     # A row with no symbol moves no pool (and the engine refuses it).
     txs = [coerce_transaction_row(r, i, "taxjson-t1135")
            for i, r in enumerate(transactions) if r.get("symbol")]
-    req = GainsRequest(country="canada", year=None, taxable=True,
-                       tax_date=tax_date, phantom_hint=False,
-                       cost_timeline=True)
-    err = io.StringIO()
-    with contextlib.redirect_stderr(err), _unwrapped():
-        res = run_gains(txs, [], (), req)
-    _pass_on_engine_errors(err.getvalue())
-    return res.get("cost_timeline") or {}
+    return _walk(txs, [], _walk_request(tax_date=tax_date)).get("cost_timeline") or {}
 
 
-def _pass_on_engine_errors(text: str) -> None:
-    """The engine's diagnostics belong to `tjs run` (they would
-    repeat here); a solver that did not converge is still said."""
-    for line in text.splitlines():
-        if "did not converge" in line:
-            emit_line(line, file=sys.stderr)
+def _walk_request(**given: Any) -> Any:
+    """The form's engine request (lib/pipeline `engine_request`, the one
+    builder): the Canadian engine over the taxable books' whole history
+    (`year=None`, `taxable=True`), no missing-history hint, and its cost
+    timeline, which is what the form reads; `given`: the project's
+    options, as main read them from its flags."""
+    from taxjson.lib.country import CANADA
+    from taxjson.lib.pipeline import engine_request
+    return engine_request(None, country=CANADA, year=None, taxable=True,
+                          phantom_hint=False, cost_timeline=True, **given)
+
+
+def _walk(txs: List[Any], sheltered: List[Any], req: Any) -> Dict[str, Any]:
+    """One engine walk for the form. The engine's diagnostics belong to
+    `tjs run` (they would repeat here); a result the superficial-loss
+    solver did not converge on is refused, as `tjs t1135`'s entry in
+    cli/books_state says (exit 1; lib/pipeline `check_solver`, TJ-5656).
+    The walk's stderr is held here, so the result is handed back and the
+    refusal said after it, to the real stderr."""
+    from taxjson.lib.pipeline import UNCONVERGED_CALLER, check_solver, run_gains
+    with contextlib.redirect_stderr(io.StringIO()), _unwrapped():
+        res = run_gains(txs, sheltered, (), req, unconverged=UNCONVERGED_CALLER)
+    check_solver(res, "taxjson-t1135", refuse=True)
+    return res
 
 
 def _shorts_held_in_year(timeline: Dict[str, Any], year: int,
@@ -1330,7 +1395,13 @@ def join_income_gains(gains_paths: List[Path], year: int,
     shares are keyed as its pool (Custody.key_of). With `short_paid`
     (paid_on_short), a negative payment in lieu made while the security
     was held short is the compensation the short seller paid, left out
-    of the gross income (backlog TJ-0837)."""
+    of the gross income (backlog TJ-0837). A property whose income holds a
+    dividend whose gross was inferred at an assumed withholding rate
+    (lib/assumed_withholding) has `assumed_withholding` 1.0 (backlog
+    TJ-5548), read through the one matcher of every list of them
+    (`marked_income`: a reversal and its payment both of the year are no
+    such income, TJ-6228)."""
+    from taxjson.lib.assumed_withholding import marked_income
     out: Dict[str, Dict[str, float]] = {}
     ystr = str(year)
     tainted_skipped = 0
@@ -1348,10 +1419,11 @@ def join_income_gains(gains_paths: List[Path], year: int,
                 f"taxjson-t1135: could not read {p}: {e} — re-run "
                 f"`tjs run` to rebuild it.")
         file_acct = _file_account(p, data)
-        for e in data.get("transactions", []):
+        year_rows = [e for e in data.get("transactions", [])
+                     if _gains_row_date(e, tax_date).startswith(ystr)]
+        inferred = {id(e) for e in marked_income(year_rows, str(p))}
+        for e in year_rows:
             date = _gains_row_date(e, tax_date)
-            if not date.startswith(ystr):
-                continue
             symbol = _gains_key(e, custody, file_acct)
             if not symbol:
                 continue
@@ -1369,6 +1441,8 @@ def join_income_gains(gains_paths: List[Path], year: int,
                 # the property earned (CA-RPT-14; backlog TJ-0837).
                 continue
             rec = out.setdefault(symbol, {"income": 0.0, "gain": 0.0})
+            if id(e) in inferred:
+                rec["assumed_withholding"] = 1.0
             if action == "DIVIDEND":
                 rec["income"] += float(v.dividend or 0.0)
             elif action == "DIVIDEND_IN_LIEU":
@@ -1499,7 +1573,6 @@ def full_history_pass(base_paths: List[Path],
     year's ACB (s.53(1)(f)), but not in the year-scoped gains files
     (S008-07, S009-01, S051-21): the timeline's pools carry it."""
     from taxjson.lib.json_input import load_transactions_or_exit
-    from taxjson.lib.pipeline import GainsRequest, run_gains
     txs: List[Any] = []
     for p in base_paths:
         rows = load_transactions_or_exit("taxjson-t1135", p)
@@ -1509,21 +1582,11 @@ def full_history_pass(base_paths: List[Path],
     sheltered: List[Any] = []
     for p in sheltered_paths or ():
         sheltered.extend(load_transactions_or_exit("taxjson-t1135", p))
-    req = GainsRequest(country="canada", year=None, taxable=True,
-                       tax_date=tax_date, incomplete_history=phantoms,
-                       phantom_hint=False, cost_timeline=True,
-                       **(option_timing or {}),
-                       # The project's income dating (a listed
-                       # corporation's ROC on its pay date), as in the
-                       # filing run (audit A2-0339).
-                       **(income_rules or {}))
-    # The engine's diagnostics belong to `tjs run` (they would repeat
-    # here); this pass only reads its pools.
-    err = io.StringIO()
-    with contextlib.redirect_stderr(err), _unwrapped():
-        res = run_gains(txs, sheltered, (), req)
-    _pass_on_engine_errors(err.getvalue())
-    return res
+    # (`income_rules`: the project's income dating, a listed corporation's
+    # ROC on its pay date, as in the filing run: audit A2-0339)
+    return _walk(txs, sheltered, _walk_request(
+        tax_date=tax_date, incomplete_history=phantoms,
+        **(option_timing or {}), **(income_rules or {})))
 
 
 def full_history_wash_sales(base_paths: List[Path],
@@ -1546,11 +1609,13 @@ def _custody_and_cash(custody: Optional[Dict[str, Optional[str]]],
                       overrides: Dict[str, Optional[str]],
                       txs: List[Dict[str, Any]],
                       cash: Optional[Dict[str, Any]],
-                      gains_paths: Sequence[Path] = ()
+                      gains_paths: Sequence[Path] = (),
+                      split_dates: Optional[Dict[str, Any]] = None
                       ) -> Tuple["Custody", Dict[str, Dict[str, Any]]]:
     """build_report's Custody over `overrides` (it adds its keys to
     them) and the cash pools walk_costs reads: one of each per
-    classification walked (classification_check walks another)."""
+    classification walked (classification_check walks another).
+    `split_dates`: the full-history pass's (Custody)."""
     # A custody account's part of a Canadian issuer's pool is a pool of
     # its own: its units times the pool's cost per unit (Custody).
     # (a stock dividend row the gains run booked as no shares, a covered
@@ -1558,7 +1623,8 @@ def _custody_and_cash(custody: Optional[Dict[str, Optional[str]]],
     # engine's own record in the gains files `gains_paths`, never decided
     # again here; CA-STKDIV-02, TJ-5282)
     from taxjson.lib.stock_dividend_cover import booked_rows
-    cust = Custody(custody, overrides, booked_rows(txs, gains_paths))
+    cust = Custody(custody, overrides, booked_rows(txs, gains_paths),
+                   split_dates)
     # The cash held outside Canada (CA-RPT-20): a pool per account and
     # currency, at the cost lib/t1135_cash gives each day.
     cash_pools: Dict[str, Dict[str, Any]] = {}
@@ -2245,10 +2311,10 @@ def build_report(base_paths: List[Path], gains_paths: List[Path], year: int,
         cats[nk] = v
     # The cost amounts are the engine's pools, read from its cost
     # timeline (backlog TJ-0417): every superficial loss denied in any
-    # year is in them where the engine put it (G7-0, S008-07).
-    timeline = full_history_pass(
-        base_paths, sheltered_paths, phantoms, tax_date, option_timing,
-        income_rules).get("cost_timeline") or {}
+    # year is in them where the engine put it (G7-0, S008-07). Custody
+    # walks each split copy on the date the pass applied it (TJ-6029).
+    full = full_history_pass(base_paths, sheltered_paths, phantoms, tax_date, option_timing, income_rules)
+    timeline, split_dates = full.get("cost_timeline") or {}, full.get(SPLIT_DATES) or {}
     # The country of each security and what decided it (CA-RPT-02): the
     # registered accounts' rows too; a holding ends with the engine's pool.
     symbols = _row_symbols(txs)
@@ -2257,12 +2323,12 @@ def build_report(base_paths: List[Path], gains_paths: List[Path], year: int,
                      load_transactions(list(sheltered_paths)), timeline),
         year, mapped, dict(issuer_countries or {}), _by_listing)
     overrides = countries.overrides(symbols)  # the walk adds custody keys
-    cust, cash_pools = _custody_and_cash(custody, overrides, txs, cash, gains_paths)
+    cust, cash_pools = _custody_and_cash(custody, overrides, txs, cash, gains_paths, split_dates)
     walk = walk_costs(txs, year, overrides, tax_date, today=today,
                       timeline=timeline, custody=cust, cash=cash_pools)
 
     def _walk_with(ov: Dict[str, Optional[str]]) -> Dict[str, Any]:
-        c2, pools2 = _custody_and_cash(custody, ov, txs, cash, gains_paths)
+        c2, pools2 = _custody_and_cash(custody, ov, txs, cash, gains_paths, split_dates)
         return walk_costs(txs, year, ov, tax_date, today=today,
                           timeline=timeline, custody=c2, cash=pools2)
 
@@ -2337,8 +2403,8 @@ def build_report(base_paths: List[Path], gains_paths: List[Path], year: int,
     def _money_cols(key: str, ig: Dict[str, float]) -> Dict[str, Any]:
         if not_given and (not gains_paths or key in unknown_inc):
             return {"income": None, "gain": None}
-        return {"income": M.shown(ig.get("income", 0.0), 2),
-                "gain": M.shown(ig.get("gain", 0.0), 2)}
+        return {"income": M.shown(ig.get("income", 0.0), 2), "gain": M.shown(ig.get("gain", 0.0), 2),
+                "assumed_withholding": bool(ig.get("assumed_withholding"))}
 
     def _custody_field(key: str) -> Dict[str, Any]:
         if key in cust.cash_rows:
@@ -2916,6 +2982,19 @@ def _country_acts(rep: Dict[str, Any]) -> List[str]:
     return out
 
 
+def _inferred_income(rep: Dict[str, Any], every: bool = False) -> List[str]:
+    """The one line on the properties whose INCOME holds a dividend
+    whose gross was inferred at an assumed withholding rate (a property's
+    `assumed_withholding`; both views; TJ-5548): the default view's names
+    the first two, `every` (the details') each one (TJ-6181)."""
+    from taxjson.lib.assumed_withholding import RATE_TEXT
+    syms = [r["symbol"] for r in rep.get("properties") or [] if r.get("assumed_withholding")]
+    if not syms:
+        return []
+    return [f"INCOME of {', '.join(syms) if every else _few(syms)}: a dividend's gross "
+            f"inferred at an assumed {RATE_TEXT} withholding"]
+
+
 def _assumed_act(rep: Dict[str, Any]) -> List[str]:
     """The default view's `! ` line on the countries assumed from the
     listing: how many, and their cost. The last of the lines: it asks
@@ -3092,6 +3171,7 @@ def render_brief(rep: Dict[str, Any]) -> str:
     else:
         lines.append("")
         lines.append("No specified foreign property found in the inputs.")
+    acts.extend(_inferred_income(rep))
     acts.extend(_assumed_act(rep))
     lines.append("")
     # The cash the test could not count comes first: it decides
@@ -3195,6 +3275,7 @@ def render_report(rep: Dict[str, Any]) -> str:
     _report_verdict(rep, para, complete, as_of)
     warns: List[str] = []
     warns.extend(_country_warns(rep))
+    warns.extend(_inferred_income(rep, every=True))
     if rep.get("expired_options_held"):
         _ex = rep["expired_options_held"]
         warns.append(f"{len(_ex)} long option(s) still held after their "
@@ -3430,8 +3511,8 @@ def _custodian_arg(text: str) -> Tuple[str, Optional[str]]:
 
 
 @guard_main("taxjson-t1135")
-def main(argv: Optional[List[str]] = None) -> int:
-    _lo_args, args = _parse_args(argv)
+def main(argv: Optional[List[str]] = None, *, said: Optional[Said] = None) -> int:
+    args = with_said(_parse_args(argv), said)
     global _DETAILS
     _DETAILS = not args.brief
     if args.year_wash_only:
@@ -3446,11 +3527,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     for p in args.files + args.gains + extra:
         if not p.exists():
             _out.put(f"taxjson-t1135: no such file: {p}", file=sys.stderr)
-            return 2
+            return EXIT_INPUT
     if args.map is not None and not args.map.exists():
         _out.put(f"taxjson-t1135: no such ticker.map: {args.map}",
                  file=sys.stderr)
-        return 2
+        return EXIT_INPUT
 
     overrides = load_overrides(args.map)
     categories = load_categories(args.map)
@@ -3468,7 +3549,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                details=["`tjs t1135` writes it for the project's "
                         "year, base currency and tax_date: rebuild it "
                         "(`tjs t1135`) for the report you ask for."])
-        return 2
+        return EXIT_INPUT
     # The interlisted pairs (lib/tobase_map): a foreign issuer's country,
     # the units and funds whose category is the user's, and the renames
     # a user T1135 key follows.
@@ -3481,9 +3562,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         kinds = t1135_kinds(args.map)
         try:
             from taxjson.lib.ticker_map_rules import merge_renames
-            from taxjson.lib.map_file import _parse_map_file
+            from taxjson.lib.map_file import parse_map_file
             key_renames = {str(k).upper(): str(v).upper() for k, v in
-                           merge_renames(_parse_map_file(args.map)[0],
+                           merge_renames(parse_map_file(args.map)[0],
                                          to_base=True).items()}
         except Exception:                               # noqa: BLE001
             key_renames = {}
@@ -3507,8 +3588,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                  f"(ITA s.233.3) — pass books converted to CAD (a Canada "
                  f"project's work/<account>_base.json; `tjs t1135` "
                  f"does).", file=sys.stderr)
-        return 2
+        return EXIT_INPUT
     try:
+        _timing, _income = _walk_options(args)
         rep = build_report(args.files, args.gains, args.year, overrides,
                            args.base_currency.upper(),
                            threshold=args.threshold,
@@ -3516,48 +3598,52 @@ def main(argv: Optional[List[str]] = None) -> int:
                            phantoms=args.incomplete_history,
                            tax_date=args.tax_date,
                            sheltered_paths=args.sheltered,
-                           option_timing=dict(
-                               option_premium_timing=(
-                                   args.option_premium_timing),
-                               option_grant_since=args.option_grant_since,
-                               option_buyback_loss_superficial=(
-                                   args.option_buyback_wash),
-                               transfers_as_acquisitions=(
-                                   args.transfers_as_acquisitions)),
+                           option_timing=_timing,
                            issuer_countries=issuer_countries,
                            key_renames=key_renames,
                            categories=categories, kinds=kinds,
                            custody=dict(args.custodian), cash=cash,
-                           income_rules=dict(corporate_distributions=tuple(
-                               args.corporate_distribution or ()),
-                               # The ALLOWLOSS positions the books took
-                               # (lib/loss_overrides): no ACB addition.
-                               loss_overrides=_lo_args(args)))
+                           income_rules=_income)
     except (UnreadableGains, CurrencyMismatch, WrongCountryGains) as e:
         print(e.code, file=sys.stderr)
-        return 2
+        return EXIT_INPUT
     except (OSError, ValueError) as e:
         from taxjson.lib.out import error as _error
         _error(f"could not read the base books: {e}",
                prog="taxjson-t1135",
                details=["Re-run `tjs run` to rebuild them."])
-        return 2
+        return EXIT_INPUT
     # A live exact Doc: each line printed when it is added, as the
     # print() it replaces printed it.
     d = _out.Doc(exact=True, width_=0, live=True)
     if args.json:
-        from taxjson.lib.json_contract import versioned
-        from taxjson.lib.json_input import dump_filing_json
-        dump_filing_json(versioned(rep, "t1135"), sys.stdout)
-        d.blank()
+        from taxjson.lib.json_contract import said_by
+        from taxjson.lib.json_out import SORTED, json_out
+        json_out(rep, schema="t1135", said=said_by(args), form=SORTED)
     elif args.brief:
         d.line(render_brief(rep))
     else:
         d.line(render_report(rep))
-    return 0
+    return EXIT_OK
 
 
-def _parse_args(argv: Optional[List[str]]) -> Tuple[Any, argparse.Namespace]:
+def _walk_options(args: argparse.Namespace) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """build_report's `option_timing` and `income_rules` of the flags: the
+    project's options the form's walk takes (`_walk_request`), each read
+    as every engine CLI reads its flag (lib/pipeline `engine_request`):
+    the option timing and the transfer policy; the income dating and the
+    ALLOWLOSS positions the books took (lib/loss_overrides: no ACB
+    addition)."""
+    from taxjson.lib.country import CANADA
+    from taxjson.lib.pipeline import engine_request
+    req = engine_request(args, country=CANADA, year=None)
+    return ({k: getattr(req, k) for k in (
+                "option_premium_timing", "option_grant_since",
+                "option_buyback_loss_superficial", "transfers_as_acquisitions")},
+            {k: getattr(req, k) for k in ("corporate_distributions", "loss_overrides")})
+
+
+def _parse_args(argv: Optional[List[str]]) -> argparse.Namespace:
     """t1135: the command line, read, and the loss-override reader its
     options feed."""
     _doc = __doc__ or ""
@@ -3628,8 +3714,7 @@ def _parse_args(argv: Optional[List[str]]) -> Tuple[Any, argparse.Namespace]:
     parser.add_argument("--option-buyback-wash", action="store_true",
                         help="Grant timing: a written option's buy-back "
                              "loss can be superficial")
-    from taxjson.lib.pipeline import (add_loss_override_args,
-                                      loss_overrides_from_args as _lo_args)
+    from taxjson.lib.pipeline import add_loss_override_args
     add_loss_override_args(parser)
     parser.add_argument("--corporate-distribution", action="append",
                         default=None, metavar="SYMBOL",
@@ -3662,7 +3747,7 @@ def _parse_args(argv: Optional[List[str]]) -> Tuple[Any, argparse.Namespace]:
                              "without --details): the notes and each "
                              "message's detail are left out")
     args = parser.parse_args(argv)
-    return _lo_args, args
+    return args
 
 
 if __name__ == "__main__":

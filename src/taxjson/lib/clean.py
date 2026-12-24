@@ -27,22 +27,40 @@ never called run-written:
   year folders), reached through a link, or overlapping another folder.
 - No .tt file goes, whatever names it (`never_removed`), nor a folder
   holding one.
+- A stage's output (a book, a report: the stage table's rows' outputs,
+  `Known.outputs`, `Known.report_outputs`, and any file a record or the
+  last run's list names) goes only when its own record holds its bytes as
+  they are now, read as a regular file, no link followed (lib/records
+  `vouched`); the records' folder only when it holds the records a run
+  writes and the last run's list, nothing else (`_deps_problems`). One
+  that cannot be shown (changed since the run, no record, a link, a
+  folder, unreadable) refuses the clean: nothing removed, each named with
+  why (`Refused`, TJ-4973); the rates file only as a completed run wrote
+  it (`COMPLETED_OUTPUTS`, TJ-6188). What a stage
+  writes beside its output goes
+  with it by name; the files no stage records, as named above.
 
 Refused, nothing removed (`projects`): a work/ or reports/ that is a link or
 no folder, and a place the user's files live (a folder a [settings] key
 names, an account's holdings files, inputs/, holdings/, filed/, ...) of any
-project cleaned that is, is inside or holds the work/ or reports/ of any
-project cleaned (`_overlap_problem`). From a year folder, only that year's
-settings are read.
+project cleaned, or from a year folder of a year folder beside it, that is,
+is inside or holds the work/ or reports/ of any project cleaned
+(`_overlap_problem`) or is an export file it would remove
+(`_export_problem`). From a year folder every year folder beside it is read
+(`_cleaned`): one that is a link, a folder holding them that cannot be
+listed, a year that cannot be looked into or whose settings cannot be read
+refuse too (TJ-4973).
 
 The order (`remove`), so that whatever a failure or an interrupt leaves is
 refused by the filing commands and warned of by the views: in every project
-first the reports' .sum files (with none, cli/common `_run_state_problems`
+first the reports' .sum files (with none, cli/books_checks `_run_state_problems`
 takes what work/ holds as a run's partial books: `PARTIAL_BOOKS`), then the
 last full run's record of what it read (.inputs_fingerprint.json: without
 it the filing commands refuse the books) and the verdicts; then the rest,
 the books that banner looks for after every other file, the records'
-folder last; the run locks after every folder of every year and the export.
+folder and the mark of a run that began and did not finish a full one
+(`RUN_STARTED`, which the banner looks for too) last; the run locks after
+every folder of every year and the export.
 
 `holds_books`: whether a work/ holds a run's book for an account (by the
 same names), for the commands that refuse without books (lib/checklist
@@ -52,6 +70,7 @@ a clean that kept something, it does not.
 from __future__ import annotations
 
 import contextlib
+import datetime
 import errno
 import fnmatch
 import itertools
@@ -86,16 +105,24 @@ COMPARE = "compare"                         # lib/compare SNAP_ROOT
 # `.prev.*`: a rotation's staging folder).
 COMPARE_RUN = ("prev", ".partial-run")
 _COMPARE_RUN_STAGING = ".prev."
+# The run's copy's record in prev/, and its field of each copy's hash
+# (lib/compare SNAPSHOT_FILE, COPIES_FIELD: `_prev_problems`, TJ-6186).
+COMPARE_SNAPSHOT = "snapshot.json"
+COMPARE_COPIES = "sha256"
 DEPS = _R.DEPS_DIR
 CHECKLIST_RESULTS = "checklist_results.json"     # lib/checklist RESULTS_FILE
 FINGERPRINT = ".inputs_fingerprint.json"         # lib/fingerprint_record FINGERPRINT_FILE
 FILED_CHECK = "filed_check.state"                # lib/project_layout FILED_CHECK_STATE
+# The mark of a `tjs run` that began and no full run finished since: removed
+# last, with the records' folder (`remove`), so that a clean stopped part-way
+# over such a run's books leaves it, and the views still say so.
+RUN_STARTED = ".run_started"                     # lib/fingerprint_record RUN_STARTED_FILE
 # Removed before anything else but the .sum files, in every project
 # (`remove`): the record the filing commands read the books' freshness
 # from, and the verdicts that would outlive the books (the checklist's,
 # check-filed's last drift).
 FIRST = (FINGERPRINT, CHECKLIST_RESULTS, FILED_CHECK)
-# What cli/common `_run_state_problems` takes for a run's partial books
+# What cli/books_checks `_run_state_problems` takes for a run's partial books
 # when reports/ holds no .sum (its "did not finish" banner on every view):
 # removed after every other file of work/ but the records.
 PARTIAL_BOOKS = ("*_gains.json", "*_gains_wash.json", "*_base.json")
@@ -112,14 +139,31 @@ def _row(out: str) -> Tuple[str, ...]:
     return also
 
 
+# The stage table's rows' outputs in work/ that are no account's or blend's:
+# each has a record of its own (lib/records), which `tjs clean` reads before
+# it removes one (`_unproven`, TJ-4973; the feature test pins them).
+WORK_OUTPUTS = ("to_base.csv",                  # pipeline/stage_table "rates"
+                "box18.json")                   # pipeline/stage_table "box18"
+# The rows' outputs that go only as a completed run wrote them (its record's
+# `out`), never on a run's note alone (lib/records `vouched`, STOPPED): a run
+# keeps the rates file after a failed refresh only so, and an older taxjson
+# noted the edited bytes it kept as its stage's (TJ-6188). A run that stopped
+# before completing leaves its note only: `tjs clean` refuses the file until
+# a run completes (or the file is moved out of work/).
+COMPLETED_OUTPUTS = ("to_base.csv",)
+# A row's output that pipeline/stages `stage_in_kind_context` also writes
+# for an in-kind contribution alone (the registered accounts' book), with no
+# stage's record: it goes as its writer's note says (lib/safe_write `noted`,
+# TJ-6186), as every file of work/ does (`_plan_work`).
+BY_NAME_OUTPUTS = ("sheltered_base.json",)      # pipeline/stage_table "sheltered"
 # The names the writers give the files of work/ that are no account's or
 # blend's (each with its owner; the feature test pins them).
 WORK_FILES = frozenset((
-    *_row("to_base.csv"),                       # pipeline/stage_table "rates"
-    *_row("sheltered_base.json"),               # pipeline/stage_table "sheltered"
-    FINGERPRINT, CHECKLIST_RESULTS, FILED_CHECK,
+    *(n for o in WORK_OUTPUTS + BY_NAME_OUTPUTS for n in _row(o)),
+    FINGERPRINT, CHECKLIST_RESULTS, FILED_CHECK, RUN_STARTED,
     ".inputs_fingerprint.set_aside.json",       # lib/fingerprint_record SET_ASIDE_FILE
     ".to_base.start",                           # pipeline/stages RATES_START_STAMP
+    ".to_base.asked",                           # pipeline/inputs RATES_ASKED_STAMP
     "declared_renames.list",                    # pipeline/stage_table STAMPS "renames"
     "radar_today.state",                        # pipeline/stage_table STAMPS "today"
     "missing_history.state",                    # pipeline/stages MISSING_HISTORY_STATE
@@ -134,8 +178,8 @@ WORK_FILES = frozenset((
     "loss_overrides.json",                      # lib/loss_overrides STATE
     ".harvest_radar.json",                      # cli/plan (`tjs harvest`)
 ))
-# What an older taxjson wrote in work/ that a run still removes
-# (pipeline/stage_table _LEGACY; pipeline/run `.code_fingerprint`).
+# What an older taxjson wrote in work/, which the first run that lists moves
+# to work/kept/ (pipeline/stage_table _LEGACY, TJ-6194).
 LEGACY_WORK = frozenset((".wash_inputs.json", ".missing_history_applied",
                          ".phantoms_applied", ".project_maps_applied",
                          ".code_fingerprint"))
@@ -151,13 +195,17 @@ ACCOUNT_BOOKS = ("{a}_merged.json", "{a}_sorted.json", "{a}_mapped.json",
                  "{a}_report.json", "{a}_gains_all.json")
 GROUP_BOOKS = ("{a}_{b}.json", "{a}_{b}_corp.json")
 TT_BOOKS = ("{a}_tt_{t}.json",)
+# An account's other rows' outputs in work/: the crypto check's notes
+# (stage_table "crypto_validate"), and the equity merge where
+# [[distributions]] apply, hidden as a blend's books are (stage_table
+# "merged": the base row is the account's book).
+ACCOUNT_OUTPUTS = ("{a}_validate.diag", ".{a}_merged.json")
 # Every name the writers give an account's files in work/: the books with
 # what their builds write beside them (`_row`), and the others, each with
 # what writes it. The feature test derives the stage table's own (ROWS,
 # STAMPS, companions, account_files) and fails on one missing here.
 ACCOUNT_WORK = (
-    *(n for b in ACCOUNT_BOOKS for n in _row(b)),
-    *_row("{a}_validate.diag"),                 # stage_table "crypto_validate"
+    *(n for b in ACCOUNT_BOOKS + ACCOUNT_OUTPUTS for n in _row(b)),
     "{a}_holdings_prev.toml",                   # stage_table companions (holdings)
     # stage_table STAMPS
     "{a}_sources.list", "{a}_inputs.fingerprint", "{a}_symbol_codes.state",
@@ -181,10 +229,10 @@ GROUP_WORK = (
     "{a}_{b}_listing_suffix.state",             # stage_table STAMPS "suffix"
 )
 TT_WORK = tuple(n for b in TT_BOOKS for n in _row(b))
-# A blend's ({tag}): the stage table's BLEND rows, and the full history's
-# merge (cli/common).
-BLEND_WORK = (*_row(".{tag}_base.json"), *_row(".{tag}_gains_wash.json"),
-              *_row(".{tag}_gains_all.json"), ".{tag}_all_base.json")
+# A blend's ({tag}): the stage table's BLEND rows' outputs, and the full
+# history's merge (cli/common).
+BLEND_OUTPUTS = (".{tag}_base.json", ".{tag}_gains_wash.json", ".{tag}_gains_all.json")
+BLEND_WORK = (*(n for o in BLEND_OUTPUTS for n in _row(o)), ".{tag}_all_base.json")
 # The export groups a parse runs per: the parsers' ids (parsers/registry
 # SPECS; a `generic-<name>` group is known from the last run's list or a
 # record), and the blends (pipeline/run).
@@ -198,18 +246,21 @@ def _rep(out: str) -> Tuple[str, str]:
     return (out, out + ".diag")
 
 
+# The stage table's report rows' outputs (each with its record: `_unproven`),
+# a project's and an account's (stage_table "sum", "wash_sum", "holdings",
+# "radar").
+REPORT_OUTPUTS = ("ccd.rpt", "leaps.rpt", "crosslistings.rpt", "fees.rpt",
+                  "wash_radar_COMBINED.rpt")
+ACCOUNT_REPORT_OUTPUTS = ("{a}.sum", "{a}_wash.sum", "{a}_holdings.toml",
+                          "wash_radar_{a}.rpt")
 # What a run writes into reports/ beside the accounts' files (pipeline/
 # stage_table's report rows, the combined radar's JSON beside its .rpt,
 # lib/first_run SUMMARY_FILE, `tjs fx-cash`'s report).
-REPORT_FILES = frozenset((*_rep("ccd.rpt"), *_rep("leaps.rpt"),
-                          *_rep("crosslistings.rpt"), *_rep("fees.rpt"),
-                          *_rep("wash_radar_COMBINED.rpt"),
+REPORT_FILES = frozenset((*(n for o in REPORT_OUTPUTS for n in _rep(o)),
                           "wash_radar_COMBINED.json", "run_summary.json",
                           "fx_cash.rpt"))
-# An account's reports (stage_table "sum", "wash_sum", "holdings", "radar"
-# and the radar's JSON).
-ACCOUNT_REPORTS = (*_rep("{a}.sum"), *_rep("{a}_wash.sum"),
-                   *_rep("{a}_holdings.toml"), *_rep("wash_radar_{a}.rpt"),
+# An account's reports (the rows' outputs and the radar's JSON).
+ACCOUNT_REPORTS = (*(n for o in ACCOUNT_REPORT_OUTPUTS for n in _rep(o)),
                    "wash_radar_{a}.json")
 # A safe_write temp a stopped write left (`NAME.<8 hex>[.kind].part`).
 _TEMP_RE = re.compile(r"(?P<base>.+)\.[0-9a-f]{8}(?:\.[a-z]+)*\.part\Z")
@@ -245,13 +296,24 @@ class Busy(CleanError):
     """A `tjs run` (or `tjs close-year`) holds a project's run lock."""
 
 
+class Refused(CleanError):
+    """Nothing removed: the files `tjs clean` cannot show are as a run
+    wrote them (`problems`: each (path shown, why); TJ-4973)."""
+
+    def __init__(self, problems: List[Tuple[str, str]]) -> None:
+        n = len(problems)
+        super().__init__(f"cannot show that {n} file{' is' if n == 1 else 's are'} as "
+                         f"`tjs run` wrote {'it' if n == 1 else 'them'}: nothing was removed")
+        self.problems = problems
+
+
 @dataclass
 class Folder:
     """One folder's part of the plan: the entries removed from it (each
     with the files it holds), by the phase they go in (`remove`): `sums`
     (the .sum files), `first`, `remove` (the rest), `books`
-    (`PARTIAL_BOOKS`), `last` (the records); whether the folder goes too
-    once empty."""
+    (`PARTIAL_BOOKS`), `last` (the records, the run's mark); whether the
+    folder goes too once empty."""
     path: Path
     shown: str
     remove: List[Tuple[Path, int, bool]] = field(default_factory=list)   # (entry, files, a folder)
@@ -264,6 +326,7 @@ class Folder:
     what: str = ""
     lock: Optional[Path] = None     # work/'s run lock: removed last, with work/
     lock_was_there: bool = False    # (not one `held` made: counted)
+    export: bool = False            # an exports folder's (`_plan_exports`)
 
     @property
     def entries(self) -> List[Tuple[Path, int, bool]]:
@@ -295,6 +358,11 @@ class Plan:
     skipped: List[Tuple[str, str]] = field(default_factory=list)
     filed: List[Tuple[str, int]] = field(default_factory=list)
     stray: List[Tuple[str, str]] = field(default_factory=list)
+    refused: List[Tuple[str, str]] = field(default_factory=list)  # (path, why): `Refused`
+    # (path, why): a file no record can show taxjson wrote and no command
+    # reads now (`unrecordable`), which it removed by its name before: left,
+    # said (TJ-6186)
+    unrecorded: List[Tuple[str, str]] = field(default_factory=list)
 
     @property
     def files(self) -> int:
@@ -311,7 +379,7 @@ class Plan:
                              "folder_removed": f.rmdir,
                              **({"what": f.what} if f.what else {})}
                             for f in self.removed],
-                "kept": [{"path": p, "why": w} for p, w in self.kept],
+                "kept": [{"path": p, "why": w} for p, w in self.kept + self.unrecorded],
                 "not_written": list(self.foreign),
                 "skipped": [{"path": p, "why": w} for p, w in self.skipped],
                 "filed": [{"project": p, "year": y} for p, y in self.filed],
@@ -353,6 +421,29 @@ def _compare_kept(name: str) -> bool:
     return name not in COMPARE_RUN and not name.startswith(_COMPARE_RUN_STAGING)
 
 
+# Why a file `tjs clean` removed by its name before is left, said: no record
+# can show taxjson wrote it, and no command reads it now (TJ-6186).
+_TEMP_WHY = ("a temporary file of a write that did not finish, or yours: no record "
+             "says taxjson wrote it, and nothing reads it; delete it if it is not yours")
+_LEGACY_FILE_WHY = ("an older taxjson's file, or yours: no record says taxjson wrote it, "
+                    "and nothing reads it now; delete it if it is not yours")
+_RETIRED_WHY = ("a watchlist a run before v0.20 wrote, or yours: no record says taxjson "
+                "wrote it, and nothing reads it now; delete it if it is not yours")
+
+
+def unrecordable(name: str) -> Optional[str]:
+    """Why `name`, a file of work/ or reports/, is one no record can show
+    taxjson wrote and no command reads now: a safe_write temp a write that
+    stopped left (`_TEMP_RE`), an older taxjson's (LEGACY_WORK); `tjs
+    clean` leaves it and says so where it removed it by its name (TJ-6186).
+    None for any other name."""
+    if _TEMP_RE.match(name):
+        return _TEMP_WHY
+    if name in LEGACY_WORK:
+        return _LEGACY_FILE_WHY
+    return None
+
+
 # ----------------------------------------------------------- recognition
 
 def _names(specs: Iterable[str], **values: Iterable[str]) -> Set[str]:
@@ -372,7 +463,11 @@ class Known:
     accounts (taxjson.toml's, and the ones the records name), their export
     groups, .tt files and blends, and the names the records name in each
     folder; from them every full name the writers give a file there
-    (`names`, `report_names`) and the accounts' books (`books`)."""
+    (`names`, `report_names`), the accounts' books (`books`), and the
+    outputs whose record must hold their bytes before one goes (`outputs`,
+    `report_outputs`: the rows' and every name the records name, but
+    BY_NAME_OUTPUTS; TJ-4973). Every other file named as taxjson's goes
+    only so too (`_plan_work`, `_plan_reports`: TJ-6186)."""
     accounts: FrozenSet[str]
     work: FrozenSet[str] = frozenset()
     reports: FrozenSet[str] = frozenset()
@@ -382,6 +477,8 @@ class Known:
     books: FrozenSet[str] = field(init=False, default=frozenset())
     names: FrozenSet[str] = field(init=False, default=frozenset())
     report_names: FrozenSet[str] = field(init=False, default=frozenset())
+    outputs: FrozenSet[str] = field(init=False, default=frozenset())
+    report_outputs: FrozenSet[str] = field(init=False, default=frozenset())
 
     def __post_init__(self) -> None:
         a, b, t = self.accounts, self.groups, self.tts
@@ -393,6 +490,11 @@ class Known:
         object.__setattr__(self, "names", frozenset(names))
         object.__setattr__(self, "report_names",
                            frozenset(_names(ACCOUNT_REPORTS, a=a)))
+        object.__setattr__(self, "outputs", frozenset(
+            books | _names(ACCOUNT_OUTPUTS, a=a) | _names(BLEND_OUTPUTS, tag=self.tags)
+            | set(WORK_OUTPUTS) | self.work) - set(BY_NAME_OUTPUTS))
+        object.__setattr__(self, "report_outputs", frozenset(
+            _names(ACCOUNT_REPORT_OUTPUTS, a=a) | set(REPORT_OUTPUTS) | self.reports))
 
 
 def _name_part(v: object) -> bool:
@@ -400,9 +502,19 @@ def _name_part(v: object) -> bool:
             and not any(c in v for c in "/\\\0"))
 
 
-def _regular(p: Path) -> bool:
-    st = _lstat(p)
-    return st is not None and stat.S_ISREG(st.st_mode)
+def _record_name(name: str) -> bool:
+    """`name`, an entry of the records' folder, is a record's: an output's
+    name and `.json`, the output one entry of a folder (no separator of
+    this system's in it). A backslash is a name's on Linux and macOS: an
+    input `book\\2025.tt` makes `<a>_tt_book\\2025.json` and its record
+    (TJ-4973). It only keeps such a record from refusing the clean: the
+    name is never one `Known` gives a file (`_name_part`), so the conversion
+    and the notes beside it stay, as they did."""
+    out = name[:-len(".json")] if name.endswith(".json") else ""
+    return out not in ("", ".", "..") and not any(c in out for c in _SEPARATORS)
+
+
+_SEPARATORS = frozenset(("/", "\0", os.sep, *((os.altsep,) if os.altsep else ())))
 
 
 def _listed(folder: Path) -> List[str]:
@@ -416,24 +528,26 @@ def _listed(folder: Path) -> List[str]:
 
 
 def _last_run(deps: Path) -> Dict[Any, Any]:
-    """work/.deps/run.json's instances ({} when there is none)."""
-    run = deps / _R.RUN_FILE
-    doc: Any = None
-    if _regular(run):
-        try:
-            doc = json.loads(run.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, ValueError):
-            doc = None
-    got = doc.get("instances") if isinstance(doc, dict) else None
-    return got if isinstance(got, dict) else {}
+    """work/.deps/run.json's instances as the run and the filing checks read
+    them (lib/records `run_instances`, TJ-6185): {} when there is none (a
+    link, JSON nested too deeply: TJ-4973); an entry of another shape names
+    its output only."""
+    return dict(_R.run_instances(deps.parent) or {})
 
 
 def known(root: Path) -> Known:
     """The project's `Known`: taxjson.toml's accounts; the accounts, export
     groups, .tt files and blends, and the outputs, the last run's list
-    (work/.deps/run.json) names; every output a record in work/.deps/ (and
-    its reports/) is for, the account a book's record names (`<a>_base.json`,
-    `<a>_gains.json`) and a generic mapping's group a parse's record names."""
+    (work/.deps/run.json) names; every output a stage's record in
+    work/.deps/ (and its reports/) is for, the account a book's record names
+    (`<a>_base.json`, `<a>_gains.json`) and a generic mapping's group a
+    parse's record names. A record that holds a writer's note alone
+    (lib/records `note_only`) gives no name: it vouches for the bytes of a
+    file named as taxjson's, and a command saves a file at any name you give
+    it (`tjs form-export --csv reports/my_schedule3.csv`: yours, left and
+    named, TJ-6186); it gives only a .tt file's or a generic mapping's part
+    of a book's name, for an account known, a run that stopped before its
+    list having named none."""
     accounts: Set[str] = set()
     tab = _PL.read_config_soft(root).get("accounts")
     if isinstance(tab, dict):
@@ -452,22 +566,31 @@ def known(root: Path) -> Known:
                 into.add(ident[key])
         if _name_part(ident.get("tt")) and _name_part(Path(ident["tt"]).stem):
             tts.add(Path(ident["tt"]).stem)
+    noted: Set[str] = set()
     for n in _listed(deps):
         if n.endswith(".json") and n != _R.RUN_FILE and _name_part(n[:-5]):
+            if n[:-5] not in work_n and _R.note_only(deps / n):
+                noted.add(n[:-5])
+                continue
             work_n.add(n[:-5])
             for suf in ("_base.json", "_gains.json"):
                 a = n[:-5][:-len(suf)] if n[:-5].endswith(suf) else ""
                 if _name_part(a) and not a.startswith(".") and a != "sheltered":
                     accounts.add(a)
-    for out in work_n:
+    for out in work_n | noted:
         for a in accounts:
             g = out[len(a) + 1:-len(".json")] if (
                 out.startswith(f"{a}_generic-") and out.endswith(".json")) else ""
             g = g[:-len("_corp")] if g.endswith("_corp") else g
             if _name_part(g):
                 groups.add(g)
+            t = out[len(a) + 4:-len(".json")] if (
+                out in noted and out.startswith(f"{a}_tt_") and out.endswith(".json")) else ""
+            if _name_part(t):
+                tts.add(t)
     for n in _listed(deps / _R.REPORTS_DIR):
-        if n.endswith(".json") and _name_part(n[:-5]):
+        if (n.endswith(".json") and _name_part(n[:-5]) and n[:-5] not in reports_n
+                and not _R.note_only(deps / _R.REPORTS_DIR / n)):
             reports_n.add(n[:-5])
     return Known(frozenset(accounts), frozenset(work_n), frozenset(reports_n),
                  frozenset(groups), frozenset(tts), frozenset(tags))
@@ -550,29 +673,42 @@ def _is_dir(st: Optional[os.stat_result]) -> bool:
     return st is not None and stat.S_ISDIR(st.st_mode)
 
 
+def _walk(p: Path) -> Iterator[Tuple["os.DirEntry[str]", int]]:
+    """Every entry under the folder `p` with how deep it is (1: in `p`), no
+    link followed; a loop, not a recursion, so a folder of the user's of
+    any depth is walked (TJ-4973)."""
+    todo = [(p, 1)]
+    while todo:
+        d, depth = todo.pop()
+        with os.scandir(d) as it:
+            for e in it:
+                yield e, depth
+                if e.is_dir(follow_symlinks=False):
+                    todo.append((Path(e.path), depth + 1))
+
+
 def _count(p: Path) -> int:
     """The files (links and other entries too) under the folder `p`, no
     link followed."""
-    n = 0
-    with os.scandir(p) as it:
-        for e in it:
-            if e.is_dir(follow_symlinks=False):
-                n += _count(Path(e.path))
-            else:
-                n += 1
-    return n
+    return sum(1 for e, _d in _walk(p) if not e.is_dir(follow_symlinks=False))
 
 
 def _holds_tt(p: Path) -> bool:
     """A .tt file anywhere under the folder `p` (no link followed)."""
-    with os.scandir(p) as it:
-        for e in it:
-            if e.is_dir(follow_symlinks=False):
-                if _holds_tt(Path(e.path)):
-                    return True
-            elif never_removed(e.name):
-                return True
-    return False
+    return any(not e.is_dir(follow_symlinks=False) and never_removed(e.name)
+               for e, _d in _walk(p))
+
+
+# How deep a folder `tjs clean` removes may go: before Python 3.13
+# shutil.rmtree takes a frame of the stack per folder (a recursion limit
+# of 1000), so a deeper one of the user's is refused, named, before
+# anything is removed, on every Python alike (TJ-4973).
+_DEEPEST = 500
+_TOO_DEEP = f"a folder more than {_DEEPEST} folders deep, which `tjs clean` does not remove"
+
+
+def _too_deep(p: Path) -> bool:
+    return any(d > _DEEPEST for _e, d in _walk(p))
 
 
 def _entries(p: Path) -> List[Tuple[str, bool]]:
@@ -604,25 +740,68 @@ def _refuse_link(p: Path, base: Path) -> None:
                      f"there, so nothing was removed — move the file away")
 
 
-def _places(root: Path) -> List[Tuple[str, str, bool]]:
+def _kind(v: Any) -> str:
+    """What a setting's value is, in TOML's words, for a refusal."""
+    if isinstance(v, bool):
+        return "true or false"
+    if isinstance(v, (int, float)):
+        return "a number"
+    if isinstance(v, (datetime.date, datetime.time)):
+        return "a date or time"
+    if isinstance(v, (list, tuple)):
+        return "a list"
+    return "a table" if isinstance(v, dict) else "no text"
+
+
+def _path_problem(v: Any, verb: str = "is") -> Optional[str]:
+    """Why `v`, a setting's path, is none `tjs clean` can check (TJ-4973):
+    no text, or text holding a NUL, which no path holds. None when it is
+    text (empty text names nothing)."""
+    if not isinstance(v, str):
+        return f"{verb} {_kind(v)}, not a path"
+    if "\0" in v:
+        return f"{verb} a path with a NUL character in it, which no path holds"
+    return None
+
+
+def _places(root: Path, base: Path, *,
+            exports: bool = True) -> List[Tuple[str, str, bool]]:
     """(what names it, the path, from a setting) of each place the
     project's own files live: the [settings] keys naming one
-    (`_PLACE_KEYS`), each account's holdings files (read as `tjs sanity`
-    reads them: project/accounts `holdings_paths`), the default folders
-    and files (`_USER_PLACES`, holdings/ without `holdings_dir`)."""
+    (`_PLACE_KEYS`; `exports` False: exports_dir left out), each account's
+    holdings files (read as `tjs sanity` reads them: project/accounts
+    `holdings_paths`), the default folders and files (`_USER_PLACES`,
+    holdings/ without `holdings_dir`). A setting that names no path it can
+    check (`_path_problem`: a date in a list, a number, a NUL; a year
+    folder's beside it too) is CleanError, naming its file, its table and
+    its key (TJ-4973)."""
     doc = _PL.read_config_soft(root)
     st = doc.get("settings")
     st = st if isinstance(st, dict) else {}
+
+    def check(what: str, why: Optional[str]) -> None:
+        if why:
+            raise CleanError(f"{what} in {_shown(root / _PL.CONFIG, base)} {why}: "
+                             f"`tjs clean` reads it to know where your files "
+                             f"are, so nothing was removed — fix it first")
     out = []
     for key in _PLACE_KEYS:
         v = st.get(key)
-        if isinstance(v, str) and v.strip():
+        if v is None or not (exports or key != _PL.EXPORTS_KEY):
+            continue
+        check(f"[settings] {key}", _path_problem(v))
+        if v.strip():
             out.append((f"[settings] {key} = {json.dumps(v)}", v.strip(), True))
     from taxjson.project.accounts import accounts_of
     for name, acct in sorted(accounts_of(doc).items()):
-        raw = acct.holdings
-        for h in acct.holdings_paths or []:
-            if isinstance(h, str) and h.strip():
+        raw, paths = acct.holdings, acct.holdings_paths
+        if paths is None:
+            check(f"[accounts.{name}] holdings", f"is {_kind(raw)}, not a path "
+                                                 f"or a list of paths")
+        for h in paths or []:
+            check(f"[accounts.{name}] holdings", _path_problem(h, "holds"))
+        for h in paths or []:
+            if h.strip():
                 out.append((f"[accounts.{name}] holdings = {json.dumps(raw)}",
                             h.strip(), True))
     for n in _USER_PLACES + (() if st.get(_PL.HOLDINGS_KEY) else (_PL.HOLDINGS,)):
@@ -638,17 +817,19 @@ def _forms(p: str, root: Path) -> List[Path]:
     return [Path(os.path.normpath(str(q))), Path(os.path.realpath(q))]
 
 
-def _overlap_problem(roots: Sequence[Path], base: Path) -> Optional[str]:
+def _overlap_problem(roots: Sequence[Path], base: Path,
+                     others: Sequence[Path] = ()) -> Optional[str]:
     """Why `tjs clean` may not clean the projects `roots`: a place the
-    files of one of them live (`_places`) is, is inside or holds the work/
-    or reports/ of one of them (as written, or a link followed; another
-    year's too: 2024's holdings file in 2023/reports/), so removing the
-    run's files there could remove the user's. None when none does."""
+    files of one of them, or of the year folders `others` beside them, live
+    (`_places`) is, is inside or holds the work/ or reports/ of one of
+    `roots` (as written, or a link followed; another year's too: 2024's
+    holdings file in 2023/reports/, TJ-4973), so removing the run's files
+    there could remove the user's. None when none does."""
     folders = [(r, name, [Path(os.path.abspath(r)) / name,
                           Path(os.path.realpath(r)) / name])
                for r in roots for name in (WORK, REPORTS)]
-    for root in roots:
-        for what, path, setting in _places(root):
+    for root in [*roots, *others]:
+        for what, path, setting in _places(root, base):
             forms = _forms(path, root)
             for r, name, ws in folders:
                 for a in forms:
@@ -671,21 +852,107 @@ def _overlap_problem(roots: Sequence[Path], base: Path) -> Optional[str]:
     return None
 
 
+def _years(top: Path, base: Path) -> List[Path]:
+    """The year folders in `top` (named YYYY, holding a taxjson.toml),
+    oldest first, every one checked, since a year's settings can name a
+    file `tjs clean` would remove (TJ-4973): CleanError when `top` cannot
+    be listed, a year is a link to a folder or cannot be looked into. A
+    name of a year that is provably no folder (a file, a link to one or
+    to nothing) is no year."""
+    def refuse(what: str) -> CleanError:
+        return CleanError(f"{what}: `tjs clean` reads every year folder's "
+                          f"settings to know where your files are, so nothing "
+                          f"was removed — fix it first")
+    try:
+        names = sorted(os.listdir(top))
+    except OSError as e:
+        raise refuse(f"{_shown(top, base, folder=True)} cannot be listed "
+                     f"({e.strerror or e})") from None
+    out = []
+    for n in names:
+        p = top / n
+        if not _PL.YEAR_DIR_RE.match(n):
+            continue
+        try:
+            if not stat.S_ISDIR(os.stat(p).st_mode):
+                continue
+            if stat.S_ISLNK(os.lstat(p).st_mode):
+                raise refuse(f"{_shown(p, base, folder=True)} is a symlink, "
+                             f"which `tjs clean` never follows")
+            os.lstat(p / _PL.CONFIG)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as e:
+            raise refuse(f"{_shown(p, base, folder=True)} cannot be looked into "
+                         f"({e.strerror or e})") from None
+        out.append(p)
+    # by year, then path, as project_layout `year_dirs` (2024 in full-width
+    # digits before 2025)
+    return sorted(out, key=lambda p: (int(p.name), p))
+
+
+def _cleaned(base: Path) -> Tuple[List[Path], List[Path]]:
+    """(the projects `tjs clean` in `base` cleans, the other year folders
+    whose settings it reads): `base`, and for a year folder (named YYYY)
+    every year folder beside it (`_years`); in the folder holding the year
+    folders, each of them, and none other. A project folder that a year's
+    name beside it links to is a year folder reached through a link:
+    refused."""
+    if _PL.has_config(base):
+        if _PL.YEAR_DIR_RE.match(base.name):
+            me = os.path.realpath(base)
+            return [base], [y for y in _years(base.parent, base)
+                            if os.path.realpath(y) != me]
+        _refuse_year_link(base)
+        return [base], []
+    return _years(base, base), []
+
+
+def _refuse_year_link(base: Path) -> None:
+    """CleanError when a year's name beside the project `base` links to it
+    (2025 -> next: the year folder, cleaned through its link, whose
+    sibling years' settings `tjs clean` reads only from the year's name)."""
+    try:
+        names = os.listdir(base.parent)
+    except OSError:
+        return
+    me = os.path.realpath(base)
+    for n in sorted(names):
+        p = base.parent / n
+        if (_PL.YEAR_DIR_RE.match(n) and os.path.islink(p)
+                and os.path.realpath(p) == me):
+            raise CleanError(f"{_shown(p, base, folder=True)} is a symlink to "
+                             f"this project, a year folder `tjs clean` reaches "
+                             f"through a link: it reads every year folder's "
+                             f"settings to know where your files are, so "
+                             f"nothing was removed — replace the link with "
+                             f"the folder")
+
+
 def projects(base: Path) -> List[Path]:
     """The projects `tjs clean` in `base` cleans: `base`, or in the folder
-    holding the year folders each year folder (project_layout.year_dirs),
-    oldest first; all of them checked before anything is taken or
-    removed: a work/ or reports/ that is a link or no folder, a
-    taxjson.toml that cannot be read, and a place the user's files live of
-    any of them inside the work/ or reports/ of any of them
-    (`_overlap_problem`), refuse (CleanError). A year folder's own settings
-    only: another year's are not read."""
-    roots = ([base] if _PL.has_config(base)
-             else [d for _y, d in _PL.year_dirs(base)])
+    holding the year folders each year folder (`_cleaned`), oldest first;
+    all of them checked before anything is taken or removed: a work/ or
+    reports/ that is a link or no folder, a taxjson.toml that is no regular
+    file or cannot be read (theirs and the other years'), a setting naming
+    no path it can check (`_places`), year folders that cannot all be
+    checked (`_years`), and a place the user's files live of any year
+    inside the work/ or reports/ of a project cleaned (`_overlap_problem`:
+    2024's holdings file in 2023/reports/ refuses 2023's clean as it
+    refuses the clean of every year), refuse (CleanError)."""
+    roots, others = _cleaned(base)
     for r in roots:
         for name in (WORK, REPORTS):
             _refuse_link(r / name, base)
-    for r in roots:
+    for r in roots + others:
+        conf = r / _PL.CONFIG
+        with contextlib.suppress(OSError):      # (read_config names why)
+            if not stat.S_ISREG(os.stat(conf).st_mode):
+                # a pipe would hold the read (a year's beside it: TJ-4973)
+                raise CleanError(f"{_shown(conf, base)} is no regular file (a "
+                                 f"pipe, a device or a folder): `tjs clean` "
+                                 f"reads it to know where your files are, so "
+                                 f"nothing was removed — fix it first")
         try:
             _PL.read_config(r)
         except _PL.LayoutError as e:
@@ -693,7 +960,7 @@ def projects(base: Path) -> List[Path]:
             raise CleanError(f"{e}: `tjs clean` reads it to know where your "
                              f"files are, so nothing was removed — fix it "
                              f"first") from None
-    why = _overlap_problem(roots, base)
+    why = _overlap_problem(roots, base, others)
     if why:
         raise CleanError(why)
     return roots
@@ -739,7 +1006,14 @@ def held(roots: List[Path], *, dry_run: bool) -> Iterator[List[Path]]:
                 with contextlib.suppress(OSError):
                     os.unlink(lock)
             raise
-        yield made
+        try:
+            yield made
+        except CleanError:
+            # (refused while planning: as if `tjs clean` had not run)
+            for lock in made:
+                with contextlib.suppress(OSError):
+                    os.unlink(lock)
+            raise
 
 
 # ----------------------------------------------------------- the plan
@@ -754,9 +1028,163 @@ def _entry(p: Path, is_dir: bool) -> Tuple[Path, int, bool]:
     return (p, _count(p) if is_dir else 1, is_dir)
 
 
+# Why `tjs clean` cannot show an output is as a run wrote it (lib/records
+# `vouched`; TJ-4973).
+_UNPROVEN = {
+    _R.CHANGED: "changed since `tjs run` wrote it",
+    _R.NONE: "no record says `tjs run` wrote it",
+    _R.BAD: "its record in work/.deps/ is not one `tjs run` writes",
+    _R.LINK: "a symlink, which `tjs clean` never follows",
+    _R.STOPPED: "noted only by a `tjs run` that did not complete",
+}
+# The files of work/ another command writes, by that command: a refusal
+# names it, the command that notes the file again (TJ-6186).
+_WRITTEN_BY = {CHECKLIST_RESULTS: "tjs checklist --run", ".harvest_radar.json": "tjs harvest"}
+
+
+# A completed run's output a run that stopped noted (COMPLETED_OUTPUTS: the
+# rates): a run online writes it anew (offline, a refresh that gives less
+# refuses it as `tjs clean` does: pipeline/stages `_rates_kept`).
+_STOPPED_RATES = " (a `tjs run` online writes it anew)"
+
+
+def _unproven(p: Path, completed: bool = False, by: Optional[str] = None) -> Optional[str]:
+    """None when `p`, a stage's output, is as a run wrote it by its own
+    record (lib/records `vouched`; `completed`: a completed run's, as
+    COMPLETED_OUTPUTS go, a run that stopped noted with its cure,
+    `_STOPPED_RATES`) or is not there; else why not, naming `by`, the
+    command that writes it, for `tjs run` (`_WRITTEN_BY`)."""
+    why = _unproven_why(p, completed)
+    if completed and why == _UNPROVEN[_R.STOPPED]:
+        why += _STOPPED_RATES
+    return why.replace("`tjs run`", f"`{by}`") if why and by else why
+
+
+def _unproven_why(p: Path, completed: bool) -> Optional[str]:
+    """`_unproven`'s why, of a file `tjs run` writes."""
+    got = _R.vouched(p, completed=completed)
+    if got in (_R.OK, _R.ABSENT):
+        return None
+    if got == _R.SPECIAL:
+        return ("a folder, where `tjs run` writes a file" if _is_dir(_lstat(p))
+                else "not a regular file (a pipe or a device)")
+    if got == _R.UNREADABLE:
+        return ("it cannot be read" if _R.read_regular(p).status == _R.UNREADABLE
+                else "its record in work/.deps/ cannot be read")
+    return _UNPROVEN[got]
+
+
+def _copy_problem(p: Path, digests: Sequence[Any]) -> Optional[str]:
+    """Why `p`, a copy `tjs run` made (an export, the comparison's copy of
+    the reports before), is not as it wrote it by `digests`, the hashes its
+    record holds of the bytes it wrote there (none: an older taxjson's
+    record): None when it is (TJ-6186)."""
+    got = _R.read_regular(p)
+    if got.status == _R.LINK:
+        return _UNPROVEN[_R.LINK]
+    if got.status == _R.SPECIAL:
+        return "not a regular file (a pipe or a device)"
+    if got.status == _R.UNREADABLE:
+        return "it cannot be read"
+    if not digests:
+        return _UNPROVEN[_R.NONE]
+    return None if got.digest in digests else _UNPROVEN[_R.CHANGED]
+
+
+def _prev_problems(p: Path, base: Path) -> List[Tuple[str, str]]:
+    """What in work/compare/prev, the copy of the reports before the last
+    run that `tjs run` keeps, is not as the run copied it (lib/compare
+    `take`: its snapshot.json holds each copy's hash, COMPARE_COPIES): (path
+    shown, why) of each; [] when the whole folder is the run's, untouched
+    (TJ-6186)."""
+    st = _lstat(p)
+    if st is None:
+        return []
+    if not _is_dir(st):
+        return [(_shown(p, base), _UNPROVEN[_R.LINK] if stat.S_ISLNK(st.st_mode)
+                 else "a file, where `tjs run` keeps a folder")]
+    got = _R.read_regular(p / COMPARE_SNAPSHOT, keep=True)
+    try:
+        doc = json.loads((got.data or b"").decode("utf-8")) if got.status == _R.OK else None
+    except (ValueError, RecursionError):
+        doc = None
+    got_copies = doc.get(COMPARE_COPIES) if isinstance(doc, dict) else None
+    recorded = isinstance(got_copies, dict)
+    copies: Dict[str, Any] = got_copies if isinstance(got_copies, dict) else {}
+    out: List[Tuple[str, str]] = []
+    if not recorded:
+        out.append((_shown(p, base, folder=True), "no record of the copies `tjs run` made "
+                    "there (an older taxjson's copy, or yours)"))
+    for n, d in _entries(p):
+        if n not in (COMPARE_SNAPSHOT, REPORTS) or d != (n == REPORTS):
+            out.append((_shown(p / n, base, d), "in the copy `tjs run` keeps, and "
+                        "not one it made"))
+    reports = p / REPORTS
+    if _is_dir(_lstat(reports)):
+        for n, d in _entries(reports):
+            why = ("in the copy `tjs run` keeps, and not one it made" if d or n not in copies
+                   else _copy_problem(reports / n, () if copies[n] is None
+                                                  else (copies[n],)))
+            if why and recorded:
+                out.append((_shown(reports / n, base, d), why))
+    return out
+
+
+def _record_problem(p: Path, shape: Any = _R.record_shape) -> Optional[str]:
+    """Why the entry `p` of the records' folder is no record a run writes
+    there (`shape`; a record's name: an output's and `.json`); None when it
+    is one."""
+    named = _record_name(p.name)
+    got, _doc = _R.read_strict(p, shape)
+    if got == _R.OK and named:
+        return None
+    st = _lstat(p)
+    if st is not None and stat.S_ISLNK(st.st_mode):
+        return "a symlink in the records' folder, which `tjs clean` never follows"
+    if _is_dir(st):
+        return "a folder in the records' folder, where `tjs run` writes none"
+    if got == _R.UNREADABLE:
+        return "in the records' folder, and it cannot be read"
+    return "in the records' folder, and not a record `tjs run` writes"
+
+
+_NO_DEPS_FOLDER = ("where `tjs run` keeps its records: a folder, and this is "
+                   "a symlink or a file")
+
+
+def _deps_problems(deps: Path, base: Path) -> List[Tuple[str, str]]:
+    """What in work/.deps/ is no record a run writes (TJ-4973): there, the
+    last run's list (`run_list_shape`), a real reports/ folder of the
+    reports' records, and records (`record_shape`) only; each record goes
+    with its output (which `_unproven` checks) or when that is not there.
+    (path shown, why) for every other entry. OSError when a folder cannot
+    be listed."""
+    out = []
+    for name, is_dir in _entries(deps):
+        p = deps / name
+        if name == _R.REPORTS_DIR and is_dir:
+            for n, _d in _entries(p):
+                why = _record_problem(p / n)
+                if why:
+                    out.append((_shown(p / n, base, _d), why))
+            continue
+        why = _record_problem(p, _R.run_list_shape if name == _R.RUN_FILE
+                              else _R.record_shape)
+        if why:
+            out.append((_shown(p, base, is_dir), why))
+    return out
+
+
+_STAGING_WHY = ("a folder a `tjs run` that stopped while it copied the reports left, "
+                "or yours: no record says taxjson wrote it, and nothing reads it; "
+                "delete it if it is not yours")
+
+
 def _plan_compare(p: Path, base: Path, f: Folder, plan: Plan) -> bool:
     """work/compare/: the run's own entries go (a folder of them holding a
-    .tt stays), the snapshots stay; True when one stays."""
+    .tt stays; its copy of the reports before, `prev`, only as it made it:
+    `_prev_problems`; a staging folder a stopped copy left stays, said),
+    the snapshots stay; True when one stays."""
     stays = False
     for n, d in _entries(p):
         if _compare_kept(n):
@@ -766,6 +1194,11 @@ def _plan_compare(p: Path, base: Path, f: Folder, plan: Plan) -> bool:
         elif never_removed(n) or (d and _holds_tt(p / n)):
             plan.kept.append((_shown(p / n, base, d), _TT_WHY))
             stays = True
+        elif n.startswith(_COMPARE_RUN_STAGING):
+            plan.unrecorded.append((_shown(p / n, base, d), _STAGING_WHY))
+            stays = True
+        elif n == COMPARE_RUN[0] and _prev_problems(p / n, base):
+            plan.refused += _prev_problems(p / n, base)
         else:
             f.remove.append(_entry(p / n, d))
     if not stays:
@@ -789,19 +1222,36 @@ def _plan_work(root: Path, base: Path, plan: Plan, k: Known,
         if name == COMPARE and is_dir:
             stays = _plan_compare(p, base, f, plan) or stays
             continue
+        if name == DEPS:
+            if is_dir:
+                problems = _deps_problems(p, base)
+                plan.refused += problems
+                if not problems:            # (never one walked that refuses)
+                    f.last.append(_entry(p, is_dir))
+            else:
+                plan.refused.append((_shown(p, base), _NO_DEPS_FOLDER))
+            continue
         why = kept_why(name, is_dir)
+        if why is None and not is_dir and work_ours(name, False, k) and unrecordable(name):
+            plan.unrecorded.append((_shown(p, base), str(unrecordable(name))))
+            stays = True
+            continue
+        if why is None and not never_removed(name) and (
+                name in k.outputs or (not is_dir and work_ours(name, False, k))):
+            # Every file it removes, only as taxjson wrote it (TJ-6186)
+            unproven = _unproven(p, completed=name in COMPLETED_OUTPUTS,
+                                 by=_WRITTEN_BY.get(name))
+            if unproven:
+                plan.refused.append((_shown(p, base, is_dir), unproven))
+                continue
         if why is not None:
             plan.kept.append((_shown(p, base, is_dir), why))
             stays = True
         elif not work_ours(name, is_dir, k):
             plan.foreign.append(_shown(p, base, is_dir))
             stays = True
-        elif name == DEPS:
-            if _holds_tt(p):
-                plan.kept.append((_shown(p, base, True), _TT_WHY))
-                stays = True
-            else:
-                f.last.append(_entry(p, is_dir))
+        elif name == RUN_STARTED:
+            f.last.append(_entry(p, is_dir))
         elif name in FIRST:
             f.first.append(_entry(p, is_dir))
         elif not name.startswith(".") and any(fnmatch.fnmatchcase(name, pat)
@@ -827,15 +1277,27 @@ def _plan_reports(root: Path, base: Path, plan: Plan, k: Known) -> None:
             for n, d in _entries(p):
                 if not d and not never_removed(n) and any(
                         fnmatch.fnmatchcase(n, pat) for pat in RETIRED_EXPORTS):
-                    f.remove.append((p / n, 1, False))
+                    # (no record can show a run wrote it: left, said, TJ-6186)
+                    plan.unrecorded.append((_shown(p / n, base), _RETIRED_WHY))
                 else:
-                    rest.append((n, d))
-            plan.foreign += [_shown(p / n, base, d) for n, d in rest]
+                    plan.foreign.append(_shown(p / n, base, d))
+                rest.append(n)
             if rest:
                 stays = True
             else:
                 f.later.append(p)
             continue
+        if not is_dir and report_ours(name, k) and unrecordable(name):
+            plan.unrecorded.append((_shown(p, base), str(unrecordable(name))))
+            stays = True
+            continue
+        if not never_removed(name) and (
+                name in k.report_outputs or (not is_dir and report_ours(name, k))):
+            # Every file it removes, only as taxjson wrote it (TJ-6186)
+            unproven = _unproven(p)
+            if unproven:
+                plan.refused.append((_shown(p, base, is_dir), unproven))
+                continue
         if not is_dir and report_ours(name, k):
             (f.sums if name.endswith(".sum") else f.remove).append((p, 1, False))
             continue
@@ -923,11 +1385,18 @@ def _plan_exports(roots: List[Path], base: Path, plan: Plan) -> None:
             plan.skipped.append((shown, str(whys[0])))
             continue
         f = Folder(dst, shown, what=(f"the {year} run's export" if year is not None
-                                     else "the export (its record names no year)"))
+                                     else "the export (its record names no year)"),
+                   export=True)
         ours = set()
+        digests = _PL.exports_digests(dst)
         for n in names:
             st = _lstat(dst / n)
             if st is not None and not _is_dir(st) and not never_removed(n):
+                # only as the run wrote it, by its record's hash (TJ-6186)
+                why = _copy_problem(dst / n, digests.get(n, ()))
+                if why:
+                    plan.refused.append((_shown(dst / n, base), why))
+                    continue
                 f.remove.append((dst / n, 1, False))
                 ours.add(n)
         f.remove.append((dst / _PL.EXPORTS_MANIFEST, 1, False))
@@ -946,7 +1415,11 @@ def plan(base: Path, roots: List[Path], made: Sequence[Path] = ()) -> Plan:
     """What `tjs clean` in `base` removes from the projects `roots`
     (`projects`), and what it keeps or leaves alone, each with why. Read
     with each run lock held (`held`; `made`: the lock files it made, not
-    counted as removed). OSError when a folder cannot be read."""
+    counted as removed). OSError when a folder cannot be read; Refused
+    when a stage's output or an entry of the records' folder cannot be
+    shown to be the run's (`_unproven`, `_deps_problems`), CleanError when
+    an export file it would remove is a place a year's files live
+    (`_export_problem`): nothing removed (TJ-4973)."""
     pl = Plan(base, roots)
     for r in roots:
         k = known(r)
@@ -964,7 +1437,38 @@ def plan(base: Path, roots: List[Path], made: Sequence[Path] = ()) -> Plan:
             if _lstat(base / n) is not None:
                 pl.stray.append((_shown(base / n, base, folder=True), why))
     _plan_exports(roots, base, pl)
+    pl.refused += [(_shown(p, base, folder=True), _TOO_DEEP)
+                   for f in pl.folders for p, _n, d in f.entries if d and _too_deep(p)]
+    if pl.refused:
+        raise Refused(pl.refused)
+    cleaned, others = _cleaned(base)
+    problem = _export_problem(pl, [*cleaned, *others], base)
+    if problem:
+        raise CleanError(problem)
     return pl
+
+
+def _export_problem(pl: Plan, years: Sequence[Path], base: Path) -> Optional[str]:
+    """Why `tjs clean` may not remove the export files `pl` plans: a place
+    a year's files live (`_places`, but the exports_dir naming the export
+    folder itself), of any year, is or holds one of them (2026's holdings
+    file read from the export 2025's run wrote: TJ-4973)."""
+    files = [(p, [Path(os.path.abspath(p)), Path(os.path.realpath(p))])
+             for f in pl.folders if f.export for p, _n, _d in f.entries]
+    for root in years:
+        for what, path, setting in _places(root, base, exports=False):
+            forms = _forms(path, root)
+            for fp, ws in files:
+                for a in forms:
+                    if any(a == w or a in w.parents for w in ws):
+                        how = "is" if a in ws else "holds"
+                        named = (f"{what} in {_shown(root / _PL.CONFIG, base)}"
+                                 if setting else _shown(root / path, base))
+                        return (f"{named} {how} {_shown(fp, base)}, an export of "
+                                f"`tjs run`'s that `tjs clean` removes: nothing "
+                                f"was removed — move that file out of the export "
+                                f"folder and change the setting")
+    return None
 
 
 # ----------------------------------------------------------- removing
@@ -977,14 +1481,20 @@ def _full_path(_func: Any, path: str, exc: BaseException) -> None:
     raise exc
 
 
-def _remove(p: Path) -> None:
+def _remove(p: Path, folder: bool) -> bool:
+    """`p` removed as planned: a folder (`folder`) with what it holds, a
+    file or a link alone. A folder where a file was planned (made since
+    the plan) is never removed: False, left alone (TJ-4973)."""
     st = _lstat(p)
     if st is None:
-        return
+        return True
     if _is_dir(st):
+        if not folder:
+            return False
         shutil.rmtree(p, onexc=_full_path)      # fd-based: a link inside is removed, never followed
     else:
         os.unlink(p)
+    return True
 
 
 def _rmdir(p: Path) -> None:
@@ -1005,23 +1515,34 @@ def _unlock(lock: Path) -> None:
         os.unlink(lock)
 
 
+def _remove_phase(pl: Plan, f: Folder, phase: str) -> None:
+    """The entries of `f`'s `phase` removed (`_remove`); one left alone,
+    a folder made where a file was planned, is named with what taxjson did
+    not write, no longer counted, and its folder stays."""
+    entries = getattr(f, phase)
+    for e in list(entries):
+        if not _remove(e[0], e[2]):
+            entries.remove(e)
+            pl.foreign.append(_shown(e[0], pl.base, folder=True))
+            f.rmdir = False
+
+
 def remove(pl: Plan) -> None:
     """Remove what `pl` lists (each run lock still held), phase by phase
     over every folder of every project, so that a stop part-way leaves no
     books a command takes as whole: the reports' .sum files, then the
     run's record of what it read and the verdicts (`first`), then every
     other entry, then the books a view's banner looks for
-    (`PARTIAL_BOOKS`), then the records' folder, the emptied sub-folders
-    and the folders that go, and only then the run locks and work/ itself.
+    (`PARTIAL_BOOKS`), then the records' folder and the run's mark
+    (`RUN_STARTED`, `last`), the emptied sub-folders and the folders that
+    go, and only then the run locks and work/ itself.
     OSError when an entry cannot be removed (what went before it is
     gone)."""
     for phase in ("sums", "first", "remove", "books"):
         for f in pl.folders:
-            for p, _n, _d in getattr(f, phase):
-                _remove(p)
+            _remove_phase(pl, f, phase)
     for f in pl.folders:
-        for p, _n, _d in f.last:
-            _remove(p)
+        _remove_phase(pl, f, "last")
         for p in f.later:
             _rmdir(p)
         if f.rmdir and f.lock is None:

@@ -17,9 +17,9 @@
 
 Formerly: test_fix_issues_cfg
 """
+import signal
 import subprocess
 import sys
-import time
 import unittest
 from pathlib import Path
 
@@ -409,43 +409,86 @@ def _child(code: str) -> "subprocess.Popen":
 
 
 class TestReadCapped(unittest.TestCase):
-    """#29."""
+    """#29. One deadline covers the reading and the child's exit. What a
+    10-second bound on the call stood for (backlog TJ-5710), read from the
+    waits instead of timed: `_read_capped` runs on a clock of the test's
+    own (it starts at T0 and moves by the time each wait took), and every
+    wait it makes while the child runs, before it is killed, is handed a
+    timeout that ends by T0 + `timeout`: a deadline of any other length, a
+    wait given a budget of its own, or an unbounded wait fails, however
+    fast or loaded the machine. Each child sleeps 30 seconds: one that
+    ends killed (SIGKILL) was stopped, not waited for; one waited for
+    would have ended on its own, exit 0."""
+
+    T0 = 1000.0
+
+    def _read(self, p, cap, timeout):
+        """`_read_capped(p, cap, timeout)` on the test's clock: its result;
+        the waits are checked against the deadline here."""
+        import threading
+        import time
+        from unittest import mock
+        from taxjson.lib.cra_slips import _read_capped
+        real_now, real_join = time.monotonic, threading.Thread.join
+        real_wait, real_kill = p.wait, p.kill
+        clock, waits, killed = [self.T0], [], []
+
+        def waited(how, timeout_given, call):
+            # (a wait for a child already killed, or reaped, is its
+            # reaping: no part of the deadline)
+            if not killed and p.returncode is None:
+                waits.append((how, clock[0], timeout_given))
+            start = real_now()
+            try:
+                return call()
+            finally:
+                clock[0] += real_now() - start
+
+        def join(thread, timeout=None):
+            return waited("join", timeout, lambda: real_join(thread, timeout))
+
+        def wait(timeout=None):
+            return waited("wait", timeout, lambda: real_wait(timeout=timeout))
+
+        def kill():
+            killed.append(True)
+            return real_kill()
+        with mock.patch.object(time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(threading.Thread, "join", join), \
+                mock.patch.object(p, "wait", wait), mock.patch.object(p, "kill", kill):
+            got = _read_capped(p, cap, timeout)
+        self.assertTrue(waits)
+        for how, at, given in waits:
+            self.assertIsNotNone(given, f"an unbounded {how} while the child runs")
+            self.assertLessEqual(at + given, self.T0 + timeout + 1e-9,
+                                 f"a {how} that ends past the deadline: {waits}")
+        return got
 
     def test_child_closes_stdout_then_runs_on(self):
-        from taxjson.lib.cra_slips import _read_capped
         p = _child("import os, time; os.close(1); time.sleep(30)")
-        start = time.monotonic()
-        out = _read_capped(p, 100, 0.5)
-        self.assertLess(time.monotonic() - start, 10)
+        out = self._read(p, 100, 0.5)
         self.assertEqual(out, (None, False))
-        self.assertIsNotNone(p.returncode)          # killed and reaped
+        self.assertEqual(p.returncode, -signal.SIGKILL)     # killed and reaped
         self.assertTrue(p.stdout.closed)
 
     def test_blocked_reader(self):
-        from taxjson.lib.cra_slips import _read_capped
         p = _child("import time; time.sleep(30)")
-        start = time.monotonic()
-        self.assertEqual(_read_capped(p, 100, 0.5), (None, False))
-        self.assertLess(time.monotonic() - start, 10)
-        self.assertIsNotNone(p.returncode)
+        self.assertEqual(self._read(p, 100, 0.5), (None, False))
+        self.assertEqual(p.returncode, -signal.SIGKILL)
         self.assertTrue(p.stdout.closed)
 
     def test_oversize_output(self):
-        from taxjson.lib.cra_slips import _read_capped
         p = _child("import sys, time\nsys.stdout.write('x' * 300000)\n"
                    "sys.stdout.flush()\ntime.sleep(30)")
-        start = time.monotonic()
-        out, over = _read_capped(p, 1000, 20)
+        out, over = self._read(p, 1000, 20)
         self.assertTrue(over)
         self.assertEqual(len(out), 1000)
-        self.assertLess(time.monotonic() - start, 10)
-        self.assertIsNotNone(p.returncode)
+        self.assertEqual(p.returncode, -signal.SIGKILL)
         self.assertTrue(p.stdout.closed)
 
     def test_normal_exit(self):
-        from taxjson.lib.cra_slips import _read_capped
         p = _child("print('slip')")
-        self.assertEqual(_read_capped(p, 1000, 20), (b"slip\n", False))
+        self.assertEqual(self._read(p, 1000, 20), (b"slip\n", False))
         self.assertEqual(p.returncode, 0)
         self.assertTrue(p.stdout.closed)
 

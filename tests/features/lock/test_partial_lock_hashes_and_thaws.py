@@ -19,7 +19,7 @@ import json
 import os
 import sys
 import unittest
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 import _paths
 
@@ -60,8 +60,8 @@ def _settings(folder: Path) -> dict:
         "settings") or {}
 
 
-def _realized(folder: Path) -> float:
-    doc = json.loads(_ok_raw(tjs("-C", str(folder), "sum", "--json")))
+def _realized(folder: Path, **clock) -> float:
+    doc = json.loads(_ok_raw(tjs("-C", str(folder), "sum", "--json", **clock)))
     return sum(a["gain"] for a in doc["filing"]["accounts"])
 
 
@@ -70,21 +70,32 @@ def _ok_raw(r):
     return r.stdout
 
 
+def _clock(year: int) -> dict:
+    """What `tjs` is run with to read 15 November of `year`, noon, as today
+    (tests/_clockshift): a year that has not ended, with trades in January
+    and February behind it, on any day the suite runs. The test skipped
+    from 1 January to the end of February (backlog TJ-5629)."""
+    shim = _paths.TESTS / "_clockshift"
+    path = [str(shim), str(_paths.SRC)] + [
+        p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
+    return {"TAXJSON_TEST_CLOCK_AT": str(int(datetime(year, 11, 15, 12).timestamp())),
+            "PYTHONPATH": os.pathsep.join(path)}
+
+
 class TestPartialLockIsNotFrozen(unittest.TestCase):
-    """The year has not ended: the lock hashes, never copies."""
+    """The year has not ended: the lock hashes, never copies. Last year,
+    as of its 15 November."""
 
     def setUp(self):
-        today = date.today()
-        if today < date(today.year, 3, 1):
-            self.skipTest("needs trades earlier this year")
-        self.y = today.year
+        self.y = date.today().year - 1
+        self.clock = _clock(self.y)
         self.top = _project(self.y, _LATER.format(y=self.y, m="01"))
         self.d = self.top / str(self.y)
-        _ok(self, tjs("-C", str(self.d), "run", "--no-input"))
+        _ok(self, tjs("-C", str(self.d), "run", "--no-input", **self.clock))
 
     def test_later_trades_show_as_drift_and_reach_the_reclose(self):
         r = _ok(self, tjs("-C", str(self.d), "close-year", "--yes",
-                          "--force"))
+                          "--force", **self.clock))
         self.assertIn("has not ended", r.stdout + r.stderr)
         self.assertIn(f"nothing — {self.y} has not ended", r.stdout)
         # Nothing copied, taxjson.toml untouched.
@@ -99,27 +110,27 @@ class TestPartialLockIsNotFrozen(unittest.TestCase):
         self.assertIn("inputs/margin/trades.tt", fz["inputs"])
         locked = _lock(self.d, self.y)["totals"]["realized"]
         # Not a frozen year anywhere.
-        r = tjs("years", "--details", cwd=self.top)
+        r = tjs("years", "--details", cwd=self.top, **self.clock)
         self.assertNotIn("frozen copy", r.stdout + r.stderr)
 
         with open(self.top / "inputs" / "margin" / "trades.tt", "a") as f:
             f.write(_LATER.format(y=self.y, m="02").replace("ZZQF", "ZZQG"))
-        r = tjs("-C", str(self.d), "run", "--no-input")
+        r = tjs("-C", str(self.d), "run", "--no-input", **self.clock)
         self.assertIn(f"filed {self.y} DRIFTED", r.stdout + r.stderr)
-        self.assertAlmostEqual(_realized(self.d), locked + 500.0, delta=0.02)
-        r = tjs("-C", str(self.d), "check-filed")
+        self.assertAlmostEqual(_realized(self.d, **self.clock), locked + 500.0, delta=0.02)
+        r = tjs("-C", str(self.d), "check-filed", **self.clock)
         out = r.stdout + r.stderr
         self.assertEqual(r.returncode, 1, out)
         self.assertIn("changed since the partial lock was taken", out)
         self.assertIn(f"snapshot taken before {self.y} ended", out)
         self.assertNotIn("frozen copy", out)
 
-        _ok(self, tjs("-C", str(self.d), "close-year", "--yes", "--force"))
+        _ok(self, tjs("-C", str(self.d), "close-year", "--yes", "--force", **self.clock))
         self.assertAlmostEqual(
             _lock(self.d, self.y)["totals"]["realized"], locked + 500.0,
             delta=0.02)
         self.assertTrue(_lock(self.d, self.y)["frozen"]["partial"])
-        _ok(self, tjs("-C", str(self.d), "check-filed"))
+        _ok(self, tjs("-C", str(self.d), "check-filed", **self.clock))
 
 
 class TestPartialFreezeThawed(unittest.TestCase):

@@ -26,6 +26,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from taxjson.lib.checklist import RUN_UNFINISHED
 from taxjson.lib.dispatch import python_module_argv
 
 import _paths
@@ -49,8 +50,6 @@ _NO_RATE = (_RBC.splitlines(True)[0]
             + _LATER)
 # A sheltered account's export: its parse writes no cash events.
 _RBC_TFSA = _RBC.replace("99900099", "88800088")
-_NO_RECORD = ("no full `tjs run` recorded what the books in work/ were built from "
-              "(work/.inputs_fingerprint.json)")
 
 
 def _cli(root, *args):
@@ -180,7 +179,7 @@ class TestCashCommandsReadTheRunsEvents(unittest.TestCase):
         csv.write_text(_RBC + _LATER)
         self.addCleanup(self._run)
         self.addCleanup(csv.write_text, _RBC)
-        self._refused("the books in work/ are older than the inputs (changed: "
+        self._refused("inputs changed since the last full run (changed: "
                       "inputs/margin/rbc.csv)")
         r = _cli(self.root, "close-year")
         self.assertEqual(r.returncode, 1, r.stdout)
@@ -194,13 +193,14 @@ class TestCashCommandsReadTheRunsEvents(unittest.TestCase):
 
     def _no_record(self):
         """No record of the last full run; the books and the cash events are
-        refused by every command that reads them, close-year too; the
-        checklist's run-clean step says the last run did not finish one."""
+        refused by every command that reads them, close-year too, each
+        saying the last run did not finish one, as the checklist's run-clean
+        step does (TJ-5664: they said no full run was recorded)."""
         self.assertFalse((self.root / "work" / ".inputs_fingerprint.json").exists())
         step = self._fx_step("run-clean")
         self.assertEqual(step["status"], "attention", step)
         self.assertIn("the last `tjs run` did not finish a full run", step["detail"])
-        self._refused(_NO_RECORD)
+        self._refused(RUN_UNFINISHED)
         r = _cli(self.root, "close-year")
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("the last `tjs run` did not finish a full run", r.stderr)
@@ -241,7 +241,7 @@ class TestCashCommandsReadTheRunsEvents(unittest.TestCase):
         self._no_record()
         r = _cli(self.root, "form-export")
         self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertIn(_NO_RECORD, " ".join(r.stderr.split()))
+        self.assertIn(RUN_UNFINISHED, " ".join(r.stderr.split()))
         self._run()
         self._read()
 
@@ -251,7 +251,10 @@ class TestAUsLockClosedFromTheseBooksIsNoChange(unittest.TestCase):
     so after close-year `tjs cash` and `fx-cash --ledger v2` refused ("added:
     filed/ (locked years)") until another run. They read the lock as
     close-year does: one of the project's year closed from these books is no
-    change (cli/common `_refuse_cash_older_than_inputs`, `read_upto`)."""
+    change (cli/common `_refuse_cash_older_than_inputs`, `read_upto`). So do
+    the views' banner and `books_state`, and the checklist's run-clean step
+    (lib/checklist `_run_clean_inputs`: they named the lock until the next
+    run, backlog TJ-4377)."""
 
     def test_cash_reads_after_close_year(self):
         with tempfile.TemporaryDirectory() as td:
@@ -268,12 +271,36 @@ class TestAUsLockClosedFromTheseBooksIsNoChange(unittest.TestCase):
             r = _cli(root, "close-year", "--yes")
             self.assertEqual(r.returncode, 0, r.stderr[-1000:])
             self.assertTrue((root / "filed" / "2024.json").is_file())
-            # (The books' banner still names the lock: the run-clean step
-            # reads it with no read_upto.)
             for argv in (("cash", "all"), ("fx-cash", "--ledger", "v2")):
                 r = _cli(root, *argv)
                 self.assertEqual(r.returncode, 0, (argv, r.stderr))
-                self.assertNotIn("older than the inputs", r.stderr, argv)
+                self.assertNotIn("error:", r.stderr, argv)
+                self.assertNotIn("locked years", r.stderr, argv)
+            # The banner and the documents' books_state: no change either.
+            r = _cli(root, "sum")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertNotIn("not the clean result", r.stderr)
+            self.assertNotIn("locked years", r.stderr)
+            r = _cli(root, "sum", "--json")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(json.loads(r.stdout)["books_state"], {"clean": True, "problems": []})
+            r = _cli(root, "checklist", "--run", "--only", "run-clean", "--json")
+            step, = [s for s in json.loads(r.stdout)["steps"] if s["id"] == "run-clean"]
+            self.assertEqual((step["status"], step["problems"]), ("done", []), step)
+            # A lock of the year closed from other books is a change still,
+            # to the views as to the refusals.
+            lock = root / "filed" / "2024.json"
+            doc = json.loads(lock.read_text(encoding="utf-8"))
+            doc["frozen"]["books"] = {k: "0" * 64 for k in doc["frozen"]["books"]}
+            lock.write_text(json.dumps(doc), encoding="utf-8")
+            r = _cli(root, "gains", "--json")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            state = json.loads(r.stdout)["books_state"]
+            self.assertEqual([p["kind"] for p in state["problems"]], ["inputs-changed"], state)
+            self.assertIn("filed/ (locked years)", state["problems"][0]["text"])
+            r = _cli(root, "sum")
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertIn("filed/ (locked years)", r.stderr)
 
 
 class TestTheSidecarsAreCheckedAgainstTheRun(unittest.TestCase):

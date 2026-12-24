@@ -103,7 +103,7 @@ class _Patched(unittest.TestCase):
         return root
 
     def fetch(self, root, *argv):
-        from taxjson.cli import setup as cli_setup
+        from taxjson.cli import fetch as cli_fetch
         p = argparse.ArgumentParser()
         p.add_argument("account", nargs="*")
         for flag in ("--list", "--json", "--dry-run"):
@@ -116,7 +116,7 @@ class _Patched(unittest.TestCase):
         code = 0
         with redirect_stdout(out), redirect_stderr(err):
             try:
-                cli_setup.cmd_fetch(args)
+                cli_fetch.cmd_fetch(args)
             except SystemExit as e:
                 code = e.code if isinstance(e.code, int) else 1
                 if not isinstance(e.code, int) and e.code is not None:
@@ -377,6 +377,15 @@ class TestRequestFolders(_Patched):
         self.assertEqual(req.inputs, top / "inputs")
         self.assertEqual(req.holdings, root / "holdings")
         self.assertTrue(req.shared_inputs)
+        # A download handed back is the core's one note of a file every
+        # year reads (cli/common `_shared_inputs_note`; TJ-5914).
+        from taxjson.pipeline import run_state
+        err = io.StringIO()
+        with redirect_stderr(err), redirect_stdout(err):
+            run_state.current.shown.clear()
+            req.shared_write(top / "inputs" / "a" / "x.csv")
+        self.assertIn("tjs fetch: note: ../inputs/a/x.csv is in the exports folder every "
+                      "year's project shares: it applies to every year", err.getvalue())
 
 
 class TestCoreHoldsNoBrokerClient(unittest.TestCase):

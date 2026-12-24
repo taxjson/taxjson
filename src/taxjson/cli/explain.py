@@ -9,12 +9,15 @@ from taxjson.project.settings import Settings, settings_of
 from taxjson.lib import project_layout as _PL
 from taxjson.lib.account_list import (
     AccountListError, is_account_list, parse_accounts,
-    refusal as account_list_refusal,
+    refusal as account_list_refusal, reserved_name, reserved_name_text,
+    unknown_accounts_text,
 )
 from taxjson.lib.project_layout import _audit_source_files
 from taxjson.lib.out import exit_text
 from taxjson.lib import out as _out
-from taxjson.lib.pipeline import income_dating_flags, option_timing_flags
+from taxjson.lib.engine_flags import engine_flags
+from taxjson.lib.pipeline import option_timing_flags
+from taxjson.lib.run_problems import RunProblem
 from taxjson.model.result import GainRow, Holding
 from taxjson.model import money as M
 from taxjson.lib.report_fmt import fmt_money
@@ -27,24 +30,29 @@ from taxjson.cli.common import (
     _no_wash_checkable, _not_applicable, _os_path_lexists, _real_world_legs,
     _refuse_us_crypto_account, _require_books, _require_listed,
     _sheltered_expected, _taxable_equity_account_names,
-    _warn_accounts_without_books, _warn_artifact_year,
+    _warn_accounts_without_books,
 )
+from taxjson.cli.books_checks import (_books_to_judge, _say_years, _warn_artifact_year,
+                                     _year_run_state, note_books)
 from taxjson.pipeline.config import (
     load_settings,
     _country, _no_project_message, _use_project_ticker_map, load_config,
 )
 from taxjson.pipeline.inputs import (
-    _home_currency, _loss_override_flags, _normalize_country, _tax_date,
+    _home_currency, _normalize_country, _tax_date,
 )
 from taxjson.pipeline.messages import _details, _die, _die_input
-from taxjson.pipeline.sanity import _json_out, _project_file, cmd_sanity
+from taxjson.pipeline.sanity import _project_file, cmd_sanity
+from taxjson.lib.json_contract import said_by
+from taxjson.lib.json_out import json_out
 from taxjson.pipeline.stages import (
-    _locked_year_flags, _missing_history_arg,
+    _missing_history_arg,
     _read_work_doc, OWN_MOVES_SUFFIX,
 )
 from taxjson.pipeline.tools import _cmd
 from taxjson.lib.numeric import nonneg_float_arg as _nonneg_float_arg
 from taxjson.lib.cli_diag import tax_year as _tax_year_arg
+from taxjson.lib.exit_codes import EXIT_FAILURE, EXIT_INPUT, EXIT_OK
 
 # The commands' print() calls (PLAN step 15): the ops of a live exact Doc,
 # `out.Doc(exact=True, width_=0, live=True)`, each printed when it is added
@@ -72,7 +80,7 @@ def cmd_tax_logic(args: argparse.Namespace) -> None:
     page = _out.Doc(exact=True, width_=0, live=True)
     try:
         if getattr(args, "json", False):
-            _json_out({"country": country, "year": settings.year,
+            json_out({"country": country, "year": settings.year,
                        "sections": [{"title": t, "rules": r}
                                     for t, r in sections(country, settings)],
                        "rule_ids": [
@@ -80,7 +88,7 @@ def cmd_tax_logic(args: argparse.Namespace) -> None:
                                {"id": r.id, "text": r.text,
                                 "continues": r.cont} for r in rs]}
                            for t, rs in rule_sections(country, settings)]},
-                      schema="tax-logic")
+                      schema="tax-logic", said=said_by(args))
             return
         page.line(render(country, settings, ids=getattr(args, "ids", False)))
     except (CountryError, ValueError) as e:
@@ -106,12 +114,12 @@ def cmd_spinoffs(args: argparse.Namespace) -> None:
         _die(str(e))
     page = _out.Doc(exact=True, width_=0, live=True)
     if getattr(args, "json", False):
-        _json_out(doc, schema="spinoffs")
+        json_out(doc, schema="spinoffs", said=said_by(args))
     else:
         for ln in render_spinoffs(doc):
             page.line(ln)
     if any(s["flags"] and not s["sheltered"] for s in doc["spinoffs"]):
-        raise SystemExit(1)
+        raise SystemExit(EXIT_FAILURE)
 
 
 def cmd_splits(args: argparse.Namespace) -> None:
@@ -132,12 +140,12 @@ def cmd_splits(args: argparse.Namespace) -> None:
         _die(str(e))
     page = _out.Doc(exact=True, width_=0, live=True)
     if getattr(args, "json", False):
-        _json_out({"splits": items}, schema="splits")
+        json_out({"splits": items}, schema="splits", said=said_by(args))
     else:
         for ln in render_splits(items):
             page.line(ln)
     if any("TWICE?" in s["flags"] for s in items):
-        raise SystemExit(1)
+        raise SystemExit(EXIT_FAILURE)
 
 
 def cmd_journals(args: argparse.Namespace) -> None:
@@ -173,12 +181,12 @@ def cmd_journals(args: argparse.Namespace) -> None:
                                   if j["pending"]])
     page = _out.Doc(exact=True, width_=0, live=True)
     if getattr(args, "json", False):
-        _json_out(doc, schema="journals")
+        json_out(doc, schema="journals", said=said_by(args))
     else:
         for ln in render(doc, pending=args.pending):
             page.line(ln)
     if args.pending and doc["pending"]:
-        raise SystemExit(1)
+        raise SystemExit(EXIT_FAILURE)
 
 
 def cmd_renames(args: argparse.Namespace) -> None:
@@ -217,13 +225,13 @@ def cmd_renames(args: argparse.Namespace) -> None:
                        late=[x for x in doc["late"]
                              if x["resolution"] == "unresolved"],
                        undated=[])
-        _json_out(doc, schema="renames")
+        json_out(doc, schema="renames", said=said_by(args))
     else:
         _no_notes = run_notes_missing(root, doc)
         for ln in render(doc, pending=pending) + ([_no_notes] if _no_notes else []):
             page.line(ln)
     if doc["unresolved"] or (pending and doc["pending"]):
-        raise SystemExit(1)
+        raise SystemExit(EXIT_FAILURE)
 
 
 def cmd_check_dates(args: argparse.Namespace) -> None:
@@ -258,12 +266,12 @@ def cmd_check_dates(args: argparse.Namespace) -> None:
                                      "check-dates", "parsed source")
     page = _out.Doc(exact=True, width_=0, live=True)
     if getattr(args, "json", False):
-        _json_out(doc, schema="check-dates")
+        json_out(doc, schema="check-dates", said=said_by(args))
     else:
         for ln in render(doc, show_all=args.all, details=_details(args)):
             page.line(ln)
     if doc["errors"]:
-        raise SystemExit(1)
+        raise SystemExit(EXIT_FAILURE)
 
 
 def _tt_path_item(item: str) -> bool:
@@ -326,9 +334,24 @@ def cmd_check_tt(args: argparse.Namespace) -> None:
     file and line (lib/check_tt) — the run stops at the first. With no
     item, the project's accounts; an account name, its files; a path,
     that file (`--account` names the account it is read as). Exit 1 on
-    a line the run would refuse; nothing is written."""
+    a line the run would refuse; nothing is written. A project's books are
+    read for an option's INKIND total only (work/'s transfer rows give its
+    contract size: lib/check_tt `_row_sizes`), and they decide whether a
+    total that disagrees is an error or a warning: each project is checked
+    before that read, its state said in the document's `books_state` and
+    in the lines it bears on, not as the views' banner (its BOOKS_STATE
+    entry, `quiet`; backlog TJ-5850)."""
     from taxjson.lib import check_tt as CT
     root = Path(args.dir).resolve()
+    read: List[Path] = []
+    years: List[Tuple[Path, Dict[str, Any], List[RunProblem]]] = []
+
+    def before_books(proj: Path) -> None:
+        # Each project once, before the first read of its books.
+        if proj not in read:
+            read.append(proj)
+            if _books_to_judge(proj):
+                years.append((proj, *_year_run_state(proj)))
     items = list(args.items or [])
     paths = [i for i in items if _tt_path_item(i)]
     names = _tt_account_names([i for i in items if i not in paths])
@@ -354,7 +377,8 @@ def cmd_check_tt(args: argparse.Namespace) -> None:
                        + ". A file is named by its path (ending in .tt).")
         # `names` is empty only when no ACCOUNT item was given (a comma
         # item gives its names or is refused): every account's files.
-        doc = CT.check_project(root, accounts, only=names if names else None)
+        doc = CT.check_project(root, accounts, only=names if names else None,
+                               before_books=before_books)
     else:
         doc = {"files": [], "problems": [], "lines": 0, "rows": 0,
                "events": 0, "errors": 0, "warnings": 0}
@@ -366,19 +390,25 @@ def cmd_check_tt(args: argparse.Namespace) -> None:
             crypto = False
         more = CT.check_paths(files, account=getattr(args, "account", None),
                               crypto=crypto, shown=paths,
-                              root=root if _PL.has_config(root) else None)
+                              root=root if _PL.has_config(root) else None,
+                              before_books=before_books)
         for k in ("files", "problems"):
             doc[k] = doc[k] + more[k]
         for k in ("lines", "rows", "events", "errors", "warnings"):
             doc[k] += more[k]
+    if read:
+        # In its document, never as the views' banner: it prints no figure,
+        # and the state bears on an option's INKIND line only, which says it
+        # itself (lib/check_tt `_refuse_inkind_total`; its entry's `quiet`).
+        note_books(args, _say_years(years, read == [root], root, str(args.dir), banner=False))
     page = _out.Doc(exact=True, width_=0, live=True)
     if getattr(args, "json", False):
-        _json_out(doc, schema="check-tt")
+        json_out(doc, schema="check-tt", said=said_by(args))
     else:
         for ln in CT.render(doc):
             page.line(ln)
     if doc["errors"]:
-        raise SystemExit(1)
+        raise SystemExit(EXIT_FAILURE)
 
 
 def cmd_edge_cases(args: argparse.Namespace) -> None:
@@ -410,7 +440,7 @@ def cmd_edge_cases(args: argparse.Namespace) -> None:
         # silent "None." or a traceback (audit A2-1199, A2-0697).
         _die(str(e))
     if getattr(args, "json", False):
-        _json_out(doc, schema="edge-cases")
+        json_out(doc, schema="edge-cases", said=said_by(args))
         return
     page = _out.Doc(exact=True, width_=0, live=True)
     for line in render_text(doc, details=_details(args)):
@@ -680,7 +710,7 @@ def cmd_wash_sales(args: argparse.Namespace) -> None:
     def _cents(values) -> float:
         return M.shown(sum(M.shown(x, 2) for x in values), 2)
     if getattr(args, "json", False):
-        _json_out({"rows": [dict(t, account=acct)
+        json_out({"rows": [dict(t, account=acct)
                             for _d, acct, t in rows],
                    "totals": {"denied": _cents(denied_by_row),
                               # The engine's total rounded once: what
@@ -692,7 +722,7 @@ def cmd_wash_sales(args: argparse.Namespace) -> None:
                    "basis": _basis_label(root, resolved),
                    "manual_check_flags": sorted(flags),
                    **({"filing_positions": _positions}
-                      if _positions else {})}, schema="wash-sales")
+                      if _positions else {})}, schema="wash-sales", said=said_by(args))
         return
 
     # The rule's own name: never "wash sale" in a Canadian project
@@ -758,6 +788,34 @@ def _wash_table_scope(root: Path, names: Optional[Tuple[str, ...]],
     return keep, {a: p for a, p in resolved.items() if a not in left}
 
 
+def _refuse_book_of_no_account(root: Path, cache: Path,
+                               names: Tuple[str, ...]) -> None:
+    """`tjs wash-sales NAME --explain`: the book of a NAME that is no
+    account is never handed to the trace, which reads a book as a
+    taxable account's (backlog TJ-5690).
+    - `sheltered` (lib/account_list `reserved_name`: the registered
+      accounts' combined sheltered_base.json, a name the config check
+      refuses for an account) is refused whatever taxjson.toml says and
+      whether or not work/ has the book: exit 2 alone, exit 1 in a list
+      (as every refusal of a list; with [accounts], the list's own check
+      has refused it already).
+    - One other NAME [accounts] does not have while work/ has a book of
+      that name (a removed account's): refused as the other commands
+      refuse one name not in [accounts] (exit 2, the accounts named; in
+      a list: lib/account_list, exit 1). A NAME with no book is
+      _explain_wash_sales' to say ("no NAME_base.json in work/ … or
+      check the name"), and a project with no [accounts] refuses no
+      other name here: whose books work/ holds is not known."""
+    acfg = accounts_of(load_config(root, missing_ok=True))
+    reserved = [n for n in names if reserved_name(n)]
+    if reserved:
+        (_die_input if len(names) == 1 else _die)(
+            reserved_name_text(reserved[0], acfg))
+    if (len(names) == 1 and acfg and names[0] not in acfg
+            and (cache / f"{names[0]}_base.json").exists()):
+        _die_input(unknown_accounts_text(names, acfg))
+
+
 def _explain_scope(root: Path, cache: Path,
                    names: Optional[Tuple[str, ...]]
                    ) -> Optional[Tuple[str, ...]]:
@@ -768,8 +826,13 @@ def _explain_scope(root: Path, cache: Path,
     Info: line). A list of only sheltered accounts is nothing to trace
     (exit 0, as for one: CA-ACB-05); of only US crypto accounts,
     _refuse_us_crypto_account's (in _explain_wash_sales: exit 0, as for
-    one); of both kinds only, nothing to check (exit 0). One name, or
-    none, is _explain_wash_sales' own to check. Returns the names."""
+    one); of both kinds only, nothing to check (exit 0). A name that
+    is no account (`sheltered` always; one other name with a book of
+    that name in work/) is refused first (_refuse_book_of_no_account);
+    the rest of one name, or none, is _explain_wash_sales' own to
+    check. Returns the names."""
+    if names:
+        _refuse_book_of_no_account(root, cache, names)
     if names is None or len(names) < 2:
         return names
     _require_listed(names, [n for n in names
@@ -792,7 +855,7 @@ def _explain_scope(root: Path, cache: Path,
         ).para("Their own sales are kept out of the filing totals, so none "
                "is denied. Their purchases can deny a taxable account's "
                "loss: `tjs wash-sales --explain` traces those.").print()
-    raise SystemExit(0)
+    raise SystemExit(EXIT_OK)
 
 
 def _explain_wash_sales(root: Path, cache: Path,
@@ -823,7 +886,7 @@ def _explain_wash_sales(root: Path, cache: Path,
                        "so none is denied. Its purchases can deny a "
                        "taxable account's loss: `tjs wash-sales "
                        "--explain` traces those.").print()
-            raise SystemExit(0)
+            raise SystemExit(EXIT_OK)
         _refuse_us_crypto_account(root, account, "tjs wash-sales")
     else:
         names = _taxable_equity_account_names(root)
@@ -871,14 +934,14 @@ def _explain_wash_sales(root: Path, cache: Path,
                    "A registered account's buy can deny a loss for good, "
                    "so a trace without them can contradict the table. "
                    "Run `tjs run` first to rebuild it.")
-    # Same missing-history openings as the pipeline, so traces match the
-    # books.
-    mh_file = _missing_history_arg(root)
-    if mh_file is not None:
-        common += ["--incomplete-history", str(mh_file)]
-    common += option_timing_flags(settings)
-    common += income_dating_flags(settings)
-    common += _loss_override_flags(cache)
+    # The run's flags (lib/engine_flags `engine_flags`, the one builder), so
+    # traces match the books: the option timing, the income dating, the
+    # ALLOWLOSS positions, the missing-history openings. `account=None`:
+    # the taxable books (taxjson-explain reads a book as a taxable
+    # account's); `root=None`: a trace shows no filed year's comparison,
+    # and taxjson-explain has no flag for the locks.
+    common += engine_flags(settings, None, root=None, cache=cache,
+                           mh=_missing_history_arg(root))
     # The table lists the named accounts' denials only; the merged book
     # below keeps the other accounts as context, so the trace shows
     # only their dispositions too (backlog TJ-0413): one repeatable
@@ -912,9 +975,7 @@ def _explain_wash_sales(root: Path, cache: Path,
     groups = ([equity] if equity else []) + (
         [crypto] if crypto and _crypto_blend
         else [[c] for c in crypto])
-    import os as _os
     import tempfile as _tf
-    from taxjson.pipeline.dispatch import run_cmd as _run_cmd
     _usa = _country(settings) in ("us", "usa")
     page = _out.Doc(exact=True, width_=0, live=True)
     page.line(f"{'WASH SALES' if _usa else 'SUPERFICIAL LOSSES'} — how each denial was "
@@ -922,47 +983,59 @@ def _explain_wash_sales(root: Path, cache: Path,
               + (f", tax year {settings.year}" if isinstance(settings.year, int) else ""))
     page.blank()
     sys.stdout.flush()
-    rc = 0
-    # Each book's explain exits _NO_MATCH (silently) when it has no
-    # denial; the note is said once, only when no book had one — a
-    # crypto book with none printed "no matching gains found" under
-    # the equity book's real denial.
-    _NO_MATCH = 3
+    rc = EXIT_OK
+    # Each book's explain says in its --matched-accounts file (silently)
+    # that it has no denial (`_none_matched`: an exit code, 3, said it,
+    # backlog TJ-5892); the note is said once, only when no book had one — a
+    # crypto book with none printed "no matching gains found" under the
+    # equity book's real denial.
+    _mdir = Path(_tf.mkdtemp(prefix="tjs-explain-"))
     matched = False
-    for grp in groups:
-        target, tmp = grp[0], None
-        if len(grp) > 1:
-            _check_books_before_merge(grp)
-            fd, name = _tf.mkstemp(prefix="taxjson_explain_",
-                                   suffix=".json")
-            _os.close(fd)
-            tmp = Path(name)
-            res = _run_cmd(_cmd("taxjson-merge") + [str(b) for b in grp],
-                           capture_output=True)
-            if res.returncode != 0:
-                tmp.unlink(missing_ok=True)
-                sys.exit(exit_text(f"tjs wash-sales: could not merge the "
-                                   f"taxable base books: "
-                                   f"{_child_error(res.stderr)}"))
-            tmp.write_text(res.stdout, encoding="utf-8")
-            target = tmp
-        try:
-            # Each trace block self-identifies its account, so no
-            # per-file header is needed.
-            proc = _run_cmd(_cmd("taxjson-explain") + common
-                            + ["--no-match-status", str(_NO_MATCH),
-                               str(target)])
-            if proc.returncode == _NO_MATCH:
-                continue
-            matched = True
-            rc = proc.returncode or rc
-        finally:
-            if tmp is not None:
-                tmp.unlink(missing_ok=True)
+    try:
+        for _i, grp in enumerate(groups):
+            code = _explain_group(grp, common, _mdir / f"{_i}.txt")
+            if code is not None:
+                matched = True
+                rc = code or rc
+    finally:
+        import shutil
+        shutil.rmtree(_mdir, ignore_errors=True)
     if not matched:
         emit_line("tjs wash-sales: note: no matching gains found",
                   file=sys.stderr)
     raise SystemExit(rc)
+
+
+def _explain_group(grp: List[Path], common: List[str], said: Path) -> Optional[int]:
+    """`tjs wash-sales --explain`: taxjson-explain over one group of books
+    (several merged first): its exit code, or None when no gain of it
+    matched (its --matched-accounts file `said` says so: `_none_matched`)."""
+    import os as _os
+    import tempfile as _tf
+    from taxjson.pipeline.dispatch import run_cmd as _run_cmd
+    target, tmp = grp[0], None
+    if len(grp) > 1:
+        _check_books_before_merge(grp)
+        fd, name = _tf.mkstemp(prefix="taxjson_explain_", suffix=".json")
+        _os.close(fd)
+        tmp = Path(name)
+        res = _run_cmd(_cmd("taxjson-merge") + [str(b) for b in grp], capture_output=True)
+        if res.returncode != 0:
+            tmp.unlink(missing_ok=True)
+            sys.exit(exit_text(f"tjs wash-sales: could not merge the "
+                               f"taxable base books: "
+                               f"{_child_error(res.stderr)}"))
+        tmp.write_text(res.stdout, encoding="utf-8")
+        target = tmp
+    try:
+        # Each trace block self-identifies its account, so no
+        # per-file header is needed.
+        proc = _run_cmd(_cmd("taxjson-explain") + common
+                        + ["--matched-accounts", str(said), str(target)])
+        return None if _none_matched(said) else proc.returncode
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 
 def _audit_diag(kind: str, text: str) -> None:
@@ -1071,18 +1144,18 @@ def _audit_flags(settings: Settings, year: Any, root: Path, tax_date: str, count
             # The .tt RENAME line a ticker change's row came from
             # (backlog TJ-0359).
             fl += ["--dated-events", str(cache / _DE_STATE)]
-        if mh_file is not None:
-            fl += ["--incomplete-history", str(mh_file)]
-        fl += _timing_flags
-        # The project's income-dating overrides, as the run applied
-        # them (re-audit A2-0033: the trust ROC record date).
-        fl += income_dating_flags(settings)
-        # ...and its filing positions against the loss rule (ALLOWLOSS).
-        fl += _loss_override_flags(root / "work")
-        # ...and its filed years for the same saved-versus-corrected
-        # comparisons as the run (US-WASH-22). The adjustment stays
-        # in the replacement sale's legal year. Canada: none.
-        fl += _locked_year_flags(root, settings)
+        # The run's flags (lib/engine_flags `engine_flags`, the one builder):
+        # the project's income-dating overrides, as the run applied them
+        # (re-audit A2-0033: the trust ROC record date); its filing
+        # positions against the loss rule (ALLOWLOSS); its filed years for
+        # the same saved-versus-corrected comparisons as the run
+        # (US-WASH-22: the adjustment stays in the replacement sale's legal
+        # year; Canada: none); the missing history. `timing`: a locked
+        # year's recorded option timing, found above (the project's
+        # otherwise). `account=None`: `tjs audit` walks the taxable books
+        # only, and says a US crypto book's --no-wash per book below.
+        fl += engine_flags(settings, None, root=root, cache=root / "work",
+                           mh=mh_file, timing=_timing_flags)
         for sym in getattr(args, "symbol", None) or []:
             fl += ["--symbol", sym]
         if getattr(args, "gain_id", None):
@@ -1101,10 +1174,19 @@ def _audit_flags(settings: Settings, year: Any, root: Path, tax_date: str, count
             # Essentials first (docs/output-style.md): the rounding
             # note is the --details view.
             fl.append("--brief")
-        # "Nothing matched" is decided across ALL invocations below.
-        fl += ["--no-match-rc", "3"]
+        # "Nothing matched" is decided across ALL invocations below, by
+        # each one's --matched-accounts file (AUDIT_NO_MATCH: TJ-5892).
         return fl
     return common_flags
+
+
+def _audit_check_file(cache: Path, name: str) -> Optional[Path]:
+    """The gains file account `name`'s recomputation ties to: the one the
+    views read (lib/report_model `resolve_gains_files`: its wash-adjusted
+    file, else its plain gains; never a wash file no stage of the project
+    writes, TJ-6219), None without one."""
+    from taxjson.lib.report_model import resolve_gains_files
+    return resolve_gains_files(cache, name, warn_stale=False).get(name)
 
 
 def _audit_invocations(crypto: List[str], crypto_group: List[str], root: Path,
@@ -1207,10 +1289,8 @@ def _audit_invocations(crypto: List[str], crypto_group: List[str], root: Path,
                 fl += ["--source", str(src)]
             if (cache / f"{n}_filled.json").exists():
                 fl += ["--filled", str(cache / f"{n}_filled.json")]
-            chk = cache / f"{n}_gains_wash.json"
-            if not chk.exists():
-                chk = cache / f"{n}_gains.json"
-            if chk.exists():
+            chk = _audit_check_file(cache, n)
+            if chk is not None:
                 fl += ["--check", str(chk)]
         invocations.append((fl, cleanup, [n for n in names if n not in missing]))
 
@@ -1243,10 +1323,8 @@ def _audit_invocations(crypto: List[str], crypto_group: List[str], root: Path,
         if (cache / f"{n}_filled.json").exists():
             # Crypto rows priced by fill-crypto-prices (R1-271).
             fl += ["--filled", str(cache / f"{n}_filled.json")]
-        chk = cache / f"{n}_gains_wash.json"
-        if not chk.exists():
-            chk = cache / f"{n}_gains.json"
-        if chk.exists():
+        chk = _audit_check_file(cache, n)
+        if chk is not None:
             fl += ["--check", str(chk)]
         invocations.append((fl, None, [n]))
     return invocations, _uncovered, _pending, _held_back
@@ -1277,50 +1355,57 @@ def _audit_report(_held_back: List[str], _pending: List[str],
     if not invocations:
         _die("no computed books in work/ — run `tjs run` first.")
 
-    rc = 0
+    rc = EXIT_OK
     no_match = 0
     _printed_groups = 0
     json_docs: List[Dict[str, Any]] = []
-    _stop: Optional[int] = None         # the book whose audit stopped (exit 2)
+    # The book whose audit stopped: an input it cannot read (exit 2,
+    # wherever it is read: the walk's --matched-accounts file is written
+    # before the --filled book is read), or a book the run refuses (exit
+    # VIEW_REFUSED, the run's 1: TJ-5645), told from a failed check's 1 (the
+    # next book is audited) by how the file says the audit ended: only one
+    # that made every check goes on (taxjson_audit `read_matched`,
+    # AUDIT_CHECKED; backlog TJ-5878: it read the file's absence, and a crash
+    # after the walk read as a failed check).
+    _stop: Optional[int] = None
     page = _out.Doc(exact=True, width_=0, live=True)
-    _mdir = Path(tempfile.mkdtemp(prefix="tjs-audit-")) if listed else None
+    _mdir = Path(tempfile.mkdtemp(prefix="tjs-audit-"))
     matched: List[str] = []
+
     try:
         for _i, (fl, _cl, _ns) in enumerate(invocations):
-            cmd = _cmd("taxjson-audit") + fl + (
-                [] if _mdir is None
-                else ["--matched-accounts", str(_mdir / f"{_i}.txt")])
+            cmd = _cmd("taxjson-audit") + fl + [
+                "--matched-accounts", str(_mdir / f"{_i}.txt")]
             if getattr(args, "json", False):
                 res = _run(cmd + ["--json"], capture_output=True)
                 if res.stderr:
                     sys.stderr.write(res.stderr)
-                if res.returncode == 3:
+                if _none_matched(_mdir / f"{_i}.txt"):
                     no_match += 1
                     continue
-                if res.returncode == 2:
-                    # An input the audit cannot read: its own one line
-                    # above says which; the same exit code as the text
-                    # mode, and the next book would only repeat it
-                    # (re-audit A2-0796).
-                    rc, _stop = 2, _i
+                if _audit_stopped(_mdir, _i, res.returncode):
+                    # Its own error above says why; the same exit code as
+                    # the text mode, and the next book would only repeat an
+                    # input's (re-audit A2-0796).
+                    rc, _stop = max(rc, res.returncode), _i
                     break
                 try:
                     json_docs.append(_json.loads(res.stdout))
                 except ValueError:
                     _die(f"taxjson-audit produced no JSON "
                          f"(rc={res.returncode}).")
-                rc = max(rc, res.returncode or 0)
+                rc = max(rc, res.returncode or EXIT_OK)
             else:
                 if _printed_groups:
                     page.blank()            # one blank line between groups
                     sys.stdout.flush()
                 _printed_groups += 1
                 res = _run(cmd)
-                if res.returncode == 3:
+                if _none_matched(_mdir / f"{_i}.txt"):
                     no_match += 1
                     continue
-                rc = max(rc, res.returncode or 0)
-                if res.returncode == 2:
+                rc = max(rc, res.returncode or EXIT_OK)
+                if _audit_stopped(_mdir, _i, res.returncode):
                     _stop = _i
                     break               # (A2-0796: printed once)
     finally:
@@ -1370,7 +1455,7 @@ def _audit_report(_held_back: List[str], _pending: List[str],
             f"{_pending_head}; decide them (`tjs elections --pending`), "
             f"then `tjs run`.")
     if coverage_failures:
-        rc = max(rc, 1)
+        rc = max(rc, EXIT_FAILURE)
     if getattr(args, "json", False):
         doc = _merge_audit_json(json_docs, base_currency, country)
         doc["not_audited"] = not_audited
@@ -1379,7 +1464,7 @@ def _audit_report(_held_back: List[str], _pending: List[str],
         # The merged document's own number: one book's taxjson-audit
         # document comes back whole, with that output's (lib/json_contract).
         doc.pop("schema_version", None)
-        _json_out(doc, schema="audit")
+        json_out(doc, schema="audit", said=said_by(args))
     elif not _details(args) and not rc:
         from taxjson.lib.out import details_hint as _dh
         page.line(_dh("tjs audit --details",
@@ -1393,19 +1478,41 @@ def _audit_report(_held_back: List[str], _pending: List[str],
         raise SystemExit(rc)
 
 
-def _audit_matched(mdir: Optional[Path]) -> List[str]:
+def _none_matched(said: Path) -> bool:
+    """A taxjson-audit or taxjson-explain run's --matched-accounts file
+    `said` says its filters matched nothing (bin/taxjson_audit
+    AUDIT_NO_MATCH): said in the file, never by an exit code (backlog
+    TJ-5892: a private 3, the table's "elections required")."""
+    from taxjson.bin.taxjson_audit import AUDIT_NO_MATCH, read_matched
+    return read_matched(said)[0] == AUDIT_NO_MATCH
+
+
+def _audit_ended(mdir: Path, i: int) -> Optional[str]:
+    """How the audit of book `i` ended, by its --matched-accounts file in
+    `mdir` (taxjson_audit `read_matched`); None with no file."""
+    from taxjson.bin.taxjson_audit import read_matched
+    return read_matched(mdir / f"{i}.txt")[0]
+
+
+def _audit_stopped(mdir: Path, i: int, code: int) -> bool:
+    """The audit of book `i` stopped (exit `code`): an input it cannot read
+    (exit 2), or any other failure before every check was made (its file
+    does not say AUDIT_CHECKED: a refused book, a crash); a failed check's 1
+    goes on to the next book."""
+    from taxjson.bin.taxjson_audit import AUDIT_CHECKED
+    return code == EXIT_INPUT or (code != EXIT_OK and _audit_ended(mdir, i) != AUDIT_CHECKED)
+
+
+def _audit_matched(mdir: Path) -> List[str]:
     """The accounts taxjson-audit's --matched-accounts files in `mdir`
     name, one a line (each computation's dispositions the filters
-    kept), the folder removed; [] for none (no list given)."""
-    if mdir is None:
-        return []
+    kept), the folder removed."""
     import shutil
+    from taxjson.bin.taxjson_audit import read_matched
     out: List[str] = []
     for f in sorted(mdir.glob("*.txt")):
-        try:
-            out += f.read_text(encoding="utf-8").splitlines()
-        except (OSError, ValueError):
-            continue        # (that computation's accounts: said as unmatched)
+        # (one that cannot be read: that computation's accounts, said as unmatched)
+        out += read_matched(f)[1]
     shutil.rmtree(mdir, ignore_errors=True)
     return out
 
@@ -1528,8 +1635,9 @@ def _audit_scope(names: Tuple[str, ...], taxable: Dict[str, Any],
 def _stopped_at(invocations: List[Tuple[List[str], Optional[Path], List[str]]],
                 stop: Optional[int]) -> Tuple[List[Dict[str, str]], List[str]]:
     """What `tjs audit` left unaudited when a book's audit stopped at an
-    error (exit 2: an input it cannot read; A2-0796 stops there, as an
-    input every book shares would repeat its line): that book's accounts
+    error (an input it cannot read, exit 2; A2-0796 stops there, as an
+    input every book shares would repeat its line; a book the run refuses,
+    exit 1, TJ-5645): that book's accounts
     (`stopped`) and the later books' (`not_reached`), as `not_audited`
     entries and one coverage line, so the text, `--json` and the exit
     status name them (backlog TJ-3007, TJ-3014 to TJ-3016)."""
@@ -1564,7 +1672,7 @@ def _merge_audit_json(docs: List[Dict[str, Any]], base_currency: str,
         # Books whose events carry no amount keep their own totals.
         # The audit's own sums (backlog TJ-3019).
         if events and all(ev_key in e for e in events):
-            return M.shown(of_events(events), 2)
+            return M.json_money(of_events(events, exact=True), 2)
         return M.shown(sum(float(d.get(doc_key) or 0.0) for d in docs), 2)
     out = {"base_currency": base_currency, "country": country,
            "events": events,

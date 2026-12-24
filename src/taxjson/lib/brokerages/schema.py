@@ -135,10 +135,36 @@ def _bad_number(v: Any) -> str:
 from taxjson.lib.markets_data import known_suffixes as _known_sfx  # noqa: E402
 KNOWN_SUFFIXES = _known_sfx()
 
-# The books' zero for a traded quantity (QTY_ZERO, the toolbox's since PLAN
-# step 14, imported above): a BUYSELL under it has no direction and is
-# refused.
+# The least a broker's row is booked with (QTY_ZERO, the toolbox's since PLAN
+# step 14, imported above): an export's BUYSELL under it is a parse artefact,
+# with no direction, and refused. A `.tt` line's is what the person wrote,
+# judged by its security's own zero (lib/pool_eps `pool_qty_eps`: a millionth
+# of a share, float noise of a coin): at or under it the .tt reader refuses
+# the line; over it, a coin's fill, the line is passed on as written and said
+# (`dust_words`, backlog TJ-6007), the run naming on the console what the
+# country's engine does with it (pipeline/diagnostics `dust_fate`).
 _QTY_EPS = QTY_ZERO
+# What is said of such a `.tt` line (lib/tt_format `_check_dust_trade`, the
+# row check here), and how the run finds it in the .tt stage's .diag.
+DUST_RE = re.compile(r"a trade of (?P<units>\S+) units of (?P<symbol>\S+), under "
+                     r"\S+ units \(the least a broker's row is booked with\)")
+
+
+def dust_words(qty: float, symbol: str) -> str:
+    """What is said of a trade of `qty` units of `symbol` over its own
+    zero and under QTY_ZERO (backlog TJ-6007)."""
+    return (f"a trade of {abs(qty):g} units of {symbol}, under {QTY_ZERO:g} "
+            f"units (the least a broker's row is booked with) — check the "
+            f"quantity")
+
+
+def no_direction(qty: float, symbol: str) -> bool:
+    """A trade quantity at or under its security's own zero (lib/pool_eps
+    `pool_qty_eps`): none, for the books, and so no direction."""
+    from taxjson.lib.pool_eps import pool_qty_eps
+    return abs(qty) <= pool_qty_eps(symbol, abs(qty))
+
+
 _MONEY_EPS = 0.005
 _PRICE_ZERO = 1e-9      # (lib/tt_format PRICE_ZERO: one figure)
 
@@ -192,6 +218,29 @@ def _negative_price(tx: Dict[str, Any], i: int, sym: str,
             f"contract (an F: or / symbol, not an option on one) trades "
             f"below 0 — correct the row in the export, or enter it as a "
             f".tt line and delete the row."]
+
+
+def _dust_trade(tx: Dict[str, Any], i: int, qty: float, errors: List[str],
+                warnings: List[str]) -> None:
+    """A BUYSELL under QTY_ZERO units (backlog TJ-6007). A `.tt` line's
+    over its security's own zero (`no_direction`) is an ATTENTION warning
+    (`dust_words`), as the .tt reader says it (lib/tt_format
+    `_check_dust_trade`), so the sort stage's check of the merged rows
+    never calls a line the books hold unbookable. An export's row, or a
+    line at or under that zero, is an error."""
+    sym = str(tx.get('symbol') or '')
+    if (str(tx.get('source') or '').lower().endswith('.tt')
+            and not no_direction(qty, sym)):
+        warnings.append(f"{ATTENTION_TAG}{_who(tx, i)}: {dust_words(qty, sym)}")
+        return
+    errors.append(
+        f"{_who(tx, i)}: a trade of quantity 0 (under "
+        f"{QTY_ZERO:g} units) — it has no direction (buy or "
+        f"sell is the quantity's sign) and cannot be booked; "
+        f"this account's files are not booked until it is "
+        f"fixed. Correct the row in the export, or remove "
+        f"it and enter the trade via a .tt file (and report "
+        f"it: the parser should not emit it).")
 
 
 def validate_transactions(txs: List[Dict[str, Any]],
@@ -266,14 +315,7 @@ def validate_transactions(txs: List[Dict[str, Any]],
 
         if action in ('BUYSELL', 'ASSIGN'):
             if action == 'BUYSELL' and abs(qty) < _QTY_EPS:
-                errors.append(
-                    f"{_who(tx, i)}: a trade of quantity 0 (under "
-                    f"{QTY_ZERO:g} units) — it has no direction (buy or "
-                    f"sell is the quantity's sign) and cannot be booked; "
-                    f"this account's files are not booked until it is "
-                    f"fixed. Correct the row in the export, or remove "
-                    f"it and enter the trade via a .tt file (and report "
-                    f"it: the parser should not emit it).")
+                _dust_trade(tx, i, qty, errors, warnings)
             # A SELL may net negative: closing an option at 0.01 with a
             # 1.00+ commission brings in less than nothing, and the
             # engine books those negative proceeds (engine _ca_trade_money).

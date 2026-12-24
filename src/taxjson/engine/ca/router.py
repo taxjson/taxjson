@@ -6,6 +6,8 @@ Moved from lib/core.py (PLAN step 10).
 
 from __future__ import annotations
 
+import bisect
+
 from taxjson.lib.stage_msg import emit_line
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, TypeAlias
@@ -15,10 +17,12 @@ from taxjson.lib.row_types import is_opening_row
 from taxjson.lib.unbacked_close import (Backing, OrderStarts, close_backing, close_marks,
                                         _unbacked_opening, _unbacked_openings as _unbacked_openings,
                                         _row_part)
+from taxjson.lib.corporate_timeline import delivered_ratio
 from taxjson.lib.pool_eps import pool_qty_eps
 from taxjson.model.transaction import TaxTransaction
 from taxjson.engine.journal import _is_listing_journal
 from taxjson.engine.rows import not_a_purchase
+from taxjson.engine.split_word import row_place
 
 from taxjson.engine.ca.pools import _ShortUnits
 from taxjson.engine.ca.run_helpers import _futures_names
@@ -31,8 +35,11 @@ if TYPE_CHECKING:
 # Each account's units on one side ({(symbol, account): units}): the
 # router's `short` and `long`.
 _Positions: TypeAlias = Dict[Tuple[str, str], float]
-# (short, long): what the re-fold's checkpoint copies (fold_state).
-_RouterState: TypeAlias = Tuple[_Positions, _Positions]
+# The units each move of shares took past its sender's long, by position:
+# [(units, the move's date)], one entry a move (the router's `owed`).
+_Owed: TypeAlias = Dict[Tuple[str, str], List[Tuple[float, str]]]
+# (short, long, owed): what the re-fold's checkpoint copies (fold_state).
+_RouterState: TypeAlias = Tuple[_Positions, _Positions, _Owed]
 # A move's reading (move_pair): (kind, sender, receiver, units, note).
 _Reading: TypeAlias = Tuple[str, str, str, float, str]
 # A pending move leg (_drain_move_legs): (key, order, item), the item a leg
@@ -106,6 +113,9 @@ class _MarkedShortRouter:
         # A close row's contracts past the account's own (_is_close_row),
         # by row id: they close nothing and open nothing (TJ-3303, TJ-3302).
         self.excess: Dict[RowId, float] = {}
+        # What each move of shares took past its sender's long (`_moved_out`),
+        # paid by the sender's purchases that settle after it (`_pays_owed`).
+        self.owed: _Owed = {}
 
     @staticmethod
     def _is_close_row(t: TaxTransaction) -> bool:
@@ -277,11 +287,9 @@ class _MarkedShortRouter:
             if self._wants_short(t, q, k, pool_qty_eps(t.symbol, q)):
                 self.short[k] = self.short.get(k, 0.0) - q
                 return True
-            self.long[k] = self.long.get(k, 0.0) + q
+            self.long[k] = self.long.get(k, 0.0) + q - self._pays_owed(t, k, q)
         elif _is_lot_move(t) and q < 0:
-            # Units moved out never leave less than none: a later buy
-            # is a long of the account's own (backlog TJ-1180).
-            self.long[k] = max(self.long.get(k, 0.0) + q, 0.0)
+            self._moved_out(t, k, -q)
         elif t.action == 'OPENING_BALANCE' and q < 0:
             # A short held before the data (a .tt short line, TJ-0844):
             # never netted against the long the pool holds.
@@ -293,6 +301,44 @@ class _MarkedShortRouter:
             # account's long all the same.
             self.long[k] = self.long.get(k, 0.0) + q
         return False
+
+    def _moved_out(self, t: TaxTransaction, k: Tuple[str, str], units: float) -> None:
+        """A move's out leg `t` of shares: they never leave less than none,
+        so a later purchase is a long of the account's own (backlog
+        TJ-1180). The units it takes past the account's long (with a long
+        below none, a sale's past it) are kept as this move's (`owed`): a
+        purchase the account traded by then that settles after the move is
+        walked after it, and pays them (`_pays_owed`; backlog TJ-6152). The
+        entries are kept in date order."""
+        held = self.long.get(k, 0.0)
+        self.long[k] = max(held - units, 0.0)
+        cut = units - held
+        if cut > pool_qty_eps(t.symbol, units):
+            bisect.insort(self.owed.setdefault(k, []), (cut, t.date), key=lambda e: e[1])
+
+    def _pays_owed(self, t: TaxTransaction, k: Tuple[str, str], q: float) -> float:
+        """The units of purchase `t` (`q` of them) that pay what the
+        account's moves took past its long (`_moved_out`): only a move dated
+        on or after the purchase's trade date can have taken its shares,
+        the earliest first; a move before it took shares the files never
+        showed bought (backlog TJ-1180, TJ-6152). An entry paid in full is
+        dropped; the ones before the trade date are not read."""
+        entries = self.owed.get(k)
+        if not entries or q <= 0 or entries[-1][1] < t.date:
+            return 0.0
+        i = bisect.bisect_left(entries, t.date, key=lambda e: e[1])
+        paid = 0.0
+        while i < len(entries) and q - paid > pool_qty_eps(t.symbol, q):
+            units, day = entries[i]
+            take = min(units, q - paid)
+            paid += take
+            if units - take > pool_qty_eps(t.symbol, units):
+                entries[i] = (units - take, day)
+                break
+            del entries[i]
+        if not entries:
+            del self.owed[k]
+        return paid
 
     def _walk_option(self, t: TaxTransaction) -> bool:
         """An option row: the account's own position decides (CA-OPT-12,
@@ -458,25 +504,45 @@ class _MarkedShortRouter:
         k = (t.symbol, t.account)
         self.short[k] = self.short.get(k, 0.0) - float(t.quantity or 0.0)
 
-    def split(self, symbol: str, target: str, ratio: float) -> None:
-        """A split or rename applies to both positions alike."""
+    def split(self, symbol: str, target: str, ratio: float,
+              row: Optional[TaxTransaction] = None) -> None:
+        """A split or rename applies to both positions alike; `row`'s
+        merger, folded at the holdings-weighted ratio, moves each account's
+        long at its own delivered ratio (corporate_timeline `delivered_ratio`:
+        the pool's moved it otherwise, backlog TJ-6098) and a marked short at
+        the row's, as its pool moves (walk `_split_short_pool`; a short's own
+        ratio is backlog TJ-6143)."""
         for d in (self.short, self.long):
             for ka in [k for k in d if k[0] == symbol]:
-                units = d[ka] * ratio
+                own = row is not None and d is self.long
+                units = d[ka] * (delivered_ratio(row, ka[1]) if own else ratio)
                 del d[ka]
                 kt = (target, ka[1])
                 d[kt] = d.get(kt, 0.0) + units
+        # What a move took past an account's long, in the new units its
+        # purchase settling after a split is booked in (backlog TJ-6152).
+        # A rename ends it: a purchase of the old shares settling after the
+        # rename is refused (SplitStraddlesSettlementError), and one of the
+        # new shares was never among them.
+        for ka in [k for k in self.owed if k[0] == symbol]:
+            moved = [(units * ratio, day) for units, day in self.owed.pop(ka)]
+            if target == symbol:
+                self.owed[ka] = moved
 
     def fold_state(self) -> _RouterState:
-        """The two positions (the Canadian re-fold's checkpoint copies them)."""
-        return (self.short, self.long)
+        """The two positions and what moves took past the longs (the
+        Canadian re-fold's checkpoint copies them)."""
+        return (self.short, self.long, self.owed)
 
     def restore(self, state: _RouterState) -> None:
         """Back to a `fold_state`, in place (the shorts recorder reads `short`)."""
-        for dst, src in zip((self.short, self.long), state):
+        short, long, owed = state
+        for dst, src in ((self.short, short), (self.long, long)):
             dst.clear()
             for k, units in src.items():        # item by item: `short` keeps its index
                 dst[k] = units
+        self.owed.clear()
+        self.owed.update((k, list(v)) for k, v in owed.items())
 
 
 def _as_row(row: Any) -> TaxTransaction:
@@ -515,7 +581,7 @@ class MarkedPositions:
         t = _as_row(row)
         if t.action == 'SPLIT':
             self._router.split(t.symbol, (t.symbol_new or '').strip() or t.symbol,
-                               float(t.quantity or 0.0))
+                               float(t.quantity or 0.0), t)
             return
         if owed:
             k = (t.symbol, t.account)       # (the short grows, whichever pool holds it)
@@ -544,10 +610,13 @@ class MarkedPositions:
 def _say_late_covers(pairs: Sequence[Tuple[TaxTransaction, TaxTransaction]]) -> None:
     """One ATTENTION per marked cover that found the short already covered
     by an unmarked purchase (a .tt line, a row of an export with no cover
-    marks; TJ-5235): both rows, what the books did, the remedy."""
+    marks; TJ-5235): both rows, what the books did, the remedy. Each row named by its
+    place: a .tt line's file and line, else its file (engine/split_word `row_place`,
+    TJ-5971)."""
     for first, marked in pairs:
         def row(t: TaxTransaction) -> str:
-            return f"{float(t.quantity):g} on {t.date}" + (f" ({t.source})" if t.source else "")
+            where = row_place(t)
+            return f"{float(t.quantity):g} on {t.date}" + (f" ({where})" if where else "")
         emit_line(f"warning: ATTENTION: marked cover: {marked.symbol} ({marked.account}): the purchase of "
                   f"{row(first)} carries no cover mark and was read as covering the account's short, and "
                   f"the broker's marked cover of {row(marked)} then found less short than it buys. The "
@@ -605,6 +674,18 @@ def _router_move_key(t: TaxTransaction, date_of: Callable[[TaxTransaction], str]
     return (date_of(t), -1)
 
 
+def _leave_waiting_out_legs(router: _MarkedShortRouter, pending: List[_PendingLeg],
+                            leg: TaxTransaction) -> None:
+    """The out legs of share leg `leg`'s account still waiting in `pending`
+    (_drain_move_legs), of moves dated before `leg`'s, leave first: the
+    account's moves keep their order (TJ-6152)."""
+    for e in [e for e in pending if isinstance(e[2], tuple)
+              and e[2][1].symbol == leg.symbol and e[2][1].account == leg.account
+              and e[2][1].date < leg.date]:
+        pending.remove(e)
+        router.walk(e[2][1])
+
+
 def _drain_move_legs(router: _MarkedShortRouter, pending: List[_PendingLeg],
                      limit: Optional[Tuple[Any, ...]], pools: Optional[PoolBook] = None,
                      warned: Optional[Set[str]] = None,
@@ -644,9 +725,11 @@ def _drain_move_legs(router: _MarkedShortRouter, pending: List[_PendingLeg],
     (TJ-3246, TJ-3262); a written move's lots are re-tagged to the
     receiver (AcbPool.retag_lots, with `pools`), and `on_written(legs)`
     tells a caller of one. A share leg keeps TJ-0093's order: the long's
-    in leg now, its out leg at the day's end. A leg with no partner in
-    the book is read on its own (move_leg_kind)."""
-    import bisect
+    in leg now, its out leg at the day's end, and after that while the
+    next row was traded by the move's date, so a trade the sender made
+    by then that settles after the move is walked before its out leg
+    (TJ-6152); a later-dated leg of that account takes it out first. A
+    leg with no partner in the book is read on its own (move_leg_kind)."""
     _SHORT_SFX, _ = _futures_names()
 
     def _push(key: Tuple[Any, ...], i: int, item: Any) -> None:
@@ -655,10 +738,16 @@ def _drain_move_legs(router: _MarkedShortRouter, pending: List[_PendingLeg],
     while pending and (limit is None or pending[0][0] < limit):
         key, i, item = pending.pop(0)
         if isinstance(item, tuple):
+            if limit is not None and limit_date is not None and limit_date <= item[1].date:
+                # The limit row was traded by the move's date and settles
+                # after it: it is read first, the out leg waits (TJ-6152).
+                _push(limit, i, item)
+                continue
             router.walk(item[1])
             continue
         q = float(item.quantity or 0.0)
         if not is_option_symbol(item.symbol):
+            _leave_waiting_out_legs(router, pending, item)
             if q > 0:
                 router.walk(item)
             else:
@@ -798,7 +887,7 @@ def _place_own_move_legs(transactions: List[TaxTransaction], sort_key: _SortKey,
     for i, t in enumerate(rows):
         if t.action == 'SPLIT':
             router.split(t.symbol, (t.symbol_new or '').strip() or t.symbol,
-                         float(t.quantity or 0.0))
+                         float(t.quantity or 0.0), t)
             continue
         if _is_lot_move(t) and is_option_symbol(t.symbol):
             k = (t.symbol, t.account)
@@ -901,7 +990,7 @@ def _split_crossing_marked_rows(transactions: List['TaxTransaction'],
         _drain_move_legs(router, pending, sort_key(t), limit_date=t.date)
         if t.action == 'SPLIT':
             router.split(t.symbol, (t.symbol_new or '').strip() or t.symbol,
-                         float(t.quantity or 0.0))
+                         float(t.quantity or 0.0), t)
             continue
         router.note(t)
         cut = _unbacked_parts(router, t)

@@ -8,17 +8,20 @@ cli/books `cmd_clean`).
   nothing to remove.
   Files of the user's in work/ and reports/ (the 2026-11-22 review's set)
   stay, named in the default output and counted nowhere.
-- A planted project of year folders (no run needed): every protected kind
+- A planted project of year folders (no run needed; the stage outputs with
+  their records, as a run leaves them): every protected kind
   survives (the settings, maps, inputs with their .tt, elections.json,
   sends.json and .bak files, holdings/, slips, filed/, snapshot/,
   inputs_redact/, checklist.json, an older taxjson's export/), and so does
   what work/ keeps (a lock, the slip-key salt, watch's baseline, the price
   caches, the generated crypto-sends .tt, an older layout's manifest, a
   saved compare snapshot) and any file taxjson did not write; every
-  generated kind goes (the books, the records, the checklist's verdicts,
-  the drift verdict, compare/prev, the reports, the retired watchlist
-  files, the export the year wrote, an account's files since removed from
-  taxjson.toml, through the records naming it).
+  generated kind goes as its record holds it (the books, the records, the
+  checklist's verdicts, the drift verdict, compare/prev, the reports, the
+  export the year wrote, an account's files since removed from
+  taxjson.toml, through the records naming it); a write's temporary file
+  and the retired watchlist files, which no record can show taxjson
+  wrote, are left and named (TJ-6186).
 - A place of the user's files (a [settings] folder, an account's holdings
   file, a default folder through a link) that is, is inside or holds work/
   or reports/ refuses the project in one line, nothing removed in any year.
@@ -28,8 +31,10 @@ cli/books `cmd_clean`).
   from the folder holding the years, which also names its own stray
   export/, work/ and reports/).
 - Links: a work/ linked out of the project (or inside it) is refused with
-  nothing removed; a link inside work/ is removed as a link; an exports
-  folder outside the project or reached through a link is left alone, said.
+  nothing removed; a link at a book's name inside work/ refuses the clean,
+  nothing removed (TJ-4973); one at another of the run's names is removed as
+  a link; an exports folder outside the project or reached through a link
+  is left alone, said.
 - A held run lock refuses in one line, nothing removed.
 - A clean that stops part-way (a folder it cannot remove, an interrupt)
   has removed the run's record of what it read first: the books' commands
@@ -53,6 +58,7 @@ from unittest import mock
 
 import _paths
 from _golden import _masked     # (imports tests/_hermetic first: a synthetic HOME, offline)
+from _support.cli_clean_files import exported, written
 from _support.cli_command_runs import _tjs
 from _tmpfiles import private_dir
 
@@ -131,7 +137,8 @@ def _w(p: Path, text: str = "synthetic\n") -> Path:
 def _years(base: Path, years=(2024,), newest_export=None) -> Path:
     """A project of year folders, planted (never run): shared inputs/,
     exports/ written by the `newest_export` year's run (default the last
-    year), and in each year work/ and reports/ as a run leaves them."""
+    year), and in each year work/ and reports/ as a run leaves them (a book
+    and a report, each with its record: `written`)."""
     root = base / "proj"
     _w(root / "inputs/margin/trades.tt", _TT)
     _w(root / "tobase.map", "# synthetic\n")
@@ -139,15 +146,12 @@ def _years(base: Path, years=(2024,), newest_export=None) -> Path:
     for y in years:
         d = root / str(y)
         _w(d / "taxjson.toml", _SETTINGS.format(year=y, extra=extra))
-        _w(d / "work/margin_gains.json", '{"transactions": []}\n')
-        _w(d / "work/.deps/margin_gains.json.json", "{}\n")
-        _w(d / "reports/margin.sum", "SUMMARY\n")
+        written(d / "work/margin_gains.json", '{"transactions": []}\n')
+        written(d / "reports/margin.sum", "SUMMARY\n")
     y = newest_export or years[-1]
-    names = ["margin_holdings.toml", "README.txt"]
-    for n in names:
-        _w(root / "exports" / n)
-    _w(root / "exports/.taxjson-exports.json", json.dumps(
-        {"schema_version": 1, "year": y, "files": sorted(names)}))
+    # (recorded with each copy's hash, as the run writes it: TJ-6186)
+    exported(root / "exports", y, {"margin_holdings.toml": "synthetic\n",
+                                   "README.txt": "synthetic\n"})
     return root
 
 
@@ -257,36 +261,51 @@ class TestWhatStaysAndWhatGoes(unittest.TestCase):
             y / "reports/notes.txt", y / "reports/exports/mine.csv",
             root / "exports/mine.txt",
         ]
-        gone = [
-            y / "work/margin_base.json", y / "work/margin_gains.json.diag",
+        # The stages' outputs, each with its record (a run's).
+        outputs = [
+            y / "work/margin_base.json", y / "reports/margin_holdings.toml",
+            y / "reports/wash_radar_margin.rpt", y / "reports/fees.rpt",
+            # An account taxjson.toml no longer names: its records name it.
+            y / "work/zold_gains.json", y / "reports/zold.sum",
+            y / "reports/zold_wash.sum", y / "reports/zold_holdings.toml",
+        ]
+        # The files no stage records, each noted by the command that wrote
+        # it (lib/safe_write `noted`, TJ-6186).
+        noted = [
+            y / "work/margin_gains.json.diag",
             y / "work/.inputs_fingerprint.json", y / "work/checklist_results.json",
             y / "work/filed_check.state", y / "work/margin_pending_elections.json",
-            y / "work/compare/prev/snapshot.json", y / "work/compare/.partial-run",
-            y / "work/.deps/reports/margin.sum.json",
-            y / "reports/margin_holdings.toml", y / "reports/wash_radar_margin.json",
-            y / "reports/wash_radar_margin.rpt", y / "reports/run_summary.json",
-            y / "reports/fees.rpt", y / "reports/margin.sum.0123abcd.part",
-            y / "reports/exports/margin_SA.csv",
-            # An account taxjson.toml no longer names: its records name it.
-            y / "work/zold_gains.json", y / "work/.deps/zold_gains.json.json",
+            y / "reports/wash_radar_margin.json", y / "reports/run_summary.json",
             y / "work/zold_sources.list", y / "work/.zold_gains.timeline.json",
-            y / "reports/zold.sum", y / "reports/zold_wash.sum",
-            y / "work/.deps/reports/zold_holdings.toml.json",
-            y / "reports/zold_holdings.toml",
         ]
-        for p in own + kept + gone:
+        gone = noted + [y / "work/compare/prev/snapshot.json",
+                        y / "work/compare/.partial-run"]
+        # No record can show taxjson wrote these: left, and named (TJ-6186).
+        left = [y / "reports/margin.sum.0123abcd.part", y / "reports/exports/margin_SA.csv"]
+        for p in own + kept + left:
             _w(p)
+        _w(y / "work/compare/.partial-run")
+        # The comparison's copy of the reports, as `tjs run` takes it.
+        _w(y / "work/compare/prev/snapshot.json", json.dumps({CL.COMPARE_COPIES: {}}))
+        for p in noted:
+            written(p, pending=True)
+        for p in outputs:
+            written(p)
+        gone += outputs + [y / "work/.deps/reports/margin.sum.json",
+                           y / "work/.deps/zold_gains.json.json",
+                           y / "work/.deps/reports/zold_holdings.toml.json"]
         # The export the 2024 run wrote, recorded (_years).
         gone += [root / "exports/margin_holdings.toml", root / "exports/README.txt",
                  root / "exports/.taxjson-exports.json"]
         (y / "work/.run.lock").touch()
-        survive = {p: p.read_bytes() for p in own + kept}
+        survive = {p: p.read_bytes() for p in own + kept + left}
         r = _tjs(y, "clean", "--details")
         self.assertEqual(r.returncode, 0, r.stderr)
         for p, data in survive.items():
             self.assertEqual(p.read_bytes(), data, p)
         for p in gone:
             self.assertFalse(os.path.lexists(p), p)
+        self.assertIn("left 2 file(s) no record says taxjson wrote", r.stderr)
         # What work/ keeps is said, with why (--details).
         for name in (".slip_key_salt", ".watch_state.json", "compare/base/",
                      "reports/notes.txt", "zgone_manifest.json"):
@@ -301,14 +320,13 @@ class TestWhatStaysAndWhatGoes(unittest.TestCase):
         """Recognised by full name, never by how a name begins: a file
         that starts as an account's, a blend's or a radar's does, or ends
         as a stage's stderr, stays (the 2026-11-22 reviews' sets); so does
-        a folder a record names, and an account's book no record and no
-        taxjson.toml table ties to taxjson (a removed account's)."""
+        a folder of the user's, and an account's book no record and no
+        taxjson.toml table ties to taxjson (a removed account's). A folder
+        a record names refuses the clean (TJ-4973: tested beside)."""
         root = _years(Path(private_dir()))
         y = root / "2024"
         mine = [_w(y / n) for n in _NOT_OURS]
-        # A record naming a folder: honoured only for a file.
         mine.append(_w(y / "work/sub/file.txt"))
-        _w(y / "work/.deps/sub.json", "{}\n")
         mine.append(_w(y / "work/zgone_base.json"))
         theirs = sorted(n.replace("/keep.txt", "/") for n in _NOT_OURS)
         theirs = sorted(theirs + ["work/sub/", "work/zgone_base.json"])
@@ -352,6 +370,8 @@ class TestWhatStaysAndWhatGoes(unittest.TestCase):
         from taxjson.bin import taxjson_redact
         from taxjson.lib import project_layout as PL
         self.assertEqual(CL.FINGERPRINT, fingerprint_record.FINGERPRINT_FILE)
+        self.assertEqual(CL.RUN_STARTED, fingerprint_record.RUN_STARTED_FILE)
+        self.assertIn(CL.RUN_STARTED, CL.WORK_FILES)
         self.assertEqual(CL.FILED_CHECK, PL.FILED_CHECK_STATE)
         for name in (fingerprint_record.SET_ASIDE_FILE, stages.RATES_START_STAMP,
                      stages.MISSING_HISTORY_STATE, in_kind.IN_KIND_FILE,
@@ -359,7 +379,7 @@ class TestWhatStaysAndWhatGoes(unittest.TestCase):
                      dated_events.STATE, similar.STATE, xlist_state.STATE,
                      cross_listings.STATE, loss_overrides.STATE):
             self.assertIn(name, CL.WORK_FILES)
-        self.assertTrue(set(stage_table._LEGACY) <= CL.LEGACY_WORK)
+        self.assertEqual(set(stage_table._LEGACY), CL.LEGACY_WORK)
         self.assertIn(generic.LAYOUTS_DIR, CL._USER_PLACES)
         self.assertIn(taxjson_redact.TREE_DEFAULT, CL._USER_PLACES)
         self.assertIn(checklist.STATE_FILE, CL._USER_PLACES)
@@ -414,7 +434,9 @@ class TestWhatStaysAndWhatGoes(unittest.TestCase):
         for name, (where, frag) in others.items():
             self.assertIn(frag, (src / where).read_text(encoding="utf-8"), name)
         self.assertEqual(CL.REPORT_FILES - reports_seen, {"run_summary.json", "fx_cash.rpt"})
-        self.assertIn('reports_dir / "fx_cash.rpt"',
+        from taxjson.pipeline import run as _run
+        self.assertEqual(_run.FX_CASH_REPORT, "fx_cash.rpt")
+        self.assertIn("reports_dir / FX_CASH_REPORT",
                       (src / "pipeline" / "run.py").read_text(encoding="utf-8"))
         # The books (`holds_books`) are the rows' outputs per account.
         rows = {s for d, s in (spec(ST._path(st.out, ST.Inst(r, ctx, broker="zgrp",
@@ -447,12 +469,12 @@ class TestWhatStaysAndWhatGoes(unittest.TestCase):
         account's file), a .tt stays, and so does a folder holding one."""
         root = _years(Path(private_dir()))
         y = root / "2024"
+        # (A .tt in the records' folder refuses the clean, nothing removed:
+        # test_clean_refuses_what_it_cannot_show_the_run_wrote, TJ-4973.)
         tts = [_w(y / n, _TT) for n in (
-            "work/margin_gains.tt", "work/margin_x.tt", "reports/margin.tt",
-            "reports/margin.sum.tt", "work/.deps/keep.tt",
+            "work/margin_gains.tt", "reports/margin.sum.tt",
             "work/compare/prev/reports/a.tt")]
-        _w(y / "work/.deps/margin_x.tt.json", "{}\n")
-        _w(y / "work/.deps/reports/margin.tt.json", "{}\n")
+        tts += [written(y / n, _TT) for n in ("work/margin_x.tt", "reports/margin.tt")]
         _w(y / "work/compare/prev/snapshot.json")
         rec = root / "exports/.taxjson-exports.json"
         doc = json.loads(rec.read_text(encoding="utf-8"))
@@ -469,8 +491,7 @@ class TestWhatStaysAndWhatGoes(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         for p in tts:
             self.assertTrue(p.is_file(), p)
-        for d in ("work/.deps/", "work/compare/prev/"):
-            self.assertIn(f"{d}: it holds a .tt file", r.stderr)
+        self.assertIn("work/compare/prev/: it holds a .tt file", r.stderr)
         self.assertFalse((y / "work/margin_gains.json").exists())
         self.assertFalse((y / "reports/margin.sum").exists())
         self.assertFalse((root / "exports/margin_holdings.toml").exists())
@@ -548,13 +569,34 @@ class TestLinks(unittest.TestCase):
                     self.assertEqual(_tree(root), before, "nothing removed")
                 self.assertTrue((outside / "a_gains.json").is_file())
 
-    def test_a_link_inside_work_is_removed_as_a_link(self):
+    def test_a_link_at_a_books_name_inside_work_refuses(self):
+        """A link where a stage writes its output is no output of the run's
+        (lib/records `vouched`): the clean refuses, nothing removed
+        (TJ-4973); nor at another of the run's names, whose record can
+        hold no link's bytes (TJ-6186)."""
         base = Path(private_dir())
         target = _w(base / "keep.json", "keep\n")
         _w(base / "dir/keep.json", "keep\n")
         root = _years(base)
         (root / "2024/work/margin_gains_wash.json").symlink_to(target)
         (root / "2024/work/margin_raw.json").symlink_to(base / "dir")
+        before = _tree(root)
+        r = _tjs(root / "2024", "clean")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        for n in ("margin_gains_wash.json", "margin_raw.json"):
+            self.assertRegex(r.stderr, rf"(?m)^ *work/{re.escape(n)}: +a symlink")
+        self.assertEqual(_tree(root), before)
+        for n in ("margin_gains_wash.json", "margin_raw.json"):
+            (root / "2024/work" / n).unlink()
+        # A link at the name of a file no stage records refuses too: no
+        # record can hold its bytes (TJ-6186).
+        (root / "2024/work/margin_sources.list").symlink_to(target)
+        before = _tree(root)
+        r = _tjs(root / "2024", "clean")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertRegex(r.stderr, r"(?m)^ *work/margin_sources\.list: +a symlink")
+        self.assertEqual(_tree(root), before)
+        (root / "2024/work/margin_sources.list").unlink()
         r = _tjs(root / "2024", "clean")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse((root / "2024/work").exists())
@@ -569,7 +611,7 @@ class TestLinks(unittest.TestCase):
         _w(root / "inputs/margin/trades.tt", _TT)
         _w(root / "taxjson.toml", _SETTINGS.format(
             year=2024, extra='exports_dir = "../shared"\n'))
-        _w(root / "work/margin_gains.json")
+        written(root / "work/margin_gains.json")
         _w(base / "shared/margin_holdings.toml")
         _w(base / "shared/.taxjson-exports.json", json.dumps(
             {"schema_version": 1, "year": 2024, "files": ["margin_holdings.toml"]}))
@@ -675,7 +717,8 @@ class TestThePlacesOfTheUsersFiles(unittest.TestCase):
     def test_another_years_place_in_a_years_folder(self):
         """2025's holdings file in 2024/reports/: from the folder holding
         the years, every year's places are checked against every year's
-        folders; from 2024's folder, 2025's settings are not read."""
+        folders; from 2024's folder, 2025's settings are read too
+        (TJ-4973)."""
         root = _years(Path(private_dir()), years=(2024, 2025))
         cfg = root / "2025/taxjson.toml"
         cfg.write_text(cfg.read_text(encoding="utf-8")
@@ -693,8 +736,10 @@ class TestThePlacesOfTheUsersFiles(unittest.TestCase):
         r = _tjs(root / "2025", "clean", "--dry-run")
         self.assertEqual(r.returncode, 0, r.stderr)
         r = _tjs(root / "2024", "clean")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertFalse((root / "2024/reports").exists())
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn('[accounts.margin] holdings = ["../2024/reports/margin_holdings.toml"]'
+                      ' in ../2025/taxjson.toml is inside reports/,', r.stderr)
+        self.assertEqual(_tree(root), before)
 
 
 class TestTheOrder(unittest.TestCase):
@@ -702,20 +747,23 @@ class TestTheOrder(unittest.TestCase):
     def test_the_phases_go_over_every_year_and_the_locks_last(self):
         """From the folder holding the years: every year's .sum files, then
         every year's record of what the run read, then the rest, then the
-        books the views' banner looks for, then the records; each run lock
-        after all of it."""
+        books the views' banner looks for, then the records and the mark of
+        a run that did not finish a full one (the banner looks for it too);
+        each run lock after all of it."""
         root = _years(Path(private_dir()), years=(2024, 2025))
         for y in ("2024", "2025"):
-            for n in (CL.FINGERPRINT, "margin_raw.json", "margin_base.json",
-                      "margin_gains_wash.json"):
-                _w(root / y / "work" / n)
-            _w(root / y / "reports/margin_wash.sum")
+            for n in (CL.FINGERPRINT, CL.RUN_STARTED):
+                written(root / y / "work" / n, pending=True)
+            for n in ("margin_raw.json", "margin_base.json", "margin_gains_wash.json"):
+                written(root / y / "work" / n)
+            written(root / y / "reports/margin_wash.sum")
             (root / y / "work" / ".run.lock").touch()
         roots = CL.projects(root)
         done = []
 
         def note(kind):
-            return lambda p: done.append((kind, Path(p).relative_to(root).as_posix()))
+            # (`_remove` says it removed the entry: True)
+            return lambda p, *_a: done.append((kind, Path(p).relative_to(root).as_posix())) or True
         with CL.held(roots, dry_run=False) as made:
             pl = CL.plan(root, roots, made)
             with mock.patch.object(CL, "_remove", note("rm")), \
@@ -730,18 +778,22 @@ class TestTheOrder(unittest.TestCase):
         books = at(lambda k, p: k == "rm" and p.endswith(("_base.json", "_gains.json",
                                                           "_gains_wash.json")))
         deps = at(lambda k, p: k == "rm" and p.endswith("/.deps"))
+        marks = at(lambda k, p: k == "rm" and p.endswith("/" + CL.RUN_STARTED))
         rest = at(lambda k, p: k == "rm")
-        rest = sorted(set(rest) - set(sums) - set(first) - set(books) - set(deps))
+        rest = sorted(set(rest) - set(sums) - set(first) - set(books) - set(deps)
+                      - set(marks))
         locks = at(lambda k, p: k == "unlock")
         self.assertEqual(len(sums), 4)
         self.assertEqual(len(first), 2)
         self.assertEqual(len(books), 6)
         self.assertEqual(len(deps), 2)
+        self.assertEqual(len(marks), 2)
         self.assertTrue(rest)
         self.assertLess(max(sums), min(first))
         self.assertLess(max(first), min(rest))
         self.assertLess(max(rest), min(books))
         self.assertLess(max(books), min(deps))
+        self.assertLess(max(books), min(marks))
         self.assertEqual([done[i][1] for i in locks],
                          ["2024/work/.run.lock", "2025/work/.run.lock"])
         self.assertLess(max(at(lambda k, p: k == "rm")), min(locks))
@@ -774,9 +826,10 @@ class TestTheFolderHoldingTheYears(unittest.TestCase):
             self.assertTrue((root / n).is_file(), n)
 
 
-# The views a stop part-way is checked with (beside `tjs sum`, a filing
-# command): each refuses, or warns that the books are not the clean result.
-_VIEWS = ("list", "gains", "carryover", "sanity", "shares", "divs", "wash-radar")
+# The views a stop part-way is checked with (beside `tjs sum` and `tjs
+# carryover`, which refuse: TJ-5617): each refuses, or warns that the books are
+# not the clean result.
+_VIEWS = ("list", "gains", "sanity", "shares", "divs", "wash-radar")
 _NOT_CLEAN = "these books are not the clean result"
 
 
@@ -824,7 +877,14 @@ class TestAStopPartWay(unittest.TestCase):
                              ("work/.deps/reports", False)):
             with self.subTest(cannot_remove=folder):
                 restore()
-                _w(y / folder / "x.json")
+                # (in the records' folder, a record of the shape a run
+                # writes: anything else there refuses the clean, TJ-4973;
+                # in compare/, the comparison's copy as a run takes it,
+                # with the record of its copies, TJ-6186)
+                if ".deps" in folder:
+                    _w(y / folder / "x.json", json.dumps({"format": 2, "pending": "0" * 64}))
+                else:
+                    _w(y / folder / CL.COMPARE_SNAPSHOT, json.dumps({CL.COMPARE_COPIES: {}}))
                 os.chmod(y / folder, stat.S_IRUSR | stat.S_IXUSR)
                 try:
                     r = _tjs(y, "clean")
@@ -841,9 +901,10 @@ class TestAStopPartWay(unittest.TestCase):
                 self.assertEqual(list((y / "reports").glob("*.sum")), [])
                 self.assertTrue((y / "work/.run.lock").exists())
                 self.assertEqual((y / "work/margin_gains.json").is_file(), warn)
-                r = _tjs(y, "sum")      # (no books: 2; books no run recorded: 1)
-                self.assertIn(r.returncode, (1, 2), r.stdout + r.stderr)
-                self.assertIn("Run `tjs run` first", r.stderr)
+                for cmd in ("sum", "carryover"):    # (no books: 2; no run recorded: 1)
+                    r = _tjs(y, cmd)
+                    self.assertIn(r.returncode, (1, 2), cmd + r.stdout + r.stderr)
+                    self.assertIn("Run `tjs run` first", r.stderr, cmd)
                 self._views(y, warn=warn)
 
         with self.subTest(interrupted=True):
@@ -857,11 +918,11 @@ class TestAStopPartWay(unittest.TestCase):
                 # run's record of what it read.
                 at = sum(len(f.sums) + len(f.first) for f in pl.folders) + 3
 
-                def stop(p):
+                def stop(p, *a):
                     calls.append(p)
                     if len(calls) == at:
                         raise KeyboardInterrupt
-                    real(p)
+                    return real(p, *a)
                 with mock.patch.object(CL, "_remove", stop):
                     with self.assertRaises(KeyboardInterrupt):
                         CL.remove(pl)
@@ -870,6 +931,9 @@ class TestAStopPartWay(unittest.TestCase):
             r = _tjs(y, "sum")
             self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
             self.assertIn("no full `tjs run` recorded", r.stderr)
+            r = _tjs(y, "carryover")    # (a base book gone: 2)
+            self.assertIn(r.returncode, (1, 2), r.stdout + r.stderr)
+            self.assertIn("Run `tjs run` first", r.stderr)
             self._views(y, warn=True)
 
         # A real close-year (it comments out inputs_dir): the filed year's
@@ -925,14 +989,18 @@ class TestAfterACleanTheBooksAreGone(unittest.TestCase):
     def test_book_commands_refuse_and_no_old_verdict_shows(self):
         root = _years(Path(private_dir()))
         y = root / "2024"
+        # Before any run: no work/ and no reports/ (reports left with no work/
+        # are books to judge, no full run's: backlog TJ-5876).
         shutil.rmtree(y / "work")
+        shutil.rmtree(y / "reports")
         never = _tjs(y, "checklist", "--json")
         self.assertIn(never.returncode, (0, 1), never.stderr)
         refusals = {cmd: _tjs(y, *cmd.split()) for cmd in
                     ("sum", "ticker-map --suggest", "div-estimate", "slip-audit",
                      "slip-audit --template")}
-        _w(y / "work/margin_gains.json", '{"transactions": []}\n')
-        _w(y / "work/checklist_results.json", json.dumps({"synthetic": True}))
+        written(y / "work/margin_gains.json", '{"transactions": []}\n')
+        written(y / "work/checklist_results.json", json.dumps({"synthetic": True}),
+                pending=True)
         _w(y / "work/.slip_key_salt", "synthetic\n")
         # A file of the user's, shaped like a book, left by the clean: no
         # book either.

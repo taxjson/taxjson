@@ -60,6 +60,24 @@ from taxjson.lib import project_layout as _PL
 
 SUMMARY_FILE = "run_summary.json"
 
+
+def reads_as_summary(p: Path) -> bool:
+    """`p` is a regular file (a link not followed) holding JSON of a run
+    summary's shape, as every taxjson wrote it: an object whose
+    schema_version and year are numbers and no_purchase a list. A run
+    removes an older taxjson's by its name only so (pipeline/run
+    `_drop_unwritten`, TJ-6194); any other file there is yours."""
+    from taxjson.lib import records as _R
+    got = _R.read_regular(p, keep=True)
+    if got.status != _R.OK or got.data is None:
+        return False
+    try:
+        doc = json.loads(got.data.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return False
+    return (isinstance(doc, dict) and type(doc.get("schema_version")) is int
+            and type(doc.get("year")) is int and isinstance(doc.get("no_purchase"), list))
+
 # A parser's warning for the end-of-run list, as its .diag captured it
 # (lib/out.END_OF_RUN_MARK).
 _MARKED = "warning: ATTENTION: "
@@ -280,10 +298,10 @@ def engine_booking(cache: Path, rows: Sequence[MissingHistoryRow],
     before the cross-account wash pass rebuilds `<acct>_gains_wash.json`,
     so the wash file there is the LAST run's (third pre-release review,
     finding 5)."""
-    from taxjson.lib.report_model import resolve_gains_files
+    from taxjson.lib.report_model import vouched_gains_files
     ys = str(year) if year is not None else ""
     try:
-        files = resolve_gains_files(cache, prefer_wash=prefer_wash)
+        files = vouched_gains_files(cache, prefer_wash=prefer_wash)
     except Exception:                               # noqa: BLE001
         files = {}
     docs: Dict[str, List[Dict[str, Any]]] = {}
@@ -591,9 +609,9 @@ def unchecked_accounts(cache: Path, accounts: Dict[str, Any],
     project's holdings/ folder that `tjs sanity` claims for it (by
     broker account id or file name, lib/holdings_dir — `root`: the
     project, default the folder holding `cache`)."""
-    from taxjson.lib.report_model import resolve_gains_files
+    from taxjson.lib.report_model import vouched_gains_files
     try:
-        resolved = resolve_gains_files(cache)
+        resolved = vouched_gains_files(cache)
     except Exception:                               # noqa: BLE001
         return []
     from taxjson.lib import holdings_dir as _HD
@@ -681,11 +699,10 @@ def unknown_cost_sales(cache: Path, year: Any, *,
     (CA-ACB-OWN-MOVE). Written to reports/run_summary.json, which the
     checklist reads (one copy of the list; backlog TJ-2770, TJ-3209,
     TJ-3216). [] without a readable gains file."""
-    from taxjson.lib.report_model import resolve_gains_files
+    from taxjson.lib.report_model import vouched_gains_files
     ys = str(year) if year is not None else ""
     try:
-        files = resolve_gains_files(Path(cache), prefer_wash=True,
-                                    warn_stale=False)
+        files = vouched_gains_files(Path(cache), prefer_wash=True, warn_stale=False)
     except (OSError, ValueError):
         return []
     where = _opening_where(root)

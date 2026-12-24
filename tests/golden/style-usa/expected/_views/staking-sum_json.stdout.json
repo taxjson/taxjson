@@ -1,4 +1,8 @@
 {
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "country": "usa",
   "coverage": {
     "acquisition_discrepancies": 0,

@@ -35,6 +35,7 @@ from taxjson.model.transaction import TaxTransaction
 from taxjson.lib.dispatch import python_module_argv
 from taxjson.project.settings import Settings
 import _paths
+from _support.filing_checklist_docs import t1135_doc
 
 REPO_ROOT = _paths.REPO
 
@@ -547,7 +548,7 @@ class TestTJ0454Checklist(unittest.TestCase):
     def _ctx(self, rep):
         return SimpleNamespace(settings=Settings.from_table({"country": "canada"}), year=2025,
                                today=_date(2026, 3, 1),
-                               sub=lambda *a: (0, json.dumps(rep), ""))
+                               sub=lambda *a: (0, json.dumps(t1135_doc(**rep)), ""))
 
     @rule(R.CA_RPT_20)
     def test_the_step_waits_for_the_cash(self):
@@ -599,11 +600,13 @@ CASHBAL 2025-12-31 CAD 600
 
 
 def _rates(path):
+    from _planted_rates import as_a_run_wrote
     d, lines = _date(2025, 1, 1), []
     while d <= _date.today():
         lines.append(f"{d.isoformat()} 12:00:00 USD CAD 1.3500 boc")
         d += _td(days=1)
     path.write_text("\n".join(lines) + "\n")
+    as_a_run_wrote(path)     # a refresh writes over it (TJ-6212)
 
 
 def _cli(root, *args):

@@ -49,7 +49,7 @@ import os
 import secrets
 import stat
 from pathlib import Path
-from typing import IO, Iterator, Optional, Union
+from typing import IO, Callable, Iterator, List, Optional, Union
 
 # Names atomic_open tries before it gives up (each one is random).
 _TEMP_TRIES = 100
@@ -121,7 +121,118 @@ def publish(tmp: Union[str, Path], final: Union[str, Path], *,
                 os.chmod(str(tmp), stat.S_IMODE(st.st_mode))
             except OSError:
                 pass
-    os.replace(str(tmp), str(final))
+    digest = _digest_of_file(tmp)       # (the bytes this writer publishes)
+    if digest is None:
+        os.replace(str(tmp), str(final))
+        return
+
+    def _step() -> None:
+        noted(final, digest)
+        os.replace(str(tmp), str(final))
+
+    # Noted before the rename, the two one step to a Ctrl-C (TJ-6186): a
+    # stop leaves the file at `final` with a record of the bytes it holds,
+    # the earlier ones or these. Noted after the rename, a stop in between
+    # left the file with none.
+    _as_one_step(_step)
+
+
+def _as_one_step(fn: Callable[[], None]) -> None:
+    """`fn()` with a Ctrl-C held until it returns, then given to the
+    handler it was held from (Python's, which raises KeyboardInterrupt, or
+    one a command put in: lib/write_step, an outer step's). Only over a
+    handler of Python's, in the main thread; else `fn()` as it is. That
+    handler is put back whatever stops `fn` or this, an interrupt raised as
+    it is put back too (TJ-4893's sweep raises one at every step)."""
+    import signal
+    import threading
+    prev = (signal.getsignal(signal.SIGINT)
+            if threading.current_thread() is threading.main_thread() else None)
+    if not callable(prev):
+        fn()
+        return
+    got: List[int] = []
+    try:
+        signal.signal(signal.SIGINT, lambda signum, _frame: got.append(signum))
+        fn()
+    finally:
+        while True:
+            try:
+                signal.signal(signal.SIGINT, prev)
+                break
+            except KeyboardInterrupt:
+                got.append(signal.SIGINT)
+        if got:
+            prev(signal.SIGINT, None)
+
+
+def _digest_of_file(path: Union[str, Path]) -> Optional[str]:
+    """The sha256 of the regular file `path` (a writer's own temporary
+    file; a link, or a file put in its place since it was looked at, is
+    none), None when it cannot be read. The file object owns its
+    descriptor, so an interrupt anywhere closes it (TJ-4893)."""
+    import hashlib
+    try:
+        st = os.lstat(str(path))
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        with open(str(path), "rb") as f:
+            got = os.fstat(f.fileno())
+            if (got.st_dev, got.st_ino) != (st.st_dev, st.st_ino):
+                return None
+            return hashlib.file_digest(f, "sha256").hexdigest()
+    except OSError:
+        return None
+
+
+def digest_of(data: Union[str, bytes], encoding: str = "utf-8") -> str:
+    """The sha256 of the bytes a writer writes for `data` (`holds`)."""
+    import hashlib
+    return hashlib.sha256(data if isinstance(data, bytes) else data.encode(encoding)).hexdigest()
+
+
+# The folders of a project (beside its taxjson.toml, lib/project_layout
+# CONFIG) whose files taxjson writes: every file it writes straight into one
+# is noted as its own with its bytes (`noted`), so that a command removes or
+# replaces one of them only as taxjson wrote it (TJ-6186, TJ-6193, TJ-6194).
+NOTED_FOLDERS = ("work", "reports")
+_PROJECT_FILE = "taxjson.toml"
+
+# Who notes such a file: lib/records `note_written`, which registers itself
+# here as it is imported (`on_publish`). records writes its records through
+# this module, so this one never imports it.
+_NOTERS: List[Callable[[Path, str], None]] = []
+
+
+def on_publish(noter: Callable[[Path, str], None]) -> None:
+    """`noter(path, digest)` is called for each file `noted` notes."""
+    if noter not in _NOTERS:
+        _NOTERS.append(noter)
+
+
+def noted(final: Union[str, Path], digest: str) -> None:
+    """`final`, just written with the bytes whose sha256 is `digest` (or
+    found holding the bytes a writer was about to write: `write_changed`),
+    noted as taxjson's when it is a file straight in a project's work/ or
+    reports/ (NOTED_FOLDERS: the folder beside a regular taxjson.toml):
+    lib/records `note_written` (`on_publish`), that hash in its record —
+    the writer's own, never one read back from the file at the name. Never raises: a
+    note that cannot be written leaves the file one taxjson has no record
+    of (kept, refused or moved aside by the commands that would remove
+    it)."""
+    p = Path(os.path.abspath(final))
+    if p.parent.name not in NOTED_FOLDERS:
+        return
+    try:
+        if not stat.S_ISREG(os.lstat(p.parent.parent / _PROJECT_FILE).st_mode):
+            return
+    except OSError:
+        return
+    for noter in _NOTERS:
+        try:
+            noter(p, digest)
+        except (OSError, ValueError):      # (a note is never a writer's failure)
+            pass
 
 
 class ReadOnlyFileError(PermissionError):
@@ -281,10 +392,22 @@ def write_changed(final: Union[str, Path], data: Union[str, bytes], *,
     """write_atomic, unless `final` is a regular file holding `data`
     already: a run that changed nothing writes nothing (the stage table's
     rule, for the run's own bookkeeping). True when it wrote."""
-    if holds(final, data, encoding=encoding):
+    if note_unchanged(final, data, encoding=encoding):
         return False
     write_atomic(final, data, encoding=encoding)
     return True
+
+
+def note_unchanged(final: Union[str, Path], data: Union[str, bytes], *,
+                   encoding: str = "utf-8") -> bool:
+    """True when `final` is a regular file holding `data` already (`holds`),
+    noted as its writer would have published it (`noted`, the hash of the
+    bytes it writes): every writer that skips a write that changes nothing
+    asks this, so the file is taxjson's as if written (TJ-6186)."""
+    if holds(final, data, encoding=encoding):
+        noted(final, digest_of(data, encoding))
+        return True
+    return False
 
 
 def link_outside(path: Union[str, Path],
@@ -339,6 +462,38 @@ def backup_copy(path: Union[str, Path]) -> Path:
             discard(bak)
             raise
         return bak
+
+
+def move_file(src: Union[str, Path], dest: Union[str, Path]) -> None:
+    """`src` renamed to `dest`, a free name. Across file systems (EXDEV:
+    an exports folder on another mount than the project, TJ-6193) a
+    regular file is copied to `dest` (a new file: exclusive create,
+    fsync'd, its bytes compared) and then unlinked, and a symlink is made
+    again at `dest`, then unlinked: moved all the same. A copy that fails
+    is removed and the OSError raised, `src` left as it was."""
+    try:
+        os.rename(src, dest)
+        return
+    except OSError as e:
+        if e.errno != errno.EXDEV:
+            raise
+        st = os.lstat(src)
+        if not (stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)):
+            raise
+    if stat.S_ISLNK(st.st_mode):
+        os.symlink(os.readlink(src), dest)
+        os.unlink(src)
+        return
+    data = Path(src).read_bytes()
+    f = _create(dest, binary=True)
+    try:
+        _fill(f, data)
+        if not _same_regular_file(Path(dest), data):
+            raise OSError(errno.EIO, "the copy does not hold the file's bytes", str(dest))
+    except BaseException:
+        discard(dest)
+        raise
+    os.unlink(src)
 
 
 def _same_regular_file(path: Path, data: bytes) -> bool:

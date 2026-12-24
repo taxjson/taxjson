@@ -34,6 +34,7 @@ from taxjson.lib.ticker_map import (get_option_type, get_underlying,
                                     is_option_ticker)
 from taxjson.model.result import GainRow
 from taxjson.model import money as M
+from taxjson.lib.exit_codes import EXIT_INPUT
 
 
 def _direction(v: GainRow) -> str:
@@ -162,29 +163,32 @@ def load_inputs(prog: str, files: List[str]):
         try:
             content = strip_report_comments(
                 io.StringIO(cli_diag.read_stdin_utf8()))
+        # An input it cannot read is the table's 2, as "expected a JSON
+        # object" below (the owner's decision of 2026-12-10, backlog
+        # TJ-5893: these three exited 1): not UTF-8, nothing at all, not JSON.
         except (UnicodeDecodeError, cli_diag.InputReadError) as e:
             cli_diag.error(prog, f"<stdin>: not UTF-8 text "
                                  f"({getattr(e, 'reason', e)})")
-            sys.exit(1)
+            sys.exit(EXIT_INPUT)
         if not content.strip():
             cli_diag.error(prog, "no input provided")
-            sys.exit(1)
+            sys.exit(EXIT_INPUT)
         try:
             doc = json.loads(content)
         except ValueError as e:
             cli_diag.error(prog, f"<stdin>: not valid JSON ({e})")
-            sys.exit(1)
+            sys.exit(EXIT_INPUT)
         if isinstance(doc, list):
             doc = {'transactions': doc}
         if not isinstance(doc, dict):
             cli_diag.error(prog, "<stdin>: expected a JSON object")
-            sys.exit(2)
+            sys.exit(EXIT_INPUT)
         try:
             _require_text_symbols(require_row_lists(
                 require_gains_doc(doc, "<stdin>"), "<stdin>"), "<stdin>")
         except InputFileError as e:
             cli_diag.error(prog, str(e))
-            sys.exit(2)
+            sys.exit(EXIT_INPUT)
         return [doc]
     docs = []
     for path in files:
@@ -197,7 +201,7 @@ def load_inputs(prog: str, files: List[str]):
             # A report missing an input is not a report: the old code
             # printed TOTAL 0.00 and exited 0 (audit R1-173).
             cli_diag.error(prog, f"cannot load {e}")
-            sys.exit(2)             # an unreadable input (A2-0164)
+            sys.exit(EXIT_INPUT)             # an unreadable input (A2-0164)
     return docs
 
 

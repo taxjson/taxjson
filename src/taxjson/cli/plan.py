@@ -3,7 +3,7 @@ import argparse
 import re
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 from taxjson.project.accounts import account_of, accounts_of
 from taxjson.project.settings import settings_of
@@ -15,20 +15,23 @@ from taxjson.model.result import GainRow, gain_before_denial
 from taxjson.cli.common import (
     _accounts, _accounts_skipped_for_no_inputs, _base_currency, _basis_label, _child_error,
     _exec_tool, _no_wash_checkable, _radar_config,
-    _refuse_us_crypto_account, _require_listed, _self_cmd,
-    _sheltered_expected, _taxable_equity_account_names,
+    _refuse_us_crypto_account, _require_listed,
+    _sheltered_expected, _taxable_equity_account_names, ChildMessage,
 )
 from taxjson.pipeline.config import _country, load_config, load_settings
+from taxjson.pipeline.dispatch import Captured
 from taxjson.pipeline.inputs import _base, _normalize_country
 from taxjson.pipeline.messages import _details, _die, _die_input
 from taxjson.pipeline.run import _refuse_map_problems
-from taxjson.pipeline.sanity import _json_out
+from taxjson.lib.json_contract import said_by
+from taxjson.lib.json_out import json_out
 from taxjson.pipeline.stages import (
     _radar_engine_args, _read_work_doc,
 )
 from taxjson.pipeline.tools import _cmd
 from taxjson.lib.numeric import nonneg_float_arg as _nonneg_float_arg
 from taxjson.model import money as M
+from taxjson.lib.exit_codes import EXIT_FAILURE, EXIT_INPUT
 
 
 def _radar_as_of(sidecar: Path) -> Optional[str]:
@@ -64,6 +67,13 @@ def cmd_harvest(args: argparse.Namespace) -> None:
     with cwd=project root so the root ticker.map QUOTE lines are found. Accounts
     with `crypto = true` are excluded unless --crypto is given (the
     price chain serves stock snapshots)."""
+    _exec_tool(_harvest_tool(args), cwd=str(Path(args.dir).resolve()), said=said_by(args))
+
+
+def _harvest_tool(args: argparse.Namespace) -> List[str]:
+    """`tjs harvest`'s taxjson-harvest command for its arguments `args`
+    (its checks of the project said or stopped first): `cmd_harvest` runs
+    it, and the harvest `tjs watch --harvest` reads (`_harvest_run`)."""
     root = Path(args.dir).resolve()
     cache = root / "work"
     cfg = load_config(root)
@@ -171,7 +181,107 @@ def cmd_harvest(args: argparse.Namespace) -> None:
         cmd.append("--brief")
     if args.verbose:
         cmd.append("--verbose")
-    _exec_tool(cmd, cwd=str(root))
+    return cmd
+
+
+class HarvestRun(NamedTuple):
+    """The harvest as `tjs harvest --json` gives it (`_harvest_doc`): its
+    document, and the messages it said on its stderr (cli/common
+    `ChildMessage`, in order), as cli/estimate `EstimateRun` gives the
+    estimate's."""
+    doc: Dict[str, Any]
+    messages: Tuple[ChildMessage, ...]
+
+
+class HarvestFailed(Exception):
+    """The harvest stopped (`_harvest_doc`): its exit code and what its
+    error said (cli/common `_child_error`), for the caller's warning."""
+
+    def __init__(self, code: int, why: str) -> None:
+        super().__init__(why)
+        self.code, self.why = code, why
+
+
+def _harvest_args(root: Path, *, no_ibkr: bool = False) -> argparse.Namespace:
+    """The arguments of `tjs -C ROOT harvest --json [--no-ibkr]`: the harvest
+    parser's own (`_register_harvest`, its defaults and its `func`), so an
+    option it gains has one place; the top parser's `-C` (`dir`), the
+    command's name (`cmd`) and the `--details` `tjs` adds (off, as `--json`
+    prints the whole document) beside them (TJ-5920)."""
+    sub = argparse.ArgumentParser(prog="tjs", add_help=False).add_subparsers(dest="cmd")
+    _register_harvest(sub)
+    return sub.choices["harvest"].parse_args(
+        ["--json", *(["--no-ibkr"] if no_ibkr else [])],
+        argparse.Namespace(dir=str(root), cmd="harvest", details=False))
+
+
+def _harvest_run(root: Path, *, no_ibkr: bool = False) -> Captured:
+    """`tjs harvest --json [--no-ibkr]` for the project `root` (its arguments
+    `_harvest_args`), run in this process as cli/main's dispatcher runs the
+    command, as cli/estimate `_estimate_run` runs the estimate: what
+    its BOOKS_STATE entry asks of the dispatcher (cli/command_checks
+    `_banner_run_state`: its books' state, for its document), then
+    `cmd_harvest`'s tool, in this process (pipeline/dispatch `run_here`),
+    under the command's guard; its document handed over as an object and
+    its stderr captured, never wrapped, its exit code (pipeline/dispatch
+    `run_captured`). What the caller said is not said again, and what it
+    says counts as said for no one (pipeline/run_state `nested_command`).
+    The checks of the project are the caller's, made of the same one, and
+    so are the dispatcher's two other checks of the command (a flag of the
+    other country, the last run with no input): its one caller, `tjs watch
+    --harvest`, is a command of both countries that reads the books, as
+    the harvest is, and the harvest's arguments carry no country's flag,
+    so watch's dispatcher made both for it (TJ-5920)."""
+    import sys
+    from taxjson.cli.command_checks import _banner_run_state
+    from taxjson.lib.cli_diag import error, guard_main
+    from taxjson.lib.corp_actions import ManifestError
+    from taxjson.lib.json_input import InputFileError
+    from taxjson.pipeline import run_state
+    from taxjson.pipeline.dispatch import run_captured, run_here
+    args = _harvest_args(root, no_ibkr=no_ibkr)
+
+    def _harvest(a: argparse.Namespace) -> None:
+        # (`cmd_harvest`, its tool in this process: TJ-5921)
+        raise SystemExit(run_here(_harvest_tool(a), cwd=str(root), said=said_by(a)))
+
+    def _command() -> Any:
+        # (cli/main `_before_command`'s banner, then `_guarded_func`, and
+        # `_main`'s word for a manifest)
+        _banner_run_state(args)
+        try:
+            return guard_main("tjs harvest")(_harvest)(args)
+        except InputFileError as e:
+            error("tjs harvest", str(e))
+            raise SystemExit(EXIT_INPUT)
+        except ManifestError as e:
+            _out.show([_out.exit_text(f"tjs harvest: error: {e}")], sys.stderr)
+            raise SystemExit(EXIT_INPUT)
+
+    outer = run_state.current_cmd, run_state.current_details
+    try:
+        with run_state.nested_command():
+            run_state.current_cmd, run_state.current_details = "harvest", False
+            run_state.begin_command()
+            return run_captured(_command)
+    finally:
+        run_state.current_cmd, run_state.current_details = outer
+
+
+def _harvest_doc(root: Path, *, no_ibkr: bool = False) -> HarvestRun:
+    """The harvest (`tjs harvest --json`) `tjs watch --harvest` compares,
+    read once and whole (`_harvest_run`): its document and its messages,
+    or HarvestFailed when it stops or prints no document. A function call
+    where watch ran a nested `tjs harvest --json` and read its output text
+    (TJ-5920)."""
+    from taxjson.cli.common import child_messages
+    res = _harvest_run(root, no_ibkr=no_ibkr)
+    if res.returncode != 0:
+        raise HarvestFailed(res.returncode, _child_error(res.stderr))
+    doc = res.documents[0] if len(res.documents) == 1 and not res.stdout.strip() else None
+    if not isinstance(doc, dict):
+        raise HarvestFailed(EXIT_FAILURE, "`tjs harvest --json` printed no document")
+    return HarvestRun(doc, child_messages(res.stderr))
 
 
 def _harvest_radar_files(root: Path, cache: Path, settings: Any, files: List[str],
@@ -273,7 +383,7 @@ def _empty_radar_json(root: Path, args: argparse.Namespace):
         country = _normalize_country(_country(
             settings_of(_radar_config(root, "tjs wash-radar"))))
         names = _accounts(args, root)
-        _json_out({"country": country,
+        json_out({"country": country,
                    "generated_at": _dt.now().isoformat(timespec="seconds"),
                    "as_of_date": args.date or _date.today().isoformat(),
                    "account": args.account,
@@ -283,7 +393,7 @@ def _empty_radar_json(root: Path, args: argparse.Namespace):
                    "rows_scoped": bool(args.account),
                    "scope_note": scope_note(country),
                    "sections": [], "similar": [],
-                   "not_applicable": why}, schema="wash-radar")
+                   "not_applicable": why}, schema="wash-radar", said=said_by(args))
     return doc if getattr(args, "json", False) else None
 
 
@@ -357,7 +467,7 @@ def cmd_wash_radar(args: argparse.Namespace) -> None:
         # --verbose is that view too: the radar never read the flag,
         # so it changed nothing (backlog TJ-0156).
         cmd += ["--brief"]
-    _exec_tool(cmd)
+    _exec_tool(cmd, said=said_by(args))
 
 
 _RADAR_SUBJECT = ("The radar advises on TAXABLE loss sales (sheltered "
@@ -508,11 +618,11 @@ def cmd_watch(args: argparse.Namespace) -> None:
         # No wash-checkable account: watch's document, nothing tracked
         # and no state written (backlog TJ-0330).
         from taxjson.lib.wash_scope import scope_note
-        _json_out({"baseline": False, "changes": [], "tracked": 0,
+        json_out({"baseline": False, "changes": [], "tracked": 0,
                    "actionable": 0, "as_of": _date.today().isoformat(),
                    "scope_note": scope_note(_country(settings_of(
                        _radar_config(root, "tjs watch")))),
-                   "not_applicable": why}, schema="watch")
+                   "not_applicable": why}, schema="watch", said=said_by(args))
     bases = _radar_taxable_bases(
         root, cache, "tjs watch",
         json_doc=_na_doc if getattr(args, "json", False) else None,
@@ -549,11 +659,11 @@ def cmd_watch(args: argparse.Namespace) -> None:
                        f"{'it' if _one else 'them'}, then `tjs "
                        "watch` again."])
         if getattr(args, "json", False):
-            _json_out({"baseline": False, "changes": [],
+            json_out({"baseline": False, "changes": [],
                        "incomplete": missing, "tracked": None,
                        "actionable": None,
                        "as_of": _date.today().isoformat(),
-                       "since": since, "scope_note": _scope}, schema="watch")
+                       "since": since, "scope_note": _scope}, schema="watch", said=said_by(args))
         return
     sheltered_base = cache / "sheltered_base.json"
     if sheltered_base.exists():
@@ -587,10 +697,10 @@ def cmd_watch(args: argparse.Namespace) -> None:
         actionable = sum(1 for r in cur_radar.values()
                          if r.get("category") in _watch._ACTIONABLE)
         if getattr(args, "json", False):
-            _json_out({"baseline": True, "changes": [], "incomplete": [],
+            json_out({"baseline": True, "changes": [], "incomplete": [],
                        "tracked": len(cur_radar),
                        "actionable": actionable, "as_of": as_of,
-                       "scope_note": _scope}, schema="watch")
+                       "scope_note": _scope}, schema="watch", said=said_by(args))
         else:
             from taxjson.lib.out import fill
             # The baseline's two lines: a live exact Doc, each written as
@@ -609,19 +719,19 @@ def cmd_watch(args: argparse.Namespace) -> None:
     actionable = sum(1 for r in cur_radar.values()
                      if r.get("category") in _watch._ACTIONABLE)
     if getattr(args, "json", False):
-        _json_out({"baseline": False, "changes": changes,
+        json_out({"baseline": False, "changes": changes,
                    "incomplete": harvest_incomplete,
                    "tracked": len(cur_radar),
                    "actionable": actionable,
                    "as_of": as_of, "since": state.get("as_of"),
-                   "scope_note": _scope}, schema="watch")
+                   "scope_note": _scope}, schema="watch", said=said_by(args))
     elif changes:
         d = _out.Doc(exact=True, width_=0, live=True)
         d.line(_watch.render_report(changes, as_of,
                                     since=state.get("as_of"),
                                     scope=_scope))
     if changes and getattr(args, "exit_code", False):
-        raise SystemExit(1)
+        raise SystemExit(EXIT_FAILURE)
 
 
 def _watch_state_path(args: argparse.Namespace, root: Path, cache: Path) -> Path:
@@ -654,10 +764,10 @@ def _watch_harvest_total(args: argparse.Namespace, root: Path
     """watch: this run's harvest dimension (with --harvest): the
     harvestable total from `tjs harvest --json`, or None when it is not
     run or fails; the positions the total leaves out; the ones it
-    values."""
-    import json as _json
+    values. The harvest is a function call (`_harvest_doc`, TJ-5920); its
+    messages are `tjs harvest`'s to say, a watch says changes: only a
+    failure is relayed, as its warning."""
     from taxjson.bin import taxjson_watch as _watch
-    from taxjson.pipeline.dispatch import run_cmd as _run
     harvest_now = None
     # The positions this run's harvest total leaves out (backlog
     # TJ-0912): compared with the baseline's before the totals are.
@@ -668,18 +778,15 @@ def _watch_harvest_total(args: argparse.Namespace, root: Path
         note("tjs watch", "--threshold only applies with --harvest "
              "(ignored this run).")
     if getattr(args, "harvest", False):
-        hcmd = _self_cmd(root, "harvest", "--json")
-        if getattr(args, "no_ibkr", False):
-            hcmd.append("--no-ibkr")
-        hres = _run(hcmd, capture_output=True)
-        if hres.returncode != 0:
+        try:
+            hdoc = _harvest_doc(root, no_ibkr=bool(getattr(args, "no_ibkr", False))).doc
+        except HarvestFailed as e:
             from taxjson.lib.out import warn as _warn
             _warn("harvest failed — the harvest dimension is skipped "
                   "this run", prog="tjs watch",
-                  details=[_child_error(hres.stderr)])
+                  details=[e.why])
         else:
             try:
-                hdoc = _json.loads(hres.stdout)
                 harvest_now = float(
                     ((hdoc.get("totals") or {}).get("harvestable")
                      or {}).get("now") or 0.0)
@@ -857,7 +964,7 @@ def _strict_ticker_map(root: Path, effect: str):
                    "`tjs run` refuses it too; fix it first (its "
                    "cross-listing and rename rules decide which listings "
                    "are the same security).")
-    _refuse_map_problems(_map_path, _map_problems, effect, code=2)
+    _refuse_map_problems(_map_path, _map_problems, effect, code=EXIT_INPUT)
     return None
 
 
@@ -1433,7 +1540,7 @@ def _flagged_share_rows(radar: Dict[str, Dict[str, Any]], q: str):
     futures contract — the engines' warn-only rules (core.
     detect_right_replacement_matches / detect_unresolved_option_
     replacement_matches)."""
-    from taxjson.engine.assign import _split_underlying
+    from taxjson.engine.readers import split_underlying as _split_underlying
     from taxjson.engine.replacement import right_underlying
     from taxjson.lib.futures_prefixes import canonical_futures_symbol
     from taxjson.lib.option_symbols import (root_matches_stock,
@@ -1621,9 +1728,9 @@ def _check_na_json(root: Path, args: argparse.Namespace, *, sell: bool = False):
             "usa" if _radar_country_is_usa(root) else "canada"),
             "not_applicable": why}
         if sell:
-            _json_out(d, schema="sell-check")
+            json_out(d, schema="sell-check", said=said_by(args))
         else:
-            _json_out(d, schema="buy-check")
+            json_out(d, schema="buy-check", said=said_by(args))
     return doc
 
 
@@ -1726,12 +1833,12 @@ def cmd_buy_check(args: argparse.Namespace) -> None:
     from taxjson.lib.wash_scope import scope_note as _scope_note
     _scope = _scope_note("usa" if _usa else "canada")
     if getattr(args, "json", False):
-        _json_out({"results": results, "scope_note": _scope}, schema="buy-check")
+        json_out({"results": results, "scope_note": _scope}, schema="buy-check", said=said_by(args))
     else:
         _print_check_results(results, "usa" if _usa else "canada",
                              _details(args), "buy-check")
     if unsafe:
-        raise SystemExit(1)
+        raise SystemExit(EXIT_FAILURE)
 
 
 def _buy_check_class_verdict(radar: Dict[str, Dict[str, Any]],
@@ -2072,12 +2179,12 @@ def cmd_sell_check(args: argparse.Namespace) -> None:
     from taxjson.lib.wash_scope import scope_note as _scope_note
     _scope = _scope_note("usa" if _usa else "canada")
     if getattr(args, "json", False):
-        _json_out({"results": results, "scope_note": _scope}, schema="sell-check")
+        json_out({"results": results, "scope_note": _scope}, schema="sell-check", said=said_by(args))
     else:
         _print_check_results(results, "usa" if _usa else "canada",
                              _details(args), "sell-check")
     if unsafe:
-        raise SystemExit(1)
+        raise SystemExit(EXIT_FAILURE)
 
 
 def _sell_check_row_verdict(t: str, r: Any, cat: str, adv: str, verdict: str,
@@ -2242,7 +2349,7 @@ def cmd_rebuy(args: argparse.Namespace) -> None:
         d = RB.build({}, as_of, c)
         d.update(currency=_base_currency(root), scope_note=_sn(c),
                  any_account=RB.any_account_line(c), not_applicable=why)
-        _json_out(d, schema="rebuy")
+        json_out(d, schema="rebuy", said=said_by(args))
     radar, canon, _ll = _wash_class_context(
         root, cache, "tjs rebuy",
         ["--date", as_of, "--cleared-days", str(RB.CLEARED_DAYS)],
@@ -2282,7 +2389,7 @@ def cmd_rebuy(args: argparse.Namespace) -> None:
     doc["scope_note"] = _scope_note(country)
     doc["any_account"] = RB.any_account_line(country)
     if getattr(args, "json", False):
-        _json_out(doc, schema="rebuy")
+        json_out(doc, schema="rebuy", said=said_by(args))
         return
     RB.render(doc, doc["currency"], _details(args)).print()
 

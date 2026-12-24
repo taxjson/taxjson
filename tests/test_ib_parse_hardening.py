@@ -376,8 +376,11 @@ class TestCorporateActionCancellation(unittest.TestCase):
         # row to the account's other statements (audit S059-04).
         self.assertIn("its original row is not in this account's "
                       "statements", err)
+        # UNBOOKED, named by its key: counted as reported, not a plain
+        # skip (the row carries a quantity and undoes nothing).
+        self.assertRegex(err, r"warning: UNBOOKED: \[row=[^\]]+:\d+:[0-9a-f]{16}\] ")
         self.assertEqual(parser._skip_counts.get(
-            'Corporate Actions Ca row whose original is not in this '
+            'reported Corporate Actions Ca row whose original is not in this '
             'statement (see warning)'), 1)
 
 

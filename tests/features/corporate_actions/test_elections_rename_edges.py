@@ -91,8 +91,9 @@ class TestTheOldNameInHelpAndChains(unittest.TestCase):
             self.assertIn("tjs elect was renamed: tjs elections", r.stderr)
             self.assertRegex(r.stderr, r"(?m)^  tjs -C \S+ years elections "
                                        r"margin$")
-            # A later segment that is no command: shown as typed.
-            r = _ok(_tjs(root, "sum", "--", "bogus", "x"), 1)
+            # A later segment that is no command: shown as typed, a
+            # usage error (exit 2, backlog TJ-6005).
+            r = _ok(_tjs(root, "sum", "--", "bogus", "x"), 2)
             self.assertIn("'bogus x' is not a valid command in this chain",
                           r.stderr)
 

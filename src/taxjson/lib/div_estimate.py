@@ -53,7 +53,10 @@ from datetime import date, timedelta
 from statistics import median
 from typing import (Any, Callable, Dict, Iterable, List, Optional, Sequence,
                     Set, Tuple)
+from taxjson.lib import assumed_withholding as _AW
+from taxjson.lib.assumed_withholding import is_assumed
 from taxjson.lib.json_contract import SCHEMAS
+from taxjson.model.transaction import WITHHOLDING_ASSUMED_RATE
 from taxjson.model import money as M
 
 SCHEMA_VERSION = SCHEMAS["div-estimate"]
@@ -101,6 +104,11 @@ class Payment:
     # before it reads a rate (a CAD tax over a USD dividend read 2.70
     # over 10 as 27%: backlog TJ-0548).
     tax_fx: Dict[str, float] = field(default_factory=dict)
+    # Its gross and tax were inferred from the net at an assumed
+    # withholding rate (its income leg marked, as the parser marks both:
+    # lib/assumed_withholding `is_assumed`; backlog TJ-6179): the history
+    # the projection reads is not observed.
+    assumed: bool = False
 
 
 def _iso(d: date) -> str:
@@ -370,6 +378,23 @@ def _said_no_count(d: str, e: Dict[str, Any],
     return True
 
 
+def _paired_out(rows: List[Tuple[str, Dict[str, Any]]], as_of: Optional[str]) -> Set[str]:
+    """The ids of each reversal that took its payment's rate, that
+    payment and their TAX legs, both dated up to `as_of`, per account and
+    basis (lib/assumed_withholding `payments`' `pair` and `tax_id`, of
+    `reversal_pairs`: the one matcher; TJ-6179)."""
+    by: Dict[str, List[Dict[str, Any]]] = {}
+    for a, t in rows:
+        by.setdefault(a, []).append(t)
+    out: Set[str] = set()
+    for ts in by.values():
+        for basis in (_AW.WITHHOLDING_ASSUMED, _AW.WITHHOLDING_STATED):
+            es = _AW.payments(ts, keep=lambda d: as_of is None or d <= as_of, basis=basis)
+            ids = {e["id"] for e in es}
+            out |= {i for e in es if e["pair"] in ids for i in (e["id"], e["tax_id"]) if i}
+    return out
+
+
 def payments(rows: Iterable[Tuple[str, Dict[str, Any]]],
              as_of: Optional[str] = None) -> "Payments":
     """{symbol: [Payment] by pay date} from (account, native row) pairs
@@ -421,16 +446,16 @@ def payments(rows: Iterable[Tuple[str, Dict[str, Any]]],
     (a spin-off election) is not part of a payer's schedule; a row
     with no share count (the broker's description names none) takes
     the count of the account's nearest dated payment of that symbol
-    that has one, or is left out when none has."""
+    that has one, or is left out when none has; `_paired_out`'s too."""
     rows = [(a, t) for a, t in rows if isinstance(t, dict)]
+    left_out = _paired_out(rows, as_of)
 
     def _ok(t: Dict[str, Any]) -> Optional[Tuple[str, str, str]]:
         act = str(t.get("action") or "").upper()
         sym = str(t.get("symbol") or "").strip()
         d = str(t.get("date") or "")[:10]
-        if not sym or len(d) != 10:
-            return None
-        if as_of is not None and d > as_of:
+        if (not sym or len(d) != 10 or (as_of is not None and d > as_of)
+                or str(t.get("id") or "") in left_out):
             return None
         return act, sym, d
     # The splits: one corporate event per security, whichever account's
@@ -544,8 +569,7 @@ def payments(rows: Iterable[Tuple[str, Dict[str, Any]]],
             # not paid one: the books likely miss a trade before it
             # (backlog TJ-0073).
             short_paid.setdefault((acct, sym), []).append(d)
-            short_now.setdefault((acct, _now(sym, d, when)[0]),
-                                 []).append(d)
+            short_now.setdefault((acct, _now(sym, d, when)[0]), []).append(d)
         if amt < -0.005:
             short = _short_on(acct, src, sym, when)
             if short is None and qraw < 0:
@@ -561,6 +585,7 @@ def payments(rows: Iterable[Tuple[str, Dict[str, Any]]],
                                "row": t, "row_qty": -1.0, "currency": cur,
                                "when": when, "key": k})
         e["gross"] += amt
+        e["assumed"] = e.get("assumed", False) or is_assumed(t)    # any leg's (TJ-6179)
         q = abs(qraw)
         if q > e["qty_by"].get(act, 0.0):
             e["qty_by"][act] = q
@@ -665,7 +690,7 @@ def payments(rows: Iterable[Tuple[str, Dict[str, Any]]],
             qty=e["qty"], currency=cur, account=acct,
             tax=max(0.0, tax.get(k, 0.0)), row=row, source=src,
             tax_fx={c: a for c, a in (tax_fx.get(k) or {}).items()
-                    if abs(a) > 1e-9}))
+                    if abs(a) > 1e-9}, assumed=bool(e.get("assumed"))))
     for ps in out.values():
         ps.sort(key=lambda p: (p.pay_date, -p.qty))
     return out
@@ -715,7 +740,8 @@ def schedule(pays: List[Payment]) -> List[Payment]:
                            gross=sum(p.gross for p in ps), qty=qty,
                            currency=last.currency, account=acct,
                            tax=sum(p.tax for p in ps), row=last.row,
-                           source=src, tax_fx=tfx)
+                           source=src, tax_fx=tfx,
+                           assumed=any(p.assumed for p in ps))
             if best is None or cand.qty > best.qty:
                 best = cand
         out.append(best)
@@ -1203,6 +1229,18 @@ def _projected_tax_date(latest: Payment, pay: str,
         return pay
 
 
+def _read_rate(wrate: float, grp: List[Payment]) -> float:
+    """The withholding rate `estimate` projects from the payments `grp`,
+    their tax over their gross `wrate`: read from payments whose gross and
+    tax were all inferred at the assumed rate, that rate
+    (WITHHOLDING_ASSUMED_RATE), never a ratio of the figures it was cut
+    into; its row says the rate was read from such a payment
+    (`withholding_rate_assumed`, backlog TJ-6179)."""
+    if grp and all(p.assumed and not p.tax_fx for p in grp):
+        return WITHHOLDING_ASSUMED_RATE
+    return wrate
+
+
 def estimate(positions: Iterable[Dict[str, Any]],
              pays: Dict[str, List[Payment]], *, as_of: str, months: int,
              tax_year: int, base: str,
@@ -1276,7 +1314,7 @@ def estimate(positions: Iterable[Dict[str, Any]],
         # gross; the smallest holding's rate alone put a 20% rate on
         # the whole position: audit A29).
         mine = [p for p in hist if p.account == acct]
-        wrate = None
+        wrate, grp = None, []
         if mine:
             last_d = date.fromisoformat(mine[-1].pay_date)
             grp = [p for p in mine
@@ -1301,7 +1339,7 @@ def estimate(positions: Iterable[Dict[str, Any]],
                              f"compare them, the withholding is not "
                              f"estimated")
             elif w > 0.005 and g > 0:
-                wrate = w / g
+                wrate = _read_rate(w / g, grp)
         shares = float(pos["qty"])
         per_pay = base_pay.per_share * shares
         projected: List[Dict[str, Any]] = []
@@ -1375,12 +1413,12 @@ def estimate(positions: Iterable[Dict[str, Any]],
             "rest_of_year_amount": M.shown(roy, 2),
             "rest_of_year_base": _b(roy),
             "fx_rate": rate,
-            "withholding_rate": (M.units(wrate, 6) if wrate is not None
-                                 else None),
-            "withholding_window_base": (_b(win * wrate)
-                                        if wrate is not None else None),
-            "withholding_rest_of_year_base": (_b(roy * wrate)
-                                              if wrate is not None
+            "withholding_rate": M.units(wrate, 6) if wrate is not None else None,
+            # What the books did not observe, apart from the frequency (TJ-6179).
+            "withholding_rate_assumed": wrate is not None and any(p.assumed for p in grp),
+            "assumed_withholding": [p.pay_date for p in sched if p.assumed],
+            "withholding_window_base": _b(win * wrate) if wrate is not None else None,
+            "withholding_rest_of_year_base": (_b(roy * wrate) if wrate is not None
                                               else None),
             "status": status, "flags": flags,
             "projected": [dict(p, amount=M.shown(p["amount"], 2),
@@ -1531,6 +1569,15 @@ def render(doc: Dict[str, Any], details: bool = False,
         syms = list(dict.fromkeys(r["symbol"] for r in check))
         acts.append(out.act(f"{len(syms)} payer(s) to check: "
                             f"{_few(syms, 2)}", f"{cmd} --details"))
+    # The history's payments inferred at an assumed withholding rate: the
+    # per-share amounts and the rate projected rest on it (TJ-6179).
+    # A count, under 100 columns; --details names each payer's (its row).
+    inferred = [r for r in rows if r.get("assumed_withholding") or r.get("withholding_rate_assumed")]
+    if inferred:
+        from taxjson.lib.assumed_withholding import RATE_TEXT
+        n = len(dict.fromkeys(r["symbol"] for r in inferred))
+        acts.append(out.act(f"{n} payer(s) projected from payments at an assumed {RATE_TEXT} "
+                            f"withholding", f"{cmd} --details"))
     if doc["no_fx"]:
         acts.append(out.act(f"no {', '.join(doc['no_fx'])} rate in the "
                             f"books: those rows are out of the totals",
@@ -1563,8 +1610,13 @@ def render(doc: Dict[str, Any], details: bool = False,
                if r["median_gap_days"] is not None and not _assumed(r)
                else "")
         wh = (f"; withholding {r['withholding_rate'] * 100:.1f}% (the "
-              f"latest payment in {r['account']})"
+              f"latest payment in {r['account']}"
+              + (", its gross and tax inferred at that assumed rate"
+                 if r.get("withholding_rate_assumed") else "") + ")"
               if r["withholding_rate"] is not None else "")
+        inf = r.get("assumed_withholding") or []
+        wh += (f"; {len(inf)} of its payments ({_few(inf, 3)}) give only the net: "
+               f"their gross and tax inferred at an assumed rate" if inf else "")
         fxs = (f"; at {r['fx_rate']:g} {base}/{r['currency']}"
                if r["fx_rate"] not in (None, 1.0) else "")
         fl = (" Check: " + "; ".join(r["flags"]) + "."

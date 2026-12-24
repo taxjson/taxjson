@@ -1,4 +1,8 @@
 {
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "currency": "CAD",
   "denied_unrounded": 943.125,
   "form": "schedule3",

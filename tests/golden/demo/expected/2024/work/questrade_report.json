@@ -2,6 +2,7 @@
   "account": "questrade",
   "basis": "wash-adjusted",
   "gains": {
+    "assumed_withholding": [],
     "manual_rows": [],
     "option_fees": {
       "CAD": 0.0
@@ -56,6 +57,7 @@
   },
   "generated_at": "<stamp>",
   "income": {
+    "assumed_withholding": [],
     "interest_paid_totals": {},
     "interest_totals": {},
     "missing_amount": [],

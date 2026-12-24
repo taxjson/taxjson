@@ -964,12 +964,12 @@ def _gains_docs(cache: Any, accounts: Optional[Iterable[str]] = None,
     """[(account, its plain gains file)] of the run's work/ (`cache`;
     `accounts`: theirs only; `wash`: its blended file where there is
     one); [] without a readable one."""
-    from taxjson.lib.report_model import resolve_gains_files
+    from taxjson.lib.report_model import vouched_gains_files
     if cache is None:
         return []
     try:
-        files = resolve_gains_files(Path(cache), prefer_wash=wash,
-                                    warn_stale=False, accounts=accounts)
+        files = vouched_gains_files(Path(cache), prefer_wash=wash,
+                                warn_stale=False, accounts=accounts)
     except OSError:
         return []
     out = []
@@ -2155,11 +2155,15 @@ def stock_dividends_after_cover(cache: Optional[Path]) -> frozenset:
     """The ids of the stock dividend rows the last `tjs run` booked as
     no shares (STOCK_DIVIDENDS_AFTER_COVER), from every gains file of
     work/ (`cache`); none without a run, or from a file that does not
-    read (the run's own checks report it)."""
+    read (the run's own checks report it), or from a wash file no record
+    vouches for (lib/report_model `stray_wash`, TJ-6185)."""
+    from taxjson.lib.report_model import stray_wash
     ids: Set[str] = set()
     if cache is None or not Path(cache).is_dir():
         return frozenset()
     for path in sorted(Path(cache).glob('*_gains*.json')):
+        if stray_wash(path):
+            continue
         try:
             doc = json.loads(path.read_text(encoding='utf-8'))
         except (OSError, ValueError):
@@ -2879,8 +2883,8 @@ def declaration_maps(root: Any) -> DeclarationMaps:
         return out
     # (Parsed quietly: the merge stage says the map's problems.)
     from taxjson.lib.ticker_map_rules import merge_renames
-    from taxjson.lib.map_file import _parse_map_file
-    tmap = _parse_map_file(tm)[0]
+    from taxjson.lib.map_file import parse_map_file
+    tmap = parse_map_file(tm)[0]
     out.base = merge_renames(tmap, to_base=True)
     out.native = merge_renames(tmap, to_base=False)
     out.delete = frozenset(tmap.delete or ())
@@ -3282,7 +3286,10 @@ class TtWritePlan:
         return sum(len(v) for v in self.add.values())
 
 
-# The header of a new inputs/<account>/missing_history.tt.
+# The header of a new inputs/<account>/missing_history.tt. In exports
+# every year shares, the lines reach every year but a filed one whose inputs
+# close-year froze, which reads its own copy (as the note said on stderr,
+# lib/project_layout `shared_write_note`; the review of TJ-5739).
 def _tt_header(shared: bool) -> List[str]:
     out = [
         "# Units held before the data starts, at a cost the files do not",
@@ -3295,7 +3302,8 @@ def _tt_header(shared: bool) -> List[str]:
     ]
     if shared:
         out += ["# This folder holds the exports every year's project reads:",
-                "# these lines apply to every year."]
+                "# these lines apply to every year but a filed one whose",
+                "# inputs close-year froze, which reads its own copy."]
     return out + [""]
 
 

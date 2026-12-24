@@ -117,6 +117,23 @@ class TestRbcTradeUnderTemporaryCode(unittest.TestCase):
                  if t['action'] == 'BUYSELL' and t['quantity'] < 0]
         self.assertEqual(sells, ['YYK.TO'], err)
 
+    def test_a_reorganization_row_of_the_same_day_does_not_name_it(self):
+        # TJ-5845: with no row of its name before it, a row under a
+        # temporary code takes a ticker of that day only from a row that is
+        # no reorganization's, else the earliest after: a reorganization
+        # leg of the same day (here under another ticker) does not name it.
+        body = (_row('05/15/2024', 'Reorganization', 'YYO',
+                     'NAC - YYK INC RESULT OF NAME CHANGE', '50', '0', '0',
+                     'YYK INC')
+                + _row('05/15/2024', 'Sell', 'X000007', 'YYK INC - Sell',
+                       '20', '25.00', '490.05', 'YYK INC')
+                + _row('08/01/2024', 'Buy', 'YYK', 'YYK INC - Buy', '20',
+                       '20.00', '-409.95', 'YYK INC'))
+        txs, err = rbc_parse(body, RH_SD)
+        sells = [t['symbol'] for t in txs
+                 if t['action'] == 'BUYSELL' and t['quantity'] < 0]
+        self.assertEqual(sells, ['YYK.TO'], err)
+
 
 @rule(R.CA_ACB_RENAME)
 class TestRbcTickerChangeWithoutSymbolDescription(unittest.TestCase):

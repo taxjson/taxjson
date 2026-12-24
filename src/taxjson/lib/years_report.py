@@ -8,7 +8,7 @@ cycle)."""
 import datetime as _dt
 import os
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List, Optional
 
 from taxjson.lib.project_layout import (
     INPUTS_KEY, TOBASE_KEY, TOBASE_MAP, LayoutError, _resolved, compare, filed_check,
@@ -30,7 +30,7 @@ def years_report(folder: Path) -> Dict[str, Any]:
                                "filed": False, "closed_at": None,
                                "partial_lock": False, "totals": None,
                                "last_run": None, "stale": None,
-                               "changed": None, "problem": None,
+                               "changed": None, "changed_kind": None, "problem": None,
                                "differs_from_newest": None,
                                "tobase_map": None, "tobase_shared": False,
                                "tobase_frozen": False, "drifted": None,
@@ -53,26 +53,7 @@ def years_report(folder: Path) -> Dict[str, Any]:
                     rec["problem"] = bad
                 elif isinstance(doc, dict):
                     rec["closed_at"] = str(doc.get("closed_at") or "") or None
-                    t = doc.get("totals")
-                    if isinstance(t, dict):
-                        rec["totals"] = {k: t.get(k) for k in (
-                            "realized", "disallowed", "income") if k in t}
-                        # Realized and disallowed as filed: the RETURN
-                        # row close-year recorded, not the engine total
-                        # a cent or two apart (backlog TJ-0192).
-                        rr = doc.get("return_row")
-                        if isinstance(rr, dict):
-                            rec["totals"].update(
-                                (k, rr[k]) for k in ("realized",
-                                                     "disallowed")
-                                if isinstance(rr.get(k), (int, float))
-                                and not isinstance(rr.get(k), bool))
-                        # ...and income as `tjs sum`'s taxable
-                        # SUBTOTAL adds it (backlog TJ-0212).
-                        from taxjson.lib.filed_locks import income_as_summed
-                        _inc = income_as_summed(doc)
-                        if _inc is not None and "income" in rec["totals"]:
-                            rec["totals"]["income"] = _inc
+                    rec["totals"] = _lock_totals(doc)
                     from taxjson.lib.filed_locks import partial_year_note
                     rec["partial_lock"] = bool(partial_year_note(doc, y))
                     # The last run's drift check, never a recompute here
@@ -132,6 +113,10 @@ def years_report(folder: Path) -> Dict[str, Any]:
                 why = CL.inputs_changed(d, cfg)
                 rec["stale"] = bool(why) if why is not None else None
                 rec["changed"] = why or None
+                # Its kind, as every document gives a problem's (lib/
+                # run_problems: `inputs-changed`, or `record-unreadable` for a
+                # record that cannot be read: backlog TJ-5872).
+                rec["changed_kind"] = CL.changed_problem(why).kind if why else None
         except (LayoutError, OSError) as e:
             rec["problem"] = "; ".join(
                 x for x in (rec["problem"], str(e).splitlines()[0]) if x)
@@ -161,9 +146,56 @@ def years_report(folder: Path) -> Dict[str, Any]:
             rec["problem"] = rec["problem"] or "checklist.json cannot be read"
         out_years.append(rec)
     # 2: `marks` counts "forced", not "skipped" (v0.35 renamed it under
-    # 1; backlog TJ-0030).
-    return {"schema_version": 2, "root": str(folder),
+    # 1; backlog TJ-0030). 3: `totals.income` leaves out the T5 box 18 a
+    # lock records, `totals.capital_gains_dividends` beside it (TJ-5660).
+    return {"schema_version": 3, "root": str(folder),
             "newest": yrs[-1][0] if yrs else None, "years": out_years}
+
+
+def _lock_totals(doc: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """years_report, a filed year's `totals` from its lock (None when it
+    records none): `realized` and `disallowed` as filed, the RETURN row
+    close-year recorded, not the engine total a cent or two apart (backlog
+    TJ-0192); `income` as `tjs sum`'s taxable SUBTOTAL adds it (TJ-0212),
+    with the T5 box 18 capital-gains dividends it leaves out beside it,
+    `capital_gains_dividends`: a lock closed before TJ-5660, or without
+    entries, records none and its income is the gross (null), one closed
+    since gives the net, so one document can hold both (schema_version 3).
+    `assumed_withholding`: the income the lock records as inferred at an
+    assumed withholding rate (close-year's, lib/assumed_withholding
+    `gains_entries`; [] for none), the lock's qualification of `income`
+    (TJ-6180); a record not of that shape is the lock's damage (ValueError:
+    the year's `problem`), never read as none."""
+    from taxjson.lib.filed_locks import box18_left_out, income_as_summed
+    t = doc.get("totals")
+    if not isinstance(t, dict):
+        return None
+    out = {k: t.get(k) for k in ("realized", "disallowed", "income") if k in t}
+    out["assumed_withholding"] = _lock_assumed(doc)
+    rr = doc.get("return_row")
+    if isinstance(rr, dict):
+        out.update((k, rr[k]) for k in ("realized", "disallowed")
+                   if isinstance(rr.get(k), (int, float))
+                   and not isinstance(rr.get(k), bool))
+    inc = income_as_summed(doc)
+    net = inc is not None and "income" in out
+    if net:
+        out["income"] = inc
+    out["capital_gains_dividends"] = box18_left_out(doc) if net else None
+    return out
+
+
+def _lock_assumed(doc: Dict[str, Any]) -> Optional[List[Dict[str, Any]]]:
+    """A lock's `assumed_withholding` (`_lock_totals`): null where the lock
+    records none (closed before the record: unknown, never "none"; every
+    lock close-year writes now has one, [] for none). A damaged record is
+    the lock's damage (filed_locks `lock_damage`, named before this reads
+    it: TJ-6180)."""
+    from taxjson.lib.assumed_withholding import RECORD_KEYS, record_problem
+    es = doc.get("assumed_withholding")
+    if es is None or record_problem(es):
+        return None
+    return [{k: e[k] for k in RECORD_KEYS} for e in es]
 
 
 def _year_tobase(d: Path, y: int, folder: Path, rec: Dict[str, Any]) -> None:

@@ -689,7 +689,7 @@ class TestTheFreezeRefuses(unittest.TestCase):
 
     def _refusal(self, y, cfg):
         # (lib/holdings_freeze, its refusals close-year's errors)
-        from taxjson.cli.file import _refuse
+        from taxjson.cli.freeze import _refuse
         from taxjson.lib.holdings_freeze import copies
         err = io.StringIO()
         with redirect_stderr(err), self.assertRaises(SystemExit) as cm:
@@ -950,11 +950,11 @@ class TestFetchPositionsIntoTheSharedFolder(unittest.TestCase):
         _Fetcher.seen.clear()
 
     def _fetch(self, root: Path):
-        from taxjson.cli import setup as cli_setup
+        from taxjson.cli import fetch as cli_fetch
         args = argparse.Namespace(account=[], list=False, json=False,
                                   dry_run=False, fetcher=None, dir=str(root))
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            cli_setup.cmd_fetch(args)
+            cli_fetch.cmd_fetch(args)
         return _Fetcher.seen[-1]
 
     def _year(self, top: Path, extra: str) -> Path:

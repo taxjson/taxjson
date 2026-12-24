@@ -390,12 +390,23 @@ _ACCOUNTS_DOC = (
     "the account name). Every key, with its default:")
 
 # The scaffold's accounts (anything else is one more table plus folder).
+# The crypto account is written commented out (`CRYPTO_EXAMPLE`): a taxable
+# account with no activity input refuses every filing command (lib/checklist
+# `no-activity-input`, TJ-6002), and most projects have none (TJ-6230).
 SCAFFOLD_ACCOUNTS = {
-    "canada": ("margin", "tfsa", "rrsp", "crypto"),
-    "usa": ("margin", "roth", "401k", "crypto"),
+    "canada": ("margin", "tfsa", "rrsp"),
+    "usa": ("margin", "roth", "401k"),
 }
 _MORE_ACCOUNTS_NOTE = ("More accounts: add an [accounts.NAME] table (keys above) "
                        "and an inputs/NAME folder for it.")
+# The commented-out crypto account under that note, in a config with no
+# crypto account (`_Renderer.accounts`): uncommented, it is the account.
+CRYPTO_EXAMPLE_NAME = "crypto"
+_CRYPTO_EXAMPLE_NOTE = ("A Coinbase or Kraken account: delete the `# ` of the three "
+                        "lines below (`tjs format --write` then lays them out with the "
+                        "others) and save its exports in inputs/crypto/.")
+CRYPTO_EXAMPLE = (f"# [accounts.{CRYPTO_EXAMPLE_NAME}]", '# type   = "taxable"',
+                  "# crypto = true")       # (as `_Renderer.crypto_example` writes them)
 
 
 @dataclass(frozen=True)
@@ -1207,6 +1218,21 @@ class _Renderer:
         self.blank()
         for ln in textwrap.wrap(_MORE_ACCOUNTS_NOTE, 76):
             self.emit(PROSE + ln)
+        if not any(n == CRYPTO_EXAMPLE_NAME or (isinstance(a, Mapping) and a.get("crypto") is True)
+                   for n, a in (accts if isinstance(accts, Mapping) else {}).items()):
+            self.crypto_example()
+
+    def crypto_example(self) -> None:
+        """The crypto account, commented out (`CRYPTO_EXAMPLE`), in a config
+        with none: a commented-out table of its own, so `tjs format` knows
+        its place (TJ-6230: a project declares its crypto account when it
+        has one)."""
+        T = ("accounts", CRYPTO_EXAMPLE_NAME)
+        self.header(T, f"[accounts.{CRYPTO_EXAMPLE_NAME}]", commented=True,
+                    doc=_CRYPTO_EXAMPLE_NOTE)
+        self.keys(T, [_Entry("type", '"taxable"', commented=True, slot=False),
+                      _Entry("crypto", "true", commented=True, slot=False)])
+        self.end(T)
 
     def plain_table(self, t: Table, values: Any, present: bool) -> None:
         c = self.country
@@ -1306,8 +1332,6 @@ def scaffold_document(country: str, year: int,
     for name in SCAFFOLD_ACCOUNTS[country]:
         if name == "margin":
             accounts[name] = {"type": "taxable"}
-        elif name == "crypto":
-            accounts[name] = {"type": "taxable", "crypto": True}
         else:
             accounts[name] = {"type": "sheltered", "transfers": True}
     return {"settings": s, "accounts": accounts}

@@ -271,12 +271,19 @@ class TestFreshProject(unittest.TestCase):
 
     def test_no_zone_with_a_crypto_account_is_the_configure_item(self):
         """A config every other command refuses (what `init` writes on a
-        UTC machine: a crypto account, no local_timezone) is the
+        UTC machine, with the crypto account it writes commented out
+        uncommented: a crypto account, no local_timezone; TJ-6230) is the
         configure item's attention, with the rest of the list — the
         checks that need the config blocked until it is fixed — not an
         error instead of the list. Exit 1: not ready."""
+        from taxjson.lib.config_template import CRYPTO_EXAMPLE
         with tempfile.TemporaryDirectory() as d:
             root = self._init(d, "UTC")
+            cfg = root / "taxjson.toml"
+            text = cfg.read_text(encoding="utf-8")
+            for line in CRYPTO_EXAMPLE:
+                text = text.replace(line, line[len("# "):], 1)
+            cfg.write_text(text, encoding="utf-8")
             r = _cli("-C", str(root), "checklist", "--run", "--json")
             t = _cli("-C", str(root), "checklist", "--run")
             tall = _cli("-C", str(root), "checklist", "--run", "--all")
@@ -443,10 +450,12 @@ class TestAfterARun(unittest.TestCase):
         self.assertEqual([s["step"] for s in doc["steps"]],
                          list(range(1, len(ids) + 1)))
         for s in doc["steps"]:
+            # The run-clean step gives its problems too (TJ-5872).
             self.assertEqual(set(s), {
                 "step", "id", "section", "title", "check", "command",
                 "commands", "how", "why", "status", "effective", "detail",
-                "override", "note", "finding", "next"})
+                "override", "note", "finding", "next"}
+                | ({"problems"} if s["id"] == "run-clean" else set()))
             self.assertIn(s["effective"], cl.STATUSES)
             self.assertEqual(s["check"], s["id"] in cl.DETECTORS)
             for c in s["commands"]:

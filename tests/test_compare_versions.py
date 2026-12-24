@@ -100,7 +100,12 @@ if spec.get("touch_inputs"):
     (home / ".currency_price_cache.json").write_text("{{}}")
 if spec.get("ignore_term"):
     import signal
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+
+    def _termed(*_):
+        # Ignored, and said: the test's sign that the command is in its
+        # wait for the run (the sleep below goes on after the handler).
+        (copy / "termed").write_text(str(os.getpid()))
+    signal.signal(signal.SIGTERM, _termed)
 if spec.get("sleep"):
     (copy / "started").write_text(str(os.getpid()))
     time.sleep(spec["sleep"])
@@ -306,10 +311,13 @@ class TestTheComparison(_Box):
             with self.subTest(legacy_manager=legacy):
                 if legacy:
                     # The v4.0 manager already compares, but its list of
-                    # hand-over commands does not include comparison.
+                    # hand-over commands does not include comparison. Its
+                    # unlogged commands held compare-versions (a list of
+                    # their own then; lib/command_log derives them from
+                    # MANAGER_CMDS now, TJ-5675), so they are read first.
                     self.tjs.write_text(self.tjs.read_text().replace(
                         "from taxjson.cli.main import main; main()",
-                        "from taxjson.lib import versions as vs; "
+                        "from taxjson.lib import command_log, versions as vs; "
                         "vs.MANAGER_CMDS = tuple(c for c in vs.MANAGER_CMDS "
                         "if c != 'compare-versions'); "
                         "from taxjson.cli.main import main; main()"))
@@ -1146,13 +1154,20 @@ class TestTheCommandIsKilled(_Box):
         """Review P3-11: a run that ignores SIGTERM, and a second Ctrl-C
         inside the wait for it: it is killed before the command says the
         run was stopped."""
-        self.copy("v1.0.0", sleep=300, ignore_term=True)
+        folder = self.copy("v1.0.0", sleep=300, ignore_term=True)
         self.copy("v1.1.0")
         p, run_pid = self.started("v1.0.0", "v1.1.0")
         p.send_signal(signal.SIGINT)
-        time.sleep(1.5)
-        if p.poll() is None:
-            p.send_signal(signal.SIGINT)
+        # The second Ctrl-C once the command waits for the run: the run has
+        # had the SIGTERM the first one sends (its `termed` mark), not after
+        # a fixed 1.5 seconds (backlog TJ-5710). The wait is ten seconds.
+        mark, end = folder / "termed", time.monotonic() + 120
+        while not _written(mark):
+            self.assertIsNone(p.poll(), "the command ended before it stopped the run")
+            self.assertLess(time.monotonic(), end, "the run never had a SIGTERM")
+            time.sleep(0.05)
+        self.assertIsNone(p.poll(), "the wait for the run ended before the second Ctrl-C")
+        p.send_signal(signal.SIGINT)
         out, err = p.communicate(timeout=120)
         self.assertEqual(p.returncode, 130, out + err)
         self.assertIn("The run was stopped", err)

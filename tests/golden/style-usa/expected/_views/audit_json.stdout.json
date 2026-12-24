@@ -1,5 +1,9 @@
 {
   "base_currency": "USD",
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "country": "usa",
   "coverage_failures": [],
   "events": [

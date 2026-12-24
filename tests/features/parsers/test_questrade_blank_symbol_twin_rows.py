@@ -137,6 +137,20 @@ class TestTheTwinIsSaid(unittest.TestCase):
                       "repaired). Where both rows", err)
         self.assertNotIn("lines 8 and 9", err)
 
+    def test_three_pairs_are_all_named_and_none_more(self):
+        # At the bound (the three shown): every pair named and no "more"
+        # clause, not "and 0 more" (TJ-5903's run, #620).
+        body = ""
+        for day in range(1, 4):
+            kw = dict(td=f"2025-04-0{day}")
+            body += _sale(**kw) + _sale(sym='', **kw)
+        _txs, err = _parse(body)
+        self.assertIn("3 pairs of rows differ only by a blank Symbol, each "
+                      "probably one trade fetched twice: lines 2 and 3 ", err)
+        self.assertIn(f"lines 6 and 7 (2025-04-03 Sell {_OPT}; the blank one "
+                      "is line 7). Where both rows", err)
+        self.assertNotIn("more (named once these are repaired)", err)
+
 
 class TestTheTextHoldsWhateverTheParserDoesWithThePair(unittest.TestCase):
     """It never says both rows are booked: only what follows if they

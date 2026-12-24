@@ -1,6 +1,10 @@
 {
   "any_account": "A buy in ANY of your accounts counts, IRAs included; through an IRA the loss is lost for good.",
   "as_of_date": "<stamp>",
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "cleared": [],
   "cleared_days": 7,
   "country": "usa",

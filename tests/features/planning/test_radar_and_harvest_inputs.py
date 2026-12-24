@@ -19,6 +19,7 @@ All data is synthetic.
 
 Formerly: test_fixl_planning
 """
+import functools
 import json
 import subprocess
 import sys
@@ -27,6 +28,7 @@ import unittest
 from datetime import date, timedelta
 from pathlib import Path
 
+from _support.cli_inproc import tool_inproc
 from _support.planning_tools import REPO_ROOT, _row
 from _style import CapturedWidth
 from _support.planning_rows import _run_radar
@@ -140,17 +142,9 @@ class TestRadarInputFunnel(unittest.TestCase):
 
 # ------------------------------------------------------------- harvest
 def _harvest(argv, fetchers=None):
-    import io
-    from contextlib import redirect_stderr, redirect_stdout
     from taxjson.bin.taxjson_harvest import main as harvest_main
     from _support.planning_harvest import _fake_fetcher
-    out, err = io.StringIO(), io.StringIO()
-    with redirect_stdout(out), redirect_stderr(err):
-        try:
-            rc = harvest_main(argv, fetchers=fetchers or [_fake_fetcher])
-        except SystemExit as e:
-            rc = e.code
-    return rc, out.getvalue(), err.getvalue()
+    return tool_inproc(functools.partial(harvest_main, fetchers=fetchers or [_fake_fetcher]), argv)
 
 
 def _inv(*rows):

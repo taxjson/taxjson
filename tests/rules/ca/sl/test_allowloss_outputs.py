@@ -42,7 +42,7 @@ def _one(country, book, **req):
     with contextlib.redirect_stderr(io.StringIO()):
         return run_gains(copy.deepcopy(list(book)), (), (),
                          req=GainsRequest(country=country, taxable=True,
-                                          **req))
+                                          **req), unconverged='caller')
 
 
 # ------------------------------------------------------------- the line

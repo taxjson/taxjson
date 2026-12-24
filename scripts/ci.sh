@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Local CI — the authoritative gate. .github/workflows/tests.yml runs the
-# same lint, consistency, PII (generic patterns: no private denylist on a
-# hosted runner) and suite stages for pull requests on the public repo.
+# same lint, shell, consistency, PII (generic patterns: no private denylist
+# on a hosted runner) and suite stages for pull requests on the public repo.
 #
 #   scripts/ci.sh            every stage: lint, types (mypy strict on the
-#                            typed packages), consistency (release
+#                            typed packages), shell (shellcheck over the
+#                            shell scripts), consistency (release
 #                            files), tax-rules (the spec gate), pii (the
 #                            tree scan), architecture (the refactor's
 #                            ratchet), the full suite (an empty HOME,
@@ -32,7 +33,7 @@
 # and a full PASS from a clean tree is recorded by its tree hash outside
 # the repo (scripts/gate-record.sh), which release.sh can reuse.
 set -u
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 2
 # Never a TTY: CLI tests spawn `tjs run` as subprocesses that inherit
 # stdin, and a pending-election prompt would otherwise stop the suite to
 # wait on the keyboard (and then record the default — a wrong exit code)
@@ -48,6 +49,16 @@ trap 'rm -rf "$CI_TMP"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 export TMPDIR="$CI_TMP"
+# Bytecode outside the tree for the whole gate (TJ-5960): every Python a
+# stage starts writes its cache under CI_TMP, compiled once per gate, none
+# in src/ or tests/, so tests/_hermetic's child guard acts here as in a run
+# with PYTHONDONTWRITEBYTECODE: a test's child that would write bytecode into
+# the tree is refused. scripts/run_tests_parallel.py makes a folder of its
+# own when neither is set (CI's tests.yml, the no-extras stage's env -i). A
+# caller's own setting stays.
+if [ -z "${PYTHONDONTWRITEBYTECODE:-}" ] && [ -z "${PYTHONPYCACHEPREFIX:-}" ]; then
+  export PYTHONPYCACHEPREFIX="$CI_TMP/pycache"
+fi
 PY="${PYTHON:-$PWD/venv/bin/python3}"
 MODE=default
 SERIAL=""
@@ -126,13 +137,14 @@ SUITE_ENV=(env HOME="$CI_TMP/home" XDG_CACHE_HOME="$CI_TMP/home/.cache"
 NO_PLUGIN=(PYTHONPATH="$CI_TMP/hide${PYTHONPATH:+:$PYTHONPATH}")
 
 # release.sh, reusing a PASS of the tree before its edits: the edits
-# are only version, tag and date lines (release.sh proves it), so what
+# are only version, tag and date lines and the troubleshooting move (pages
+# only, as the mover makes them of that tree; release.sh proves it), so what
 # can change is what reads those lines — the consistency check and the
 # tests that read CHANGELOG.md, docs/troubleshooting.md,
 # docs/upgrading.md, a pyproject.toml or the installed version. Never a full-gate record.
 if [ "$MODE" = release-edits ]; then
   stage consistency bash scripts/check-consistency.sh
-  # shellcheck disable=SC2046
+  # shellcheck disable=SC2046 # (module names, split into words on purpose)
   stage release-edit-tests "${SUITE_ENV[@]}" "${NO_PLUGIN[@]}" TAXJSON_WIDTH=0 "$PY" scripts/run_tests_parallel.py \
     $(grep -rlE --include='test_*.py' 'CHANGELOG|troubleshooting\.md|upgrading\.md|pyproject|__version__|--version|importlib\.metadata|_version\(' tests \
       | sed 's#^tests/##; s#\.py$##; s#/#.#g' | sort)
@@ -180,6 +192,13 @@ else
   printf '\n== types ==\n   types: FAILED (mypy is not installed in %s: scripts/dev-setup.sh installs the dev lock, requirements/dev.txt)\n' "$PY"
   FAILED+=("types")
 fi
+# 1c. Shell (TJ-5650): shellcheck at its default severity (every hit) over
+#    every tracked shell script and the scripts written from heredocs
+#    (install.sh's shim and launcher, dev-setup.sh's pre-push wrapper),
+#    through scripts/check-shell.sh, which tests.yml's lint job runs too. No pip lock has shellcheck: it is Ubuntu's package (0.9.0,
+#    `sudo apt install shellcheck`), and a missing one fails the stage,
+#    naming that line; another version lints, with a note.
+stage shell bash scripts/check-shell.sh
 
 # 2. Release consistency, then the full unit suite.
 stage consistency bash scripts/check-consistency.sh
@@ -218,6 +237,7 @@ stage fetch-plugin "${SUITE_ENV[@]}" PYTHONPATH="$PWD/packages/taxjson-fetch/src
 
 # 3. Property fuzzers at depth. The suite already runs them at the
 #    default (200/150/200); CI runs deeper, nightly deeper still.
+# shellcheck disable=SC2317 # (stage runs it, through "$@")
 fuzz_run() {   # the fuzz modules import as top-level names from tests/
   ( cd tests && env TAXJSON_FUZZ_BOOKS="$F" TAXJSON_TRANSFER_FUZZ_BOOKS="$T" \
       TAXJSON_STRADDLE_FUZZ_BOOKS="$S" \

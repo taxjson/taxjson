@@ -1,6 +1,6 @@
 """Shared test helpers: rows and saved books for the filing reports.
 
-Shared from: test_fix_a2_filrep_a
+Shared from: test_fix_a2_filrep_a; test_traced_dispositions_tie_out (`_quiet`)
 """
 import contextlib
 import io
@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 
 from taxjson.model.transaction import TaxTransaction
+from _support.cli_inproc import tool_inproc
 
 
 ACCT = "55500001"  # pii-ok (synthetic)
@@ -25,14 +26,10 @@ def _row(action, date, sym, qty=0.0, net=0.0, *, settle=None,
 
 
 def _quiet(fn, *a, **kw):
-    out, err = io.StringIO(), io.StringIO()
-    rc = None
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        try:
-            rc = fn(*a, **kw)
-        except SystemExit as e:
-            rc = e.code
-    return rc, out.getvalue(), err.getvalue()
+    """(exit code, stdout, stderr) of `fn(*a, **kw)`, a tool's main() in
+    this process: cli_inproc's `tool_inproc` reads its exit as a process
+    does (a refusal's message: 1, its text on stderr)."""
+    return tool_inproc(lambda _argv: fn(*a, **kw))
 
 
 class _Books:
@@ -56,7 +53,7 @@ class _Books:
                             incomplete_history=self.phantoms, **req)
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            res = run_gains(load_transactions(self.base), req=greq)
+            res = run_gains(load_transactions(self.base), req=greq, unconverged='caller')
         self.results = res
         self.gains = tmp / "gains.json"
         self.gains.write_text(json.dumps(res, default=str),

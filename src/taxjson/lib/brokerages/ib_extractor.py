@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 from dataclasses import dataclass, field
 from functools import partial
-from typing import List, Dict, Any, Optional, Tuple
+from typing import Callable, List, Dict, Any, Optional, Tuple
 from datetime import datetime, timedelta
 
 # IB's listing suffixes (the currency -> suffix table, the currency/venue
@@ -23,7 +23,7 @@ from taxjson.parsers.toolbox.ib_holdings import StatementHoldings, holding_dates
 from taxjson.parsers.toolbox.masking import mask_id
 from taxjson.parsers.protocol import Outcome, Row, builds
 from taxjson.model.evidence import (add_broker_lot, add_commission_refund, broker_lot,
-                                    commission_refund)
+                                    commission_refund, parse_commission_refunds)
 from taxjson.model import money as M
 from taxjson.lib.option_symbols import is_option_symbol
 
@@ -595,7 +595,35 @@ def _ib_level_key(cat: str, sym: str, cur: str, acct: str,
             ((when or '').replace(',', ' ').split() or [''])[0])
 
 
+def _ib_order_covers(order_levels: Dict[tuple, Dict[str, '_IbLevel']],
+                     cells: Callable[[str], str]) -> bool:
+    """True when an Order row of the statement (the prescan's
+    `order_levels`) covers the fill of the Trades row whose cells
+    `cells(column)` reads: its execution-level Trade row is then the
+    Order row's duplicate. The one test of a row's detail level, read
+    per fill by the securities, the Forex conversions and the cash
+    events alike: a file-wide "has Order rows" flag dropped a Forex fill
+    given only at Trade level beside another category's Order rows
+    (audit S060-10 for securities; backlog TJ-5999, TJ-4451). Never on a
+    net alone: the prescan refuses a statement whose two levels of a fill
+    are not one another exactly (`_ib_check_levels`, TJ-6088)."""
+    return 'Order' in order_levels.get(_ib_fill_of(cells), {})
+
+
+def _ib_fill_of(cells: Callable[[str], str]) -> tuple:
+    """The fill (`_ib_level_key`) of the Trades row whose cells
+    `cells(column)` reads."""
+    return _ib_level_key(cells('Asset Category'), cells('Symbol'),
+                         cells('Currency'), cells('Account'),
+                         cells('Date/Time'))
+
+
 FUTURES_CATEGORIES = ('Futures', 'Options On Futures')
+# The asset categories whose Trades rows book as trades (a security's
+# branch); a Forex row is a currency conversion, and any other moves no
+# money or is refused (`_ib_trade_other_category`).
+_IB_TRADED_CATEGORIES = ('Stocks', 'Equity and Index Options',
+                         *FUTURES_CATEGORIES, 'Warrants')
 # Row kinds (column 2) IB writes besides Header and Data: roll-ups,
 # footnotes, and the blank kind of a short trailing row.
 _IB_STRUCTURE_ROW_TYPES = frozenset({'', 'Total', 'SubTotal', 'Notes'})
@@ -606,9 +634,11 @@ _IB_STRUCTURE_ROW_TYPES = frozenset({'', 'Total', 'SubTotal', 'Notes'})
 # lines with this prefix to the console (they used to live only in the
 # .diag / .sum DIAGNOSTICS banner).
 ATTENTION_PREFIX = "warning: ATTENTION:"
-# Known tax events the parser could not book (same prefix Kraken uses):
-# echoed to the console by `tjs run`, fatal under `run --strict`.
-UNBOOKED_PREFIX = "warning: UNBOOKED:"
+# Known tax events the parser could not book (base UNBOOKED_PREFIX, the
+# protocol's one spelling, imported below): echoed to the console by `tjs
+# run`, fatal under `run --strict`. What to do with one, once per statement
+# unless its kind says more (TJ-5663):
+_IB_BOOK_IT = "book each such row by hand in a .tt file."
 # The security an IB tender allocation DELIVERS: the first token of the
 # row's trailing `(TICKER, NAME, ISIN)` parenthetical.
 _IB_DELIVERED_RE = re.compile(r'\(\s*([A-Z0-9][A-Z0-9 .]*?)\s*,[^()]*\)\s*$')
@@ -706,7 +736,10 @@ from taxjson.lib.brokerages.base import (BaseBrokerage, BrokerageParseError,
                                          encode_occ_strike,
                                          option_strike_text,
                                          is_roc_description,
+                                         carried_text,
                                          parse_strict_number, shown_name,
+                                         unbooked_text, UNBOOKED_PREFIX,
+                                         unbooked_advice_text,
                                          ticker_map_joins,
                                          ticker_map_loaded,
                                          ticker_map_renames,
@@ -751,6 +784,36 @@ _IB_MONEY_COLUMNS = frozenset({
     'Amount', 'Proceeds', 'Comm/Fee', 'Net Amount', 'Gross Amount',
     'Market Value', 'Cash Amount', 'Notional Value', 'Value', 'Basis',
 })
+
+# Why a skip or a non-event of this parser may carry money or units
+# (parsers.protocol `Outcome.money_ok`, the template's money rule: backlog
+# TJ-5668). A row of a section with money or quantity columns that is
+# answered a skip or a non-event without one of these is UNBOOKED.
+_IB_SUBTOTAL_OK = "a subtotal or roll-up of rows read on their own"
+# The cells that say a row is one (`Total`, `Total in CAD`, `SubTotal`), and
+# the cells one never fills: a row of a blank Currency or Asset Category
+# that has a date or a symbol is a row, not a subtotal
+# (`IbBrokerage._ib_subtotal_ok`).
+_IB_TOTAL_CELLS = ('Currency', 'Asset Category', 'Subtitle', 'DataDiscriminator')
+_IB_ROW_CELLS = ('Date', 'Date/Time', 'Report Date', 'Symbol')
+_IB_METADATA_OK = ("a statement summary section (_IB_METADATA_SECTIONS): a "
+                   "balance or roll-up of what the money sections' rows book")
+_IB_SNAPSHOT_OK = ("a position at the period's end, not a movement (read for "
+                   "the holdings alone)")
+_IB_ACCRUAL_OK = ("an accrual posted or reversed, not a payment: the Dividends "
+                  "row books the cash")
+_IB_CASH_MOVE_OK = ("a transfer of cash and of no units: custody of money, no "
+                    "property and no income (the Cash Report and Deposits & "
+                    "Withdrawals sections, which the cash events read, hold "
+                    "the cash; this row is in neither the books nor those "
+                    "events)")
+_IB_FOREX_OK = ("a currency conversion: the statement's cash events hold it, "
+                "the position books do not (docs/limits.md)")
+_IB_LEVEL_OK = "another detail level of an execution its own row books"
+_IB_CORP_OWNED_OK = ("taxjson-corp-actions books the event from the row after "
+                     "the election (its own UNBOOKED line when it cannot)")
+_IB_TENDER_JOURNAL_OK = ("shares to or from the tender placeholder with no "
+                         "proceeds: netted and said at the end of the parse")
 
 # Cash Report lines the parsed rows must reproduce, per currency, to the
 # cent (0.02). Each is compared to the sum of what the parser booked for
@@ -1284,11 +1347,17 @@ def _ib_cil_unmatched_note(c: Dict[str, Any]) -> str:
 
 
 def unmatched_ca_warning(ca: Dict[str, Any]) -> str:
-    return (f"warning: {ca['where']}: IB cancelled (Ca) the corporate "
-            f"action {ca['desc']!r} ({ca['qty']:g} on {ca['date']}) but "
-            f"its original row is not in this account's statements — "
-            f"nothing undone; if the original was booked another way, "
-            f"reverse it by hand in a .tt file.")
+    """The line of a `Ca` cancellation no statement of the account holds
+    the original of: UNBOOKED, named by the row's key (`key`, kept with the
+    row when it waited: `_ib_ca_cancel`), since the row carries a quantity
+    and proceeds and undoes nothing. It was a bare warning beside a plain
+    skip, which `run --strict` passed (the review of TJ-5668)."""
+    msg = (f"{ca['date']} {ca['where']}: IB cancelled (Ca) the corporate "
+           f"action {ca['desc']!r} ({ca['qty']:g}) but "
+           f"its original row is not in this account's statements — "
+           f"nothing undone, NOT booked; if the original was booked another "
+           f"way, reverse it by hand in a .tt file.")
+    return unbooked_text(ca['key'], msg) if ca.get('key') else f"warning: {msg}"
 
 
 def _ib_split_datetime(raw: str, where: str):
@@ -1859,8 +1928,8 @@ def _project_map_names(paths) -> frozenset:
         return frozenset()
     try:
         from taxjson.lib.ticker_map_rules import named_symbols
-        from taxjson.lib.map_file import _parse_map_file
-        return named_symbols(_parse_map_file(tmf)[0], lookups=True)
+        from taxjson.lib.map_file import parse_map_file
+        return named_symbols(parse_map_file(tmf)[0], lookups=True)
     except Exception:                   # the run reports a bad map
         return frozenset()
 
@@ -2475,22 +2544,32 @@ def _flush_ca_side_effects(st: "_IbParse") -> None:
               f"run` runs it), not by this parser.")
     for _m in st.stock_dividends:
         emit_line(f"{ATTENTION_PREFIX} {_m}")
+    # What to do with a row of each kind, once per statement (base
+    # `unbooked_advice_text`, TJ-5663).
+    said: set = set()
+
+    def _advice(text: str) -> None:
+        if text and text not in said:
+            said.add(text)
+            emit_line(unbooked_advice_text(shown_name(st.path), text))
     for _m in st.unbooked_ca:
         emit_line(f"{UNBOOKED_PREFIX} {_m}")
-    if st.unhandled_ca_tickers:
-        total = sum(st.unhandled_ca_tickers.values())
-        tickers = ', '.join(sorted(st.unhandled_ca_tickers.keys()))
+        _advice(st.unbooked_ca_advice.get(_m, ''))
+    for ticker, _line, key, facts in st.unhandled_ca_rows:
         # UNBOOKED (console; fatal under run --strict): a row that
         # moved shares and nothing booked. The old advice — a
         # manual TRANSFER row — is dropped in a taxable account and
         # double-booked what corp-actions already books (R1-140).
-        emit_line(f"{UNBOOKED_PREFIX} {total} unhandled Corporate Action "
-            f"row(s) in {shown_name(st.path)} for: {tickers}. Only splits, cash "
-            f"in lieu, stock dividends, tenders and cash takeovers are "
-            f"booked here (mergers and spin-offs by "
-            f"taxjson-corp-actions). If the event changed your "
-            f"position or basis, book it by hand in a .tt file "
-            f"(BUYSELL / SPLIT rows).")
+        # One line a row, named by its key (TJ-5652): its facts first
+        # (TJ-5663).
+        emit_line(unbooked_text(key, (
+            f"{facts} for {ticker}: an unhandled Corporate Action row — "
+            f"NOT booked.")))
+        _advice("only splits, cash in lieu, stock dividends, tenders and "
+                "cash takeovers are booked from the Corporate Actions "
+                "rows (mergers and spin-offs by taxjson-corp-actions): if "
+                "an unhandled row's event changed your position or basis, "
+                "book it by hand in a .tt file (BUYSELL / SPLIT rows).")
 
 
 def _project_map_file(paths) -> Optional[Path]:
@@ -2605,8 +2684,8 @@ def _project_distinct(paths) -> frozenset:
     if tmf is None:
         return frozenset()
     try:
-        from taxjson.lib.map_file import _parse_map_file
-        return frozenset(_parse_map_file(tmf)[0].distinct)
+        from taxjson.lib.map_file import parse_map_file
+        return frozenset(parse_map_file(tmf)[0].distinct)
     except Exception:                   # the run reports a bad map
         return frozenset()
 
@@ -2682,8 +2761,8 @@ def _project_map_dated(paths) -> List[Any]:
     if tmf is None:
         return []
     try:
-        from taxjson.lib.map_file import _parse_map_file
-        return list(_parse_map_file(tmf)[0].dated)
+        from taxjson.lib.map_file import parse_map_file
+        return list(parse_map_file(tmf)[0].dated)
     except Exception:                   # the run reports a bad map
         return []
 
@@ -2731,8 +2810,8 @@ def _project_ticker_map(paths):
         return None
     try:
         from taxjson.lib.ticker_map_rules import merge_renames
-        from taxjson.lib.map_file import _parse_map_file
-        tm = _parse_map_file(tmf)[0]
+        from taxjson.lib.map_file import parse_map_file
+        tm = parse_map_file(tmf)[0]
         return (merge_renames(tm, True),
                 [(dr.old, dr.new) for dr in tm.dated])
     except Exception:                   # the run reports a bad map
@@ -2753,6 +2832,118 @@ def _ib_header_map(row: List[str], where: str) -> Dict[str, int]:
     return {c: i for i, c in enumerate(row)}
 
 
+@dataclass
+class _IbLevel:
+    """A fill's Trades rows of one detail level (`_ib_tally_level`): the
+    units, the proceeds and the fees of its buys and of its sells, each
+    [buys, sells], and its rows (TJ-6088)."""
+    units: List[float] = field(default_factory=lambda: [0.0, 0.0])
+    proceeds: List[float] = field(default_factory=lambda: [0.0, 0.0])
+    fees: List[float] = field(default_factory=lambda: [0.0, 0.0])
+    rows: int = 0
+
+    def add(self, other: '_IbLevel') -> None:
+        for mine, theirs in ((self.units, other.units),
+                             (self.proceeds, other.proceeds),
+                             (self.fees, other.fees)):
+            mine[0] += theirs[0]
+            mine[1] += theirs[1]
+        self.rows += other.rows
+
+    def without(self, part: Optional['_IbLevel']) -> '_IbLevel':
+        """These rows less `part`, some of them (a level's cancellations:
+        the fill's own rows, TJ-6042)."""
+        if part is None:
+            return self
+        return _IbLevel([a - b for a, b in zip(self.units, part.units)],
+                        [a - b for a, b in zip(self.proceeds, part.proceeds)],
+                        [a - b for a, b in zip(self.fees, part.fees)],
+                        self.rows - part.rows)
+
+
+def _ib_units_text(q: float) -> str:
+    """Units as a refusal writes them: whole, with thousands separators,
+    to the millionth the two levels are matched to (1,000,001, never
+    `1e+06`: two quantities that differ never read the same, TJ-6088)."""
+    return f"{abs(q):,.6f}".rstrip('0').rstrip('.') or '0'
+
+
+def _ib_levels_differ(execs: _IbLevel, orders: _IbLevel) -> str:
+    """'' when a fill's execution-level Trade rows are its Order rows
+    exactly: the units, the proceeds and the fees of its buys and of its
+    sells each the same (the money to half a cent a row, each row's own
+    rounding to the cent); else what differs, short enough for the run's
+    last line, which repeats it. The one test that lets an Order row
+    stand for execution rows, in one statement (`_ib_prescan`) or across
+    two (`_ib_level_cover`): equal daily nets took a round trip for one
+    leg of it, and the round trip was lost (backlog TJ-6088)."""
+    cent = 0.005 * (execs.rows + orders.rows) + 1e-9
+    a, b = execs.units, orders.units
+    if abs(a[0] - b[0]) > 1e-6 or abs(a[1] - b[1]) > 1e-6:
+        return (f"the execution rows buy {_ib_units_text(a[0])} and sell "
+                f"{_ib_units_text(a[1])}, the Order rows "
+                f"{_ib_units_text(b[0])} and {_ib_units_text(b[1])}")
+    for what, a, b in (('proceeds', execs.proceeds, orders.proceeds),
+                       ('fees', execs.fees, orders.fees)):
+        if abs(a[0] - b[0]) > cent or abs(a[1] - b[1]) > cent:
+            return (f"the execution rows' {what} are {a[0] + 0.0:.2f} on "
+                    f"buys and {a[1] + 0.0:.2f} on sells, the Order rows' "
+                    f"{b[0] + 0.0:.2f} and {b[1] + 0.0:.2f}")
+    return ''
+
+
+def _ib_tally_level(out: Dict[str, Any], g: Callable[[str], str],
+                    fee_col: str, where: str) -> None:
+    """The prescan's count of a Trades row of a detail level (its cells
+    `g(column)`, its fee in `fee_col`): per fill (category, symbol,
+    currency, account, trade day: `_ib_fill_of`) and level, its units,
+    proceeds and fees, buys and sells apart (`order_levels`, an
+    `_IbLevel` each; a level's cancellations also apart). An execution-level 'Trade' row is a duplicate only
+    when an 'Order' row covers the same listing of the same account on
+    that day (backlog TJ-0965: another account's or currency's Trade row
+    was dropped as one), and the fill's rows of the two levels must be
+    one another exactly (`_ib_levels_differ`, TJ-6088), in the statement
+    and in another one (`_ib_cross_levels`, TJ-6042)."""
+    def num(col: str) -> float:
+        try:
+            return parse_strict_number(g(col), field=col, where=where,
+                                       allow_blank=True, blank=0.0) or 0.0
+        except BrokerageParseError:
+            return 0.0
+    q = num('Quantity')
+    side = 0 if q > 0 else 1
+    levels = out['order_levels'].setdefault(_ib_fill_of(g), {})
+    disc = g('DataDiscriminator')
+    # A cancellation (`Ca`) is a row of its level and, apart, of the
+    # level's cancellations (`'Order Ca'`, `'Trade Ca'`): the account's
+    # pass matches the fill's own rows (TJ-6042).
+    for name in ((disc, disc + ' Ca')
+                 if 'Ca' in re.split(r'[;,\s]+', g('Code')) else (disc,)):
+        lv = levels.setdefault(name, _IbLevel())
+        lv.units[side] += q
+        lv.proceeds[side] += num('Proceeds')
+        lv.fees[side] += num(fee_col) if fee_col else 0.0
+        lv.rows += 1
+
+
+def _ib_check_levels(order_levels: Dict[tuple, Dict[str, _IbLevel]],
+                     where: str) -> None:
+    """Refuse a statement listing a fill at both detail levels whose
+    execution rows are not its Order rows exactly (`_ib_levels_differ`):
+    the Order rows would stand for executions they are not (backlog
+    TJ-6088: equal daily nets took a round trip for one leg of it)."""
+    for (cat, sym, cur, acct, day), lv in order_levels.items():
+        why = ('Order' in lv and 'Trade' in lv
+               and _ib_levels_differ(lv['Trade'], lv['Order']))
+        if why:
+            raise BrokerageParseError(
+                f"{where}: Trades {cat} {sym} ({cur}"
+                f"{', account ' + _mask_account(acct) if acct else ''}) "
+                f"on {day}: {why} — the two detail levels disagree; "
+                f"refusing to pick one or to book both. Export one detail "
+                f"level (Order) only.")
+
+
 def _ib_prescan(rows, where: str) -> Dict[str, Any]:
     """Read the statement-level context every row branch needs BEFORE
     the row walk (these sections sit after Trades in IB's layout):
@@ -2765,7 +2956,7 @@ def _ib_prescan(rows, where: str) -> Dict[str, Any]:
         'alias_conids': {},
         'accounts': set(), 'accounts_included': '', 'cash': {},
         'cash_currencies': set(), 'has_cash_report': False,
-        'has_order_level': False, 'order_levels': {},
+        'order_levels': {},
         'stock_isins': {}, 'stock_conid_syms': {}, 'opt_underlying': {},
         'held_rows': [], 'broker_name': '', 'cash_bad': {},
         'conid_rows': [], 'ca_links': [], 'stock_listing': {},
@@ -2788,8 +2979,6 @@ def _ib_prescan(rows, where: str) -> Dict[str, Any]:
             v = _row[i].strip() if i is not None and i < len(_row) else ''
             return _norm_ccy(v) if col == 'Currency' else v
 
-        if sec == 'Trades' and g('DataDiscriminator') == 'Order':
-            out['has_order_level'] = True
         if (sec in ('Trades', 'Transfers', 'Open Positions')
                 and g('Asset Category') in ('Stocks', 'Warrants')
                 and g('Symbol') and g('Currency')):
@@ -2841,22 +3030,9 @@ def _ib_prescan(rows, where: str) -> Dict[str, Any]:
                         _eday[:10], ib_merger_owned(g('Description'))))
         if (sec == 'Trades'
                 and g('DataDiscriminator') in ('Order', 'Trade')):
-            # Quantity per (category, symbol, currency, account, trade
-            # day) and detail level: an execution-level 'Trade' row is a
-            # duplicate only when an 'Order' row covers the same listing
-            # of the same account on that day (backlog TJ-0965: another
-            # account's or currency's Trade row was dropped as one).
-            _okey = _ib_level_key(g('Asset Category'), g('Symbol'),
-                                  g('Currency'), g('Account'),
-                                  g('Date/Time'))
-            try:
-                _oq = parse_strict_number(g('Quantity'), field='Quantity',
-                                          where=where)
-            except BrokerageParseError:
-                _oq = 0.0
-            _lv = out['order_levels'].setdefault(_okey, {})
-            _lv[g('DataDiscriminator')] = _lv.get(
-                g('DataDiscriminator'), 0.0) + _oq
+            _ib_tally_level(out, g, next(
+                (c for c in h if c == 'Comm/Fee'
+                 or re.match(r'^Comm in [A-Z]{3}$', c)), ''), where)
         acct = g('Account')
         if acct and 'Total' not in acct:
             out['accounts'].add(acct)
@@ -2960,17 +3136,7 @@ def _ib_prescan(rows, where: str) -> Dict[str, Any]:
     out['root_alias'], out['alias_conids'] = _root_aliases(
         occ_by_conid, out['opt_underlying'])
     out['contract_conids'] = contract_conids
-    for (_cat, _sym, _cur, _acct, _day), _lv in out['order_levels'].items():
-        if ('Order' in _lv and 'Trade' in _lv
-                and abs(_lv['Order'] - _lv['Trade']) > 1e-6):
-            raise BrokerageParseError(
-                f"{where}: Trades {_cat} {_sym} ({_cur}"
-                f"{', account ' + _mask_account(_acct) if _acct else ''}) "
-                f"on {_day}: the Order rows "
-                f"total {_lv['Order']:g} but the execution-level Trade "
-                f"rows total {_lv['Trade']:g} — the two detail levels "
-                f"disagree; refusing to pick one. Export one detail "
-                f"level (Order) only.")
+    _ib_check_levels(out['order_levels'], where)
     # A consolidated statement names its members in "Accounts
     # Included"; a single-account one only in "Account".
     if not out['accounts_included']:
@@ -3026,8 +3192,15 @@ def _ib_trade_meta(ex, t: Dict[str, Any]) -> Dict[str, Any]:
     row (`ex._ib.trade_meta`, by the row's id, the row itself kept so the
     id stays its own): `acct`, the broker Account the row names (a
     combined statement's); `fee0`, its commission before any refund
-    was folded in; `applied`, the refunds folded in (their keys). Never
-    written out: the rows stay the schema's."""
+    was folded in; `applied`, the refunds folded in (their keys);
+    `refunds_kept`, those naming it and other trades of the statement,
+    kept as their FEE rows (their keys and broker Accounts); `exec_key`, the fill of an execution-level
+    row no Order row of its statement covers, `order_key`, an Order
+    row's (`_ib_cross_levels`), each also on a row the statement's
+    cancellations made of it (`_ib_level_made`); `ca_by`, the statements
+    whose own cancellation dropped the row as a copy of the trade it
+    cancelled (`_ib_cross_trade_cas`). Never written out: the rows stay
+    the schema's."""
     meta = ex._ib.trade_meta
     e = meta.get(id(t))
     if e is None or e['t'] is not t:
@@ -3035,6 +3208,21 @@ def _ib_trade_meta(ex, t: Dict[str, Any]) -> Dict[str, Any]:
                            'fee0': float(t.get('fee') or 0.0),
                            'applied': set()}
     return e
+
+
+def _ib_level_made(ex, made) -> None:
+    """Give each row a statement's cancellations made (`made`: (the row as
+    it stood, the cancellation, the row made: a fill reduced, a FEE row of
+    the commission kept), in the order made) its row's fill at its detail
+    level (`exec_key`, `order_key`): the account's pass sets aside every
+    row a statement booked of a fill another statement lists at the
+    other level (`_ib_cross_levels`, TJ-6042)."""
+    for before, _ca, row in made:
+        e = ex._ib.trade_meta.get(id(before))
+        if e is not None and e['t'] is before:
+            for k in ('exec_key', 'order_key'):
+                if k in e:
+                    _ib_trade_meta(ex, row)[k] = e[k]
 
 
 # The columns that carry IB's id of one execution (optional Flex fields),
@@ -3208,6 +3396,25 @@ def _ib_fold_refund_into(ex, t: Dict[str, Any], amount: float,
         t.get('commission_refunds'), commission_refund(rkey[1], amount))
 
 
+def _ib_unfold_refund(ex, t: Dict[str, Any], amount: float, rkey) -> None:
+    """Undo `_ib_fold_refund_into`: the trade as it was without the
+    refund `rkey` (its fee and net amount, the refunds applied, its
+    `commission_refunds`), its overlapping copies' row again (TJ-6096)."""
+    _ib_trade_meta(ex, t)['applied'].discard(rkey)
+    _ib_fold_refund(t, -amount)
+    gone: Optional[Any] = commission_refund(rkey[1], amount)
+    text = ''
+    for r in parse_commission_refunds(t.get('commission_refunds')):
+        if r == gone:
+            gone = None
+            continue
+        text = add_commission_refund(text, r)
+    if text:
+        t['commission_refunds'] = text
+    else:
+        t.pop('commission_refunds', None)
+
+
 def _ib_refund_hits(adj: Dict[str, Any], txs,
                     acct_of=None) -> List[Dict[str, Any]]:
     """The trade(s) of `txs` a Commission Adjustments refund names
@@ -3309,6 +3516,8 @@ class _IbParse:
     # surface a warning at end of parse, prompting the user to add a
     # manual TRANSFER entry if the event affects taxable basis.
     unhandled_ca_tickers: Dict[str, int] = field(default_factory=dict)
+    # (ticker, line, key) of each such row: its UNBOOKED line (TJ-5652).
+    unhandled_ca_rows: List[tuple] = field(default_factory=list)
     # Cash takeovers booked as sales, and merger rows left to
     # taxjson-corp-actions — one note each at end of parse.
     cash_takeovers: List[str] = field(default_factory=list)
@@ -3324,6 +3533,8 @@ class _IbParse:
     # option adjustment, a spin-off debit on a short parent, a
     # share-for-share tender): one UNBOOKED line each at the end.
     unbooked_ca: List[str] = field(default_factory=list)
+    # What to do with each of them, said once per statement (TJ-5663).
+    unbooked_ca_advice: Dict[str, str] = field(default_factory=dict)
     # Stock dividends booked at $0 cost: one ATTENTION line each.
     stock_dividends: List[str] = field(default_factory=list)
     # (symbol, date, ratio) of SPLIT rows already emitted from the
@@ -3394,9 +3605,9 @@ class _IbParse:
     unmatched_refunds: List[Dict[str, Any]] = field(default_factory=list)
     # What the parse knows of each trade row beyond the row (`_ib_trade_meta`:
     # its broker Account, its commission before a refund, the refunds folded
-    # in), and the statement's period start (a row dated before it is a
-    # rebook of an earlier statement's, `_ib_before_period`); the pass reads
-    # both (TJ-2464).
+    # in, an execution row's fill), and the statement's period start (a row
+    # dated before it is a rebook of an earlier statement's,
+    # `_ib_before_period`); the pass reads both (TJ-2464).
     trade_meta: Dict[int, Dict[str, Any]] = field(default_factory=dict)
     period_start: str = ''
 
@@ -3435,6 +3646,9 @@ class _IbTrade:
     code_tokens: List[str] = field(default_factory=list)
     is_expiry: bool = False
     full_symbol: str = ''
+    line: int = 0                       # the export line (an UNBOOKED row's key)
+    exec_key: tuple = ()                # an execution row's fill no Order row here covers
+    order_key: tuple = ()               # an Order row's fill (TJ-6042)
 
 
 @dataclass(eq=False)
@@ -3458,6 +3672,8 @@ class _IbCa:
     base_ext: str                       # the currency's listing suffix
     fii: Dict[str, Any]                 # the statement's instruments (the prescan's)
     deliv: str                          # the security the row delivers
+    line: int = 0                       # the export line (an UNBOOKED row's key)
+    advice: str = ""                    # what to do when nothing books it (TJ-5663)
     eff: Dict[str, Any] = field(init=False)
 
     def __post_init__(self) -> None:
@@ -3503,11 +3719,6 @@ class _IbRows:
     `self._ib_rows` from read to the template's release (5h (8b), (8d))."""
     pre: Dict[str, Any]
     dealer_country: str
-    # Fee rows that lack both a Date column and a "for Mmm YYYY" hint
-    # in the description. Collected and reported as one summary line
-    # at the end of the parse so the user sees a single audible
-    # signal instead of one warning per skipped fee.
-    skipped_dateless_fees: List[float] = field(default_factory=list)
     # Full symbols from the Open Positions section, used to seed the
     # income-reattribution holdings map (covers buy-and-hold years with
     # no trade rows, and disambiguates interlisted same-ticker names).
@@ -3986,6 +4197,10 @@ def _ib_cross_trade_cas(files) -> None:
                     and _ib_accts_agree(_ib_row_acct(ex, t), acct)][-n:]
             if not hits:
                 continue
+            # Whose cancellation it went for: a fill at two detail levels
+            # one statement no longer books (`_ib_cross_levels`, TJ-6042).
+            for t in hits:
+                _ib_trade_meta(ex, t).setdefault('ca_by', set()).update(owners)
             gone = {id(t) for t in hits}
             txs[:] = [t for t in txs if id(t) not in gone]
             emit_line(f"note: {_ib_nm(files, j)}: the {k[0]} trade of {k[4]:g} @ "
@@ -4166,16 +4381,338 @@ def _ib_cross_xfer_cas(files) -> None:
                   f"overlapping statement too.")
 
 
+def _ib_fill_acct(ex, cell: str) -> Optional[str]:
+    """The broker Account of a fill whose Account cell is `cell`, in the
+    statement `ex`: the cell, else the statement's only account; '' when
+    it names none (the label's one account), None when it names several
+    (the rows may be any one's)."""
+    if cell:
+        return cell
+    accts = ex.statement_accounts()
+    if len(accts) > 1:
+        return None
+    return next(iter(accts), '')
+
+
+def _ib_level_rows(files, n: int, level: str,
+                   fills) -> List[Dict[str, Any]]:
+    """The rows statement n booked of the `fills` at a detail level
+    (`level`: `_ib_trade_meta`'s `exec_key`, the execution rows no Order
+    row of the statement covers, or `order_key`, the Order rows), the
+    rows its cancellations made of them too (`_ib_level_made`)."""
+    ex, txs = files[n][1], files[n][2]
+    out = []
+    for t in txs:
+        e = ex._ib.trade_meta.get(id(t))
+        if e is not None and e['t'] is t and e.get(level) in fills:
+            out.append(t)
+    return out
+
+
+def _ib_levels_refusal(files, i: int, fill: tuple, j: int, why: str) -> str:
+    """The refusal of a fill statement i lists at the execution level and
+    statement j at the Order level, not matched exactly (`why`): the
+    reason first, so the run's last line, which repeats the headline cut
+    to its width, still holds it (TJ-6042)."""
+    cat, sym, cur, acct, day = fill
+    return (f"{sym} ({cur}{', account ' + _mask_account(acct) if acct else ''})"
+            f" on {day}: {why} — {_ib_nm(files, i)} lists these Trades {cat} "
+            f"rows at the execution level (Trade rows) and {_ib_nm(files, j)} "
+            f"at the Order level, statements that overlap on that day; "
+            f"refusing to book the fill twice or to drop either level. Export "
+            f"both statements at one detail level (Order).")
+
+
+def _ib_level_cover(files, pres, i: int, fill: tuple, j: int,
+                    orders, apart=lambda keys: False) -> List[tuple]:
+    """Statement j's Order fills that cover `fill`, which statement i
+    lists at the execution level alone (`_ib_cross_levels`; `orders`, j's
+    Order fills of its category, symbol, currency and day): those of the
+    same broker Account, their own rows (not the cancellations, `Ca`)
+    those of i's exactly, the units, proceeds and fees of the buys and of
+    the sells (`_ib_levels_differ`, the statement's own test, TJ-6088).
+    [] when j holds no Order row of it, or when `apart(keys)`: one of
+    the two books none of the fill, its rows gone for the other's own
+    cancellation (a bust and its rebooking beside an older export of
+    the original); refused when j's may be its and the match is not
+    exact."""
+    mine = _ib_fill_acct(files[i][1], fill[3])
+    theirs_all = _IbLevel()
+    keys = []
+    for key in orders:
+        theirs = _ib_fill_acct(files[j][1], key[3])
+        if mine is None or theirs is None:
+            raise BrokerageParseError(_ib_levels_refusal(
+                files, i, fill, j, "a statement of several accounts names "
+                "none on these rows"))
+        if _ib_accts_agree(mine, theirs):
+            lv = pres[j]['order_levels'][key]
+            theirs_all.add(lv['Order'].without(lv.get('Order Ca')))
+            keys.append(key)
+    if not keys or apart(keys):
+        return []
+    lv = pres[i]['order_levels'][fill]
+    why = _ib_levels_differ(lv['Trade'].without(lv.get('Trade Ca')),
+                            theirs_all)
+    if why:
+        raise BrokerageParseError(_ib_levels_refusal(files, i, fill, j, why))
+    return keys
+
+
+def _ib_booked_differ(mine: List[Dict[str, Any]],
+                      theirs: List[Dict[str, Any]]) -> str:
+    """'' when the rows two statements booked of one fill, each at its
+    own level (`mine` the execution rows, `theirs` the Order rows), come
+    to the same once each applied its cancellations (`Ca`): the units
+    and the money of the buys and of the sells (the money to half a cent
+    a row), and the commission kept on cancelled trades (FEE rows); else
+    what differs. Each statement nets its own cancellations, so its rows
+    of the fill are what it books (TJ-6042)."""
+    def tally(rows):
+        units = [0.0, 0.0]
+        money = [M.of(0), M.of(0)]
+        kept = M.of(0)
+        for t in rows:
+            if t.get('action') == 'FEE':
+                kept += M.of(t.get('net_amount') or 0)
+                continue
+            q = float(t.get('quantity') or 0.0)
+            units[0 if q > 0 else 1] += q
+            money[0 if q > 0 else 1] += M.of(t.get('net_amount') or 0)
+        return units, money, kept
+    (ua, ma, ka), (ub, mb, kb) = tally(mine), tally(theirs)
+    cent = M.of('0.005') * (len(mine) + len(theirs))
+    if abs(ua[0] - ub[0]) > 1e-6 or abs(ua[1] - ub[1]) > 1e-6:
+        return (f"after the cancellations (Ca), the execution rows book "
+                f"{_ib_units_text(ua[0])} bought and {_ib_units_text(ua[1])} "
+                f"sold, the Order rows {_ib_units_text(ub[0])} and "
+                f"{_ib_units_text(ub[1])}")
+    if abs(ma[0] - mb[0]) > cent or abs(ma[1] - mb[1]) > cent:
+        return (f"after the cancellations (Ca), the execution rows book "
+                f"{ma[0]:.2f} on buys and {ma[1]:.2f} on sells, the Order "
+                f"rows {mb[0]:.2f} and {mb[1]:.2f}")
+    if abs(ka - kb) > cent:
+        return (f"after the cancellations (Ca), the commission kept on "
+                f"cancelled trades is {ka:.2f} at the execution level and "
+                f"{kb:.2f} at the Order level")
+    return ''
+
+
+def _ib_cross_levels(files) -> None:
+    """One fill at two detail levels (pass 5, backlog TJ-6042): each
+    statement is read at its own level (an execution-level `Trade` row is
+    set aside where an Order row of its statement covers its fill,
+    `_ib_order_covers`), and the books' dedup matches copies row by row,
+    so a fill one statement lists at the Order level and an overlapping
+    one at the execution level (another quantity, another row count) was
+    booked twice. Where another statement of the account holds the
+    fill's Order rows, their own rows those of the execution rows
+    exactly (the units, proceeds and fees of the buys and of the sells,
+    `_ib_level_cover`, the statement's own test, TJ-6088), every row the
+    execution-level statement booked of the fill is set aside: the
+    Order-level statement holds all it does, its own cancellations of
+    the fill too. When a cancellation (`Ca`) of the fill is among the
+    execution rows, or another statement's changed them, the two
+    statements' rows after their cancellations must come to the same
+    (`_ib_booked_differ`): a cancellation applied to the execution rows
+    alone went with them, or left the Order rows standing. Short of that it is refused, naming the
+    two statements, as it is when the fill's rows differ (a statement
+    covering part of it), a statement of several accounts names none on
+    the rows, or a commission refund names an execution row, folded
+    into it or kept as its FEE row (the refund would go with it, or stay
+    beside the other statement's). Every fill the statement read at the
+    execution level is judged, booked or not. A statement lists a fill
+    at a level only with a row of it other than a cancellation, on a day
+    of its period: a later statement's rows dated back (a bust, a
+    cancellation and its rebooking) correct the fill, they are not
+    another copy of it, and the account's cancellation passes paired
+    them (`_ib_cross_trade_cas`, `_ib_cross_held_cas`). A fill one of the
+    two statements books none of, every row of it gone for a copy of a
+    trade the other cancelled itself (pass 3: a bust and its rebooking
+    beside an older export of the original), is left as it is: nothing
+    of it is booked twice. A Forex
+    conversion is a cash event, not a booked trade (`exec_key` is a
+    security's): left as it is."""
+    pres = [getattr(ex, '_ib_pre', None) or {} for _p, ex, _t in files]
+
+    def own(lv: Dict[str, _IbLevel], level: str) -> int:
+        """The level's rows of the fill other than its cancellations."""
+        return (lv[level].rows - lv[level + ' Ca'].rows if level + ' Ca' in lv
+                else lv[level].rows) if level in lv else 0
+
+    def went(n: int, level: str, fills, by: int) -> bool:
+        """Statement n books no row of the `fills` (at `level`), each it
+        read other than a cancellation gone for a copy of a trade
+        statement `by` cancelled itself (pass 3, `ca_by`)."""
+        if _ib_level_rows(files, n, level, fills):
+            return False
+        lvl = 'Trade' if level == 'exec_key' else 'Order'
+        return (sum(1 for e in files[n][1]._ib.trade_meta.values()
+                    if e.get(level) in fills and by in e.get('ca_by', ()))
+                == sum(own(pres[n]['order_levels'][f], lvl) for f in fills))
+
+    # Each statement's Order fills by category, symbol, currency and day:
+    # those with an Order row other than a cancellation, in its period.
+    orders: List[Dict[tuple, List[tuple]]] = []
+    for pre, (_p, ex, _t) in zip(pres, files):
+        by_day: Dict[tuple, List[tuple]] = {}
+        for key, lv in pre.get('order_levels', {}).items():
+            if own(lv, 'Order') and not ex._ib_before_period(key[4]):
+                by_day.setdefault(key[:3] + key[4:], []).append(key)
+        orders.append(by_day)
+    for i, (_p, ex, txs) in enumerate(files):
+        for fill, lv in pres[i].get('order_levels', {}).items():
+            if ('Order' in lv or not own(lv, 'Trade')
+                    or fill[0] not in _IB_TRADED_CATEGORIES
+                    or ex._ib_before_period(fill[4])):
+                continue
+            day = fill[:3] + fill[4:]
+            covers = [(j, keys) for j in range(len(files))
+                      if j != i and _ib_same_acct(ex, files[j][1])
+                      for keys in [_ib_level_cover(
+                          files, pres, i, fill, j, orders[j].get(day, ()),
+                          lambda keys, j=j: went(i, 'exec_key', (fill,), j)
+                          or went(j, 'order_key', keys, i))]
+                      if keys]
+            if not covers:
+                continue
+            gone = _ib_level_rows(files, i, 'exec_key', (fill,))
+            # Untouched: no cancellation of the fill among its execution
+            # rows, each as read; the Order-level statement then holds all
+            # this one does, and its own cancellations of the fill too (a
+            # month exported before a bust beside the year after it). Else
+            # what each books after its cancellations.
+            plain = 'Trade Ca' not in lv and len(gone) == lv['Trade'].rows
+            why = '' if plain else next(
+                (w for j, keys in covers for w in [_ib_booked_differ(
+                    gone, _ib_level_rows(files, j, 'order_key', keys))]
+                 if w), '')
+            # A refund folded into an execution row goes with it; one
+            # kept as the FEE row of its execution rows stays, a copy of
+            # the Order-level statement's where that one kept it too,
+            # booked twice where that one folded it (TJ-6042).
+            kept = {r for t in gone
+                    for r in _ib_trade_meta(ex, t).get('refunds_kept', ())}
+            if not why and (
+                    any(_ib_trade_meta(ex, t)['applied'] for t in gone)
+                    or any(f['refund'] == rk
+                           and _ib_accts_agree(f['refund_acct'], ra)
+                           for rk, ra in kept for j, _k in covers
+                           for f in files[j][1]._ib.refund_folds)):
+                why = "a commission refund names one of the execution rows"
+            if why:
+                raise BrokerageParseError(_ib_levels_refusal(
+                    files, i, fill, covers[0][0], why))
+            if not gone:
+                continue
+            ids = {id(t) for t in gone}
+            txs[:] = [t for t in txs if id(t) not in ids]
+            emit_line(f"note: {_ib_nm(files, i)}: {len(gone)} execution-level "
+                      f"Trades row(s) of {fill[1]} ({fill[2]}) on {fill[4]} "
+                      f"are the fill {_ib_nm(files, covers[0][0])} lists at "
+                      f"the Order level — set aside: one fill, booked once.")
+
+
+def _ib_key_trades(by_acct: Dict[str, Dict[int, int]]) -> int:
+    """How many trades the rows of one trade key are, across the account's
+    statements (`by_acct`: {broker Account: {statement: its rows of the
+    key}}, the Account '' for a row whose statement names several and the
+    row none). Copies of one trade in overlapping statements are one trade,
+    and two fills alike in one statement are two (as the statement's own
+    pass counts them, `_ib_finish_refunds`): an account's rows are as many
+    trades as the statement holding the most of them, and the accounts'
+    counts add up. A set of keys read two alike fills as one trade
+    (backlog TJ-5992), and a count by the key alone read two accounts'
+    fills, each in its own statement, as one fill copied (TJ-6041): the
+    refund was folded into both. A row of no known account keeps the key
+    alone: never fewer than the statement holding the most rows of it."""
+    known = sum(max(n.values()) for acct, n in by_acct.items() if acct)
+    per_stmt: Dict[int, int] = {}
+    for n in by_acct.values():
+        for j, k in n.items():
+            per_stmt[j] = per_stmt.get(j, 0) + k
+    return max(known, max(per_stmt.values(), default=0))
+
+
+def _ib_refund_trades(files, adj: Dict[str, Any], owner: int):
+    """The trades the refund `adj` (of statement `owner`) names in the
+    account's statements, counted by `_ib_key_trades` ({trade key: {broker
+    Account: {statement: its rows}}}: backlog TJ-5992, TJ-6041; tax-logic
+    CA-ACB-COMMREFUND), and the rows, [(the statement's extractor, row)]."""
+    hits = []
+    per_key: Dict[tuple, Dict[str, Dict[int, int]]] = {}
+    for j, (_p, ex, txs) in enumerate(files):
+        if _ib_same_acct(ex, files[owner][1]):
+            for t in _ib_refund_hits(
+                    adj, txs, acct_of=lambda t, _ex=ex: _ib_row_acct(_ex, t)):
+                hits.append((ex, t))
+                n_of = per_key.setdefault(_ib_trade_key(t), {}).setdefault(
+                    _ib_row_acct(ex, t), {})
+                n_of[j] = n_of.get(j, 0) + 1
+    return sum(_ib_key_trades(by_acct) for by_acct in per_key.values()), hits
+
+
+def _ib_refund_kept_note(files, owner: int, adj: Dict[str, Any],
+                         trades: int, undone: bool = False) -> str:
+    """The note of a refund kept as its FEE row: it names no single trade
+    of the account's statements (tax-logic CA-ACB-COMMREFUND); `undone`,
+    the statement had folded it into its own copy, said before (TJ-6096)."""
+    was = " (its fold into this statement's copy undone)" if undone else ""
+    return (f"note: {_ib_nm(files, owner)}: commission adjustment of "
+            f"{M.shown(adj['amount'], 2):+.2f} {adj['currency']} on "
+            f"{adj['date']} ({adj['ticker']} {adj['qty']:g} on "
+            f"{adj['trade_date']}) matches {trades or 'no'} trade(s) in "
+            f"the account's statements — kept as a FEE row, outside the "
+            f"trade's cost{was}; adjust the trade by hand if it is in a "
+            f"taxable account.")
+
+
+def _ib_unfold_ambiguous(files) -> set:
+    """The refunds a statement folded into its one trade of the key where
+    the account's statements hold more than one (`_ib_refund_trades`):
+    each such fold undone in every statement that made it and the
+    refund's FEE row put back, as the statements holding two trades of
+    the key keep it (CA-ACB-COMMREFUND, one answer for every copy). A
+    statement holding one copy of two alike fills folded the refund into
+    it, and the folded copy no longer matched the other statement's rows:
+    a purchase booked once more (backlog TJ-6096). The refunds kept,
+    {(refund key, broker Account)}."""
+    made: Dict[tuple, List[tuple]] = {}
+    for i, (_p, ex, _t) in enumerate(files):
+        for f in ex._ib.refund_folds:
+            made.setdefault((f['refund'], f['refund_acct']), []).append((i, f))
+    kept = set()
+    for rk, folds in made.items():
+        owner, first = folds[0]
+        trades, _hits = _ib_refund_trades(files, first['adj'], owner)
+        if trades <= 1:
+            continue
+        kept.add(rk)
+        for i, f in folds:
+            _p, ex, txs = files[i]
+            _ib_unfold_refund(ex, f['t'], f['amount'], f['refund'])
+            if not any(t is f['adj']['fee_tx'] for t in txs):
+                txs.append(f['adj']['fee_tx'])
+            ex._ib.refund_folds[:] = [g for g in ex._ib.refund_folds
+                                      if g is not f]
+        emit_line(_ib_refund_kept_note(files, owner, first['adj'], trades,
+                                       undone=True))
+    return kept
+
+
 def _ib_cross_refunds(files) -> None:
     """Commission refunds: a refund folded into every overlapping copy of
-    its trade, an unmatched one offered to the other statements (pass 5)."""
-    # --- 5. Commission refunds. One refund is its key and its broker
+    its trade, an unmatched one offered to the other statements (pass 6);
+    a statement's own fold undone where the account holds more than one
+    trade of the key (`_ib_unfold_ambiguous`)."""
+    # --- 6. Commission refunds. One refund is its key and its broker
     # Account: two accounts of a combined statement refunded alike
     # (same currency, date, amount and wording) are two refunds, one
     # kept and the other lost when the key alone named them (backlog
     # TJ-1042, TJ-1043). A row with no Account is the same refund as
     # a named one of that key (one account's own statement and a
     # combined one list it differently).
+    kept = _ib_unfold_ambiguous(files)
     folds: Dict[tuple, tuple] = {}
     for i, (_p, ex, _t) in enumerate(files):
         for f in ex._ib.refund_folds:
@@ -4226,7 +4763,7 @@ def _ib_cross_refunds(files) -> None:
         for adj in ex._ib.unmatched_refunds:
             if not any(k == adj['key']
                        and _ib_accts_agree(a, adj['account'])
-                       for k, a in folds):
+                       for k, a in [*folds, *kept]):
                 open_refunds.setdefault((adj['key'], adj['account']),
                                         (adj, i))
     # A copy naming no Account is the named refund's copy: once.
@@ -4234,14 +4771,9 @@ def _ib_cross_refunds(files) -> None:
         if not a and any(k2 == k and a2 for k2, a2 in open_refunds):
             del open_refunds[(k, a)]
     for (rkey, racct), (adj, owner) in open_refunds.items():
-        hits = []
-        for j, (_p, ex, txs) in enumerate(files):
-            if j != owner and _ib_same_acct(ex, files[owner][1]):
-                hits += [(ex, t) for t in _ib_refund_hits(
-                    adj, txs,
-                    acct_of=lambda t, _ex=ex: _ib_row_acct(_ex, t))]
-        keys = {_ib_trade_key(t) for _ex, t in hits}
-        if len(keys) == 1:
+        # The owner's statement holds none of its trades (unmatched there).
+        trades, hits = _ib_refund_trades(files, adj, owner)
+        if trades == 1:
             for _ex, t in hits:
                 _ib_fold_refund_into(_ex, t, adj['amount'], rkey)
             _drop_fee_rows(rkey, racct)
@@ -4251,14 +4783,7 @@ def _ib_cross_refunds(files) -> None:
                   f"{adj['trade_date']}) folded into its trade in the "
                   f"account's other statement.")
         else:
-            emit_line(f"note: {_ib_nm(files, owner)}: commission adjustment of "
-                  f"{M.shown(adj['amount'], 2):+.2f} {adj['currency']} on "
-                  f"{adj['date']} ({adj['ticker']} {adj['qty']:g} on "
-                  f"{adj['trade_date']}) matches "
-                  f"{'no' if not keys else len(keys)} trade(s) in "
-                  f"the account's statements — kept as a FEE row, "
-                  f"outside the trade's cost; adjust the trade by "
-                  f"hand if it is in a taxable account.")
+            emit_line(_ib_refund_kept_note(files, owner, adj, trades))
 
 
 def _ib_join_cash_in_lieu(files) -> None:
@@ -5061,37 +5586,23 @@ class _IbCashRow:
     header: Tuple[str, ...] = ()
 
 
-def _ib_cash_order_level(rows: List[List[str]]) -> bool:
-    """True when the statement has a Trades Order row. Its Forex fills are
-    read at one detail level, the security parser's rule (`_ib_trade_level`,
-    prescan `has_order_level`): the Order rows when the statement has any,
-    else the Trade (execution) rows — read only at the Order level, a
-    statement of Trade rows moved no cash here while the parser reconciled
-    it (backlog TJ-0858). Read as the cash rows are (`_ib_cash_rows`)."""
-    hdr: Dict[str, List[str]] = {}
-    for row in rows:
-        if len(row) < 3:
-            continue
-        if row[1].strip() == 'Header':
-            hdr[row[0].strip()] = row[2:]
-        elif row[0].strip() == 'Trades' and row[1].strip() == 'Data' \
-                and (dict(zip(hdr.get('Trades') or [], row[2:])).get(
-                    'DataDiscriminator') or '').strip() == 'Order':
-            return True
-    return False
-
-
-def _ib_cash_what(sec: str, d: Dict[str, str], has_order_level: bool) -> str:
+def _ib_cash_what(sec: str, d: Dict[str, str]) -> str:
     """What a Data row of section `sec` (its cells `d`) is to the cash
     events (`_IbCashRow.what`), '' for none: a Statement Period row, a
-    Trades Forex fill of the statement's detail level, any row of
-    `_IB_CASH_SECTIONS`."""
+    Trades Forex fill (its Asset Category stripped, as the parse reads
+    it), any row of `_IB_CASH_SECTIONS`. Every Forex fill, of either
+    detail level: the finish keeps those the parse booked
+    (`_ib_finish_cash`), so the events and the parse's Cash Report check
+    read one set of conversions. Read at one level of their own, they
+    differed: at the Order level only, a statement of Trade rows moved no
+    cash here while the parser reconciled it (backlog TJ-0858); by a
+    file-wide flag, a conversion at Trade level beside another category's
+    Order rows did the same (TJ-5999); and under a Header row or tags the
+    parse does not read, a fill it left UNBOOKED was an event (TJ-4451)."""
     if sec == 'Statement' and d.get('Field Name') == 'Period':
         return 'period'
-    if sec == 'Trades' and d.get('Asset Category') == 'Forex':
-        disc = (d.get('DataDiscriminator') or '').strip()
-        return ('forex' if disc == 'Order'
-                or (disc in ('', 'Trade') and not has_order_level) else '')
+    if sec == 'Trades' and (d.get('Asset Category') or '').strip() == 'Forex':
+        return 'forex'
     return _IB_CASH_SECTIONS.get(sec, '')
 
 
@@ -5104,14 +5615,13 @@ def _ib_cash_rows(rows: List[List[str]]) -> List[_IbCashRow]:
     ends as text mode reads them, the section and row type stripped, a Data
     row's cells by its section's latest Header row from the third cell on.
     Each account the statement names, once (Accounts Included, a row's
-    Account column but a total's); the Statement Period rows; the Forex
-    fills of the statement's detail level (`_ib_cash_order_level`); every
-    Deposits & Withdrawals, Cash Report and Forex Balances row. What their
-    cells hold is the finish's to read: one it cannot read is the file's
-    cash problem, never a refused parse."""
+    Account column but a total's); the Statement Period rows; every Trades
+    Forex fill (`_ib_cash_what`; the finish keeps those the parse booked);
+    every Deposits & Withdrawals, Cash Report and Forex Balances row. What
+    their cells hold is the finish's to read: one it cannot read is the
+    file's cash problem, never a refused parse."""
     rows = [[c.replace('\r\n', '\n').replace('\r', '\n') for c in r]
             if any('\r' in c for c in r) else r for r in rows]
-    has_order_level = _ib_cash_order_level(rows)
     headers: Dict[str, List[str]] = {}
     seen: set = set()
     out: List[_IbCashRow] = []
@@ -5139,7 +5649,7 @@ def _ib_cash_rows(rows: List[List[str]]) -> List[_IbCashRow]:
         out += [_IbCashRow('account', lineno, {'Account': a})
                 for a in sorted(names - seen)]
         seen |= names
-        what = _ib_cash_what(sec, d, has_order_level)
+        what = _ib_cash_what(sec, d)
         if what:
             out.append(_IbCashRow(what, lineno, d, tuple(h)))
     return out
@@ -5644,7 +6154,7 @@ class IbBrokerage(BaseBrokerage):
             if key_fn(ca) != key:
                 continue
             self._ib.unmatched_ca.pop(i)
-            was = Outcome.skip(_IB_UNMATCHED_CA_SKIP)
+            was = Outcome.reported(_IB_UNMATCHED_CA_SKIP)
             if self._skip_counts.get(self._counter_key(was)):
                 self.recount(Outcome.consumed(), was=was)
             return
@@ -5670,8 +6180,11 @@ class IbBrokerage(BaseBrokerage):
         A2-1037). Here every adjustment one statement made is repeated
         on the account's other statements that hold the same original
         row but not the adjustment, and the unmatched ones are offered
-        to the other statements. Statements of DIFFERENT broker accounts
-        (Account Information) never touch each other."""
+        to the other statements. A fill one statement lists at the
+        execution level and another at the Order level is one fill, as
+        the Order row of a statement covers its own execution rows.
+        Statements of DIFFERENT broker accounts (Account Information)
+        never touch each other."""
         files = [(p, ex, txs) for p, ex, txs in parsed
                  if isinstance(ex, IbBrokerage)]
         if not files:
@@ -5682,7 +6195,8 @@ class IbBrokerage(BaseBrokerage):
         _ib_cross_trade_cas(files)               # 3. Trades `Ca` cancellations
         _ib_cross_held_cas(files)                # 3b / 4b. the Ca rows a parse held
         _ib_cross_xfer_cas(files)                # 4. Transfers `Ca` cancellations
-        _ib_cross_refunds(files)                 # 5. commission refunds
+        _ib_cross_levels(files)                  # 5. one fill at two detail levels
+        _ib_cross_refunds(files)                 # 6. commission refunds
 
     # ------------------------------------------------------------ helpers
 
@@ -6211,6 +6725,10 @@ class IbBrokerage(BaseBrokerage):
                 st.corp_owned_rows.remove(eff['desc'])
             st.corp_received.pop(eff['desc'], None)
         elif kind == 'unbooked':
+            if eff.get('tender_cash_in'):
+                # The tender's row of cash on a positive quantity is gone:
+                # its end note is the journal's again (`_ib_finish_tenders`).
+                eff['tender']['unbooked'] -= 1
             if eff['msg'] in st.unbooked_ca:
                 st.unbooked_ca.remove(eff['msg'])
         elif kind == 'stockdiv':
@@ -6221,6 +6739,8 @@ class IbBrokerage(BaseBrokerage):
             st.unhandled_ca_tickers[t] = st.unhandled_ca_tickers.get(t, 0) - 1
             if st.unhandled_ca_tickers[t] <= 0:
                 del st.unhandled_ca_tickers[t]
+            st.unhandled_ca_rows[:] = [u for u in st.unhandled_ca_rows
+                                       if u[2] != eff.get('key')]
         tl = eff.get('tender')
         if tl is not None:
             # The cancelled journal row leaves the tender note's row
@@ -6342,7 +6862,7 @@ class IbBrokerage(BaseBrokerage):
             qty_raw = row[header_map['Quantity']]
         except (KeyError, IndexError):
             rs.snapshot_valid = False
-            return Outcome.skip(f"malformed {section} row")
+            return Outcome.skip(f"malformed {section} row", money_ok=_IB_SNAPSHOT_OK)
         if discr != 'Summary' or asset_cat != 'Stocks':
             if discr == 'Lot' and asset_cat == 'Stocks':
                 # A lots-only section is not an empty position snapshot.
@@ -6350,17 +6870,17 @@ class IbBrokerage(BaseBrokerage):
             # Lot rows, option/futures summaries, subtotals:
             # nothing the holdings seed needs.
             return Outcome.nonevent(f"{section} row (not a stock "
-                                    f"summary)")
+                                    f"summary)", money_ok=_IB_SNAPSHOT_OK)
         try:
             # Strict: a decimal comma is refused (a skip), not
             # read 100x too large.
             if abs(parse_strict_number(qty_raw,
                                        field='Quantity')) < 1e-9:
                 return Outcome.nonevent(f"{section} zero-quantity "
-                                        f"row")
+                                        f"row", money_ok=_IB_SNAPSHOT_OK)
         except ValueError:
             rs.snapshot_valid = False
-            return Outcome.skip(f"malformed {section} row")
+            return Outcome.skip(f"malformed {section} row", money_ok=_IB_SNAPSHOT_OK)
         self._check_symbol_tag(_strip_ib_ext(symbol.strip()),
                                shown_name(st.path))
         _op_full = _ib_stock_symbol(asset_cat, symbol, currency,
@@ -6413,13 +6933,13 @@ class IbBrokerage(BaseBrokerage):
                 else 'Re' if 'Re' in _acc_tokens else '')
         if code not in ('Po', 'Re'):
             return Outcome.nonevent(f"{section} row without a "
-                                    f"Po/Re code (subtotal)")
+                                    f"Po/Re code (subtotal)", money_ok=_IB_ACCRUAL_OK)
         symbol = (row[header_map['Symbol']]
                   if 'Symbol' in header_map
                   and header_map['Symbol'] < len(row) else '')
         if not symbol:
             return Outcome.nonevent(f"{section} row without a "
-                                    f"symbol (subtotal)")
+                                    f"symbol (subtotal)", money_ok=_IB_ACCRUAL_OK)
         symbol = symbol.replace(' ', '.')
         account = (row[header_map['Account']]
                    if 'Account' in header_map
@@ -6436,7 +6956,7 @@ class IbBrokerage(BaseBrokerage):
                              else '')
         gross_idx = header_map.get('Gross Amount')
         if gross_idx is None or gross_idx >= len(row):
-            return Outcome.skip(f"malformed {section} row")
+            return Outcome.skip(f"malformed {section} row", money_ok=_IB_ACCRUAL_OK)
         try:
             gross = parse_strict_number(row[gross_idx],
                                         field='Gross Amount')
@@ -6451,7 +6971,7 @@ class IbBrokerage(BaseBrokerage):
                    and _dt_i < len(row) else '?')
             emit_line(f"warning: skipping malformed IB {section} row "
                   f"({e}): symbol {_sym}, date {_dt}")
-            return Outcome.skip(f"malformed {section} row")
+            return Outcome.skip(f"malformed {section} row", money_ok=_IB_ACCRUAL_OK)
         # Keyed on the EX date, not the pay date: IB revises
         # a dividend's pay date between the Po and the Re row
         # (an accrual can post with one pay date and reverse
@@ -6517,7 +7037,8 @@ class IbBrokerage(BaseBrokerage):
         currency = self._cell(row, header_map, 'Currency')
         description = self._cell(row, header_map, 'Description')
         if 'Total' in currency:
-            return Outcome.nonevent(f"{section} subtotal row")
+            return Outcome.nonevent(f"{section} subtotal row",
+                                    money_ok=self._ib_subtotal_ok(row, header_map))
         date = _ib_require_date(
             self._cell(row, header_map, 'Date'), where)
         # IB books withholding as a NEGATIVE amount (cash out)
@@ -6577,7 +7098,8 @@ class IbBrokerage(BaseBrokerage):
         currency = self._cell(row, header_map, 'Currency')
         description = self._cell(row, header_map, 'Description')
         if 'Total' in currency:
-            return Outcome.nonevent(f"{section} subtotal row")
+            return Outcome.nonevent(f"{section} subtotal row",
+                                    money_ok=self._ib_subtotal_ok(row, header_map))
         date = _ib_require_date(
             self._cell(row, header_map, 'Date'), where)
         amount = parse_strict_number(
@@ -6632,7 +7154,8 @@ class IbBrokerage(BaseBrokerage):
         # S058-03.)
         if ('Total' in currency or not currency
                 or 'Total' in _subtitle):
-            return Outcome.nonevent(f"{section} subtotal row")
+            return Outcome.nonevent(f"{section} subtotal row",
+                                    money_ok=self._ib_subtotal_ok(row, header_map))
 
         # IB books a charge NEGATIVE (cash out) and a
         # refund/reversal POSITIVE. Repo FEE convention
@@ -6660,11 +7183,24 @@ class IbBrokerage(BaseBrokerage):
                 # No date column AND no "for Mmm YYYY" hint. The
                 # old fallback stamped a literal "2025-01-01"
                 # which silently mis-files the row in any other
-                # tax year. Skip + accumulate; a single summary
-                # line fires at the end of the parse.
-                rs.skipped_dateless_fees.append(amount)
-                return Outcome.skip(f"{section} row with no date "
-                                    f"(see warning)")
+                # tax year. A fee of 0 moves nothing: a skip. Any
+                # other is UNBOOKED, its row named by its key: it was
+                # a plain skip with one bare warning of the total in
+                # the files, so `run --strict` passed and the FEE
+                # total lacked it (backlog TJ-5667).
+                if abs(_fee_cash) < 0.005:
+                    return Outcome.skip(f"{section} row with no date "
+                                        f"and an Amount of 0")
+                self.unbooked(
+                    st.path, lineno, row,
+                    f"{section} row {description[:60]!r} carries Amount "
+                    f"{self._cell(row, header_map, 'Amount')} {currency} and "
+                    f"has no date and no 'for Mmm YYYY' in its description: "
+                    f"the fee has no tax year — NOT booked.",
+                    advice="book a Fees row that has no date as a .tt FEE "
+                           "line dated from the statement it is on.")
+                return Outcome.reported(f"{section} row with no date "
+                                        f"(see UNBOOKED warning)")
 
         self._ib_book(rs, 'Other Fees', currency, _fee_cash)
         st.transactions.append({
@@ -6705,10 +7241,13 @@ class IbBrokerage(BaseBrokerage):
         _tf_cat = self._cell(row, header_map, 'Asset Category')
         if (not currency or 'Total' in currency
                 or _tf_cat.startswith('Total')):
-            return Outcome.nonevent(f"{section} subtotal row")
+            return Outcome.nonevent(f"{section} subtotal row",
+                                    money_ok=self._ib_subtotal_ok(row, header_map))
         return Outcome.nonevent(
                 f"{section} row (breakdown of a levy already in the "
-                f"trade's Comm/Fee)")
+                f"trade's Comm/Fee)",
+                money_ok="a levy already inside its trade's Comm/Fee: the Cash "
+                         "Report check holds the identity")
 
     @builds("fee")
     def _ib_row_commission_adjustments(self, rs: "_IbRows", row: List[str], header_map: Dict[str, int],
@@ -6731,7 +7270,8 @@ class IbBrokerage(BaseBrokerage):
         currency = self._cell(row, header_map, 'Currency')
         description = self._cell(row, header_map, 'Description')
         if not currency or 'Total' in currency:
-            return Outcome.nonevent(f"{section} subtotal row")
+            return Outcome.nonevent(f"{section} subtotal row",
+                                    money_ok=self._ib_subtotal_ok(row, header_map))
         date = _ib_require_date(
             self._cell(row, header_map, 'Date'), where)
         amount = parse_strict_number(
@@ -6822,7 +7362,8 @@ class IbBrokerage(BaseBrokerage):
         # Return" paid a dividend that vanished (audit S058-03).
         if 'Total' in currency or (not currency
                                    and 'Total' in description):
-            return Outcome.nonevent(f"{section} subtotal row")
+            return Outcome.nonevent(f"{section} subtotal row",
+                                    money_ok=self._ib_subtotal_ok(row, header_map))
         date = _ib_require_date(
             self._cell(row, header_map, 'Date'), where)
         # SIGN-PRESERVING: IB posts re-characterizations as a
@@ -6993,7 +7534,8 @@ class IbBrokerage(BaseBrokerage):
         currency = self._cell(row, header_map, 'Currency')
         qty_str = self._cell(row, header_map, 'Qty')
         if not asset_cat or asset_cat.startswith('Total'):
-            return Outcome.nonevent(f"{section} subtotal row")
+            return Outcome.nonevent(f"{section} subtotal row",
+                                    money_ok=self._ib_subtotal_ok(row, header_map))
         if asset_cat not in ('Stocks', 'Equity and Index Options',
                              'Warrants', 'Futures',
                              'Options On Futures'):
@@ -7001,8 +7543,34 @@ class IbBrokerage(BaseBrokerage):
             # money, not property; any other asset class is a
             # security the parser has no branch for — loud.
             if asset_cat in ('Cash', 'Forex') or not symbol:
-                return Outcome.nonevent(f"{section} cash row")
-            return Outcome.skip(f"{section}/{asset_cat}")
+                # (the reason holds for a row of no units: one that moves
+                # units with no symbol is the template's, UNBOOKED)
+                return Outcome.nonevent(
+                    f"{section} cash row",
+                    money_ok=("" if carried_text((("Qty", qty_str, True),))
+                              else _IB_CASH_MOVE_OK))
+            # A position moved (a bond, a fund): UNBOOKED, its row named
+            # by its key. It was a plain skip, so the books kept or
+            # lacked the position and `run --strict` passed (backlog
+            # TJ-5667). A row of no units and no value stays a skip.
+            carried = carried_text((
+                ("Qty", qty_str, True),
+                ("Market Value", self._cell(row, header_map, 'Market Value'), False),
+                ("Cash Amount", self._cell(row, header_map, 'Cash Amount'), False)))
+            if not carried:
+                return Outcome.skip(f"{section}/{asset_cat}")
+            self.unbooked(
+                st.path, lineno, row,
+                f"{self._cell(row, header_map, 'Date') or '?'} {section} row "
+                f"in asset category {asset_cat!r} ({symbol}, {transfer_type or '?'}) "
+                f"{carried}: this parser has no branch for that category — "
+                f"NOT booked.",
+                advice="book a transfer of an asset category the parser has "
+                       "no branch for by hand in a .tt file (a transfer in "
+                       "as a BUYSELL at its cost, dated its purchase), or "
+                       "report the category.")
+            return Outcome.reported(f"{section}/{asset_cat} (see UNBOOKED "
+                                    f"warning)")
         # A security transfer without a quantity moves shares
         # we cannot count: refused (it was a calm non-event,
         # and the position change was lost — audit R1-55).
@@ -7013,7 +7581,12 @@ class IbBrokerage(BaseBrokerage):
 
         # Skip cash transfers
         if symbol.startswith('CASH.'):
-            return Outcome.nonevent(f"{section} cash transfer")
+            return Outcome.nonevent(
+                f"{section} cash transfer",
+                money_ok="the symbol is cash (CASH.<currency>), its Qty the "
+                         "amount: custody of money, no property and no income "
+                         "(in neither the books nor the cash events, which "
+                         "read the Cash Report and Deposits & Withdrawals)")
 
         total_cost = parse_strict_number(
             self._cell(row, header_map, 'Market Value'),
@@ -7177,9 +7750,9 @@ class IbBrokerage(BaseBrokerage):
         _pre_disc = self._cell(row, header_map, 'DataDiscriminator')
         if _pre_disc in ('SubTotal', 'Total'):
             return Outcome.nonevent("Trades roll-up row "
-                                    f"({_pre_disc})")
+                                    f"({_pre_disc})", money_ok=_IB_SUBTOTAL_OK)
         tr = _IbTrade(row=row, header_map=header_map, section=section, where=where,
-                      asset_cat=asset_cat, pre_disc=_pre_disc)
+                      asset_cat=asset_cat, pre_disc=_pre_disc, line=lineno)
 
         done = self._ib_trade_other_category(rs, tr)
         if done is None:
@@ -7285,8 +7858,7 @@ class IbBrokerage(BaseBrokerage):
         """A Trades row of an asset category with no security branch: a Forex conversion
         (noted, booked to the cash tally), a subtotal, or a category this parser cannot
         book (refused when it moves money). The row's Outcome, or None for a security row."""
-        if tr.asset_cat not in ('Stocks', 'Equity and Index Options', 'Futures',
-                                'Options On Futures', 'Warrants'):
+        if tr.asset_cat not in _IB_TRADED_CATEGORIES:
             if tr.asset_cat == 'Forex':
                 # Explicit currency conversions (Trades / Forex rows, e.g.
                 # USD.CAD). Counted, never a row of the position book: the
@@ -7296,17 +7868,27 @@ class IbBrokerage(BaseBrokerage):
                 # Emitting them as a BUYSELL of a phantom `USD`/`CASH.USD`
                 # asset would corrupt the position book, so they get one
                 # explicit note instead of vanishing into the asset filter.
-                # One detail level only (as for securities):
-                # Order rows when the file has them.
+                # One detail level only, per fill as for securities
+                # (`_ib_order_covers`): the Order row, or the Trade rows
+                # of a fill no Order row covers. A file-wide "has Order
+                # rows" dropped Forex fills given at Trade level beside
+                # another category's Order rows (backlog TJ-5999). The
+                # cash events are the rows booked here (`_ib_forex_lines`,
+                # `_ib_finish_cash`): one reading, TJ-4451.
                 if (tr.pre_disc == 'Order'
                         or (tr.pre_disc in ('', 'Trade')
-                            and not rs.pre['has_order_level'])):
+                            and not _ib_order_covers(
+                                rs.pre['order_levels'],
+                                partial(self._cell, tr.row, tr.header_map)))):
                     self._book_forex(rs, tr.row, tr.header_map, tr.where)
+                    self._ib_forex_lines.add(tr.line)
                 return Outcome.nonevent(
                     "Trades/Forex (currency conversion, "
-                    "not modeled — docs/limits.md)")
+                    "not modeled — docs/limits.md)", money_ok=_IB_FOREX_OK)
             elif tr.asset_cat in ('Total', '') or 'Total' in tr.asset_cat:
-                return Outcome.nonevent("Trades subtotal row")
+                return Outcome.nonevent(
+                    "Trades subtotal row",
+                    money_ok=self._ib_subtotal_ok(tr.row, tr.header_map))
             else:
                 # Bonds, CFDs, Mutual Funds, a renamed category
                 # — a real asset class the parser has no branch
@@ -7335,7 +7917,48 @@ class IbBrokerage(BaseBrokerage):
                         f"drop it. Book it by hand in a .tt file "
                         f"and remove the rows from the export, or "
                         f"report the category.")
-                return Outcome.skip(f"Trades/{tr.asset_cat}")
+                # No proceeds, but units, a commission or another money
+                # cell: UNBOOKED (the console, `run --strict`), never a
+                # plain skip (TJ-5614). A row of none stays a skip.
+                carried = self._ib_unread_trade_cells(tr)
+                if carried is None:
+                    return Outcome.skip(f"Trades/{tr.asset_cat}")
+                self.unbooked(
+                    self._ib.path, tr.line, tr.row,
+                    f"{(self._cell(tr.row, tr.header_map, 'Date/Time') or '?').split(',')[0]}"
+                    f" Trades row in asset "
+                    f"category {tr.asset_cat!r} "
+                    f"({self._cell(tr.row, tr.header_map, 'Symbol') or '?'}) "
+                    f"{carried}: this parser has no branch for that "
+                    f"category — NOT booked.",
+                    advice="book a Trades row of an asset category the "
+                           "parser has no branch for by hand in a .tt file, "
+                           "or report the category.")
+                return Outcome.reported(f"Trades/{tr.asset_cat} (see "
+                                        f"UNBOOKED warning)")
+        return None
+
+    def _ib_unread_trade_cells(self, tr: "_IbTrade") -> Optional[str]:
+        """What a Trades row of a category with no branch and no Proceeds
+        still carries, said for its UNBOOKED line: its first cell of units
+        or money that is not 0 (the Quantity, the Comm/Fee, the Basis, the
+        Realized P/L, then any other money column the section has); a cell
+        that is no number counts. None when every one is 0 or blank."""
+        cols = ['Quantity', 'Comm/Fee', 'Basis', 'Realized P/L'] + sorted(
+            _IB_MONEY_COLUMNS - {'Proceeds', 'Notional Value', 'Comm/Fee',
+                                 'Basis'})
+        for col in cols:
+            if col not in tr.header_map:
+                continue
+            raw = self._cell(tr.row, tr.header_map, col)
+            try:
+                v = parse_strict_number(raw, field=col, where=tr.where,
+                                        allow_blank=True, blank=0.0)
+            except BrokerageParseError:
+                return f"has {col} {raw!r} (not a number)"
+            if abs(v) >= (1e-9 if col == 'Quantity' else 0.005):
+                return (f"moves {v:g} units" if col == 'Quantity'
+                        else f"carries {col} {raw}")
         return None
 
     def _ib_trade_level(self, rs: "_IbRows", tr: "_IbTrade") -> Optional[Outcome]:
@@ -7357,26 +7980,32 @@ class IbBrokerage(BaseBrokerage):
                 if _disc == 'ClosedLot':
                     self._closed_lot(rs.last_closing, tr.row,
                                      tr.header_map, tr.asset_cat, tr.where)
-                return Outcome.nonevent("Trades roll-up row "
-                                        f"({_disc})")
+                return Outcome.nonevent(
+                    "Trades roll-up row " f"({_disc})",
+                    money_ok=(_IB_LEVEL_OK if _disc == 'ClosedLot'
+                              else _IB_SUBTOTAL_OK))
             # A Trade row is skipped only when an Order row
             # covers the SAME symbol and day (audit S060-10: a
             # file-global flag set by the first Order row
             # dropped every later Trade-only fill of any symbol,
             # and a Trade row listed before its Order row was
             # booked twice). The prescan refuses a file whose
-            # two levels disagree on the quantity.
-            if _disc == 'Trade' and 'Order' in rs.pre[
-                    'order_levels'].get(
-                    _ib_level_key(
-                        tr.asset_cat,
-                        self._cell(tr.row, tr.header_map, 'Symbol'),
-                        self._cell(tr.row, tr.header_map, 'Currency'),
-                        self._cell(tr.row, tr.header_map, 'Account'),
-                        self._cell(tr.row, tr.header_map, 'Date/Time')),
-                    {}):
+            # two levels of a fill are not one another exactly
+            # (`_ib_check_levels`, TJ-6088).
+            def _cells(col: str) -> str:
+                return (tr.asset_cat if col == 'Asset Category'
+                        else self._cell(tr.row, tr.header_map, col))
+            if _disc == 'Trade' and _ib_order_covers(
+                    rs.pre['order_levels'], _cells):
                 return Outcome.nonevent("Trades execution-level "
-                                        "duplicate of an Order row")
+                                        "duplicate of an Order row",
+                                        money_ok=_IB_LEVEL_OK)
+            if _disc == 'Trade':
+                # Booked: its fill, which another statement's Order row
+                # may cover (`_ib_cross_levels`, TJ-6042).
+                tr.exec_key = _ib_fill_of(_cells)
+            elif _disc == 'Order':
+                tr.order_key = _ib_fill_of(_cells)
             if _disc and _disc not in ('Order', 'Trade'):
                 return Outcome.skip(f"Trades DataDiscriminator "
                                     f"{_disc}")
@@ -7612,6 +8241,10 @@ class IbBrokerage(BaseBrokerage):
         if 'Account' in tr.header_map:
             _ib_trade_meta(self, _trade_tx)['acct'] = self._cell(
                 tr.row, tr.header_map, 'Account')
+        if tr.exec_key:
+            _ib_trade_meta(self, _trade_tx)['exec_key'] = tr.exec_key
+        if tr.order_key:
+            _ib_trade_meta(self, _trade_tx)['order_key'] = tr.order_key
         if tr.stated and tr.date_settle == tr.stated:
             _ib_trade_meta(self, _trade_tx)['settle_stated'] = True
         # The broker's id of the execution (optional Flex
@@ -7679,7 +8312,8 @@ class IbBrokerage(BaseBrokerage):
         _ca_cat = self._cell(row, header_map, 'Asset Category')
         if (not currency or 'Total' in currency
                 or _ca_cat.startswith('Total')):
-            return Outcome.nonevent(f"{section} subtotal row")
+            return Outcome.nonevent(f"{section} subtotal row",
+                                    money_ok=self._ib_subtotal_ok(row, header_map))
 
         date, time = _ib_split_datetime(
             self._cell(row, header_map, 'Date/Time'), where)
@@ -7704,7 +8338,8 @@ class IbBrokerage(BaseBrokerage):
                    currency=currency, description=description, cat=_ca_cat, date=date,
                    time=time, qty=qty, val=val, proceeds=proceeds,
                    base_ext=_ib_currency_ext(currency), fii=rs.pre['fii'],
-                   deliv=(_dm_all.group(1).strip().replace(' ', '.') if _dm_all else ''))
+                   deliv=(_dm_all.group(1).strip().replace(' ', '.') if _dm_all else ''),
+                   line=lineno)
 
         if self._ib_ca_cancel(rs, ca):
             return Outcome.consumed()   # a Ca row, into the state (pending or paired)
@@ -7716,29 +8351,69 @@ class IbBrokerage(BaseBrokerage):
         # real contract never rolled (audit S058-16).
         if _ca_cat and _ca_cat not in ('Stocks', 'Warrants'):
             if qty != 0 or abs(proceeds) > 0.005:
+                ca.advice = ("book the old and the adjusted contract of a "
+                           "contract adjustment by hand in a .tt file.")
                 return self._ib_ca_unbooked(
-                    ca, f"{shown_name(st.path)} {date}: {_ca_cat} corporate "
+                    ca, f"{date} {_ca_cat} corporate "
                     f"action {description[:90]!r} (quantity "
-                    f"{qty:g}) — contract adjustments are not "
-                    f"translated; book the old and the adjusted "
-                    f"contract by hand in a .tt file.")
-            return self._ib_ca_nonevent(ca, f"{section} zero-quantity row")
+                    f"{qty:g}): contract adjustments are not "
+                    f"translated — NOT booked.")
+            return self._ib_ca_zero_quantity(ca)
 
         return self._ib_ca_event(rs, ca)
 
-    def _ib_ca_nonevent(self, ca: "_IbCa", label: str) -> Outcome:
+    def _ib_ca_nonevent(self, ca: "_IbCa", why: Tuple[str, str]) -> Outcome:
         """A recognized non-event Corporate Actions row: the label is kept on
         its effect, so a later `Ca` of the row takes it back out of the tally
-        (audit A2-0600 / A2-1030 / A2-1034)."""
-        return self._ib_ca_settle(ca.eff, Outcome.nonevent(label))
+        (audit A2-0600 / A2-1030 / A2-1034). `why`: the label, and why the
+        row is none though it moves units or carries money (the Outcome's
+        `money_ok`, parsers.protocol; the template's own UNBOOKED answer
+        would lose the label a `Ca` moves, so every Corporate Actions
+        non-event says its reason: TJ-5668)."""
+        label, money_ok = why
+        return self._ib_ca_settle(ca.eff, Outcome.nonevent(label, money_ok=money_ok))
+
+    @staticmethod
+    def _ib_ca_cash_on_no_quantity(ca: "_IbCa") -> str:
+        """What a Corporate Actions row of no quantity carries, as its
+        UNBOOKED line says it: its Proceeds, else its Value; '' for
+        neither."""
+        for col, v in (("Proceeds", ca.proceeds), ("Value", ca.val)):
+            if abs(v) >= 0.005:
+                return (f"carries {col} {M.shown(v, 2):.2f} {ca.currency} on no "
+                        f"quantity")
+        return ""
+
+    def _ib_ca_zero_quantity(self, ca: "_IbCa") -> Outcome:
+        """A Corporate Actions row of no quantity that no branch took: a
+        non-event when it carries no money either; UNBOOKED when its
+        Proceeds or its Value is not 0 (cash no branch books: it was a
+        quiet non-event, found with TJ-5668)."""
+        carried = self._ib_ca_cash_on_no_quantity(ca)
+        if carried:
+            return self._ib_ca_unbooked(
+                ca, f"{ca.date} {ca.cat or 'Corporate Actions'} row "
+                f"{ca.description[:90]!r} {carried}: no branch of the parser "
+                f"books it — NOT booked.")
+        return self._ib_ca_nonevent(
+            ca, (f"{ca.section} zero-quantity row",
+                 "no quantity, no Proceeds and no Value: nothing moves"))
 
     def _ib_ca_unbooked(self, ca: "_IbCa", msg: str) -> Outcome:
         """A real Corporate Actions event nothing books (an option adjustment,
         a spin-off debit on a short parent, a share-for-share tender): one
-        UNBOOKED line at the end (`unbooked_ca`), the row a skip."""
+        UNBOOKED line at the end (`unbooked_ca`), the row a reported skip:
+        counted, and not listed again by the skip summary, whose line of
+        unclassified rows reaches the console too (TJ-2401, TJ-5614).
+        `msg`: the row's facts (its date first), then why; the record's
+        `advice`, what to do, said once per statement (TJ-5663)."""
+        # Named by the row's key, first (base `unbooked_text`, TJ-5652).
+        msg = unbooked_text(self.unbooked_key(self._ib.path, ca.line, ca.row),
+                            msg)[len(UNBOOKED_PREFIX) + 1:]
         self._ib.unbooked_ca.append(msg)
+        self._ib.unbooked_ca_advice[msg] = ca.advice or _IB_BOOK_IT
         ca.eff.update(kind='unbooked', msg=msg)
-        return self._ib_ca_settle(ca.eff, Outcome.skip(
+        return self._ib_ca_settle(ca.eff, Outcome.reported(
             f"{ca.section} row not booked (see UNBOOKED warning)"))
 
     def _ib_ca_cancel(self, rs: "_IbRows", ca: "_IbCa") -> bool:
@@ -7774,6 +8449,8 @@ class IbBrokerage(BaseBrokerage):
             else:
                 # Consumed into the state at its row: one no original
                 # claims moves to its skip at the end (_ib_finish_unmatched_ca).
+                # (its key, for its UNBOOKED line if none ever does)
+                _ca['key'] = self.unbooked_key(st.path, ca.line, ca.row)
                 st.pending_ca.append(_ca)
             return True
         return False
@@ -7808,19 +8485,22 @@ class IbBrokerage(BaseBrokerage):
             # used to fall into the unhandled tally as a
             # "non-spin-off" row (audit S058-22).
             if ca.qty < 0 and ib_spinoff_parts(ca.description) is not None:
+                ca.advice = ("add a short spun-off position by hand in a .tt "
+                           "file.")
                 return self._ib_ca_unbooked(
-                    ca, f"{shown_name(st.path)} {ca.date}: spin-off debit of {ca.qty:g} on "
+                    ca, f"{ca.date} spin-off debit of {ca.qty:g} on "
                     f"a SHORT parent position ({ca.description[:90]!r}, "
-                    f"Value {M.shown(ca.val, 2):,.2f}) — the short spun-off position "
-                    f"is not booked; add it by hand in a .tt file.")
+                    f"Value {M.shown(ca.val, 2):,.2f}): the short spun-off "
+                    f"position is NOT booked.")
             if ca.qty > 0 and ib_spinoff_parts(ca.description) is not None:
                 ca.eff.update(kind='spinoff')
                 st.corp_owned_rows.append(ca.description)
                 _got = ib_spinoff_parts(ca.description)['target']
                 st.corp_received[ca.description] = f"{_got}.{ca.listing_ext(_got)}"
                 return self._ib_ca_nonevent(
-                    ca, f"{ca.section} spin-off row (booked by "
-                    f"taxjson-corp-actions after the election)")
+                    ca, (f"{ca.section} spin-off row (booked by "
+                         f"taxjson-corp-actions after the election)",
+                         _IB_CORP_OWNED_OK))
 
             done = self._ib_ca_cash_merger(ca)
             if done is None:
@@ -7836,8 +8516,9 @@ class IbBrokerage(BaseBrokerage):
                 st.corp_owned_rows.append(ca.description)
                 ca.eff.update(kind='corp_owned')
                 return self._ib_ca_nonevent(
-                    ca, f"{ca.section} merger row (booked by "
-                    f"taxjson-corp-actions after the election)")
+                    ca, (f"{ca.section} merger row (booked by "
+                         f"taxjson-corp-actions after the election)",
+                         _IB_CORP_OWNED_OK))
 
         # Anything else (Merger/Acquisition, name change, etc.)
         # — IB's row format varies by event type and matching
@@ -7850,12 +8531,18 @@ class IbBrokerage(BaseBrokerage):
             m = re.match(r'\s*([A-Z0-9\.]{1,12})', ca.description)
             ticker = m.group(1) if m else '<unknown>'
             st.unhandled_ca_tickers[ticker] = st.unhandled_ca_tickers.get(ticker, 0) + 1
+            # (its own UNBOOKED line, named by the row's key: TJ-5652)
+            _key = self.unbooked_key(st.path, ca.line, ca.row)
+            st.unhandled_ca_rows.append((
+                ticker, ca.line, _key,
+                f"{ca.date} {ca.qty:g} ({ca.description[:90]!r})"))
             _cat = (f"{ca.section} row not translated (see UNBOOKED "
                     f"warning)")
-            ca.eff.update(kind='unhandled', ticker=ticker)
-            outcome = Outcome.skip(_cat)
+            ca.eff.update(kind='unhandled', ticker=ticker, key=_key)
+            # Reported: the UNBOOKED line names it (TJ-2401, TJ-5614).
+            outcome = Outcome.reported(_cat)
         else:
-            outcome = Outcome.nonevent(f"{ca.section} zero-quantity row")
+            return self._ib_ca_zero_quantity(ca)
         return self._ib_ca_settle(ca.eff, outcome)
 
     def _ib_ca_tender(self, rs: "_IbRows", ca: "_IbCa") -> Optional[Outcome]:
@@ -7903,18 +8590,18 @@ class IbBrokerage(BaseBrokerage):
                     and _delivered.upper() != _troot.upper()):
                 _tl['foreign'] = True
                 return self._ib_ca_unbooked(
-                    ca, f"{shown_name(st.path)} {ca.date}: tender/exchange offer "
+                    ca, f"{ca.date} tender/exchange offer "
                     f"for {_tsym} delivered {ca.qty:g} {_delivered} "
-                    f"(another security) — a share-for-share "
+                    f"(another security): a share-for-share "
                     f"exchange is a disposition of {_tsym}"
                     f"{self.law(' (or a s.85.1 rollover)', ' (or a §354/§368 reorganization)', ' unless a tax-deferred rollover applies')}"
-                    f": book it by hand in a .tt file.")
+                    f" — NOT booked.")
             if abs(ca.proceeds) < 0.005:
                 if _is_placeholder:
                     _tl['parked'] += ca.qty
                 return self._ib_ca_nonevent(
-                    ca, f"{ca.section} tender/voluntary-offer share "
-                    f"journal (zero proceeds)")
+                    ca, (f"{ca.section} tender/voluntary-offer share "
+                         f"journal (zero proceeds)", _IB_TENDER_JOURNAL_OK))
             if ca.qty < 0:
                 _cash = abs(ca.proceeds)
                 _ttx = {
@@ -7940,11 +8627,23 @@ class IbBrokerage(BaseBrokerage):
                     _tl['parked'] += ca.qty
                 ca.eff.update(txs=[_ttx], cash=_cash)
                 return self._ib_ca_settle(ca.eff, Outcome.consumed())
-            # Cash on a POSITIVE leg is a shape we have not
-            # seen — loud bucket, never a silent drop.
-            _cat = (f"{ca.section} tender row with proceeds on a "
-                    f"positive quantity")
-            return self._ib_ca_settle(ca.eff, Outcome.skip(_cat))
+            # Cash on a POSITIVE leg (or on no quantity) is a shape we
+            # have not seen: UNBOOKED, its row named by its key. It was a
+            # plain skip, a count in the skip summary that `run --strict`
+            # passed, and the tender's note called the journal a no-op
+            # (backlog TJ-5667).
+            _tl['unbooked'] = _tl.get('unbooked', 0) + 1
+            ca.eff['tender_cash_in'] = True     # (a `Ca` takes the count back)
+            ca.advice = ("book a tender row the parser does not read by hand "
+                         "in a .tt file: the cash received for shares as a "
+                         "BUYSELL sale of them.")
+            return self._ib_ca_unbooked(
+                ca, f"{ca.date} tender/voluntary offer for {_tsym}: a row "
+                f"of quantity {ca.qty:g} carries Proceeds "
+                f"{M.shown(ca.proceeds, 2):.2f} {ca.currency} "
+                f"({ca.description[:90]!r}); the parser books a tender's "
+                f"cash on the shares given up (a negative quantity) alone "
+                f"— NOT booked.")
         return None
 
     def _ib_ca_cil(self, rs: "_IbRows", ca: "_IbCa") -> bool:
@@ -8153,8 +8852,27 @@ class IbBrokerage(BaseBrokerage):
                             msg=_ct_msg)
                 outcome = Outcome.consumed()
             else:
-                outcome = Outcome.skip(f"{ca.section} cash-takeover row with a "
-                                       f"positive quantity")
+                # A positive quantity (a short position bought out, a
+                # correction) or cash on no quantity: UNBOOKED, its row
+                # named by its key; it was a plain skip (backlog
+                # TJ-5667). A row of no quantity and no cash moves
+                # nothing: the skip it was.
+                if not ca.qty and not self._ib_ca_cash_on_no_quantity(ca):
+                    return self._ib_ca_settle(ca.eff, Outcome.skip(
+                        f"{ca.section} cash-takeover row with a positive "
+                        f"quantity"))
+                if not ca.qty:      # (cash on no quantity: its cell named)
+                    return self._ib_ca_zero_quantity(ca)
+                ca.advice = ("book a cash takeover row the parser does not "
+                             "read by hand in a .tt file (a short position "
+                             "bought out: a BUYSELL buy at the cash paid).")
+                return self._ib_ca_unbooked(
+                    ca, f"{ca.date} {_ticker} cash takeover: a row of "
+                    f"quantity {ca.qty:g} (Proceeds "
+                    f"{M.shown(ca.proceeds, 2):.2f} {ca.currency}; "
+                    f"{ca.description[:90]!r}); the parser books a "
+                    f"takeover's cash on the shares given up (a negative "
+                    f"quantity) alone — NOT booked.")
             return self._ib_ca_settle(ca.eff, outcome)
         return None
 
@@ -8181,14 +8899,15 @@ class IbBrokerage(BaseBrokerage):
                 # cost split between two securities is each
                 # country's rule (CA-STKDIV-01, US-STKDIV-02):
                 # not guessed here (audit A2-0093).
+                ca.advice = ("enter the new shares of a stock dividend paid "
+                           "in another security and their cost by hand in "
+                           "a .tt file (BUYSELL; a US filer also moves part "
+                           "of the parent's basis, §307).")
                 return self._ib_ca_unbooked(
-                    ca, f"{shown_name(st.path)} {ca.date}: stock dividend "
+                    ca, f"{ca.date} stock dividend "
                     f"on {_sd_tk} paid {ca.qty:g} share(s) of "
                     f"ANOTHER security, {ca.deliv} "
-                    f"({ca.description[:90]!r}) — not booked: enter "
-                    f"the new shares and their cost by hand in a "
-                    f".tt file (BUYSELL; a US filer also moves "
-                    f"part of {_sd_tk}'s basis, §307).")
+                    f"({ca.description[:90]!r}) — NOT booked.")
             if ca.qty > 0:
                 _sym = f"{_sd_tk}.{ca.listing_ext(_sd_tk)}"
                 _stx = {
@@ -8211,9 +8930,9 @@ class IbBrokerage(BaseBrokerage):
                 ca.eff.update(kind='stockdiv', txs=[_stx], msg=_msg)
                 return self._ib_ca_settle(ca.eff, Outcome.consumed())
             return self._ib_ca_unbooked(
-                ca, f"{shown_name(st.path)} {ca.date}: stock dividend row "
+                ca, f"{ca.date} stock dividend row "
                 f"with quantity {ca.qty:g} "
-                f"({ca.description[:90]!r}) — not booked.")
+                f"({ca.description[:90]!r}) — NOT booked.")
         return None
 
     # The row loop's dispatch: a section's Data rows go to the method named
@@ -8251,6 +8970,9 @@ class IbBrokerage(BaseBrokerage):
         self._placeholder_warned: set = set()
         self._sign_warned = False
         self._tag_warned: set = set()
+        # The lines of the Forex fills the parse books (its Cash Report
+        # tally, `_ib_trade_other_category`): the finish's cash events.
+        self._ib_forex_lines: set = set()
 
         rows = self._read_rows(path)
         # The rows the statement's cash events are read from, as the file
@@ -8382,6 +9104,23 @@ class IbBrokerage(BaseBrokerage):
         section, lineno, row, header_map = r.section, r.line, r.cells, r.header_map
         if r.kind != 'Data':
             rs.unknown_row_types[r.kind] = rs.unknown_row_types.get(r.kind, 0) + 1
+            carried = self.money_of(r)
+            if carried:
+                # A trade or a payment under a row type IB does not write:
+                # UNBOOKED, its row named by its key; it was a plain skip
+                # (backlog TJ-5668). A statement of such rows alone is
+                # refused at the finish, as before.
+                self.unbooked(
+                    path, lineno, row,
+                    f"{carried}: its row type is {r.kind!r}, which IB does "
+                    f"not write (a 'Data' row after a spreadsheet re-save?) "
+                    f"— NOT booked.",
+                    advice="re-download the Activity Statement CSV (a file "
+                           "saved from a spreadsheet changes the row "
+                           "types), or book each such row by hand in a .tt "
+                           "file.")
+                return Outcome.reported(f"row of unknown type {r.kind!r} (see "
+                                        f"UNBOOKED warning)")
             return Outcome.skip(f"row of unknown type {r.kind!r}")
         if not header_map:
             return Outcome.skip(f"section {section}: Data row with "
@@ -8402,7 +9141,7 @@ class IbBrokerage(BaseBrokerage):
             return Outcome.build()
         if section in _IB_METADATA_SECTIONS:
             return Outcome.nonevent(f"section {section} (not "
-                                    f"translated)")
+                                    f"translated)", money_ok=_IB_METADATA_OK)
         # A section with no branch and not on the metadata
         # allowlist: a renamed/localized money section
         # ("Dividendes", "Transactions") or one IB added.
@@ -8416,6 +9155,9 @@ class IbBrokerage(BaseBrokerage):
                 f"({', '.join(_money)}) and has no parser branch "
                 f"— refusing to drop its rows. Re-export the "
                 f"statement in English, or report the section.")
+        # Its rows are unclassified skips: the skip summary's ATTENTION
+        # line names the section on the console, once per statement
+        # (TJ-5614); this note, in the files, says what to check.
         if section not in rs.unknown_sections:
             rs.unknown_sections.add(section)
             emit_line(f"warning: {shown_name(path)}: unknown IB section "
@@ -8423,6 +9165,54 @@ class IbBrokerage(BaseBrokerage):
                   f"metadata) — its rows are skipped; check "
                   f"they carry no trades or income.")
         return Outcome.skip(f"section {section} (unknown)")
+
+    def _ib_subtotal_ok(self, row: List[str], header_map: Dict[str, int]) -> str:
+        """Why a row a section took for a subtotal may carry money
+        (`_IB_SUBTOTAL_OK`), '' when nothing but a blank cell says it is
+        one: it says Total (`_IB_TOTAL_CELLS`), or it has no date and no
+        symbol (`_IB_ROW_CELLS`). A row of a blank Currency or Asset
+        Category with a date or a symbol gets no reason, so the template
+        takes it as UNBOOKED when it carries units or money: it was a
+        quiet non-event (the review of TJ-5668)."""
+        if any('Total' in self._cell(row, header_map, c) for c in _IB_TOTAL_CELLS):
+            return _IB_SUBTOTAL_OK
+        if not any(self._cell(row, header_map, c) for c in _IB_ROW_CELLS):
+            return _IB_SUBTOTAL_OK
+        return ""
+
+    def money_of(self, r: "_IbRow") -> str:
+        """What the row carries (the template's money rule, TJ-5668): its
+        first quantity or money cell that is not 0 (`Quantity`, `Qty`,
+        then `_IB_MONEY_COLUMNS`, by the header in force), after its
+        section, date and symbol; for a row with no Header row (its cells
+        have no names), its first cell after the row type that is a
+        number other than 0."""
+        header_map, row = r.header_map, r.cells
+        if not header_map:
+            # No names to read the cells by: any cell after the section and
+            # the row type that is a number other than 0 counts (a date, an
+            # account id with a letter and text are none).
+            for i, raw in enumerate(row[2:], start=3):
+                try:
+                    v = parse_strict_number(raw, field=f"cell {i}", allow_blank=True,
+                                            blank=0.0)
+                except BrokerageParseError:
+                    continue
+                if abs(v) >= 1e-9:
+                    return (f"{r.section} row with no Header row holds "
+                            f"{raw.strip()} (cell {i})")
+            return ""
+        cols = ([(c, True) for c in ('Quantity', 'Qty') if c in header_map]
+                + [(c, False) for c in sorted(_IB_MONEY_COLUMNS) if c in header_map])
+        carried = carried_text((c, self._cell(row, header_map, c), units)
+                               for c, units in cols)
+        if not carried:
+            return ""
+        day = (self._cell(row, header_map, 'Date/Time')
+               or self._cell(row, header_map, 'Date')).split(',')[0]
+        facts = " ".join(x for x in (
+            day, f"{r.section} row", self._cell(row, header_map, 'Symbol')) if x)
+        return f"{facts} {carried}"
 
     def build(self, r: "_IbRow") -> Outcome:
         """The row's section method (`_ROW_METHODS`): it books into the statement's
@@ -8518,13 +9308,6 @@ class IbBrokerage(BaseBrokerage):
         else:
             _flush_ca_side_effects(st)
 
-        if rs.skipped_dateless_fees:
-            total = sum(rs.skipped_dateless_fees)
-            emit_line(f"warning: skipped {len(rs.skipped_dateless_fees)} IB Fees row(s) "
-                f"with no date and no 'for Mmm YYYY' hint (total: {M.shown(total, 2):.2f}). "
-                f"Edit the source CSV to add dates if these should appear in "
-                f"FEE totals.")
-
         self._ib_finish_open_accruals(rs)
 
         self._ib_finish_income(rs)
@@ -8544,11 +9327,16 @@ class IbBrokerage(BaseBrokerage):
     def _ib_finish_cash(self) -> None:
         """The statement's cash events (`cash_events`, which taxjson-brokerage
         --cash-out writes) from the rows read noted (`_ib_cash_rows`,
-        `note_cash`), in their order (`_ib_cash_events_of`): a cell they
-        cannot read leaves the file none and its `cash_problem`
-        (`_cash_events_from`), never a refused parse (PLAN step 16 commit
-        10; lib/cash_readers/ib.py read the export again until then)."""
-        self._cash_events_from(partial(_ib_cash_events_of, list(self._cash_rows),
+        `note_cash`), in their order (`_ib_cash_events_of`): of the Forex
+        fills, those the parse booked (`_ib_forex_lines`), so a conversion
+        is in the events exactly when it is in the parse's Cash Report check
+        (backlog TJ-4451, TJ-5999). A cell they cannot read leaves the file
+        none and its `cash_problem` (`_cash_events_from`), never a refused
+        parse (PLAN step 16 commit 10; lib/cash_readers/ib.py read the
+        export again until then)."""
+        noted = [c for c in self._cash_rows
+                 if c.what != 'forex' or c.line in self._ib_forex_lines]
+        self._cash_events_from(partial(_ib_cash_events_of, noted,
                                        shown_name(self._ib.path)))
 
     def _ib_other_statement(self):
@@ -8623,10 +9411,12 @@ class IbBrokerage(BaseBrokerage):
             # A combined statement's rows name their broker account:
             # A's cancellation never removes B's same fill (backlog
             # TJ-0982).
+            _made: list = []
             _kept, _pairs, _unpaired = pair_cancellations(
                 [t for t in st.transactions if id(t) not in _held],
                 partials=_partials, overlaps=_overlaps,
-                acct_of=lambda t: _ib_trade_acct(self, t))
+                acct_of=lambda t: _ib_trade_acct(self, t), fees=_made)
+            _ib_level_made(self, [*_partials, *_made])
             _kept += [t for t in st.transactions if id(t) in _held]
             # `_acct`: the row's broker Account (the copies lose its
             # trade_meta entry); never written out.
@@ -8714,6 +9504,13 @@ class IbBrokerage(BaseBrokerage):
                     # every one is parsed; the note is said there.
                     st.unmatched_refunds.append(_adj)
                     continue
+                # Kept as the FEE row of the trades it names: an execution
+                # row of them is not set aside for another statement's
+                # Order row, which may hold the refund too (TJ-6042).
+                for _t in _hits:
+                    _ib_trade_meta(self, _t).setdefault(
+                        'refunds_kept', set()).add(
+                            (_adj['key'], _adj['account']))
                 emit_line(f"note: {shown_name(st.path)}: commission adjustment of "
                       f"{M.shown(_adj['amount'], 2):+.2f} {_adj['currency']} on "
                       f"{_adj['date']} ({_adj['ticker']} {_adj['qty']:g} on "
@@ -8729,7 +9526,7 @@ class IbBrokerage(BaseBrokerage):
                 'fee0': _ib_trade_meta(self, _t)['fee0'],
                 'acct': _ib_row_acct(self, _t),
                 'amount': _adj['amount'], 'refund': _adj['key'],
-                'refund_acct': _adj['account']})
+                'refund_acct': _adj['account'], 't': _t, 'adj': _adj})
             # cash: a refund is +
             _ib_fold_refund_into(self, _t, _adj['amount'], _adj['key'])
             st.transactions[:] = [t for t in st.transactions
@@ -8744,7 +9541,7 @@ class IbBrokerage(BaseBrokerage):
     def _ib_finish_unmatched_ca(self) -> None:
         """The Corporate Actions `Ca` rows whose original never appeared
         (`_ib_finish`): kept for the account's other statements
-        (`st.unmatched_ca`), a loud skip each."""
+        (`st.unmatched_ca`), an UNBOOKED row each (`unmatched_ca_warning`)."""
         st = self._ib
         # A cancellation of something booked in an EARLIER statement (or a
         # restatement this parser cannot pair). Nothing is guessed — loud
@@ -8757,8 +9554,14 @@ class IbBrokerage(BaseBrokerage):
         for _ca in st.pending_ca:
             if self.account_context is None:
                 emit_line(unmatched_ca_warning(_ca))
-            # Consumed at its row (waiting in the state): its skip now.
-            self.recount(Outcome.skip(_IB_UNMATCHED_CA_SKIP))
+            # Consumed at its row (waiting in the state): reported now,
+            # by its UNBOOKED line (here, or the account's pass's).
+            self.recount(Outcome.reported(
+                _IB_UNMATCHED_CA_SKIP,
+                money_ok="a `Ca` cancellation whose original is in no row read "
+                         "so far: its warning says it (`unmatched_ca_warning`, "
+                         "here or from the account's pass), and the pass that "
+                         "pairs it moves the count back (`resolve_unmatched_ca`)"))
 
     def _ib_finish_unmatched_cil(self) -> None:
         """The cash in lieu no split of this statement claimed (`_ib_finish`):
@@ -8795,7 +9598,7 @@ class IbBrokerage(BaseBrokerage):
             _acct_parked = ((ctx or {}).get('tender_parked') or {}).get(
                 _tsym)
             if (abs(_tl['parked']) > 1e-9 and _acct_parked is not None
-                    and abs(_acct_parked) < 1e-9):
+                    and abs(_acct_parked) < 1e-9 and not _tl.get('unbooked')):
                 # Parked in one statement, resolved in another of the
                 # account's (audit S059-06): no outcome is missing.
                 emit_line(f"note: {_tsym}: {_tl['rows']} tender/voluntary-offer "
@@ -8809,7 +9612,8 @@ class IbBrokerage(BaseBrokerage):
                     f"({_dates}) — the offer's outcome (shares returned "
                     f"or cash paid) is in a later statement; nothing was "
                     f"booked for them here.")
-            elif _tl['cash_qty'] == 0 and not _tl.get('foreign'):
+            elif (_tl['cash_qty'] == 0 and not _tl.get('foreign')
+                  and not _tl.get('unbooked')):
                 emit_line(f"note: {_tsym}: {_tl['rows']} tender/voluntary-offer "
                     f"journal row(s) ({_dates}) moved shares to and from "
                     f"the tender placeholder with no cash — recognized "

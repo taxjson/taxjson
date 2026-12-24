@@ -69,10 +69,11 @@ def _inputs(country: str, where: Path) -> None:
         (d / "trades.tt").write_text(text)
 
 
-def tjs(*args, cwd=None, stdin=None):
+def tjs(*args, cwd=None, stdin=None, **extra):
+    """`tjs ARGS`; `extra`: more of its environment (a test's clock)."""
     return subprocess.run(
         [sys.executable, "-m", "taxjson.bin.taxjson_run", *args],
-        cwd=cwd, capture_output=True, text=True, env=env(TAXJSON_WIDTH=0),
+        cwd=cwd, capture_output=True, text=True, env=env(TAXJSON_WIDTH=0, **extra),
         timeout=900,
         stdin=subprocess.DEVNULL if stdin is None else stdin)
 

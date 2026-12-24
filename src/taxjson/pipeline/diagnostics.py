@@ -10,7 +10,9 @@ from taxjson.project.toml_io import TOML_ERRORS, read_toml
 from taxjson.lib.report_fmt import fmt_qty6 as _fmt_qty
 from taxjson.lib.out import unmarked
 from taxjson.lib import out as _out
+from taxjson.lib.sum_lines import empty_exports
 
+from taxjson.parsers.protocol import UNBOOKED_PREFIX as UNBOOKED_PREFIX
 from taxjson.pipeline import run_state
 from taxjson.pipeline.config import load_config
 from taxjson.pipeline.messages import (
@@ -19,10 +21,6 @@ from taxjson.pipeline.messages import (
 from taxjson.pipeline.tools import (
     _echo_captured, _echo_stage_stderr, _PARSE_COUNT_RE, run_to_file,
 )
-
-
-# taxjson-brokerage's zero-row warning (captured in the parse .diag).
-_ZERO_TX_RE = re.compile(r'^warning: (.+?) parsed to 0 transactions\b')
 
 
 def _load_holdings_summary(toml_path: Path) -> Dict[str, Tuple[float, float]]:
@@ -236,6 +234,25 @@ def _console_names(files) -> Callable[[str], str]:
     return lambda line: rx.sub(lambda mm: table[mm.group(0)], line)
 
 
+# The keyed UNBOOKED rows of one export the console shows (the parse's
+# .diag and the .sum keep every row, each with its `row=` key, and
+# --strict and the checklist count those): past this, one line says how
+# many more rows of the export are not in the books and where their keys
+# are, so an export of hundreds of such rows is not hundreds of lines. A
+# row is one row however many lines name its key (base `count_unbooked`).
+UNBOOKED_CONSOLE_ROWS = 3
+
+
+def _unbooked_row(line: str) -> Optional[Tuple[str, str]]:
+    """(the export, the row's hash) a keyed UNBOOKED line names (its
+    `[row=FILE:LINE:HASH]`, read by base `unbooked_line_key`), or None
+    for a line without a key."""
+    from taxjson.lib.brokerages.base import row_key_parts, unbooked_line_key
+    k = unbooked_line_key(line)
+    parts = row_key_parts(k[0]) if k is not None else None
+    return (parts[0], parts[2]) if parts else None
+
+
 def echo_parse_stats(out_path: Path, files=None) -> None:
     """Re-emit per-file transaction counts and parse warnings from the
     parser's stderr (captured to `<out_path>.diag` by `run_to_file`)
@@ -247,20 +264,55 @@ def echo_parse_stats(out_path: Path, files=None) -> None:
     diag_path = out_path.with_name(out_path.name + ".diag")
     if not diag_path.exists():
         return
+    from taxjson.lib.brokerages.base import UNBOOKED_ADVICE_PREFIX
     _real = _console_names(files)
     echoing = False
+    holding = False             # a held UNBOOKED row's continuation lines
+    lines = diag_path.read_text(errors="replace").splitlines()
+    # Keyed UNBOOKED rows per export, each row once however many lines
+    # name it (UNBOOKED_CONSOLE_ROWS).
+    keyed: Dict[str, List[str]] = {}
+    for line in lines:
+        r = _unbooked_row(line)
+        if r is not None and r[1] not in keyed.setdefault(r[0], []):
+            keyed[r[0]].append(r[1])
+    told = set()
+    where = (f"work/{diag_path.name}" if diag_path.parent.name == "work"
+             else diag_path.name)
     # The captured count lines: a live exact Doc prints each as the
     # raw print() did, between _echo_captured's lines.
     d = _out.Doc(exact=True, width_=0, live=True)
-    for line in diag_path.read_text(errors="replace").splitlines():
+    for line in lines:
+        r = _unbooked_row(line)
         line = _real(line)
         if (echoing and line[:1] in (" ", "\t") and line.strip()
                 and not _PARSE_COUNT_RE.match(line)):
             # An echoed warning's indented continuation (the GLOBAL line
             # under a ticker-change hint, re-audit A2-0613).
-            _echo_captured(line)
+            if not holding:
+                _echo_captured(line)
             continue
         echoing = line.startswith((UNBOOKED_PREFIX, ATTENTION_PREFIX))
+        holding = False
+        if r is not None and len(keyed[r[0]]) > UNBOOKED_CONSOLE_ROWS:
+            f, rows = r[0], keyed[r[0]]
+            if rows.index(r[1]) >= UNBOOKED_CONSOLE_ROWS:
+                if f not in told:
+                    told.add(f)
+                    more = len(rows) - UNBOOKED_CONSOLE_ROWS
+                    _echo_captured(_real(
+                        f"{UNBOOKED_PREFIX} {f}: {more} more row(s) NOT in "
+                        f"the books, {len(rows)} in all; {where} lists each "
+                        f"with its row= key (`tjs run --strict` counts them "
+                        f"all)."))
+                holding = True          # its continuation lines too
+                continue
+        if line.startswith(UNBOOKED_ADVICE_PREFIX):
+            # What to do with an export's UNBOOKED rows, once per export
+            # and kind (base `unbooked_advice_text`; gone from the .diag
+            # once no row of the export is left: lib/booked_rows).
+            _echo_captured(line)
+            continue
         if _PARSE_COUNT_RE.match(line):
             # Shown to a person: `Info: <file>: N tax objects`
             # (stage_msg.reword). Captured: the parser's own line, its
@@ -271,7 +323,7 @@ def echo_parse_stats(out_path: Path, files=None) -> None:
                 _echo_captured(line)
             else:
                 d.line(shown(line))
-        elif line.startswith("warning: ") and " parsed to 0 transactions" in line:
+        elif line.startswith("warning: ") and empty_exports(line):
             # Indent the warning to match per-file count nesting.
             _echo_captured(line)
         elif line.startswith(UNBOOKED_PREFIX):
@@ -318,6 +370,41 @@ def _echo_tt_totals(account: str, tt: Path, out_path: Path,
              f"fee (warning above) — aborting",
              "Fix the total, or make the line agree with it (the "
              "warning above says how).")
+
+
+def _echo_tt_dust(account: str, tt: Path, out_path: Path, strict: bool,
+                  country: str, root: Path) -> None:
+    """The .tt lines of a trade under 1e-9 units (lib/tt_dust
+    `dust_lines`): one `Warning:` each on the console, every run, naming
+    the line and its units, and what the country's engine does with them
+    (`dust_fate`, said once, after the file's last); `--strict` stops on
+    them, saying how to clear them (backlog TJ-6007: the sort stage's
+    "cannot be booked" reached only the .diag, while the Canadian books
+    held the row). A line `tjs crypto-sends` wrote (a send that arrived
+    short by under 1e-9 units) names the send it comes from, and `--strict`
+    passes it: a person cannot correct a line the run writes."""
+    from taxjson.lib.brokerages.base import shown_name
+    from taxjson.lib.brokerages.schema import DUST_RE
+    from taxjson.lib.tt_dust import (dust_fate, dust_lines, hand_line_fix,
+                                     sends_words, written_by_sends)
+    found = dust_lines(out_path)
+    if not found:
+        return
+    shown = shown_name(tt)
+    by_hand = not written_by_sends(tt, root, account)
+    for n, (where, said) in enumerate(found, 1):
+        line_no = where.rsplit(":", 1)[-1]
+        if not by_hand:
+            m = DUST_RE.match(said)
+            said = sends_words(m.group(0) if m else said, tt, line_no)
+        _say_once(("tt-dust", account, where), "warning",
+                  f"inputs/{account}/{shown}:{line_no}: {said}",
+                  *([dust_fate(country, by_hand)] if n == len(found) else []), prog=_PROG)
+    if strict and by_hand:
+        _die(f"--strict: {account}: inputs/{account}/{shown} has "
+             f"{len(found)} trade(s) under 1e-09 units (warning above) — "
+             f"aborting",
+             hand_line_fix(country)[0].upper() + hand_line_fix(country)[1:] + ".")
 
 
 # convert-tt's warning for a bare symbol on an equity account's .tt line
@@ -386,9 +473,9 @@ def _wrote(path: Path, root: Path, what: str = "summary") -> None:
 
 
 # Parser warning prefix for rows that are known tax events the parser
-# could NOT book. `tjs run` echoes these to the console and, under
-# --strict, refuses to publish (R1-104).
-UNBOOKED_PREFIX = "warning: UNBOOKED:"
+# could NOT book (parsers.protocol UNBOOKED_PREFIX, imported above). `tjs
+# run` echoes these to the console and, under --strict, refuses to publish
+# (R1-104).
 # Parser warning prefix for input COVERAGE / identity problems (lib/
 # brokerages/ib_extractor.ATTENTION_PREFIX): echoed to the console.
 ATTENTION_PREFIX = "warning: ATTENTION:"

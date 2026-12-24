@@ -1,10 +1,11 @@
 {
   "newest": 2025,
   "root": "<project>",
-  "schema_version": 2,
+  "schema_version": 3,
   "years": [
     {
       "changed": null,
+      "changed_kind": null,
       "closed_at": "<stamp>",
       "differs_from_newest": {
         "accounts": 0,
@@ -29,6 +30,8 @@
       "tobase_map": "2024/tobase.map",
       "tobase_shared": false,
       "totals": {
+        "assumed_withholding": [],
+        "capital_gains_dividends": null,
         "disallowed": 511.65,
         "income": 824.11,
         "realized": 1418.33
@@ -37,6 +40,7 @@
     },
     {
       "changed": null,
+      "changed_kind": null,
       "closed_at": null,
       "differs_from_newest": null,
       "drifted": null,

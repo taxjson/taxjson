@@ -33,7 +33,7 @@ def _gains(book, year=2025):
             contextlib.redirect_stdout(io.StringIO()):
         res = run_gains(list(book), [], [],
                         req=GainsRequest(country="usa", taxable=True,
-                                         year=year, phantom_hint=False))
+                                         year=year, phantom_hint=False), unconverged='caller')
     res["_stderr"] = err.getvalue()
     return res
 
@@ -450,7 +450,7 @@ class TestRenameBeforeItsTargetsTrade(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()):
             res = run_gains(self._put_book("12:00:00"), [], [],
                             req=GainsRequest(country="canada", taxable=True,
-                                             year=2025, phantom_hint=False))
+                                             year=2025, phantom_hint=False), unconverged='caller')
         self.assertEqual(round(sum(t["gain"] for t in res["transactions"]
                                    if t.get("qty")), 2), 8.0)
 

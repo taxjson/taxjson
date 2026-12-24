@@ -32,6 +32,7 @@ from pathlib import Path
 
 from taxjson.lib.dispatch import python_module_argv
 import _paths
+from _support.suite_projects import taxable_tt_project as _project
 
 REPO = _paths.REPO
 
@@ -61,24 +62,6 @@ def _module(mod, *args, cwd=None, stdin=None):
                           cwd=cwd, input=stdin,
                           stdin=None if stdin is not None
                           else subprocess.DEVNULL, timeout=600)
-
-
-def _project(root, country="canada", year=2025, tt=None, settings="",
-             accounts=("margin",), ticker_map=""):
-    root = Path(root)
-    cur = "CAD" if country == "canada" else "USD"
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "taxjson.toml").write_text(
-        f'[settings]\nlocal_timezone = "America/Toronto"\nyear = {year}\n'
-        f'country = "{country}"\nbase_currency = "{cur}"\n'
-        f'source_currencies = []\n{settings}\n'
-        + "".join(f'[accounts.{a}]\ntype = "taxable"\n' for a in accounts))
-    (root / "ticker.map").write_text(ticker_map)
-    for a in accounts:
-        (root / "inputs" / a).mkdir(parents=True, exist_ok=True)
-    if tt is not None:
-        (root / "inputs" / accounts[0] / "trades.tt").write_text(tt)
-    return root
 
 
 def _run(test, root):

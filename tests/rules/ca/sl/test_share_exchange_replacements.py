@@ -29,7 +29,7 @@ def run(book, sheltered=(), affiliated=()):
     err = io.StringIO()
     with contextlib.redirect_stderr(err):
         result = run_gains(book, list(sheltered), list(affiliated),
-                           req=GainsRequest(country="canada", year=2025, taxable=True))
+                           req=GainsRequest(country="canada", year=2025, taxable=True), unconverged='caller')
     return result, err.getvalue()
 
 

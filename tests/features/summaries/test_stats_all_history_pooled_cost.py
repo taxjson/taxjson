@@ -10,21 +10,7 @@ import unittest
 from pathlib import Path
 
 from _qa_project import tj
-
-
-def _project(root, year, accounts=("margin",), prior=None):
-    root.mkdir(parents=True, exist_ok=True)
-    head = ('[settings]\nlocal_timezone = "America/Toronto"\n'
-            f'year = {year}\ncountry = "canada"\nbase_currency = "CAD"\n'
-            'source_currencies = []\n')
-    if prior:
-        head += f'prior_year_record = "{prior}"\n'
-    (root / "taxjson.toml").write_text(head + "".join(
-        f'[accounts.{a}]\ntype = "taxable"\n' for a in accounts))
-    (root / "ticker.map").write_text("")
-    for a in accounts:
-        (root / "inputs" / a).mkdir(parents=True, exist_ok=True)
-    return root
+from _support.suite_projects import prior_record_project as _project
 
 
 class TestAllHistoryPooledCost(unittest.TestCase):

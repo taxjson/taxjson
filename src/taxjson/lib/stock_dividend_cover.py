@@ -95,7 +95,7 @@ _Seen = Tuple[str, float, float, bool, Any, Optional[str], str]
 
 
 def no_share_rows(rows: Iterable[Any], *, entitled_lots: bool,
-                  pooled: bool = False, positions: Callable[[], Any] = NetPositions,
+                  positions: Callable[[], Any], pooled: bool = False,
                   registered: bool = False,
                   split_accounts: Optional[Dict[Any, Optional[Callable[[str], bool]]]] = None
                   ) -> Tuple[Dict[Any, Dict[str, Any]], Dict[Any, Dict[str, Any]]]:
@@ -108,8 +108,11 @@ def no_share_rows(rows: Iterable[Any], *, entitled_lots: bool,
     its trades, its opening rows and its transfers in and out (a move
     between the person's accounts or a plain one), a ticker change
     followed. `positions` makes the reader of an account's units short
-    and held (`NetPositions`; Canada: the walk's marked-short router). A
-    stock dividend row (`row_types.is_stock_dividend`, units above 0),
+    and held, and says whose book this is: `NetPositions` is the US
+    engine's one netted position, and its rows are prepared the US way;
+    Canada passes the walk's marked-short router. It has no default: a
+    caller that names none is refused (a TypeError), never read as the
+    US (backlog TJ-5677). A stock dividend row (`row_types.is_stock_dividend`, units above 0),
     in order:
 
     1. a short still open at the row: not this rule (the engines' own
@@ -152,12 +155,11 @@ def no_share_rows(rows: Iterable[Any], *, entitled_lots: bool,
         return {}, {}
     netted = positions is NetPositions
     if netted:
-        from taxjson.engine.us.terms import _us_stock_dividend_book
+        from taxjson.engine.us.readers import us_move_rows_for_reader, us_stock_dividend_book
         raw_book = split_accounts is None
-        rows, split_accounts = _us_stock_dividend_book(rows, pooled, split_accounts)
+        rows, split_accounts = us_stock_dividend_book(rows, pooled, split_accounts)
         if raw_book:
-            from taxjson.engine.us.close import _us_move_rows_for_reader
-            rows = _us_move_rows_for_reader(rows, pooled, split_accounts, no_share_rows)
+            rows = us_move_rows_for_reader(rows, pooled, split_accounts, no_share_rows)
     renames = _renames(rows)
     books: Dict[Tuple[str, str], List[Tuple[Tuple[str, str, int], Any]]] = {}
     changes: Dict[str, List[Tuple[Tuple[str, str, int], Any]]] = {}
@@ -269,18 +271,36 @@ def _decide(r: Any, seen: Sequence[_Seen], short: float,
                 cover_date=covers[-1][0], cover_settle=covers[-1][6])
 
 
+class CountryRequired(ValueError):
+    """A book with a stock dividend row to decide, and no country to decide
+    it by (`no_share_rows_of`)."""
+
+
 def no_share_rows_of(rows: Iterable[Any], country: Optional[str], *,
                      pooled: bool = False, registered: bool = False
                      ) -> Tuple[Dict[Any, Dict[str, Any]], Dict[Any, Dict[str, Any]]]:
     """`no_share_rows` as a project of `country` reads its books: the US
     with its lots' own dates and one netted position (`pooled`: its lots
-    pooled across accounts); Canada (and no country) with each account's
-    marked short kept apart from its shares, by the walk's own router
-    (engine/ca/router `MarkedPositions`: imported here, when called, so
-    the predicate stays the engine's one copy)."""
+    pooled across accounts); Canada with each account's marked short kept
+    apart from its shares, by the walk's own router (engine/ca/router
+    `MarkedPositions`: imported here, when called, so the predicate stays
+    the engine's one copy).
+
+    No country (None) is refused, `CountryRequired`, where there is a row
+    to decide: it used to read as Canada, the other of the two readings
+    (backlog TJ-5677). A book with no stock dividend row that adds units
+    has nothing to decide, whatever the country: ({}, {})."""
     from taxjson.lib.country import is_usa
-    if country and is_usa(country):
-        return no_share_rows(rows, entitled_lots=True, pooled=pooled, registered=registered)
+    rows = list(rows)
+    if country is None:
+        if not any(is_stock_dividend(r) and _units(r) > 0 for r in rows):
+            return {}, {}
+        raise CountryRequired(
+            "a stock dividend row needs the project's country: Canada and the US "
+            "read a row received after a short was covered on different positions")
+    if is_usa(country):
+        return no_share_rows(rows, entitled_lots=True, positions=NetPositions, pooled=pooled,
+                             registered=registered)
     from taxjson.engine.ca.router import MarkedPositions
     return no_share_rows(rows, entitled_lots=False, positions=MarkedPositions,
                          registered=registered)

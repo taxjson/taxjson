@@ -38,6 +38,7 @@ from pathlib import Path
 
 from _style import CapturedWidth
 import _paths
+from _support.qt_projects import qt_activity_project as _project, _TOML
 
 REPO = _paths.REPO
 _WIDTH = CapturedWidth()
@@ -63,41 +64,10 @@ def _cli(root, *args, width=None):
         stdin=subprocess.DEVNULL, timeout=300)
 
 
-_QT_HEAD = ("Transaction Date,Settlement Date,Action,Symbol,Description,"
-            "Quantity,Price,Gross Amount,Commission,Net Amount,Currency,"
-            "Activity Type,Account #,Account Type")
-
-
 def _qt(date, action, sym, desc, qty, price, gross, comm, net,
         kind="Trades", acct="99900001"):
     return (f"{date},{date},{action},{sym},{desc},{qty},{price},{gross},"
             f"{comm},{net},CAD,{kind},{acct},Margin")
-
-
-_TOML = """\
-[settings]
-country = "canada"
-local_timezone = "America/Toronto"
-tax_date = "settle"
-year = {year}
-base_currency = "CAD"
-source_currencies = []
-{extra}
-[accounts.margin]
-type = "taxable"
-"""
-
-
-def _project(tmp, name, rows, *, year=2024, extra="", files=None):
-    root = Path(tmp) / name
-    (root / "inputs" / "margin").mkdir(parents=True)
-    (root / "taxjson.toml").write_text(_TOML.format(year=year, extra=extra))
-    if rows:
-        (root / "inputs" / "margin" / "activity.csv").write_text(
-            "\n".join([_QT_HEAD] + rows) + "\n")
-    for fname, text in (files or {}).items():
-        (root / "inputs" / "margin" / fname).write_text(text)
-    return root
 
 
 def _transfer(sym, d, q, desc, acct="margin", **kw):

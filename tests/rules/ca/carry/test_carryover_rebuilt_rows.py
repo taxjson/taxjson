@@ -17,7 +17,7 @@ from pathlib import Path
 
 from tax_rules import rule
 from taxjson.rules import ids as R
-from _support.years_carryover_ledger import _TOML, _cli
+from _support.years_carryover_ledger import _TOML, _cli, _ledger_on_books
 from _support.years_carryover_folders import (_build_years, _nets, _ok, _row, _SALES,
                                               _trades)
 
@@ -440,10 +440,10 @@ class TestWhichOpeningIsRead(unittest.TestCase):
             _ok(_cli(y, "run", "--no-input"))
             # No lock says what 2022's return carried back: the ledger asks
             # (TJ-1574's review), and is told it was the 40.
-            asked = json.loads(_ok(_cli(y, "carryover", "--json", "--on-books")).stdout)
+            asked = _ledger_on_books(y)
             self.assertEqual(asked["carry_back_cant_tell"]["years"], [2022])
             (y / "taxjson.toml").write_text(toml + "carried_back = { 2022 = 40.00 }\n")
-            before = _row(json.loads(_ok(_cli(y, "carryover", "--json", "--on-books")).stdout), 2024)
+            before = _row(_ledger_on_books(y), 2024)
             _ok(_cli(y, "close-year", "--yes"))
             after = _row(json.loads(_ok(_cli(y, "carryover", "--json")).stdout), 2024)
             self.assertEqual(before["carried_back"], after["carried_back"])
@@ -539,7 +539,7 @@ class TestAStaleLockStopsTheClose(unittest.TestCase):
                              (0.0, 0.0, 30.0))
 
     def test_a_typed_figure_or_a_lock_in_step_is_not_stale(self):
-        from taxjson.cli.common import _stale_opening
+        from taxjson.cli.carry_ledger import _stale_opening
         with tempfile.TemporaryDirectory() as td:
             top = Path(td)
             _build_years(top, {}, _SALES, close=(2021, 2022))

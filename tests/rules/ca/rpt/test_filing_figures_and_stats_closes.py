@@ -41,7 +41,7 @@ class TestFilingFigures(unittest.TestCase):
                  account='b', id='sale')]
         with contextlib.redirect_stderr(io.StringIO()):
             r = run_gains(b, req=GainsRequest(country='canada', year=2025,
-                                             taxable=True))
+                                             taxable=True), unconverged='caller')
         self.assertEqual((sum(i['qty'] for i in r['inventory']),
                           sum(i['total_cost'] for i in r['inventory']),
                           sum(t.get('gain', 0) for t in r['transactions'])),

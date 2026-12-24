@@ -81,6 +81,7 @@ from pathlib import Path
 from typing import (Any, Callable, Dict, Iterator, List, Mapping, NamedTuple,
                     Optional, Sequence, Tuple)
 
+from taxjson.lib.exit_codes import EXIT_FAILURE, killed_by
 from taxjson.lib import clean as _clean
 from taxjson.lib import versions as vs
 
@@ -131,6 +132,7 @@ NOT_RESULTS: Tuple[Tuple[str, str, str], ...] = (
      "`tjs check-filed`'s last verdicts: no run writes it"),
     ("*.list", "stamps", "the files or lines a stage read, for the same"),
     (".to_base.start", "stamps", "the first day the rates were asked for"),
+    (".to_base.asked", "stamps", "when the rates' source last answered"),
     (_clean.CHECKLIST_RESULTS, "stamps", "the checklist's last verdicts"),
     ("*.diag", "messages",
      "a stage's messages (its captured stderr); what matters of them is "
@@ -795,7 +797,7 @@ def _die_with_parent(parent: int) -> Callable[[], None]:
         except (OSError, AttributeError, ValueError):
             return
         if os.getppid() != parent:
-            os._exit(1)
+            os._exit(EXIT_FAILURE)
     return setup
 
 
@@ -1459,7 +1461,7 @@ def compare(root: Path, a: str, b: str, *, keep: bool = False,
         # As the signal would have ended the command, the copy removed.
         signal.signal(e.signum, signal.SIG_DFL)
         os.kill(os.getpid(), e.signum)
-        raise SystemExit(128 + e.signum) from None
+        raise SystemExit(killed_by(e.signum)) from None
 
 
 # ---------------------------------------------------------------- output

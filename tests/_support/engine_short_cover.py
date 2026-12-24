@@ -23,4 +23,4 @@ def _short_cover_gains(country):
              tx("b", "BUYSELL", "2025-01-06", 5, -50.0, "ZZQ.US"),
              tx("s", "BUYSELL", "2025-02-03", -5, 60.0, "ZZQ.US")],
             req=GainsRequest(country=country, year=2025, taxable=True,
-                             phantom_hint=False))
+                             phantom_hint=False), unconverged='caller')

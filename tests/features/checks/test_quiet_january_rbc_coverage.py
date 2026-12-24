@@ -1,4 +1,8 @@
-"""TJ-5388: export coverage can prove a quiet January, per broker account."""
+"""TJ-5388: export coverage can prove a quiet January, per broker account.
+
+TJ-5612 (the owner's ruling of 2026-12-04): only an export whose "Date
+Range" line spans January proves it; one with no such line is unknown
+coverage, named in an attention, never done on it alone."""
 from datetime import date
 import json
 from pathlib import Path
@@ -8,6 +12,8 @@ import unittest
 from taxjson.lib import checklist as cl
 
 
+# The range an export of the year and its January was asked for.
+SPAN = "January 1, 2025 - February 3, 2026"
 HEADER = "Date,Activity,Symbol,Description,Quantity,Price,Settlement Date,Currency,Value,Amount,Account\n"
 
 
@@ -34,7 +40,7 @@ class TestQuietJanuaryRbcCoverage(unittest.TestCase):
             json.dumps({"transactions": rows}))
 
     def export(self, name="margin", *, filename="rbc.csv", asof="Feb 3, 2026",
-               span="", broker_account="99900099", rows=True, row_date="12/29/2025"):
+               span=SPAN, broker_account="99900099", rows=True, row_date="12/29/2025"):
         text = f'"Activity Export as of {asof}"\n' if asof else ""
         if span:
             text += f"Date Range: {span}\n"
@@ -59,11 +65,63 @@ class TestQuietJanuaryRbcCoverage(unittest.TestCase):
         return cl.d_inputs_frozen(cl.Ctx(root=self.root, cfg=self.cfg, year=2025,
                                       today=today, run_sub=lambda _: (0, "", "")))
 
-    def test_late_export_proves_quiet_january(self):
+    def test_a_range_through_the_cutoff_proves_a_quiet_january(self):
         result = self.check()
         self.assertEqual(result.status, "done", result.detail)
         self.assertIn("2026-01-31", result.detail)
         self.assertIn("quiet January", result.detail)
+
+    def test_an_export_without_a_date_range_is_unknown_coverage(self):
+        """TJ-5612: RBC need not write the range asked for; an export
+        taken after the cutoff with no "Date Range" line may still stop
+        short of January. Attention, the file named."""
+        self.export(span="")
+        result = self.check()
+        self.assertEqual(result.status, "attention", result.detail)
+        self.assertIn("latest activity 2025-12-30; inputs/margin/rbc.csv states no "
+                      "Date Range: whether it holds everything to 2026-01-31 is "
+                      "unknown", result.detail)
+        self.assertIn("re-export with a Date Range through 2026-01-31", result.do)
+        self.assertIn("`tjs checklist --done inputs-frozen --force`", result.do)
+        self.assertIn(result.do, result.detail)
+
+    def test_a_ranged_export_beside_an_unranged_one_proves_it(self):
+        # Never done on the unranged export alone: here the ranged one
+        # covers the account.
+        self.export(span="")
+        self.export(filename="ranged.csv")
+        self.assertEqual(self.check().status, "done")
+
+    def test_every_unranged_export_that_would_prove_it_is_named(self):
+        self.export(span="")
+        self.account("cash")
+        self.export("cash", span="")
+        result = self.check()
+        self.assertEqual(result.status, "attention", result.detail)
+        self.assertIn("inputs/margin/rbc.csv, inputs/cash/rbc.csv state no Date "
+                      "Range: whether they hold everything to 2026-01-31",
+                      result.detail)
+        self.assertIn("accept them", result.do)
+        # One account proven by its range: only the other's file is named.
+        self.export("cash")
+        result = self.check()
+        self.assertEqual(result.status, "attention", result.detail)
+        self.assertIn("; inputs/margin/rbc.csv states no Date Range", result.detail)
+        self.assertNotIn("inputs/cash/", result.detail)
+
+    def test_an_unranged_export_is_no_question_while_another_account_is_short(self):
+        self.export(span="")
+        self.account("cash")
+        self.export("cash", span="January 1, 2025 - January 15, 2026")
+        result = self.check()
+        self.assertEqual(result.status, "attention", result.detail)
+        self.assertIn("not through 2026-01-31 yet", result.detail)
+
+    def test_an_unranged_export_taken_before_the_cutoff_is_still_early(self):
+        self.export(span="", asof="Jan 15, 2026")
+        result = self.check()
+        self.assertEqual(result.status, "attention", result.detail)
+        self.assertIn("RBC export as of 2026-01-15", result.detail)
 
     def test_explicit_range_can_prove_coverage_without_activity(self):
         self.export(span="January 1, 2025 - February 3, 2026")
@@ -182,14 +240,14 @@ class TestQuietJanuaryRbcCoverage(unittest.TestCase):
 
     def test_sheltered_stock_account_keeps_its_separate_check(self):
         self.account("tfsa", type="sheltered")
-        self.export("tfsa", asof="Dec 15, 2025")
+        self.export("tfsa", asof="Dec 15, 2025", span="")
         self.assertEqual(self.check().status, "done")
 
     def test_year_still_open_is_not_certified_by_future_export_metadata(self):
         self.assertEqual(self.check(today=date(2026, 1, 10)).status, "todo")
 
     def test_latest_booked_activity_still_proves_coverage_as_before(self):
-        self.export(asof="")
+        self.export(asof="", span="")
         self.book("margin", last="2026-02-02")
         result = self.check()
         self.assertEqual(result.status, "done")

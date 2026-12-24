@@ -11,7 +11,7 @@ runs in-process, text and `--json`, in every golden project after its
 `tjs run`, with the views and with a raw reader in their place, and the
 two print the same. The raw side must have read rows (a command that
 read none would compare nothing). The files go through the row checks
-first (`_load_json_or_die`, `_read_work_doc`, form_export
+first (`_load_json_or_die`, `_read_work_doc`, lib/filing_figures
 `load_dispositions`), so a view never sees an integer too large for a
 float (TestTheFunnel). Which key a site reads is held by the golden
 views (sum, estimate, leaps-sum, ccd-sum, wash-sales), TestTheKeys and
@@ -30,17 +30,19 @@ from unittest import mock
 
 import _golden
 from _support.view_lock import RawRow
-from taxjson.cli import estimate as ES
+from _support.cli_inproc import inproc
+from _support.engine_wash_records import rerecord_wash_files
 from taxjson.cli import explain as EX
 from taxjson.cli import listings as LI
 from taxjson.cli import totals as TO
-from taxjson.cli.main import main as tjs_main
+from taxjson.lib import filing_figures as FF
 
 BOOKS = ("demo", "style-canada", "style-usa", "options", "crypto")
 COMMANDS = ("sum", "estimate", "leaps-sum", "ccd-sum", "winners", "losers", "leaps", "gains",
             "wash-sales")
 # cli/common makes no view: its `_real_world_legs` reads its callers' (TJ-2985).
-VIEWS = [(m, "GainRow") for m in (ES, EX, LI, TO)] + [(EX, "Holding")]
+# sum's and estimate's FOR THE RETURN rows: lib/filing_figures `return_figures` (TJ-5646).
+VIEWS = [(m, "GainRow") for m in (FF, EX, LI, TO)] + [(EX, "Holding")]
 # The Canadian books whose taxjson.toml names no province: the estimate's.
 EXTRA = {("options", "estimate"): ["--province", "ON"], ("crypto", "estimate"): ["--province", "ON"]}
 
@@ -56,15 +58,8 @@ class _Counted(RawRow):
 
 
 def _tjs(root, argv):
-    out, err = io.StringIO(), io.StringIO()
-    code = 0
-    with mock.patch.object(sys, "argv", ["tjs", "-C", str(root), *argv]), \
-            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        try:
-            tjs_main()
-        except SystemExit as e:
-            code = e.code
-    return code, out.getvalue(), err.getvalue()
+    """`tjs -C ROOT ARGV` in this process (_support/cli_inproc)."""
+    return inproc(root, *argv)
 
 
 class TestTheCommands(unittest.TestCase):
@@ -121,6 +116,7 @@ class TestTheFunnel(unittest.TestCase):
             sale = next(t for t in doc["transactions"] if "gain" in t and not t.get("action"))
             sale["denied_contribution"] = "abc"
             p.write_text(json.dumps(doc), encoding="utf-8")
+            rerecord_wash_files(work)           # (else a replaced file: TJ-6000)
             want = "denied_contribution is 'abc', not a number"
             with mock.patch.dict(os.environ, env, clear=True):
                 for argv in (["sum"], ["estimate", "--province", "ON"], ["wash-sales"], ["winners"]):
@@ -137,6 +133,46 @@ class TestTheFunnel(unittest.TestCase):
                     self.assertEqual(FE.main(), 2)
             self.assertIn(want, err.getvalue())
             self.assertEqual(err.getvalue().count("`tjs run`"), 1, err.getvalue())
+
+    def test_a_taxable_book_damaged_behind_its_fresh_report(self):
+        """The account row comes from the fresh report twin, so the FOR THE
+        RETURN figures (lib/filing_figures `return_figures`) are the first
+        to read the damaged gains file: `tjs sum`, `tjs estimate`, `tjs
+        gains-base` and `tjs gains-cra` (whose FOR THE RETURN rows are those
+        figures, TJ-5911) stop, exit 2, naming the account and the file from
+        the project (cli/estimate `_refuse_unfiled`; TJ-0641), nothing on
+        stdout (TJ-5646). The row check's refusal says to re-run `tjs run`,
+        so the fix line does not say it again (TJ-5912). `tjs gains-base`
+        reads the file for its rows first, and stops there, the fix said
+        once too (cli/common `_die_unreadable`)."""
+        m = _golden.meta("style-canada")
+        with _golden.project_run("style-canada", m) as (root, env, _r, _b):
+            p = root / "work" / "margin_gains_wash.json"
+            self.assertTrue((root / "work" / "margin_report.json").is_file())
+            st = p.stat()
+            doc = json.loads(p.read_text(encoding="utf-8"))
+            sale = next(t for t in doc["transactions"] if "gain" in t and not t.get("action"))
+            sale["gain"] = "abc"
+            p.write_text(json.dumps(doc), encoding="utf-8")
+            os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+            rerecord_wash_files(p.parent)       # (else a replaced file: TJ-6000)
+            with mock.patch.dict(os.environ, env, clear=True):
+                for argv in (["sum"], ["sum", "--json"], ["estimate", "--province", "ON"],
+                             ["gains-cra"], ["gains-cra", "--json"], ["gains-base"],
+                             ["gains-base", "--json"]):
+                    with self.subTest(argv=argv):
+                        code, out, err = _tjs(root, argv)
+                        self.assertEqual((code, out), (2, ""), err)
+                        self.assertIn("gain is 'abc', not a number", err)
+                        self.assertEqual(err.count("`tjs run`"), 1, err)
+                        if argv[0] == "gains-base":
+                            self.assertIn(f"tjs gains-base: error: could not read work/{p.name}: ",
+                                          err)
+                            continue
+                        self.assertIn(f"tjs {argv[0]}: error: margin: could not read "
+                                      f"dispositions from work/{p.name}: ", err)
+                        self.assertIn("The FOR THE RETURN block cannot leave a taxable "
+                                      "account out.", " ".join(err.split()))
 
 
 class TestTheAdvice(unittest.TestCase):

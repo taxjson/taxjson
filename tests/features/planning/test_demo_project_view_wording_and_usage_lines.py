@@ -39,7 +39,7 @@ class TestUnits(unittest.TestCase):
         self.assertIn("the canada estimate needs a province", text)
 
     def test_one_frozen_note_over_adjacent_keys(self):
-        from taxjson.cli.file import _FROZEN_NOTE, _FROZEN_NOTE_2, _one_frozen_note
+        from taxjson.cli.freeze import _FROZEN_NOTE, _FROZEN_NOTE_2, _one_frozen_note
         adjacent = "\n".join(["[settings]", _FROZEN_NOTE,
                               '# inputs_dir = "../inputs"', _FROZEN_NOTE_2,
                               '# tobase_map = "../tobase.map"', "year = 2024"])

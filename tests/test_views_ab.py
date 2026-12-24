@@ -35,6 +35,7 @@ from pathlib import Path
 
 import _engine
 import _golden
+import _hermetic
 import _style
 import _views_ab as V
 from taxjson.model import money as M
@@ -1010,6 +1011,7 @@ class TestTheShownLog(unittest.TestCase):
             env = {k: v for k, v in os.environ.items() if k not in (V.CTX, V.PLACES, V.ROOT)}
             env.update({V.LOG: str(Path(td) / "log"), V.BOOK: "b1", V.VIEW: "sum"})
             env["PYTHONPATH"] = os.pathsep.join([str(old), str(V.SHIM)])
+            env[_hermetic.OTHER_TREE] = "1"         # (an older tree, on purpose: TJ-5899)
             r = subprocess.run([sys.executable, "-c",
                                 "import taxjson.lib.dispatch as d, importlib.util as u; "
                                 "print(d.run_cmd.__name__, u.find_spec('taxjson.pipeline.dispatch'))"],

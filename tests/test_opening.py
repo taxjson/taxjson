@@ -17,10 +17,7 @@ from taxjson.model.transaction import TaxTransaction
 from taxjson.lib.row_types import OPENING_TYPE, is_opening_row
 from taxjson.lib.opening import (ATTENTION_OPENING, OpeningError,
                                  apply_opening_cutoff)
-import _paths
-
-REPO_ROOT = _paths.REPO
-SRC = REPO_ROOT / "src"
+from _support.suite_child_env import child_env
 
 
 def opening(day, sym, qty, total, *, lot="", account="margin",
@@ -176,12 +173,12 @@ class TestNotAPurchase(unittest.TestCase):
         from taxjson.lib.pipeline import GainsRequest, run_gains
         ca = run_gains(list(book), [], [],
                        req=GainsRequest(country="canada", taxable=True,
-                                        year=2025))
+                                        year=2025), unconverged='caller')
         self.assertAlmostEqual(_sale_gains(ca)[0]["gain"], 700.0, places=2)
         with self.assertRaises(ValueError) as cm:
             run_gains(list(book), [], [],
                       req=GainsRequest(country="usa", taxable=True,
-                                       year=2025))
+                                       year=2025), unconverged='caller')
         self.assertIn("no lot date", str(cm.exception))
 
     @rule(R.CA_OPEN_01)
@@ -214,7 +211,7 @@ class TestNotAPurchase(unittest.TestCase):
                    currency="CAD")]
         from taxjson.lib.pipeline import GainsRequest, run_gains
         res = run_gains(book, [], [], req=GainsRequest(
-            country="canada", taxable=True, year=2025))
+            country="canada", taxable=True, year=2025), unconverged='caller')
         self.assertAlmostEqual(res["summary"]["total_disallowed"], 0.0,
                                places=2)
 
@@ -304,7 +301,7 @@ class TestCutoff(unittest.TestCase):
         from taxjson.lib.pipeline import GainsRequest, run_gains
         with contextlib.redirect_stderr(io.StringIO()):
             res = run_gains(out, [], [], req=GainsRequest(
-                country="canada", taxable=True, year=2025))
+                country="canada", taxable=True, year=2025), unconverged='caller')
         self.assertAlmostEqual(_sale_gains(res)[0]["gain"], 200.0,
                                places=2)
 
@@ -658,8 +655,7 @@ def _merge2(rows, *args):
             [sys.executable, "-m", "taxjson.bin.taxjson_merge2", "--sort",
              "--dedup", "--rates", str(rates), *args, str(src)],
             capture_output=True, text=True,
-            env={"PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin",
-                 "TAXJSON_OFFLINE": "1"})
+            env=child_env(PATH="/usr/bin:/bin", TAXJSON_OFFLINE="1"))
         return r
 
 

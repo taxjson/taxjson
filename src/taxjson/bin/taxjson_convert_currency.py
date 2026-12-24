@@ -18,6 +18,7 @@ from typing import Dict, Optional
 
 from taxjson.lib.cli_diag import InputContentError, guard_main
 from taxjson.lib import out as _out
+from taxjson.lib import sum_lines as SL
 from taxjson.lib.country import country_arg
 from taxjson.lib.futures import stamp_rate
 from datetime import datetime, timedelta
@@ -28,9 +29,12 @@ from taxjson.lib.tx_load import load_transactions
 from taxjson.lib.exchange_rates import (
     _PLAIN_DECIMAL_RE,
     load_exchange_rates,
+    PAID_DATE_ACTIONS as PAID_DATE_ACTIONS,
     norm_currency,
     parse_rate_line,
+    rate_date,
 )
+from taxjson.lib.exit_codes import EXIT_FAILURE, EXIT_INPUT
 
 
 # No built-in rate: a row whose date has no rate in the rates file (after
@@ -42,27 +46,9 @@ from taxjson.lib.exchange_rates import (
 # Days a row with no rate that day looks back for the latest earlier one.
 LOOKBACK_DAYS = 5
 
-# Actions dated the day they were PAID, settlement date or not: income,
-# withholding and fees (tax-logic CA-FX-01 / US-FX-02; the same set the
-# engines file by their pay date, pipeline in_year, and the .tt writer
-# dates by it, tt_format.PAID_DATE_ACTIONS).
-PAID_DATE_ACTIONS = ('DIVIDEND', 'DIVIDEND_IN_LIEU', 'TAX', 'INTEREST',
-                     'FEE')
-
-
-def rate_date(tx) -> str:
-    """The date whose rate converts a row (a dict or a TaxTransaction):
-    a trade's settlement date when it has one, else its date; income,
-    withholding and fees (PAID_DATE_ACTIONS) the day they were paid.
-    A dividend paid June 2 with a June 3 settlement date was converted
-    at June 3's rate (backlog TJ-0974)."""
-    def _g(key):
-        v = tx.get(key) if isinstance(tx, dict) else getattr(tx, key, '')
-        return str(v or '')
-    date, settle = _g('date'), _g('date_settle')
-    if _g('action').upper() in PAID_DATE_ACTIONS:
-        return date or settle
-    return settle or date
+# The date whose rate converts a row, and the actions converted on the day
+# they were paid: lib/exchange_rates', which the books' state reads too
+# (TJ-6213); named here as before.
 
 
 class MissingRateError(InputContentError):
@@ -517,8 +503,7 @@ def emit_fallback_validation(target_curr: str, default_rate, *,
     issues = fallback_validation_issues(target_curr, default_rate)
     n = sum(len(v) for v in issues.values())
     if n:
-        _out.put(f"validation: {n} error(s) across {len(issues)} "
-                 f"transaction(s):", stream or sys.stderr)
+        _out.put(SL.errors_line(n, len(issues)), stream or sys.stderr)
         for ctx, errs in sorted(issues.items()):
             for err in errs:
                 _out.put(f"  {ctx}: {err}", stream or sys.stderr)
@@ -624,7 +609,7 @@ def main():
             source_brokers = source_brokers_of(_doc_metadata_blocks(_stdin))
     except ValueError as e:
         emit_line(f"error: {e}", file=sys.stderr)
-        sys.exit(1)
+        sys.exit(EXIT_FAILURE)
 
     target_curr = norm_currency(args.to)
     if not args.rates and args.default_rate is not None:
@@ -646,7 +631,7 @@ def main():
         emit_line(f"taxjson-convert-currency: error: no such file: --rates "
                   f"{args.rates}",
                   file=sys.stderr)
-        sys.exit(2)
+        sys.exit(EXIT_INPUT)
     try:
         history = load_exchange_rates(
             Path(args.rates) if args.rates else None,
@@ -655,7 +640,7 @@ def main():
     except ValueError as e:
         # A refused rates row is a refused input: exit 2.
         emit_line(f"error: {e}", file=sys.stderr)
-        sys.exit(2)
+        sys.exit(EXIT_INPUT)
     default_rate = resolve_default_rate(args.default_rate)
 
     try:
@@ -664,13 +649,13 @@ def main():
             country=args.country)
     except ValueError as e:
         emit_line(f"error: {e}", file=sys.stderr)
-        sys.exit(1)
+        sys.exit(EXIT_FAILURE)
 
     emit_fallback_summary(default_rate)
     if abort_if_currency_uncovered(
             rates_given=bool(args.rates),
             default_rate_explicit=args.default_rate is not None):
-        sys.exit(1)
+        sys.exit(EXIT_FAILURE)
     emit_source_summary(load_rate_sources(
         Path(args.rates) if args.rates else None, target_curr))
     metadata = {

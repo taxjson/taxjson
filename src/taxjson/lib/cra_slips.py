@@ -583,24 +583,44 @@ def _row_broker(acct: str, base: dict) -> Dict[str, str]:
 
 
 def book_groups(root: Path, cfg: Dict[str, Any], year: int
-                ) -> List[Group]:
-    """The broker accounts in the books of every slip account: rows that
-    share a broker-account key (an IB statement of two accounts joins
-    them); then, with no rows, each broker account an export names that
-    no income row carries (a Webull export books trades only: its
+                ) -> Tuple[List[Group], List[Tuple[str, str]]]:
+    """(the broker accounts in the books of every slip account, the slip
+    accounts whose books could not be read, each with why). The groups:
+    rows that share a broker-account key (an IB statement of two accounts
+    joins them); then, with no rows, each broker account an export names
+    that no income row carries (a Webull export books trades only: its
     slips have no payments to match, but the account is that broker's):
-    a candidate only for a broker none of whose accounts has any."""
+    a candidate only for a broker none of whose accounts has any. The
+    accounts not read: an account whose folder holds an input (an export
+    or a .tt file: one the run skipped for no input has no books to read,
+    TJ-5850's review) and no readable base or native book (lib/slip_audit
+    `load_books`' `unread`, the audit's NOT COMPARED), and a base book there
+    that cannot be read or is no book (no `transactions` list, no
+    `metadata`): never read as an account with no books, which placed its
+    slips in another account (backlog TJ-5820); the import places none by
+    the rest (cli/slips)."""
     import json
+    from taxjson.lib import project_layout as _PL
     from taxjson.lib import slip_audit as SA
-    books, _p = SA.load_books(root, cfg, year, SA.slip_accounts(cfg))
+    from taxjson.lib.report_model import _holds_inputs
+    unread: List[Tuple[str, str]] = []
+    books, _p = SA.load_books(root, cfg, year, SA.slip_accounts(cfg), unread=unread)
+    unread = [(a, why) for a, why in unread if _holds_inputs(_PL.inputs_dir(Path(root)) / a)]
     groups: List[Group] = []
     bare: List[Group] = []
     for acct in SA.slip_accounts(cfg):
         try:
             base = json.loads((Path(root) / "work" / f"{acct}_base.json")
                               .read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue        # (no books: `load_books` says it when it has inputs)
         except (OSError, ValueError):
-            base = {}
+            base = None
+        if not (isinstance(base, dict) and isinstance(base.get("transactions"), list)
+                and isinstance(base.get("metadata"), dict)):
+            if all(a != acct for a, _why in unread):
+                unread.append((acct, SA._no_books_text(acct)))
+            continue
         brk = _row_broker(acct, base)
         parent: Dict[str, str] = {}
 
@@ -624,7 +644,7 @@ def book_groups(root: Path, cfg: Dict[str, Any], year: int
                 g.broker = b
         groups += [by[k] for k in sorted(by)]
         bare += _bare_groups(acct, base, brk, by.values())
-    return groups + bare
+    return groups + bare, unread
 
 
 def _bare_groups(acct: str, base: dict, brk: Dict[str, str],

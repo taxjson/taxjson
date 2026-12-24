@@ -642,7 +642,7 @@ class TestDearShareSoldToATinyRest(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()):
             res = run_gains(book, [], [], req=GainsRequest(
                 country="canada", taxable=True, year=2025,
-                phantom_hint=False))
+                phantom_hint=False), unconverged='caller')
         return res, err.getvalue()
 
     def _first(self):

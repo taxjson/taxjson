@@ -133,7 +133,7 @@ class TestTheUnitsPastZeroAreANewPosition(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()), \
                 contextlib.redirect_stdout(io.StringIO()):
             run = run_gains(rows, [], [], req=GainsRequest(
-                country='canada', taxable=True, year=2025))
+                country='canada', taxable=True, year=2025), unconverged='caller')
         self.assertEqual([(m['date'], m['qty']) for m in run['manual_reporting_required']],
                          [('2025-04-01', 50.0), ('2025-06-01', 50.0)])
         self.assertEqual([r for r in run['transactions'] if r.get('qty')], [])

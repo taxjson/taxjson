@@ -194,7 +194,7 @@ class TestEnginesMarkUnknownCost(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             doc = run_gains(txs, [], req=GainsRequest(
                 country=country, year=2024, taxable=True,
-                phantom_hint=False))
+                phantom_hint=False), unconverged='caller')
         return {i["symbol"]: i for i in doc["inventory"]}
 
     def _rows(self, sfx):
@@ -567,7 +567,7 @@ class TestSplitYearEndOnTradeDates(unittest.TestCase):
                 doc = run_gains([x for r in books.values() for x in r], [],
                                 req=GainsRequest(country="canada",
                                                  year=2025, taxable=True,
-                                                 tax_date=basis))
+                                                 tax_date=basis), unconverged='caller')
             got[basis] = {
                 a: [(r["qty"], r["total_cost"]) for r in split_for_account(
                     doc, a, [x.to_dict() for x in rows])[

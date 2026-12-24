@@ -2,23 +2,26 @@
 import argparse
 import sys
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from taxjson.project.settings import settings_of
 from taxjson.lib import project_layout as _PL
 from taxjson.lib.cli_diag import note
+from taxjson.lib.run_problems import RunProblem
 
-from taxjson.cli.common import (
-    _accounts, _artifact_year_mismatch, _require_listed, _warn_run_state,
-)
+from taxjson.cli.books_checks import (_artifact_year_mismatch, _books_older_than_inputs,
+                                     _refuse_stale_write, _warn_run_state, note_books)
+from taxjson.cli.common import _accounts, _require_listed
 
 from taxjson.cli.file import _taxable_gains_argv
 from taxjson.pipeline.config import _country, load_config
 from taxjson.pipeline.inputs import _tax_date
 from taxjson.pipeline.messages import _details, _die, _die_input
-from taxjson.pipeline.sanity import _json_out
+from taxjson.lib.json_contract import said_by
+from taxjson.lib.json_out import json_out
 from taxjson.lib.numeric import nonneg_float_arg as _nonneg_float_arg
 from taxjson.model import money as M
+from taxjson.lib.exit_codes import EXIT_FAILURE
 
 
 def cmd_reconcile_slips(args: argparse.Namespace) -> None:
@@ -88,38 +91,60 @@ def cmd_reconcile_slips(args: argparse.Namespace) -> None:
         # Essentials first (docs/output-style.md): the stage's default
         # view; --details prints its whole report.
         argv.append("--brief")
-    raise SystemExit(taxjson_reconcile_slips.main(argv))
+    raise SystemExit(taxjson_reconcile_slips.main(argv, said=said_by(args)))
 
 
-def _slip_audit_import_cra(root: Path, cfg: Dict[str, Any],
-                           args: argparse.Namespace) -> None:
-    """`tjs slip-audit [ACCOUNT] --import-cra PDF|DIR ... [--write]
-    [--json]`: CRA-downloaded T5 / T3 slip PDFs as [[slip]] tables, each
-    placed in a project account (and broker account, a T3 its fund) by
-    the books (lib/cra_slips). A slip read twice is kept once; an
-    amended slip replaces its original (in this import, or a table
-    already in slips.toml — commented out, the file backed up). Shows
-    what it would add; --write writes it to inputs/slips/slips.toml."""
+def _import_cra_groups(args: argparse.Namespace, root: Path, cfg: Dict[str, Any], year: int,
+                       write: bool) -> Tuple[List[Any], List[RunProblem], List[Tuple[str, str]]]:
+    """(the broker accounts of the books the CRA slips are placed in, lib/
+    cra_slips `book_groups`: the books' income rows and work/<account>_
+    base.json; why the books are older than the inputs, "" when they are
+    not: the one reading the import acts on; the slip accounts whose books
+    could not be read, each with why: `book_groups`' second value, no
+    placement by the rest, TJ-5820), after the import's own input checks,
+    read as the audit reads the books: the run-state warning on stderr and
+    in its document (`books_state`), but for a `--write` on books older than
+    the inputs, whose answer is `_stale_import`'s (backlog TJ-5800)."""
     import contextlib
-    import datetime as _dtm
     import io
-    import tempfile
     from taxjson.lib import cra_slips as CS
-    from taxjson.lib import out
-    from taxjson.lib import slip_audit as SA
-    from taxjson.lib.ib_dividends import IBReportError, read_report
-    from taxjson.lib.safe_write import OutsideLinkError, write_user_file
-    year = int(settings_of(cfg).year)
-    acct = (_accounts(args, root, one="--import-cra") or (None,))[0]
-    as_json = bool(getattr(args, "json", False))
-    if acct and acct not in SA.slip_accounts(cfg):
-        _die_input(f"account {acct!r} gets no T5 or T3",
-                   "Name a taxable, non-crypto [accounts.*] account.")
+    stale = _books_older_than_inputs(root, cfg)
+    if not (write and stale):
+        note_books(args, _warn_run_state(root, cfg))
     try:
-        paths = CS.pdf_paths(args.import_cra)
-    except CS.CraSlipError as e:
+        # The market list's notes are the views' to print.
+        with contextlib.redirect_stderr(io.StringIO()):
+            groups, unread = CS.book_groups(root, cfg, year)
+    except ValueError as e:
         _die_input(str(e))
-    slips, skipped = [], []
+    return groups, stale, unread
+
+
+def _stale_import(args: argparse.Namespace, root: Path, cfg: Dict[str, Any],
+                  stale: Sequence[str], write: bool, writes: bool) -> None:
+    """`--import-cra --write` on books older than the inputs (`stale`, the
+    one reading `_import_cra_groups` made: a slip is never written by
+    another one, nor under the stand-in salt that reading chose): refused
+    alone, exit 1 with nothing written, when it has a slip to add
+    (`writes`); else the warning the import put off, said as the views say
+    it, before "Nothing to add."."""
+    if not (write and stale):
+        return
+    if writes:
+        _refuse_stale_write("slip-audit", "write", root, cfg,
+                            "The slips would be placed in an account by the books' income "
+                            "rows", why=stale)
+    note_books(args, _warn_run_state(root, cfg))
+
+
+def _read_cra_pdfs(paths: List[Path], year: int) -> Tuple[List[Any], List[str]]:
+    """(the slips of the CRA PDFs `paths` for the project's `year`, lib/
+    cra_slips `read_pdf`; what was skipped, each with why: a PDF it cannot
+    read, a slip of another year, a cancelled slip). No pdftotext stops the
+    import (exit 2)."""
+    from taxjson.lib import cra_slips as CS
+    slips: List[Any] = []
+    skipped: List[str] = []
     for p in paths:
         try:
             got = CS.read_pdf(p)
@@ -138,6 +163,118 @@ def _slip_audit_import_cra(root: Path, cfg: Dict[str, Any],
                                f"cancels from slips.toml)")
             else:
                 slips.append(sl)
+    return slips, skipped
+
+
+def _unread_for(unread: List[Tuple[str, str]], acct: Any) -> List[str]:
+    """The accounts of `unread` (lib/cra_slips `book_groups`' second value)
+    a slip can go to: every slip account's, or with an account named
+    (`acct`), that one's only (backlog TJ-5820)."""
+    return [a for a, _why in unread if not acct or a == acct]
+
+
+def _place_cra_slips(slips: List[Any], groups: List[Any], year: int, rate: Dict[str, Any],
+                     reports: List[Any], acct: Any, unread: List[Tuple[str, str]]
+                     ) -> List[Any]:
+    """Each slip placed by the books (lib/cra_slips `place`), in the order
+    read. Originals and amended slips are placed apart, so an amended slip
+    lands where its original does and the pair is not shared out as two
+    slips. None is placed while the books of an account it can go to
+    (`_unread_for`: every slip account, or the one named, `acct`) could not
+    be read (`unread`): a slip is never placed by part of the books
+    (backlog TJ-5820)."""
+    from taxjson.lib import cra_slips as CS
+    missing = _unread_for(unread, acct)
+    if missing:
+        how = (f"not placed: the books of {', '.join(missing)} could not be read — a "
+               f"slip is placed by the books of every account it can go to, never by "
+               f"part of them")
+        return [CS.Placement(s, how=how) for s in slips]
+    placed: List[Any] = []
+    for part in ([s for s in slips if s.status != "amended"],
+                 [s for s in slips if s.status == "amended"]):
+        if part:
+            try:
+                placed += CS.place(part, groups, year, rate, reports,
+                                   account=acct)
+            except CS.CraSlipError as e:      # the shipped issuer file
+                _die(str(e))
+    order = {id(s): i for i, s in enumerate(slips)}
+    placed.sort(key=lambda pl: order[id(pl.slip)])
+    return placed
+
+
+def _slips_new_text(old_text: str, plan: Any, text: str, n_tables: int, have: List[Any],
+                    year: int, cfg: Dict[str, Any]) -> Optional[str]:
+    """slips.toml as `--write` writes it (None with no table to add): the
+    file now (`old_text`), each original an amended slip replaces commented
+    out, then the tables (`text`, `n_tables` of them). Never a file
+    slip-audit cannot read back: a text that does not read back as written
+    stops the import (exit 1), slips.toml unchanged."""
+    import datetime as _dtm
+    import tempfile
+    from taxjson.lib import cra_slips as CS
+    from taxjson.lib import slip_audit as SA
+    if not n_tables:
+        return None
+    today = _dtm.date.today().isoformat()
+    base = old_text
+    if plan.replace:
+        try:
+            base = SA.comment_out_tables(old_text, {
+                e.index: (f"Replaced by the amended slip "
+                          f"{CS._comment(pl.slip.shown)} (tjs "
+                          f"slip-audit --import-cra, {today}):")
+                for e, pl, _k in plan.replace})
+        except SA.SlipsError as e:
+            _die_input(str(e))
+    if not base:
+        base = f"year = {year}\n"
+    sep = "" if base.endswith("\n\n") else (
+        "\n" if base.endswith("\n") else "\n\n")
+    new_text = base + sep + text
+    with tempfile.TemporaryDirectory() as td:
+        tp = Path(td) / SA.SLIPS_FILE
+        tp.write_text(new_text, encoding="utf-8")
+        try:
+            back = SA.load_slips_file(tp, cfg, year)[0]
+        except SA.SlipsError as e:
+            _die(f"the tables to write do not read back ({e}); "
+                 f"slips.toml is unchanged")
+    if len(back) != len(have) - len(plan.replace) + n_tables:
+        _die("the tables to write do not read back as written; "
+             "slips.toml is unchanged")
+    return new_text
+
+
+def _slip_audit_import_cra(root: Path, cfg: Dict[str, Any],
+                           args: argparse.Namespace) -> None:
+    """`tjs slip-audit [ACCOUNT] --import-cra PDF|DIR ... [--write]
+    [--json]`: CRA-downloaded T5 / T3 slip PDFs as [[slip]] tables, each
+    placed in a project account (and broker account, a T3 its fund) by
+    the books (lib/cra_slips). A slip read twice is kept once; an
+    amended slip replaces its original (in this import, or a table
+    already in slips.toml — commented out, the file backed up). Shows
+    what it would add; --write writes it to inputs/slips/slips.toml.
+    While the books of an account a slip can go to (every slip account, or
+    the one named) cannot be read, it places no slip and says them
+    (`books_not_read`), and --write is refused (exit 1, nothing written;
+    backlog TJ-5820)."""
+    from taxjson.lib import cra_slips as CS
+    from taxjson.lib import slip_audit as SA
+    from taxjson.lib.ib_dividends import IBReportError, read_report
+    from taxjson.lib.safe_write import OutsideLinkError, write_user_file
+    year = int(settings_of(cfg).year)
+    acct = (_accounts(args, root, one="--import-cra") or (None,))[0]
+    as_json = bool(getattr(args, "json", False))
+    if acct and acct not in SA.slip_accounts(cfg):
+        _die_input(f"account {acct!r} gets no T5 or T3",
+                   "Name a taxable, non-crypto [accounts.*] account.")
+    try:
+        paths = CS.pdf_paths(args.import_cra)
+    except CS.CraSlipError as e:
+        _die_input(str(e))
+    slips, skipped = _read_cra_pdfs(paths, year)
     n_read = len(slips)
     slips, dup_notes = CS.drop_duplicates(slips)
     sf = SA.slips_dir(root) / SA.SLIPS_FILE
@@ -162,27 +299,20 @@ def _slip_audit_import_cra(root: Path, cfg: Dict[str, Any],
     for c in sorted({s.currency for s in slips} - {"CAD"}):
         a = SA.annual_average(c, year)
         rate[c] = a["rate"] if a else None
-    try:
-        # The market list's notes are the views' to print.
-        with contextlib.redirect_stderr(io.StringIO()):
-            groups = CS.book_groups(root, cfg, year)
-    except ValueError as e:
-        _die_input(str(e))
-    # Originals and amended slips are placed apart, so an amended slip
-    # lands where its original does and the pair is not shared out as
-    # two slips.
-    placed = []
-    for part in ([s for s in slips if s.status != "amended"],
-                 [s for s in slips if s.status == "amended"]):
-        if part:
-            try:
-                placed += CS.place(part, groups, year, rate, reports,
-                                   account=acct)
-            except CS.CraSlipError as e:      # the shipped issuer file
-                _die(str(e))
-    order = {id(s): i for i, s in enumerate(slips)}
-    placed.sort(key=lambda pl: order[id(pl.slip)])
-    salt = SA.key_salt(root, create=True)
+    groups, stale, unread = _import_cra_groups(args, root, cfg, year, bool(args.write))
+    missing = _unread_for(unread, acct)
+    if args.write and missing and slips:
+        # Nothing placed, so nothing to write: refused as books older than
+        # the inputs are, before any file is made (the salt above all;
+        # TJ-5800's ruling, TJ-5850's review).
+        _refuse_stale_write("slip-audit", "write", root, cfg,
+                            "The slips would be placed in an account by the books' income "
+                            "rows", why=[f"the books of {', '.join(missing)} could not be "
+                                         f"read ({'; '.join(w for a, w in unread if a in missing)})"])
+    placed = _place_cra_slips(slips, groups, year, rate, reports, acct, unread)
+    # (No salt is made for a write it will refuse: the plan's keys then
+    # take one of their own, which reaches no file.)
+    salt = SA.key_salt(root, create=not (args.write and stale)) or "0" * 32
     keyed = [(pl, SA.broker_key(salt, pl.key) if pl.key else "")
              for pl in placed]
     hashes = {h for g in groups for h in g.hashes} | {
@@ -211,36 +341,8 @@ def _slip_audit_import_cra(root: Path, cfg: Dict[str, Any],
     tables = [CS.table(pl, k) for pl, k in plan.add] + [
         CS.table(pl, k) for _e, pl, k in plan.replace]
     text = ("\n\n".join(tables) + "\n") if tables else ""
-    new_text = None
-    if tables:
-        today = _dtm.date.today().isoformat()
-        base = old_text
-        if plan.replace:
-            try:
-                base = SA.comment_out_tables(old_text, {
-                    e.index: (f"Replaced by the amended slip "
-                              f"{CS._comment(pl.slip.shown)} (tjs "
-                              f"slip-audit --import-cra, {today}):")
-                    for e, pl, _k in plan.replace})
-            except SA.SlipsError as e:
-                _die_input(str(e))
-        if not base:
-            base = f"year = {year}\n"
-        sep = "" if base.endswith("\n\n") else (
-            "\n" if base.endswith("\n") else "\n\n")
-        new_text = base + sep + text
-        # Never write a file slip-audit cannot read back.
-        with tempfile.TemporaryDirectory() as td:
-            tp = Path(td) / SA.SLIPS_FILE
-            tp.write_text(new_text, encoding="utf-8")
-            try:
-                back = SA.load_slips_file(tp, cfg, year)[0]
-            except SA.SlipsError as e:
-                _die(f"the tables to write do not read back ({e}); "
-                     f"slips.toml is unchanged")
-        if len(back) != len(have) - len(plan.replace) + len(tables):
-            _die("the tables to write do not read back as written; "
-                 "slips.toml is unchanged")
+    new_text = _slips_new_text(old_text, plan, text, len(tables), have, year, cfg)
+    _stale_import(args, root, cfg, stale, bool(args.write), new_text is not None)
     backup = None
     if args.write and new_text is not None:
         sf.parent.mkdir(parents=True, exist_ok=True)
@@ -249,7 +351,7 @@ def _slip_audit_import_cra(root: Path, cfg: Dict[str, Any],
         except OutsideLinkError as e:
             _die_input(str(e))
     if as_json:
-        _json_out({
+        json_out({
             "year": year,
             "slips": [{"file": pl.slip.shown, "type": pl.slip.type,
                        "status": pl.slip.status, "issuer": pl.slip.issuer,
@@ -266,10 +368,29 @@ def _slip_audit_import_cra(root: Path, cfg: Dict[str, Any],
                         for e, pl, _k in plan.replace],
             "replaced_in_import": in_import,
             "not_imported": notes, "tables": text,
+            "books_not_read": [{"account": a, "text": why} for a, why in unread],
             "written": bool(args.write and new_text is not None),
             "backup": (f"inputs/slips/{backup.name}" if backup
-                       else None)}, schema="slip-audit --import-cra")
+                       else None)}, schema="slip-audit --import-cra", said=said_by(args))
         return
+    _import_cra_text(year, n_read, placed, replaced_notes, notes, text,
+                     (len(tables), len(plan.replace)), bool(args.write),
+                     backup.name if backup else "", stale, unread, missing)
+
+
+def _import_cra_text(year: int, n_read: int, placed: List[Any], replaced_notes: List[str],
+                     notes: List[str], text: str, counts: Tuple[int, int], write: bool,
+                     backup: str, stale: Sequence[str], unread: Sequence[Tuple[str, str]] = (),
+                     missing: Sequence[str] = ()) -> None:
+    """The import's text: the slips placed, the books it could not read
+    (`unread`: no slip is placed by the rest), the amended and not
+    imported, the tables added or to add, and what comes next (`counts`:
+    the tables and those replacing an earlier slip; `stale`: why the books
+    are older than the inputs, when --write would refuse them: `tjs run`
+    first)."""
+    from taxjson.lib import out
+    from taxjson.lib import slip_audit as SA
+    n_tables, n_replace = counts
     d = out.Doc(f"CRA SLIP IMPORT — tax year {year}: {n_read} slip(s) "
                 f"read")
     body = [[pl.slip.shown, pl.slip.type, pl.slip.status, pl.slip.issuer,
@@ -280,6 +401,9 @@ def _slip_audit_import_cra(root: Path, cfg: Dict[str, Any],
         d.blank()
         d.table(["FILE", "TYPE", "STATUS", "ISSUER", "CUR", "ACCOUNT",
                  "BROKER ACCOUNT", "FUND"], body, drop=(3, 6, 2), key=0)
+    if unread:
+        d.section("Books not read")
+        d.items([why for _a, why in unread])
     if replaced_notes:
         d.section("Amended")
         d.items(replaced_notes)
@@ -287,24 +411,32 @@ def _slip_audit_import_cra(root: Path, cfg: Dict[str, Any],
         d.section("Not imported")
         d.items(notes)
     if text:
-        d.section(f"{'Added to' if args.write else 'Would add to'} "
+        d.section(f"{'Added to' if write else 'Would add to'} "
                   f"inputs/slips/{SA.SLIPS_FILE}")
         for ln in text.splitlines():
             d.line("  " + ln if ln else "")
     d.blank()
-    if not text:
+    replacing = (f" ({n_replace} replacing an earlier slip, which is commented out)"
+                 if n_replace else "")
+    if missing and n_read:
+        # (no slip placed: TJ-5820; the books first, as for stale books)
+        d.para(f"Run `tjs run` first: the books of {', '.join(missing)} could not be "
+               f"read, and no slip is placed by the rest of them. Then import again.")
+    elif not text:
         d.para("Nothing to add.")
-    elif args.write:
-        d.para(f"Added {len(tables)} slip(s)"
-               + (f", {len(plan.replace)} replacing an earlier slip (commented "
-                  f"out" + (f"; the old file is {backup.name}" if backup
-                            else "") + ")" if plan.replace else "")
+    elif write:
+        d.para(f"Added {n_tables} slip(s)"
+               + (f", {n_replace} replacing an earlier slip (commented "
+                  f"out" + (f"; the old file is {backup}" if backup
+                            else "") + ")" if n_replace else "")
                + "; `tjs slip-audit` compares them with the books.")
+    elif stale:
+        d.para(f"Run `tjs run` first: {'; '.join(stale)}, and --write refuses them. Then run again "
+               f"with --write to add {n_tables} slip(s) to inputs/slips/{SA.SLIPS_FILE}"
+               f"{replacing}.")
     else:
-        d.para(f"Run again with --write to add {len(tables)} slip(s) to "
-               f"inputs/slips/{SA.SLIPS_FILE}"
-               + (f" ({len(plan.replace)} replacing an earlier slip, which is "
-                  f"commented out)" if plan.replace else "") + ".")
+        d.para(f"Run again with --write to add {n_tables} slip(s) to "
+               f"inputs/slips/{SA.SLIPS_FILE}{replacing}.")
     d.print()
 
 
@@ -353,6 +485,10 @@ def cmd_slip_audit(args: argparse.Namespace) -> None:
     names = _accounts(args, root, one="--import-cra"
                       if getattr(args, "import_cra", None) else None)
     if getattr(args, "template", False):
+        # It reads the books' income (and the run's box 18 split) too: say
+        # when they are not the clean result of the current inputs, as the
+        # audit does (its stale-books entry warns; TJ-5674).
+        note_books(args, _warn_run_state(root, cfg))
         try:
             sys.stdout.write(SA.template(root, cfg))
         except (SA.SlipsError, ValueError) as e:
@@ -378,13 +514,13 @@ def cmd_slip_audit(args: argparse.Namespace) -> None:
     # The books' income is what the slips are compared with: say when
     # they are not the clean result of the current inputs, as every
     # other review of the books does (backlog TJ-0557).
-    _warn_run_state(root, cfg)
+    note_books(args, _warn_run_state(root, cfg))
     try:
         rep = SA.audit(root, cfg, tolerance=tol, account=names)
     except SA.SlipsError as e:
         _die_input(str(e))
     if args.json:
-        _json_out(rep, schema="slip-audit")
+        json_out(rep, schema="slip-audit", said=said_by(args))
     else:
         for ln in SA.render(rep, details=_details(args)):
             print(ln)
@@ -393,7 +529,7 @@ def cmd_slip_audit(args: argparse.Namespace) -> None:
     # is never a pass either: exit 0 with "Every slip agrees" certified
     # an account it never read (backlog TJ-0305).
     if rep["issues"] or rep.get("not_compared"):
-        raise SystemExit(1)
+        raise SystemExit(EXIT_FAILURE)
 
 
 def _register_reconcile_slips(sub: argparse._SubParsersAction) -> None:

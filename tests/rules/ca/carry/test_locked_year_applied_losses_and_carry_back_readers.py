@@ -13,6 +13,8 @@ from tax_rules import rule
 from tax_rules.dual import cli
 from taxjson.rules import ids as R
 from _style import CapturedWidth
+from _support.filing_run_record import record_full_run
+from _support.suite_work_projects import base_book_project_ca as _project
 
 _WIDTH = CapturedWidth()
 
@@ -35,14 +37,6 @@ def _flat(text: str) -> str:
     return " ".join(text.split())
 
 
-def _base(td: str, rows) -> Path:
-    work = Path(td) / "work"
-    work.mkdir(parents=True, exist_ok=True)
-    (work / "margin_base.json").write_text(json.dumps(
-        {"transactions": rows}))
-    return work
-
-
 def _row(i, date, sym, qty, net, action="BUYSELL", settle=None):
     return {"id": i, "action": action, "date": date,
             "date_settle": settle or date, "time": "10:00:00",
@@ -61,17 +55,6 @@ def _lock(path, year, realized, ncl, **extra):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(doc))
     return path
-
-
-def _project(root: Path, year: int, rows, extra: str = "") -> Path:
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "inputs" / "margin").mkdir(parents=True, exist_ok=True)
-    (root / "taxjson.toml").write_text(
-        f'[settings]\nyear = {year}\ncountry = "canada"\n'
-        f'base_currency = "CAD"\nsource_currencies = []\n{extra}'
-        f'[accounts.margin]\ntype = "taxable"\n')
-    _base(str(root), rows)
-    return root
 
 
 class TestLockedYearApplied(unittest.TestCase):
@@ -123,6 +106,7 @@ class TestLockedYearApplied(unittest.TestCase):
             _lock(p / "filed" / "2025.json", 2025, 300.0,
                   {"opening": 900.0, "created": 0.0, "applied": 300.0,
                    "closing": 600.0})
+            record_full_run(p)      # books a full run built (TJ-5617)
             r = _ok(cli(p, "carryover", "--json"))
             by = {x["year"]: x for x in json.loads(r.stdout)["rows"]}
             self.assertEqual(by[2025]["claimed_applied"], 300.0)

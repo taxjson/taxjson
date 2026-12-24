@@ -147,17 +147,94 @@ class TestStaleWashInputsUnit(unittest.TestCase):
             _put(work / "a_base.json", "{}", 100)
             self.assertEqual(stale_wash_inputs(wa), ["a_gains.json"])
 
-    def test_a_wash_file_rewritten_outside_the_blend_ignores_it(self):
-        # The record describes the wash file it fingerprinted; a wash
-        # file written since (by a pass that kept no record) falls back
-        # to the record-less check.
-        from taxjson.lib.report_model import stale_wash_inputs
+    def test_a_wash_file_rewritten_outside_the_blend_is_stale(self):
+        # The record describes the wash file it fingerprinted; a wash file
+        # that is not it (copied over, restored from a backup) is stale
+        # itself, newer than every input or not: it fell back to the
+        # record-less check, which a newer copy always passed (TJ-6000).
+        from taxjson.lib.report_model import (WASH_REPLACED, resolve_gains_files,
+                                              stale_wash_inputs, stale_wash_text,
+                                              wash_replaced)
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            files, (wa, wb) = self._blend(work)
+            _put(files["b_base.json"], json.dumps({"n": "x"}), 120)
+            _put(wa, '{"other": 1}', 300)
+            self.assertTrue(wash_replaced(wa))
+            self.assertFalse(wash_replaced(wb))
+            self.assertEqual(stale_wash_inputs(wa), ["a_gains_wash.json"])
+            self.assertEqual(stale_wash_text(wa), f"a_gains_wash.json {WASH_REPLACED}")
+            self.assertEqual(stale_wash_text(wb), "older than b_base.json")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                resolve_gains_files(work, account="a")
+            self.assertIn(f"warning: a_gains_wash.json {WASH_REPLACED} — wash-adjusted "
+                          f"numbers are stale", err.getvalue())
+
+    def test_the_same_bytes_or_no_record_are_not_a_replaced_file(self):
+        # Rewritten with the same bytes (a run that changed nothing): its
+        # record's hash still matches. With no record (an older taxjson's
+        # file) the file times judge it, as before.
+        from taxjson.lib.report_model import stale_wash_inputs, wash_replaced
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            _files, (wa, _wb) = self._blend(work)
+            _put(wa, wa.read_text(), 300)
+            self.assertFalse(wash_replaced(wa))
+            self.assertEqual(stale_wash_inputs(wa), [])
+            bare = _put(work / "c_gains_wash.json", "{}", 300)
+            _put(work / "c_gains.json", "{}", 100)
+            self.assertFalse(wash_replaced(bare))
+            self.assertEqual(stale_wash_inputs(bare), [])
+            bare.unlink()
+            self.assertFalse(wash_replaced(bare))
+
+    def test_a_copy_of_the_same_size_given_the_recorded_time_is_replaced(self):
+        # Size and time are no proof here: only the hash (TJ-6000).
+        from _support.engine_wash_records import rerecord_wash_files
+        from taxjson.lib.records import read_record
+        from taxjson.lib.report_model import stale_wash_inputs, wash_replaced
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            _files, (wa, _wb) = self._blend(work)
+            wa.write_text('{"n": 1}')
+            rerecord_wash_files(work)
+            self.assertFalse(wash_replaced(wa))
+            rec = read_record(wa)["wash"]["wash"]
+            wa.write_text('{"n": 2}')
+            self.assertEqual(wa.stat().st_size, rec["size"])
+            os.utime(wa, ns=(rec["mtime_ns"], rec["mtime_ns"]))
+            self.assertTrue(wash_replaced(wa))
+            self.assertEqual(stale_wash_inputs(wa), ["a_gains_wash.json"])
+
+    def test_a_damaged_wash_file_is_left_to_its_readers(self):
+        # Not JSON, or JSON that is no object: no replaced file, so the
+        # readers' own errors name the damage (TJ-0641), not TJ-6000's.
+        from taxjson.lib.report_model import wash_replaced
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            _files, (wa, _wb) = self._blend(work)
+            for text in ("{not json", "[]", "", "\xff\xfe"):
+                with self.subTest(text=text):
+                    wa.write_text(text, encoding="latin-1")
+                    self.assertFalse(wash_replaced(wa))
+            wa.write_text('{"other": 1}')
+            self.assertTrue(wash_replaced(wa))
+
+    def test_the_checklist_says_which(self):
+        from types import SimpleNamespace
+        from taxjson.lib.checklist import _stale_wash_words
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             files, (wa, _wb) = self._blend(work)
             _put(files["b_base.json"], json.dumps({"n": "x"}), 120)
             _put(wa, '{"other": 1}', 300)
-            self.assertEqual(stale_wash_inputs(wa), [])
+            self.assertEqual(
+                _stale_wash_words(SimpleNamespace(cache=work), ["a", "b"]),
+                "the wash-adjusted books of a are not the files the last wash pass "
+                "wrote (copied over or restored since); the wash-adjusted books of b "
+                "are older than their inputs (a `run --account` skipped the "
+                "cross-account pass) — run `tjs run`")
 
     def test_record_is_each_wash_file_s_and_owner_only(self):
         # In the wash file's record (lib/records, under work/.deps/), no
@@ -219,14 +296,69 @@ class TestPartialRunOfAnotherMember(unittest.TestCase):
             r = _cli(root, "run", "--account", "cash", "--no-input")
             self.assertEqual(r.returncode, 0, r.stderr[-2000:])
             s = _cli(root, "sum", "--json")
-            self.assertIn("margin_gains_wash.json", s.stderr)
-            self.assertIn("cash_base.json", s.stderr)
-            self.assertIn("stale", s.stderr)
+            # sum refuses them, in the run-state check's words alone: the
+            # resolver's line no longer comes above the refusal (TJ-6003);
+            # it finds margin's blend stale for cash's book all the same.
+            self.assertEqual(s.returncode, 1, s.stderr)
+            self.assertIn("did not finish a full run", s.stderr)
+            self.assertNotIn("was built before", s.stderr)
+            from taxjson.lib.report_model import stale_wash_inputs
+            self.assertIn("cash_base.json", stale_wash_inputs(work / "margin_gains_wash.json"))
             # A full run brings the blend up to date: no warning.
             r = _cli(root, "run", "--no-input")
             self.assertEqual(r.returncode, 0, r.stderr[-2000:])
             s2 = _cli(root, "sum", "--json")
             self.assertNotIn("stale", s2.stderr)
+
+
+class TestAReplacedWashFile(unittest.TestCase):
+    """TJ-6000: the wash file of the run before put back over the one the
+    last run wrote, a newer file than every input, served its figures at
+    exit 0: the filing commands refuse it, saying what it is."""
+
+    START = ("BUYSELL 2025-01-07 10:00:00 ZZQ.TO 10 CAD 10 -100 0\n"
+             "BUYSELL 2025-04-07 10:00:00 ZZQ.TO -10 CAD 25 250 0\n")
+
+    def setUp(self):
+        # load_config, run in this process, sets the project's variables
+        # in os.environ: put the environment back.
+        saved = dict(os.environ)
+        self.addCleanup(lambda: (os.environ.clear(), os.environ.update(saved)))
+
+    def test_the_filing_commands_refuse_it(self):
+        from _support.cli_inproc import inproc
+        from _support.suite_projects import accounts_files_project
+        from taxjson.lib.report_model import WASH_REPLACED
+        with tempfile.TemporaryDirectory() as td:
+            root = accounts_files_project(Path(td) / "p", files={"margin/a.tt": self.START})
+            wash = root / "work" / "margin_gains_wash.json"
+
+            def run():
+                code, out, err = inproc(root, "run", "--no-input")
+                self.assertEqual(code, 0, out[-1000:] + err[-1000:])
+
+            def gain():
+                code, out, err = inproc(root, "sum", "--json")
+                self.assertEqual(code, 0, err[-1000:])
+                return json.loads(out)["totals"]["realized"]
+            run()
+            self.assertEqual(gain(), 150)
+            before = wash.read_bytes()
+            (root / "inputs" / "margin" / "a.tt").write_text(
+                self.START.replace("25 250", "35 350"))
+            run()
+            self.assertEqual(gain(), 250)
+            wash.write_bytes(before)
+            for cmd in ("sum", "form-export"):
+                with self.subTest(cmd):
+                    code, out, err = inproc(root, cmd, "--json")
+                    self.assertEqual(code, 1, out[-500:])
+                    self.assertIn(f"the wash-adjusted gains of margin (margin_gains_wash.json "
+                                  f"{WASH_REPLACED}) are not the last full run's", err)
+                    self.assertIn("A wash file in work/ was copied over or restored", err)
+                    self.assertNotIn("--account", err)
+            run()
+            self.assertEqual(gain(), 250)
 
 
 if __name__ == "__main__":

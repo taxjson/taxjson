@@ -1,0 +1,4 @@
+note: the US engine is EXPERIMENTAL
+  Its rules are implemented and unit-tested but have not been validated against a real account. Treat the output as a draft, and consider contributing a redacted export (`tjs redact`) so it can be.
+tjs run: warning: single-account run (margin): cross-account wash-sale detection and the combined cross-account reports were skipped
+  They keep the last full run's contents. Run `tjs run` with no --account before filing.

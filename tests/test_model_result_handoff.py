@@ -70,7 +70,7 @@ def _us_lots_docs():
                 req = GainsRequest(country="usa", taxable=True, lots_at=day,
                                    per_account_basis=per_account)
                 out.append((f"{name} {day} {per_account}",
-                            run_gains(list(txs), list(shel), (), req)))
+                            run_gains(list(txs), list(shel), (), req, unconverged='caller')))
     return out
 
 

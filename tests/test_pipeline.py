@@ -260,7 +260,7 @@ class TestRunGainsParityWithCli(unittest.TestCase):
             with redirect_stderr(io.StringIO()):
                 lib_out = run_gains(
                     load_transactions(main_f), load_transactions(shel_f), [],
-                    GainsRequest(country="canada", year=2025, taxable=True))
+                    GainsRequest(country="canada", year=2025, taxable=True), unconverged='caller')
         self.assertEqual(cli_out, lib_out)
         # Sanity: the scenario actually exercised the interesting paths.
         self.assertGreater(lib_out["summary"].get("total_disallowed", 0), 0)

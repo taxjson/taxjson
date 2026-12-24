@@ -53,7 +53,7 @@ from taxjson.lib.corp_actions import (
     parse_ib_corporate_actions,
     parse_questrade_corporate_actions,
     rates_converter,
-    read_tt_sales,
+    read_tt_sales, tt_row_keys,
     resolve_event,
     SHELTERED_ELECTION_MODES,
     SHELTERED_ELECTIONS_DEFAULT,
@@ -63,6 +63,7 @@ from taxjson.lib.corp_actions import (
 from taxjson.lib.rbc_corp_actions import parse_rbc_corporate_actions
 from taxjson.parsers.registry import SPECS
 from taxjson.lib.corp_extract import extract_events, map_tables
+from taxjson.lib.exit_codes import EXIT_ELECTIONS_REQUIRED, EXIT_INPUT
 
 
 # (parser id → extractor), the parsers whose registry entry says they
@@ -112,7 +113,7 @@ def _spellings_from(specs) -> list:
             emit_line(f"taxjson-corp-actions: error: --spellings-from "
                       f"{spec}: {getattr(e, 'strerror', None) or e}",
                       file=sys.stderr)
-            raise SystemExit(2)
+            raise SystemExit(EXIT_INPUT)
         docs.append((f"inputs/{acct}/", doc))
     return docs
 
@@ -137,16 +138,17 @@ def _read_events(args, csv_paths):
         except (OSError, ValueError) as e:
             emit_line(f"taxjson-corp-actions: error: {args.ticker_map}: {e}",
                       file=sys.stderr)
-            raise SystemExit(2)
+            raise SystemExit(EXIT_INPUT)
     reads: list = []        # the spellings read (lib/symbol_case, TJ-4606)
     try:
         events = extract_events(extractor_for(args.brokerage_id), csv_paths,
                                 args.account_name, renames=renames, case=case,
                                 spellings=reads,
-                                symbol_codes=args.symbol_codes)
+                                symbol_codes=args.symbol_codes,
+                                booked=tt_row_keys(getattr(args, 'tt', None)))
     except BrokerageParseError as e:
         emit_line(f"taxjson-corp-actions: error: {e}", file=sys.stderr)
-        raise SystemExit(2)
+        raise SystemExit(EXIT_INPUT)
     own = {'metadata': {'source': 'taxjson-corp-actions',
                         **_statements_meta(csv_paths, reads)},
            'transactions': [{'symbol': s} for _w, seen in reads
@@ -155,7 +157,7 @@ def _read_events(args, csv_paths):
                    + _spellings_from(args.spellings_from))
     if said:
         _out.error(said[0], prog="taxjson-corp-actions", details=said[1])
-        raise SystemExit(2)
+        raise SystemExit(EXIT_INPUT)
     return combine_broker_copies(events), reads
 
 
@@ -321,7 +323,7 @@ def _load_manifest_or_die(path: Path) -> Manifest:
         return Manifest.load(path)
     except ValueError as e:
         emit_line(f"taxjson-corp-actions: error: {e}", file=sys.stderr)
-        raise SystemExit(2)
+        raise SystemExit(EXIT_INPUT)
 
 
 def _update_or_die(path: Path, change):
@@ -339,7 +341,7 @@ def _update_or_die(path: Path, change):
                                                     by="taxjson")
     except (ValueError, LockLinkError) as e:
         emit_line(f"taxjson-corp-actions: error: {e}", file=sys.stderr)
-        raise SystemExit(2)
+        raise SystemExit(EXIT_INPUT)
     for line in raised_note(raised, Path(path).parent.parent.parent):
         emit_line(f"note: {line}.", file=sys.stderr)
     return man, result
@@ -423,9 +425,9 @@ def _unresolved(events, manifest):
 
 
 # Exit code when elections are REQUIRED but prompting isn't possible
-# (--no-input or no TTY). Distinct from 2 (usage/data errors) so
-# orchestrators and GUIs can branch on "needs a decision" vs "broken".
-EXIT_ELECTIONS_REQUIRED = 3
+# (--no-input or no TTY): lib/exit_codes EXIT_ELECTIONS_REQUIRED, distinct
+# from 2 (usage/data errors) so orchestrators and GUIs can branch on "needs
+# a decision" vs "broken".
 
 
 def _pending_doc(missing: List[CorporateAction], manifest_path: Path,
@@ -623,7 +625,7 @@ def main():
         msg = e.args[0] if e.args else str(e)
         emit_line(f"taxjson-corp-actions: error: {msg} (the elections "
                   f"file {shown})", file=sys.stderr)
-        raise SystemExit(2)
+        raise SystemExit(EXIT_INPUT)
     # The statements the events were read from, by their shown names:
     # `tjs audit` names them beside a corporate-action row, as a
     # parsed row names its export (backlog TJ-0359). Not `input_files`,
@@ -814,13 +816,13 @@ def _corp_actions_check_args(args: argparse.Namespace) -> Tuple[List[Path], Path
         for p in missing:
             emit_line(f"taxjson-corp-actions: error: input CSV not found: {p}",
                       file=sys.stderr)
-        raise SystemExit(2)
+        raise SystemExit(EXIT_INPUT)
     if args.ticker_map and not Path(args.ticker_map).exists():
         # A named --ticker-map that does not exist is refused, not
         # silently skipped (re-audit A2-1436).
         emit_line(f"taxjson-corp-actions: error: no such file: --ticker-map "
                   f"{args.ticker_map}", file=sys.stderr)
-        raise SystemExit(2)
+        raise SystemExit(EXIT_INPUT)
 
     if args.elections:
         manifest_path = Path(args.elections)
@@ -835,7 +837,7 @@ def _corp_actions_check_args(args: argparse.Namespace) -> Tuple[List[Path], Path
             "multiple CSVs).",
             file=sys.stderr,
         )
-        raise SystemExit(2)
+        raise SystemExit(EXIT_INPUT)
     return csv_paths, manifest_path
 
 

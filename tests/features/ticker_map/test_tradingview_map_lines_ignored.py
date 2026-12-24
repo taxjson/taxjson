@@ -21,11 +21,9 @@ import unittest
 from pathlib import Path
 
 from tax_rules.dual import cli
-ACCT = "55500001"  # pii-ok
+import functools
+from _support.qt_projects import qt_margin_project
 
-_QT = ("Transaction Date,Settlement Date,Action,Symbol,Description,Quantity,"
-       "Price,Gross Amount,Commission,Net Amount,Currency,Account #,"
-       "Activity Type,Account Type\n")
 _ROWS = [
     "2025-01-15 09:30:00 AM,2025-01-16 12:00:00 AM,Buy,XAW.TO,XAW ETF,"
     "100,10.00,-1000.00,0.00,-1000.00,CAD,{a},Trades,Individual margin",
@@ -36,22 +34,17 @@ _TOML = ('[settings]\nyear = 2025\ncountry = "canada"\n'
          'base_currency = "CAD"\nsource_currencies = []\nprovince = "ON"\n\n'
          '[accounts.margin]\ntype = "taxable"\n')
 
+# (the shared builder with this module's taxjson.toml and rows)
+_project = functools.partial(qt_margin_project, toml=_TOML, rows=_ROWS)
+
 _NOTE = "TradingView export removed"
-
-
-def _project(root: Path) -> Path:
-    (root / "inputs" / "margin").mkdir(parents=True)
-    (root / "inputs" / "margin" / "questrade.csv").write_text(
-        _QT + "\n".join(r.format(a=ACCT) for r in _ROWS) + "\n")
-    (root / "taxjson.toml").write_text(_TOML)
-    return root
 
 
 class TestTickerMapTradingViewLines(unittest.TestCase):
     """Formerly: test_fix_notv.TestTickerMapTradingViewLines"""
 
     def test_lines_are_ignored_not_problems(self):
-        from taxjson.lib.map_file import _parse_map_file, map_file_problems
+        from taxjson.lib.map_file import parse_map_file, map_file_problems
         from taxjson.lib.ticker_map import SIDE_KEYWORDS, read_side_rules
         from taxjson.lib.price_chain import load_yf_map
         self.assertNotIn("TRADINGVIEW", SIDE_KEYWORDS)
@@ -63,7 +56,7 @@ class TestTickerMapTradingViewLines(unittest.TestCase):
                          "tradingview XYZ.US\n"
                          "GLOBAL FB.US META.US\n")
             self.assertEqual(map_file_problems(p), [])
-            _tm, problems, notes = _parse_map_file(p)
+            _tm, problems, notes = parse_map_file(p)
             self.assertEqual((problems, notes), ([], []))
             side = read_side_rules(p)
             self.assertEqual(side.problems, [])

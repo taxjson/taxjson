@@ -34,8 +34,8 @@ from contextlib import redirect_stderr
 from pathlib import Path
 
 from taxjson.lib.tax_forms import build_8949, build_schedule3, mark_crypto
-from taxjson.bin.taxjson_form_export import (filing_parts_8949, filing_totals, render_8949,
-                                             render_schedule3)
+from taxjson.bin.taxjson_form_export import render_8949, render_schedule3
+from taxjson.lib.filing_figures import filing_parts_8949, filing_totals
 from tax_rules import rule
 from taxjson.rules import ids as R
 import _paths

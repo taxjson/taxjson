@@ -12,14 +12,11 @@ from tax_rules import rule
 from taxjson.rules import ids as R
 
 from _planted_rates import plant
-from _qa_project import gains, project, tj, toml
+from _qa_project import project, tj, toml
 from _support.ib_missing_open import IB_HEAD, _ca_project, ib_fill
+from _support.tt_projects import snapshot_premium_sales, _sales
 
 OTHER = '[accounts.other]\ntype = "taxable"\n'
-
-
-def _sales(root, sym):
-    return [g for g in gains(root) if g.get("qty") and g.get("symbol") == sym]
 
 
 def _gain(root, sym):
@@ -44,12 +41,7 @@ class TestDeliveryAfterASnapshotKeepsItsPremium(unittest.TestCase):
             f"ASSIGN 2026-01-02 09:30:00 SYNQ.US 100 {cur} 10 1000 0\n"
             f"BUYSELL 2026-02-10 10:00:00 SYNQ.US -100 {cur} 12 1200 0\n")
 
-    def _run(self, country, book):
-        with tempfile.TemporaryDirectory() as d:
-            root = project(d, "p", {"margin/book.tt": book})
-            (root / "taxjson.toml").write_text(toml(country, year=2026))
-            tj(root, "run", "--no-input")
-            return _sales(root, "SYNQ.US")
+    _run = staticmethod(snapshot_premium_sales)
 
     @rule(R.CA_OPEN_03)
     def test_canada_call_premium_goes_on_the_later_delivery(self):

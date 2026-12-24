@@ -2,6 +2,7 @@
   "account": "margin",
   "basis": "wash-adjusted",
   "gains": {
+    "assumed_withholding": [],
     "manual_rows": [
       {
         "account": "margin",
@@ -118,7 +119,7 @@
       "QZQ.US": {
         "CAD": {
           "cap": -101.925,
-          "cost": 8444.250000000002,
+          "cost": 8444.25,
           "div": 54.0,
           "hold_days": [
             92,
@@ -126,7 +127,7 @@
             0,
             0
           ],
-          "opt": 59.400000000000006,
+          "opt": 59.4,
           "pil": 0.0,
           "proceeds": 8095.95,
           "trade_count": 4
@@ -156,6 +157,7 @@
   },
   "generated_at": "<stamp>",
   "income": {
+    "assumed_withholding": [],
     "interest_paid_totals": {},
     "interest_totals": {
       "CAD": 12.34

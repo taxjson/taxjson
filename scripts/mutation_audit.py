@@ -24,7 +24,11 @@ modules outside its cut, run with it applied; a kill there is "killed by A
 (outside its cut)", counted apart as a cut miss (`cut_misses`: each is a
 bug of the trace), and a run with one runs its survivors against the rest
 of B too. A survivor whose line a module left out of the run reaches (it
-failed in the trace or the control) is flagged. The trace is an
+failed in the trace or the control) is flagged. A module that fails in
+the trace keeps the tail of its output in a file beside the trace (its
+`.failed.json`), and is traced once more, alone, before it is left out:
+one that passes then takes that record (`_retrace_failed`; the report and
+the record name the modules traced again). The trace is an
 instrument in the targets' own files (`instrument_source`), so a process
 a test starts with an environment of its own is traced too; one that
 cannot tell its test module is counted (`TRACE_LOSSES`), never lost
@@ -62,9 +66,10 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import deque
 from pathlib import Path
-from typing import (Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Set,
-                    Tuple)
+from typing import (Any, Callable, Collection, Dict, Iterable, List, NamedTuple, Optional,
+                    Sequence, Set, Tuple)
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PY = os.path.join(REPO, "venv/bin/python3")
@@ -549,18 +554,28 @@ def _env_for(root: str) -> Dict[str, str]:
 
 
 def _run_set(cmd: Sequence[str], timeout: float,
-             env: Optional[Dict[str, str]] = None, root: Optional[str] = None) -> int:
+             env: Optional[Dict[str, str]] = None, root: Optional[str] = None,
+             reap: bool = False, output: Optional[str] = None) -> int:
     """One test set's exit status. It runs in a process group of its own,
     so a timeout stops what it started too (the golden ledgers' `tjs
     run`), not only the unittest process; the timeout is then re-raised.
     `env`: TEST_ENV unless given (the line trace's); `root`: the tree whose
-    tests/ and src/ it runs (a mutant's copy), this one unless given."""
+    tests/ and src/ it runs (a mutant's copy), this one unless given;
+    `reap`: the group is ended after a normal exit too (`_end_group`: the
+    trace reads its records next, and a straggler's later lines would not
+    be read); `output`: a file the set's stdout and stderr are written to
+    (the trace's, TJ-5905), else they go nowhere."""
     cwd, env = ((TEST_CWD, env or TEST_ENV) if root is None
                 else (os.path.join(root, "tests"), env or _env_for(root)))
-    proc = subprocess.Popen(cmd, cwd=cwd, env=env,
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                            start_new_session=True)
+    sink = open(output, "wb") if output else None
+    try:
+        proc = subprocess.Popen(cmd, cwd=cwd, env=env,
+                                stdout=subprocess.DEVNULL if sink is None else sink,
+                                stderr=subprocess.DEVNULL if sink is None else subprocess.STDOUT,
+                                start_new_session=True)
+    finally:
+        if sink is not None:
+            sink.close()                # the child holds its own copy
     _LIVE.add(proc.pid)
     try:
         rc = proc.wait(timeout=timeout)
@@ -570,10 +585,24 @@ def _run_set(cmd: Sequence[str], timeout: float,
         raise
     finally:
         _LIVE.discard(proc.pid)
-    if rc < 0:                          # killed: what it started goes too
-        with contextlib.suppress(OSError):
-            os.killpg(proc.pid, signal.SIGKILL)
+    if rc < 0 or reap:                  # killed: what it started goes too
+        _end_group(proc.pid)
     return rc
+
+
+def _end_group(pgid: int, wait: float = 10.0) -> None:
+    """SIGKILL the process group `pgid` and wait, up to `wait` seconds, for
+    it to be gone: once it is, no process of it writes a line to a record
+    (a process a test started in a session of its own is outside it)."""
+    with contextlib.suppress(OSError):
+        os.killpg(pgid, signal.SIGKILL)
+    end = time.monotonic() + wait
+    while time.monotonic() < end:
+        try:
+            os.killpg(pgid, 0)
+        except OSError:
+            return
+        time.sleep(0.02)
 
 
 def run_tests(timeout=None):
@@ -723,25 +752,37 @@ def candidate_modules() -> List[str]:
 # runs (`instrument_source`; the file is restored after, as a mutant is): any
 # process that imports the file records the lines of its own that it runs,
 # whatever PYTHONPATH a test's helper gave it, so a stage a test starts is
-# traced too. Where the records go is MUTATION_TRACE_OUT, read from the
+# traced too, and so is a copy of the tree a test makes during the trace (the
+# copy's file holds the instrument too, and each row names the file by its
+# repo-relative name, REL, baked into the instrument's call: TJ-5841's
+# review, P1-1). Where the records go is MUTATION_TRACE_OUT, read from the
 # process's environment, else from its own first environment (/proc: a test
 # that cleared os.environ before the import), else from its nearest
 # ancestor's (a child a helper gave an environment of its own). A process of
 # the trace that finds none (an orphan whose parent has exited, /proc
-# unreadable) writes to the trace's LOST folder, which the trace counts:
-# nothing it ran is silently lost. A process records itself started, writes
-# its lines as it goes (every FLUSH new lines, or a new one FLUSH_SECONDS after
-# its last write), at its end and on a SIGTERM no one else handles, and
-# records itself done: one killed or ended by os._exit is counted as
-# unflushed, and a run with one in a module of A or B is not recorded. Only
-# the file's first LIMIT lines count (its own code, not the instrument). It
+# unreadable), or finds every free sys.monitoring tool id taken, writes to
+# the trace's LOST folder, which the trace counts: nothing it ran is
+# silently lost. A process records itself started, writes each line through
+# to its record the first time it reaches it (one line of JSON, one O_APPEND
+# write, before the line runs: TJ-5841), and records itself done at its end
+# and on a SIGTERM no one else handles. One killed (SIGKILL) or ended by
+# os._exit is counted as unflushed and said, but no longer refuses a run's
+# record: every line it reached is in its record already, since the write
+# comes before the line. A record whose last write was cut short, or that
+# holds a line that is no record's or names no traced file, or that its
+# process stopped writing (a PID.torn mark), is counted as torn (`_records`):
+# its module's lines are not all known, so it is in every mutant's cut
+# (`cut_to_line`), or, set aside for failing, flags every survivor. Only the
+# file's first LIMIT lines count (its own code, not the instrument). It
 # starts after the file's own lines ran, so it records the lines of the
 # functions a process calls: a node that runs at import is cut by
-# `cut_to_line`'s `body`. sys.monitoring (3.12), else sys.settrace.
+# `cut_to_line`'s `body`. sys.monitoring (the 3.12 floor); code that runs
+# inside the instrument's own callbacks (a signal handler or a finalizer
+# that fires there) is not traced.
 _INSTRUMENT = r"""
 
 
-def _mutation_trace_hook(limit, lost):
+def _mutation_trace_hook(limit, lost, rel):
     # Appended by scripts/mutation_audit.py for its line trace; removed after.
     import os
     import sys
@@ -760,85 +801,194 @@ def _mutation_trace_hook(limit, lost):
         if not os.path.isdir(lost):
             return              # no trace runs: the file is used, not traced
         out = lost
-    state = sys.__dict__.setdefault("_mutation_trace_state", {"files": {}, "hits": {}})
-    files, hits = state["files"], state["hits"]
+    state = sys.__dict__.setdefault("_mutation_trace_state",
+                                    {"files": {}, "names": {}, "hits": {}})
+    files, names, hits = state["files"], state["names"], state["hits"]
     files[__file__] = limit
+    names[__file__] = rel
+    mon = sys.monitoring
     if state.get("on"):
+        # A function of this file called during the file's own import, before
+        # this line, was turned off by `start` (the file was not in `files`
+        # yet): turn every event back on, so its next call is traced.
+        mon.restart_events()
         return
     state["on"] = True
     import atexit
+    import fcntl
     import json
     # The mode is a name, not a literal: while the instrument is in a file,
     # the tree's check of src/'s file writes reads it too
     # (tests/features/configuration/test_generated_state_never_follows_links.py).
     mode = "w"
 
-    def write(suffix, data):
-        name = os.path.join(out, "%d%s" % (os.getpid(), suffix))
-        with open(name + ".part", mode, encoding="utf-8") as f:
-            json.dump(data, f)
-        os.replace(name + ".part", name)
+    def write(suffix, data, where=out):
+        # PID.started and PID.done: None, else the OSError the process met
+        # (a full disk, a file-size limit), raised into the traced code only
+        # when no mark can say what was lost.
+        name = os.path.join(where, "%d%s" % (os.getpid(), suffix))
+        try:
+            with open(name + ".part", mode, encoding="utf-8") as f:
+                json.dump(data, f)
+            os.replace(name + ".part", name)
+            return None
+        except OSError as e:
+            try:
+                os.unlink(name + ".part")
+            except OSError:
+                pass
+            return e
 
-    def flush():
-        write(".json", {k: sorted(v) for k, v in list(hits.items())})
-    write(".started", {})
-    import time
-    new = [0, time.monotonic()]
-
-    def hit(path, ln):
-        if ln not in hits.setdefault(path, set()):
-            hits[path].add(ln)
-            new[0] += 1
-            if new[0] >= __FLUSH__ or time.monotonic() - new[1] > __EVERY__:
-                new[:] = [0, time.monotonic()]
-                flush()
-    mon = getattr(sys, "monitoring", None)
+    def touch(where, suffix):
+        # An empty mark, which a file-size limit does not stop.
+        if not os.path.isdir(where):
+            return False
+        try:
+            os.close(os.open(os.path.join(where, "%d%s" % (os.getpid(), suffix)),
+                             os.O_WRONLY | os.O_CREAT, 0o600))
+            return True
+        except OSError:
+            return False
     tool = None
-    for t in ((3, 4, 5) if mon is not None else ()):
+    for t in (3, 4, 5):
         try:
             mon.use_tool_id(t, "mutation_audit")
             tool = t
             break
         except ValueError:
             pass
+    if tool is None:
+        # Every tool id the trace may take is another monitor's: nothing can
+        # be traced here, so the process counts as lost, never as clean.
+        err = write(".started", {}, lost)
+        if err is not None and not touch(lost, ".started"):
+            raise err
+        return
+    err = write(".started", {})
+    if err is not None:
+        if not touch(lost, ".started"):     # cannot say it started: lost
+            raise err                       # nor that: as loud as before
+        return
+    started = os.path.join(out, "%d.started" % os.getpid())
+    # Write-through: the record is PID.lines, one JSON line [REL, line] for
+    # each line the process reaches the first time, appended by one O_APPEND
+    # write. The hook fires before its line runs (a LINE event comes before
+    # the line's first instruction), and a line joins the seen-set only after
+    # its write is whole: a thread that skips the write for a line another
+    # thread reached runs it only once that line is in the record. So a
+    # process stopped at any point (SIGKILL, os._exit) has recorded every line
+    # it ran; a write cut short holds a line that never ran, and leaves a last
+    # line without its newline, which the reader counts as torn. A forked
+    # child inherits the seen-set, whose lines the parent wrote before the
+    # fork, and writes the lines new to it to a record of its own (its pid
+    # differs: `sink`). The functions are taken now, so a test that patches
+    # os.write or json.dumps patches none of the trace's. The record's
+    # descriptor is never inherited by a program the process runs (os.open's
+    # are not, PEP 446; the dup below asks for it), is 3 or above (a process
+    # started with stdout closed would have had it on 1) and is checked by its
+    # inode before each write, so one the traced code closed, or whose number
+    # another file took, is opened again by name, never written through. A
+    # record that cannot take a line (EFBIG under a file-size limit, a full
+    # disk: TJ-5841's trace of 6a535ddbc) is never raised into the traced
+    # code, which then runs as it would untraced: the process stops writing
+    # and leaves an empty PID.torn, which the reader counts as a torn record
+    # (else, if the mark cannot be made either, PID.started in the lost
+    # folder: lost). A write that fails on a row's boundary is so told apart
+    # from a record that is whole. The mark is a hard link to the PID.started
+    # of the process (or of the parent it was forked from), which needs no
+    # descriptor (a process out of them is marked too), else an empty file.
+    # When no mark can be made, the OSError is raised into the traced code:
+    # the process's lines are lost, and it says so as loudly as it can.
+    real = (os.getpid, os.open, os.write, os.fstat, json.dumps, fcntl.fcntl, os.close, os.link)
+    sink = [0, -1, None]
+    heads = {}
+    broken = [0]
+
+    def opened(pid):
+        fd = real[1](os.path.join(out, "%d.lines" % pid),
+                     os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        if fd < 3:
+            low, fd = fd, real[5](fd, fcntl.F_DUPFD_CLOEXEC, 3)
+            real[6](low)
+        st = real[3](fd)
+        sink[:] = [pid, fd, (st.st_dev, st.st_ino)]
+
+    def mark(pid):
+        # PID.torn in the trace's folder, else PID.started in the lost one.
+        for where, suffix in ((out, ".torn"), (lost, ".started")):
+            if not os.path.isdir(where):
+                continue
+            try:
+                real[7](started, os.path.join(where, "%d%s" % (pid, suffix)))
+                return True
+            except FileExistsError:
+                return True
+            except OSError:
+                pass
+            if touch(where, suffix):
+                return True
+        return False
+
+    def hit(path, ln):
+        seen = hits.setdefault(path, set())
+        if ln in seen:
+            return
+        pid = real[0]()
+        if broken[0] == pid:
+            return
+        try:
+            if sink[0] != pid:
+                opened(pid)
+            else:
+                try:
+                    st = real[3](sink[1])
+                    same = (st.st_dev, st.st_ino) == sink[2]
+                except OSError:
+                    same = False
+                if not same:
+                    opened(pid)
+            head = heads.get(path)
+            if head is None:
+                head = heads[path] = ("[" + real[4](names[path]) + ", ").encode("utf-8")
+            data = head + b"%d]\n" % ln
+            while data:
+                data = data[real[2](sink[1], data):]
+        except OSError:
+            if not mark(pid):
+                raise
+            broken[0] = pid
+            return
+        seen.add(ln)
 
     def mine(code):
         return code.co_firstlineno <= files.get(code.co_filename, 0)
-    if tool is not None:
-        def start(code, offset):
-            if mine(code):
-                mon.set_local_events(tool, code, mon.events.LINE)
-            return mon.DISABLE
 
-        def line(code, ln):
-            if ln <= files[code.co_filename]:
-                hit(code.co_filename, ln)
-            return mon.DISABLE
-        mon.register_callback(tool, mon.events.PY_START, start)
-        mon.register_callback(tool, mon.events.LINE, line)
-        mon.set_events(tool, mon.events.PY_START)
+    def start(code, offset):
+        # PY_START, and PY_RESUME for a generator a file started before its
+        # instrument ran: a code object of a traced file gets its lines.
+        if mine(code):
+            mon.set_local_events(tool, code, mon.events.LINE)
+        return mon.DISABLE
 
-        def stop():
-            mon.set_events(tool, 0)
-    else:
-        import threading
+    def thrown(code, offset, exc):
+        # PY_THROW: such a generator closed, or thrown into, runs its
+        # `finally` or `except` traced too. The event cannot be turned off
+        # per location: nothing is returned.
+        start(code, offset)
 
-        def local(frame, event, arg):
-            if event == "line" and frame.f_lineno <= files[frame.f_code.co_filename]:
-                hit(frame.f_code.co_filename, frame.f_lineno)
-            return local
-
-        def glob(frame, event, arg):
-            return local if mine(frame.f_code) else None
-        sys.settrace(glob)
-        threading.settrace(glob)
-
-        def stop():
-            sys.settrace(None)
+    def line(code, ln):
+        if ln <= files[code.co_filename]:
+            hit(code.co_filename, ln)
+        return mon.DISABLE
+    mon.register_callback(tool, mon.events.PY_START, start)
+    mon.register_callback(tool, mon.events.PY_RESUME, start)
+    mon.register_callback(tool, mon.events.PY_THROW, thrown)
+    mon.register_callback(tool, mon.events.LINE, line)
+    mon.set_events(tool, mon.events.PY_START | mon.events.PY_RESUME | mon.events.PY_THROW)
 
     def dump():
-        stop()
-        flush()
+        # The events stay on: a function an atexit handler that runs after
+        # this one calls is recorded too.
         write(".done", {})
     atexit.register(dump)
     import signal
@@ -854,90 +1004,153 @@ def _mutation_trace_hook(limit, lost):
         pass                    # imported off the main thread: atexit alone
 
 
-_mutation_trace_hook(__LIMIT__, __LOST__)
+_mutation_trace_hook(__LIMIT__, __LOST__, __REL__)
 del _mutation_trace_hook
 """
-# A process writes its lines every FLUSH new ones, or a new one FLUSH_SECONDS
-# after its last write (and at its end, and on SIGTERM).
-FLUSH = 64
-FLUSH_SECONDS = 0.5
 # The trace's own folders: each module's records, and the lost ones'.
 _HITS, _LOST = "hits", "lost"
+# The shape of the records a trace saves (`_records`, `_trace_one`), in its
+# fingerprint beside the instrument: change it with them, and every saved
+# trace is traced again (TJ-5841's review, P3-5).
+TRACE_FORMAT = "3: rows name REL, records count torn, PID.torn marks a record that stopped"
 
 
-def instrument_source(src: str, lost: str = "") -> str:
+def instrument_source(src: str, rel: str, lost: str = "") -> str:
     """`src` with the trace's instrument appended (its own lines unmoved);
-    `lost`, the trace's folder for a process that cannot tell its module."""
+    `rel`, the file's repo-relative name, which each row of a record names
+    (a copy of the tree a test makes records under it too); `lost`, the
+    trace's folder for a process that cannot tell its module."""
     return (src.rstrip("\n") + "\n"
             + _INSTRUMENT.replace("__LIMIT__", str(len(src.splitlines())))
-            .replace("__LOST__", repr(lost)).replace("__FLUSH__", str(FLUSH))
-            .replace("__EVERY__", repr(FLUSH_SECONDS)))
+            .replace("__LOST__", repr(lost)).replace("__REL__", repr(rel)))
 
 
-def _records(out: str) -> Tuple[Dict[str, Set[int]], int]:
+def _record_lines(data: bytes, known: Collection[str]
+                  ) -> Tuple[List[Tuple[str, int]], bool]:
+    """The (file, line) pairs of one process's record (the instrument's
+    PID.lines), and whether it is torn: its last write cut short (no newline
+    at its end), a line that is no [file, line] pair, or one whose file is
+    none of `known` (the traced files). A torn record's good lines still
+    count; none is dropped without its record being counted."""
+    rows = data.split(b"\n")
+    torn = rows[-1] != b""
+    out: List[Tuple[str, int]] = []
+    for row in rows[:-1]:
+        try:
+            rel, ln = json.loads(row)
+        except (ValueError, TypeError):         # no JSON, or no pair
+            torn = True
+            continue
+        if (not isinstance(rel, str) or rel not in known or not isinstance(ln, int)
+                or isinstance(ln, bool) or ln < 1):
+            torn = True
+            continue
+        out.append((rel, ln))
+    return out, torn
+
+
+def _records(out: str, known: Collection[str]) -> Tuple[Dict[str, Set[int]], int, int]:
     """({file: the lines run} of every process's record in `out`, the
-    processes that started and never recorded their end)."""
+    processes that started and never recorded their end (`unflushed`: said,
+    their lines kept), the records that are torn or cannot be read (`torn`:
+    `_record_lines`, with `known` the traced files), and those whose process
+    stopped writing them (a PID.torn mark: the record lacks lines)."""
     lines: Dict[str, Set[int]] = {}
+    torn = 0
     names = os.listdir(out) if os.path.isdir(out) else []
+    torn += sum(1 for n in names if n.endswith(".torn"))
     for name in names:
-        if not name.endswith(".json"):
+        if not name.endswith(".lines"):
             continue
         try:
-            with open(os.path.join(out, name), encoding="utf-8") as f:
-                got = json.load(f)
-        except (OSError, ValueError):
+            with open(os.path.join(out, name), "rb") as f:
+                got, cut = _record_lines(f.read(), known)
+        except OSError:
+            torn += 1
             continue
-        for path, hit in got.items():
-            lines.setdefault(os.path.relpath(os.path.abspath(path), REPO), set()).update(hit)
+        torn += cut
+        for rel, ln in got:
+            lines.setdefault(rel, set()).add(ln)
     done = {n[:-len(".done")] for n in names if n.endswith(".done")}
     unflushed = sum(1 for n in names if n.endswith(".started") and n[:-len(".started")] not in done)
-    return lines, unflushed
+    return lines, unflushed, torn
 
 
-def _trace_one(mod: str, rels: Sequence[str], out: str) -> Dict[str, Any]:
+def _trace_one(mod: str, rels: Sequence[str], out: str,
+               log: Optional[str] = None) -> Dict[str, Any]:
     """One test module's record under the instrument: its exit status, its
-    seconds, the lines of `rels` its processes ran and how many of them
-    ended before their last record (`unflushed`)."""
+    seconds, the lines of `rels` its processes ran, how many of them
+    ended before their last record (`unflushed`) and how many records are
+    torn (`torn`). Its output goes to `log` when given (`trace_target`
+    keeps a failed module's tail)."""
     os.makedirs(out)
     env = dict(TEST_ENV, MUTATION_TRACE_OUT=out)
     t0 = time.time()
     rc: Any
     try:
-        rc = _run_set(_unittest(mod), TRACE_TIMEOUT, env=env)
+        rc = _run_set(_unittest(mod), TRACE_TIMEOUT, env=env, reap=True, output=log)
     except subprocess.TimeoutExpired:
         rc = "timeout"
-    lines, unflushed = _records(out)
+    lines, unflushed, torn = _records(out, rels)
     return {"rc": rc, "seconds": round(time.time() - t0, 2),
             "lines": {r: sorted(lines[r]) for r in rels if r in lines},
-            "unflushed": unflushed}
+            "unflushed": unflushed, "torn": torn}
 
 
-def trace_target(rels: Sequence[str], modules: Sequence[str], jobs: int = 1
+def trace_target(rels: Sequence[str], modules: Sequence[str], jobs: int = 1,
+                 tails: Optional[Dict[str, List[str]]] = None
                  ) -> Tuple[Dict[str, Dict[str, Any]], int]:
     """({module: `_trace_one`'s record} for each of `modules`, `jobs` at
     once, the processes that could not tell their module), the files `rels`
-    instrumented in place (restored after, or on a signal)."""
+    instrumented in place (restored after, or on a signal). `tails`, when
+    given, gets the last TAIL_LINES lines of the output of each module that
+    failed (TJ-5905)."""
     from concurrent.futures import ThreadPoolExecutor
     install_restore_handlers()
     tmp = tempfile.mkdtemp(prefix="mutation_trace_")
     lost = os.path.join(tmp, _LOST)
+    logs = os.path.join(tmp, "output")
     os.makedirs(lost)
-    paths = [os.path.join(REPO, rel) for rel in rels]
+    os.makedirs(logs)
     try:
-        for path in paths:
+        for rel in rels:
+            path = os.path.join(REPO, rel)
             with open(path, encoding="utf-8") as f:
                 src = f.read()
             _ORIGINALS[path] = src
             with open(path, "w", encoding="utf-8") as f:
-                f.write(instrument_source(src, lost))
+                f.write(instrument_source(src, rel, lost))
         with ThreadPoolExecutor(max_workers=jobs) as ex:
-            recs = list(ex.map(lambda m: _trace_one(m, rels, os.path.join(tmp, _HITS, m)),
-                               modules))
+            recs = list(ex.map(lambda m: _trace_one(m, rels, os.path.join(tmp, _HITS, m),
+                                                    os.path.join(logs, m)), modules))
         lost_n = sum(1 for n in os.listdir(lost) if n.endswith(".started"))
+        if tails is not None:
+            tails.update((m, _tail(os.path.join(logs, m)))
+                         for m, rec in zip(modules, recs) if _failed(rec))
     finally:
         _restore_originals()
         shutil.rmtree(tmp, ignore_errors=True)
     return dict(zip(modules, recs)), lost_n
+
+
+# How many of its last lines of output a module that fails in the trace
+# keeps (TJ-5905): unittest's `-q` lists the failures and errors there.
+TAIL_LINES = 60
+
+
+def _tail(path: str, n: int = TAIL_LINES) -> List[str]:
+    """The last `n` lines of the file at `path` ([] when it cannot be read)."""
+    try:
+        with open(path, "rb") as f:
+            return [ln.decode("utf-8", "replace").rstrip("\r\n") for ln in deque(f, maxlen=n)]
+    except OSError:
+        return []
+
+
+def _failed(rec: Dict[str, Any]) -> bool:
+    """Whether a module's trace record failed: an exit other than 0 and
+    NO_TESTS_RAN (a timeout too). `parser_sets` leaves such a module out."""
+    return rec["rc"] not in (0, NO_TESTS_RAN)
 
 
 # The folders the tools write for themselves (bytecode, the linters' caches):
@@ -979,8 +1192,9 @@ def _tree_files() -> List[str]:
 def _fingerprint() -> str:
     """What a saved trace was made of: every file below src/ and tests/ (the
     targets, what calls them, the tests and their helpers and data,
-    `_tree_files`) and the instrument; any change traces again."""
-    h = hashlib.sha256(_INSTRUMENT.encode())
+    `_tree_files`), the instrument and the records' shape (TRACE_FORMAT);
+    any change traces again."""
+    h = hashlib.sha256(_INSTRUMENT.encode() + b"\0" + TRACE_FORMAT.encode())
     for rel in _tree_files():
         with open(os.path.join(REPO, rel), "rb") as f:
             h.update(rel.encode() + b"\0" + f.read())
@@ -988,15 +1202,79 @@ def _fingerprint() -> str:
 
 
 # What the last `load_trace` read or made beside its modules: the processes
-# that could not tell their module, and those that ended before their last
-# record (a run's report says both).
-TRACE_LOSSES: Dict[str, int] = {"lost": 0, "unflushed": 0}
+# that could not tell their module, those that ended before their last
+# record, and the torn records (a run's report says all three).
+TRACE_LOSSES: Dict[str, int] = {"lost": 0, "unflushed": 0, "torn": 0}
 # The test modules the last `load_trace`'s trace ran at once (TJ-4373): its
 # seconds (which modules are quick, the order a set runs in, B's limits) are
 # the machine's under that load, so a run is the same for any --jobs only for
 # one saved trace; the report and the record say which: its jobs, and the
 # sha256 of its saved file (TJ-4430).
 TRACE_MADE: Dict[str, Any] = {"jobs": 0, "sha256": ""}
+# What the last `load_trace` did with the modules that failed in its trace
+# (TJ-5905): each was traced once more, alone (`retraced`: {module: whether
+# it passed then, its record replacing the first}), and the tail of each
+# failed run's output is kept beside the trace (`tails`: that file, '' when
+# none).
+TRACE_FAILED: Dict[str, Any] = {"retraced": {}, "tails": ""}
+
+
+def _tails_path(path: str) -> str:
+    """The file beside the trace at `path` that keeps its failed modules'
+    output (mutation_trace_all.failed.json: git ignores it as the trace)."""
+    return os.path.splitext(path)[0] + ".failed.json"
+
+
+def _retraced_said(retraced: Dict[str, bool]) -> str:
+    return ", ".join(f"{m} {'passed (its record replaced)' if ok else 'failed again'}"
+                     for m, ok in sorted(retraced.items())) or "none"
+
+
+def _retrace_failed(recs: Dict[str, Dict[str, Any]], tails: Dict[str, Dict[str, List[str]]]
+                    ) -> Tuple[Dict[str, bool], int]:
+    """Trace each module of `recs` that failed once more, alone (TJ-5905: a
+    module that fails only among others is not lost to the run): one that
+    passes then takes the second record, said; one that fails again keeps
+    the first, and `parser_sets` leaves it out as before. `tails` ({module:
+    {"trace": lines}}) gets each second failure's tail ("alone"). Returns
+    ({module: whether it passed alone}, the processes the second trace
+    lost)."""
+    failed = sorted(m for m, rec in recs.items() if _failed(rec))
+    if not failed:
+        return {}, 0
+    print(f"{len(failed)} module(s) failed in the trace, each traced once more, alone: "
+          f"{', '.join(failed)}", flush=True)
+    alone: Dict[str, List[str]] = {}
+    again, lost = trace_target(TRACED_FILES, failed, 1, tails=alone)
+    retraced = {m: not _failed(again[m]) for m in failed}
+    for m in failed:
+        if retraced[m]:
+            recs[m] = again[m]
+        else:
+            tails.setdefault(m, {})["alone"] = alone.get(m, [])
+    print(f"traced alone: {_retraced_said(retraced)}", flush=True)
+    return retraced, lost
+
+
+def _keep_tails(path: str, tails: Dict[str, Dict[str, List[str]]]) -> None:
+    """Write the failed modules' tails beside the trace at `path`, or remove
+    an older file there when none failed; TRACE_FAILED names it."""
+    keep = _tails_path(path)
+    if tails:
+        with open(keep, "w", encoding="utf-8") as f:
+            f.write(json.dumps(dict(sorted(tails.items())), indent=1))
+    else:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(keep)
+    TRACE_FAILED["tails"] = keep if tails else ""
+
+
+def _save_trace(path: str, doc: Dict[str, Any]) -> bytes:
+    """Write the trace `doc` to `path`; the bytes written."""
+    raw = json.dumps(doc, indent=1).encode("utf-8")
+    with open(path, "wb") as f:
+        f.write(raw)
+    return raw
 
 
 def load_trace(jobs: int = 1, retrace: bool = False,
@@ -1006,10 +1284,14 @@ def load_trace(jobs: int = 1, retrace: bool = False,
     mutation_trace_all.json beside the report) when it was made of the same
     tree and holds every candidate, else a new one, saved there. Any
     target's run reuses it, unless it does not say the jobs it was made
-    with. Sets TRACE_LOSSES and TRACE_MADE (the jobs, the file's sha256)."""
+    with. A module that failed in it is traced once more, alone, before it
+    is left out (`_retrace_failed`; in a saved trace made before, when it
+    is read). Sets TRACE_LOSSES, TRACE_MADE (the jobs, the file's sha256)
+    and TRACE_FAILED."""
     modules = candidate_modules()
     path = path or os.path.join(HERE, "..", "mutation_trace_all.json")
     fp = _fingerprint()
+    TRACE_FAILED.update(retraced={}, tails="")
     if not retrace and os.path.isfile(path):
         with open(path, "rb") as fb:
             raw = fb.read()
@@ -1017,12 +1299,30 @@ def load_trace(jobs: int = 1, retrace: bool = False,
         held = saved.get("modules") or {}
         made = saved.get("jobs")
         made = made if isinstance(made, int) and not isinstance(made, bool) and made > 0 else 0
-        if saved.get("fingerprint") == fp and set(modules) <= set(held) and made:
+        if (saved.get("fingerprint") == fp and set(modules) <= set(held) and made
+                and all("torn" in r for r in held.values())):
+            held = dict(held)
+            if "retraced" in saved:
+                TRACE_FAILED.update(retraced=dict(saved["retraced"]),
+                                    tails=_tails_path(path) if os.path.isfile(_tails_path(path))
+                                    else "")
+            else:
+                # Saved before a module that failed in it was traced once
+                # more, alone (TJ-5905): its failed modules are, now.
+                kept: Dict[str, Dict[str, List[str]]] = {}
+                retraced, lost = _retrace_failed(held, kept)
+                if retraced:
+                    saved = dict(saved, lost=int(saved.get("lost") or 0) + lost,
+                                 modules=held, retraced=retraced)
+                    raw = _save_trace(path, saved)
+                    _keep_tails(path, kept)
+                    TRACE_FAILED["retraced"] = retraced
             TRACE_LOSSES.update(lost=int(saved.get("lost") or 0),
                                 unflushed=sum(int(r.get("unflushed") or 0)
-                                              for r in held.values()))
+                                              for r in held.values()),
+                                torn=sum(int(r.get("torn") or 0) for r in held.values()))
             TRACE_MADE.update(jobs=made, sha256=hashlib.sha256(raw).hexdigest())
-            return dict(held)
+            return held
         if saved.get("fingerprint") == fp and not set(modules) <= set(held):
             print(f"the saved trace holds {len(set(modules) & set(held))} of the "
                   f"{len(modules)} test modules: tracing again", flush=True)
@@ -1030,13 +1330,18 @@ def load_trace(jobs: int = 1, retrace: bool = False,
             print("the saved trace does not say the --jobs it was made with: tracing again",
                   flush=True)
     print(f"tracing {len(modules)} test modules ({jobs} at a time)", flush=True)
-    recs, lost = trace_target(TRACED_FILES, modules, jobs)
-    text = json.dumps({"files": list(TRACED_FILES), "fingerprint": fp, "jobs": jobs,
-                       "lost": lost, "modules": recs}, indent=1)
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(text)
-    TRACE_LOSSES.update(lost=lost, unflushed=sum(r["unflushed"] for r in recs.values()))
-    TRACE_MADE.update(jobs=jobs, sha256=hashlib.sha256(text.encode("utf-8")).hexdigest())
+    first: Dict[str, List[str]] = {}
+    recs, lost = trace_target(TRACED_FILES, modules, jobs, tails=first)
+    tails = {m: {"trace": t} for m, t in first.items()}
+    retraced, lost_again = _retrace_failed(recs, tails)
+    lost += lost_again
+    raw = _save_trace(path, {"files": list(TRACED_FILES), "fingerprint": fp, "jobs": jobs,
+                             "lost": lost, "modules": recs, "retraced": retraced})
+    _keep_tails(path, tails)
+    TRACE_FAILED["retraced"] = retraced
+    TRACE_LOSSES.update(lost=lost, unflushed=sum(r["unflushed"] for r in recs.values()),
+                        torn=sum(int(r.get("torn") or 0) for r in recs.values()))
+    TRACE_MADE.update(jobs=jobs, sha256=hashlib.sha256(raw).hexdigest())
     return recs
 
 
@@ -1060,7 +1365,9 @@ def parser_sets(trace: Dict[str, Dict[str, Any]], body: Dict[str, Set[int]]
     golden ones (GOLDEN_MODULES) C, the others A when they took A_SECONDS or
     less, else B; `failed`, those that failed or timed out unmutated (no set
     holds them: they would kill every mutant). A module that ran no test
-    (unittest's status 5: an empty module) is in none: it kills nothing."""
+    (unittest's status 5: an empty module) is in none: it kills nothing. A
+    module that passed with a torn record is in its set whatever lines it
+    recorded: its lines are unknown, and `cut_to_line` puts it in every cut."""
     a: List[str] = []
     b: List[str] = []
     c: List[str] = []
@@ -1072,7 +1379,8 @@ def parser_sets(trace: Dict[str, Dict[str, Any]], body: Dict[str, Set[int]]
         if rec["rc"] != 0:
             failed.append(mod)
             continue
-        if not any(set(lines) & body.get(rel, set()) for rel, lines in rec["lines"].items()):
+        if not (_torn(rec) or any(set(lines) & body.get(rel, set())
+                                  for rel, lines in rec["lines"].items())):
             continue
         if mod in GOLDEN_MODULES:
             c.append(mod)
@@ -1090,11 +1398,18 @@ def cut_to_line(mods: Sequence[str], trace: Dict[str, Dict[str, Any]], rel: str,
     `body` (the file's `_body_lines`), a node outside every function body (a
     constant, a class attribute, a default: it runs at import, before the
     instrument at the file's end starts) is run by every module that ran a
-    line of the file."""
+    line of the file. A module with a torn record is in every cut: the lines
+    it ran are not all known (TJ-5841: so a module set aside for failing
+    flags every survivor)."""
     span = set(range(lo, hi + 1))
     if body is not None and not span & body:
-        return [m for m in mods if trace[m]["lines"].get(rel)]
-    return [m for m in mods if span & set(trace[m]["lines"].get(rel, ()))]
+        return [m for m in mods if trace[m]["lines"].get(rel) or _torn(trace[m])]
+    return [m for m in mods if _torn(trace[m]) or span & set(trace[m]["lines"].get(rel, ()))]
+
+
+def _torn(rec: Dict[str, Any]) -> bool:
+    """Whether a module's trace holds a torn record (`_records`)."""
+    return bool(int(rec.get("torn") or 0))
 
 
 NO_TESTS_RAN = 5               # unittest's exit status when no test ran
@@ -1299,8 +1614,10 @@ def _copy_git(dest: str) -> bool:
 
 
 def _make_copy(dest: str) -> str:
-    """`dest`, a fresh copy of the tree (`_COPY_SKIP` left out) with a git
-    store of its own (`_copy_git`), its src/ and tests/ compiled once. The sets run under PYTHONDONTWRITEBYTECODE
+    """`dest`, a fresh copy of the tree (`_COPY_SKIP` left out, and the run's
+    outputs at its top: the report, the trace and its failed modules' output,
+    `_tails_path`) with a git store of its own (`_copy_git`), its src/ and
+    tests/ compiled once. The sets run under PYTHONDONTWRITEBYTECODE
     (TEST_ENV: no mutant's bytecode is ever written), so a copy without its
     bytecode compiled every module in every process, each `tjs` a test
     starts too: whole sets ran 1.6 to 1.9 times slower (the 5d proof).
@@ -1308,7 +1625,8 @@ def _make_copy(dest: str) -> str:
     restored file is compiled from its source. One process (no -j: its
     workers' socket under a long TMPDIR is a path too long for AF_UNIX)."""
     top = os.path.abspath(REPO)
-    outputs = {os.path.basename(REPORT), "mutation_trace_all.json"}
+    trace = "mutation_trace_all.json"
+    outputs = {os.path.basename(REPORT), trace, _tails_path(trace)}
 
     def ignore(folder: str, names: List[str]) -> Set[str]:
         skip = {n for n in names if n in _COPY_SKIP or n.endswith((".pyc", ".pyo"))}
@@ -1539,11 +1857,13 @@ def _run_mutant(site: Site, sets: Sequence[Tuple[str, List[str]]],
 
 def _write_tallies(counts: Dict[str, int], missed: Sequence[str], unconfirmed: Sequence[str],
                    crashed: Sequence[str],
-                   survivors: Sequence[Tuple[Site, List[str], List[str]]]) -> None:
+                   survivors: Sequence[Tuple[Site, List[str], List[str]]],
+                   torn: Collection[str] = ()) -> None:
     """The end of REPORT: the counts, each cut miss, unconfirmed mutant and
     crashed mutant, and the survivors (scripts/mutation_triage.py reads
     them), each flagged with the modules left out of the run that reach its
-    line and those set aside for it (`_run_mutant`)."""
+    line (those of `torn`, whose records are torn, are in every cut) and
+    those set aside for it (`_run_mutant`)."""
     with open(REPORT, "a") as rep:
         rep.write(f"\nkilled: {counts['killed']}\ntimeout: {counts['timeout']}\n"
                   f"cut misses (killed outside the cut: the trace missed the killer): "
@@ -1560,8 +1880,12 @@ def _write_tallies(counts: Dict[str, int], missed: Sequence[str], unconfirmed: S
             rep.write(f"  {line}\n")
         rep.write(f"compile_error(skipped): {counts['compile_error']}\n"
                   f"SURVIVED: {len(survivors)}\n")
-        for s, reach, own in survivors:
+        for s, out, own in survivors:
+            reach = [m for m in out if m not in torn]
+            every = [m for m in out if m in torn]
             why = ([f"reached by {', '.join(reach)}, left out of the run"] if reach else []) \
+                + ([f"{', '.join(every)} in every cut (its record is torn), left out of the run"]
+                   if every else []) \
                 + ([f"{', '.join(own)} set aside for it"] if own else [])
             rep.write(f"  {s.rel}:{s.line} [{s.kind}]"
                       + (f" (flagged: {'; '.join(why)})" if why else "") + "\n")
@@ -1613,10 +1937,15 @@ def _over_in_order(seqs: Sequence[int], copies: List[str],
 
 
 def _why_no_record(why: str, extra: Sequence[int], ran: int, counts: Dict[str, int],
-                   unflushed: Sequence[str], shard: Tuple[int, int] = (0, 1)) -> str:
+                   shard: Tuple[int, int] = (0, 1)) -> str:
     """Why a run's record is not printed ('' when it is). A part of a
     sample (`--shard K/N`) prints none (TJ-4430): a record is a whole run's,
-    and `--jobs` runs one in parallel."""
+    and `--jobs` runs one in parallel. A lost process refuses one (H3,
+    `_trace_refusal`; `parser_main` refuses such a run before its mutants,
+    unless --no-record); a torn record does not (`_trace_flaws`). A process that ended before its last
+    record no longer does (TJ-5841): the instrument writes each line through
+    before the line runs, so such a process lost no line it ran; the report
+    and the record still count it (`unflushed`)."""
     return (why or ("--site adds sites the seed did not draw" if extra else "")
             or (f"a part of the sample (--shard {shard[0] + 1}/{shard[1]}): only a whole "
                 f"run is recorded" if shard[1] > 1 else "")
@@ -1625,10 +1954,56 @@ def _why_no_record(why: str, extra: Sequence[int], ran: int, counts: Dict[str, i
             or (f"{counts['unconfirmed']} mutant(s) unconfirmed (a set ran out before it "
                 f"named a module)" if counts["unconfirmed"] else "")
             or (f"{counts['crashed']} mutant(s) crashed" if counts["crashed"] else "")
-            or (f"the trace lost {TRACE_LOSSES['lost']} process(es) that could not tell "
-                f"their module" if TRACE_LOSSES["lost"] else "")
-            or (f"{len(unflushed)} module(s) of A or B ended a process before its last "
-                f"record in the trace, the first {unflushed[0]}" if unflushed else ""))
+            or _trace_refusal())
+
+
+def _trace_flaws(trace: Dict[str, Dict[str, Any]], a: Sequence[str], b: Sequence[str],
+                 c: Sequence[str]) -> Tuple[List[str], List[str]]:
+    """(the modules of A or B with a process that ended before its last
+    record, the modules of A, B or C with a torn record). The first are said,
+    not refused (TJ-5841): their lines are written through before they run,
+    so the cuts hold every line such a process ran. The second are in every
+    mutant's cut (`cut_to_line`; `whole_cut` in the record): the lines they
+    ran are not all known, so they run for every mutant, which is sound and
+    costs their seconds each time. A module with a torn record that failed
+    the trace is set aside as failing ones are, and flags every survivor."""
+    return ([m for m in [*a, *b] if int(trace[m].get("unflushed") or 0)],
+            [m for m in [*a, *b, *c] if _torn(trace[m])])
+
+
+def _trace_refusal() -> str:
+    """Why a run from the loaded trace cannot be recorded, known before any
+    mutant runs ('' when it can): a process that could not tell its module
+    (H3; a torn record no longer refuses: `_trace_flaws`)."""
+    return (f"the trace lost {TRACE_LOSSES['lost']} process(es) that could not tell their "
+            f"module" if TRACE_LOSSES["lost"] else "")
+
+
+def _say_flaws(unflushed: Sequence[str], whole: Sequence[str]) -> None:
+    """Say, on stdout and in the report, the modules of A or B with a
+    process that ended before its last record, and the modules in every cut
+    for a torn record (`_trace_flaws`)."""
+    notes = []
+    if unflushed:
+        notes.append(f"ended a process before its last record in the trace (its lines kept: "
+                     f"said, not refused): {', '.join(unflushed)}")
+    if whole:
+        notes.append(f"a torn record in the trace (its lines not all known: in every mutant's "
+                     f"cut): {', '.join(whole)}")
+    for note in notes:
+        print(note, flush=True)
+        with open(REPORT, "a") as rep:
+            rep.write(note + "\n")
+
+
+def _failed_said() -> List[str]:
+    """The report's lines on the modules that failed in the trace
+    (TRACE_FAILED, TJ-5905): which were traced again alone and how each
+    went, and the file that keeps their output's tail."""
+    return [f"traced again, alone (failed in the trace): "
+            f"{_retraced_said(TRACE_FAILED['retraced'])}",
+            f"the output's last {TAIL_LINES} lines of each failed run: "
+            f"{TRACE_FAILED['tails'] or 'none kept'}"]
 
 
 def _trace_said(jobs: int) -> Tuple[str, str]:
@@ -1638,10 +2013,37 @@ def _trace_said(jobs: int) -> Tuple[str, str]:
     for one saved trace)."""
     return (f"trace: {TRACE_LOSSES['lost']} process(es) could not tell their test module "
             f"(their lines are in no cut), {TRACE_LOSSES['unflushed']} ended before "
-            f"their last record",
+            f"their last record (their lines written through: kept), "
+            f"{TRACE_LOSSES['torn']} torn record(s)",
             f"trace {str(TRACE_MADE['sha256'])[:16] or '(unsaved)'} made at --jobs "
             f"{TRACE_MADE['jobs']}, the control run at --jobs {jobs} (the same report for "
             f"any --jobs needs the same saved trace)")
+
+
+def _traced_sets(rels: Sequence[str], jobs: int, retrace: bool, trace_file: Optional[str],
+                 no_record: bool) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Set[int]],
+                                            Tuple[List[str], List[str], List[str], List[str]],
+                                            Tuple[List[str], List[str]]]:
+    """A run's trace (`load_trace`), the targets' body lines, its sets
+    (`parser_sets`) and its flaws (`_trace_flaws`), each said; a trace a run
+    from which cannot be recorded (`_trace_refusal`) refuses the run before
+    any copy or mutant, unless `no_record` (TJ-5841's review, P2-2)."""
+    trace = load_trace(jobs, retrace, trace_file)
+    print(_trace_said(jobs)[0], flush=True)
+    body = _body_lines(rels)
+    sets = parser_sets(trace, body)
+    a, b, c, failed = sets
+    print(f"sets: A {len(a)} module(s), B {len(b)}, C {len(c)}; "
+          f"{len(failed)} failed in the trace, left out: {', '.join(failed) or 'none'}",
+          flush=True)
+    for line in _failed_said():
+        print(line, flush=True)
+    flaws = _trace_flaws(trace, a, b, c)
+    if _trace_refusal() and not no_record:
+        print(f"refusing to run: {_trace_refusal()}: such a run is not recorded (trace "
+              f"again, or run it with --no-record as a proof).")
+        sys.exit(2)
+    return trace, body, sets, flaws
 
 
 def parser_main(tid: str, n: int, seed: int, extra: Sequence[int] = (),
@@ -1667,9 +2069,10 @@ def parser_main(tid: str, n: int, seed: int, extra: Sequence[int] = (),
     mutation-runs.json record when the tree is its commit's
     (`record_commit`), the sample is the seed's alone and whole (no `shard`
     part), the trace is saved (the record names its sha256), no set ran out
-    before naming a module, no mutant crashed and the trace lost no line of a
-    module of A or B; a tree that is not is refused unless `no_record` (a
-    proof, printed without a record)."""
+    before naming a module, no mutant crashed and the trace lost no process
+    (a process that ended before its last record is said, not refused, and
+    a module with a torn record is in every cut: TJ-5841); a tree that is
+    not is refused unless `no_record` (a proof, printed without a record)."""
     k_of, n_parts = shard
     sha, tree_id, why = record_commit(commit)
     if why and not no_record:
@@ -1683,14 +2086,9 @@ def parser_main(tid: str, n: int, seed: int, extra: Sequence[int] = (),
     print(f"{tid}: {len(sites)} sites; sample {n}, seed {seed}: {len(picked)} chosen")
     for i in picked:
         print("  " + _site_said(i, sites[i]))
-    trace = load_trace(jobs, retrace, trace_file)
+    trace, body, (a, b, c, failed), (unflushed, whole) = _traced_sets(
+        rels, jobs, retrace, trace_file, no_record)
     losses, made = _trace_said(jobs)
-    print(losses, flush=True)
-    body = _body_lines(rels)
-    a, b, c, failed = parser_sets(trace, body)
-    print(f"sets: A {len(a)} module(s), B {len(b)}, C {len(c)}; "
-          f"{len(failed)} failed in the trace, left out: {', '.join(failed) or 'none'}",
-          flush=True)
     _check_imports_here()
     mine = picked[k_of::n_parts]
 
@@ -1711,9 +2109,6 @@ def parser_main(tid: str, n: int, seed: int, extra: Sequence[int] = (),
           f"module(s) alone; set aside: {', '.join(aside) or 'none'}", flush=True)
     a = [m for m in a if m not in aside]
     c = [m for m in c if m not in aside]
-    # H3: a module of A or B whose trace lost a process's lines may be missing
-    # from a cut; a process that could not tell its module may be any one's.
-    unflushed = [m for m in a + b if int(trace[m].get("unflushed") or 0)]
 
     def took(m: str) -> float:
         return secs[m] if m in secs else float(trace[m].get("seconds") or 0)
@@ -1728,7 +2123,8 @@ def parser_main(tid: str, n: int, seed: int, extra: Sequence[int] = (),
                   + (f", part {k_of + 1} of {n_parts}" if n_parts > 1 else "") + ")\n"
                   f"{losses}\n{made}\n"
                   f"left out (failed in the trace): {', '.join(failed) or 'none'}\n"
-                  f"set aside (failed in the control): {', '.join(aside) or 'none'}\n")
+                  + "".join(line + "\n" for line in _failed_said())
+                  + f"set aside (failed in the control): {', '.join(aside) or 'none'}\n")
 
     def said(seq: int, verdict: str, where: str, out: Sequence[Tuple[str, str]]) -> str:
         """A mutant's report line: the same for any --jobs (no time in it)."""
@@ -1776,9 +2172,11 @@ def parser_main(tid: str, n: int, seed: int, extra: Sequence[int] = (),
              for seq in survived}
     flagged = [seq for seq in survived if flags[seq][0] or flags[seq][1]]
     _write_tallies(counts, tally.lines["cut_miss"], tally.lines["unconfirmed"],
-                   tally.lines["crashed"], [(sites[seq], *flags[seq]) for seq in survived])
+                   tally.lines["crashed"], [(sites[seq], *flags[seq]) for seq in survived],
+                   {m for m in trace if _torn(trace[m])})
     ran = len(mine) - counts["compile_error"]
-    whynot = _why_no_record(why, extra, ran, counts, unflushed, shard)
+    _say_flaws(unflushed, whole)
+    whynot = _why_no_record(why, extra, ran, counts, shard)
     if whynot or no_record:
         print(f"no record: {whynot or 'asked (--no-record)'}")
     else:
@@ -1789,6 +2187,8 @@ def parser_main(tid: str, n: int, seed: int, extra: Sequence[int] = (),
                   "set_aside_per_mutant": sorted(tally.aside),
                   "flagged": [f"{sites[q].rel}:{sites[q].line}" for q in flagged],
                   "lost": TRACE_LOSSES["lost"], "unflushed": TRACE_LOSSES["unflushed"],
+                  "torn": TRACE_LOSSES["torn"], "whole_cut": whole,
+                  "retraced": sorted(TRACE_FAILED["retraced"]),
                   "trace": TRACE_MADE["sha256"], "trace_jobs": TRACE_MADE["jobs"],
                   "control_jobs": jobs, "triage": ""}
         print("record (scripts/mutation-runs.json, after the triage moves the equivalent "
@@ -1895,16 +2295,30 @@ def trace_report(tid: str, jobs: int = 1, retrace: bool = False,
     rels = PARSER_TARGETS[tid]
     sites = parser_sites(rels)
     trace = load_trace(jobs, retrace, trace_file)
+    print(_trace_said(jobs)[0])
     body = _body_lines(rels)
     a, b, c, failed = parser_sets(trace, body)
     print(f"{tid}: sets A {len(a)} module(s), B {len(b)}, C {len(c)} (the trace made at "
           f"--jobs {TRACE_MADE['jobs']}); {len(failed)} failed in the trace: "
           f"{', '.join(failed) or 'none'}")
+    for line in _failed_said():
+        print(line)
+    unflushed, whole = _trace_flaws(trace, a, b, c)
+    print(f"ended a process before its last record (said, not refused): "
+          f"{', '.join(unflushed) or 'none'}")
+    print(f"a torn record (in every mutant's cut): {', '.join(whole) or 'none'}; "
+          f"failed in the trace with a torn record (set aside, flags every survivor): "
+          f"{', '.join(m for m in failed if _torn(trace[m])) or 'none'}")
+    if _trace_refusal():
+        print(f"a run from this trace is refused: {_trace_refusal()}")
     for name, mods in (("A", a), ("B", b), ("C", c)):
         print(f"  {name}: {' '.join(mods) or '-'}")
+    known = [m for m in a + b + c if not _torn(trace[m])]
     dark = [i for i, s in enumerate(sites)
-            if not cut_to_line(a + b + c, trace, s.rel, s.line, s.end_line, body[s.rel])]
-    print(f"{len(dark)} of {len(sites)} sites ran in no set's module")
+            if not cut_to_line(known, trace, s.rel, s.line, s.end_line, body[s.rel])]
+    print(f"{len(dark)} of {len(sites)} sites ran in no set's module"
+          + (f" (the {len(a + b + c) - len(known)} in every cut for a torn record not counted: "
+             f"what they ran is not known)" if len(known) < len(a + b + c) else ""))
     for i in dark:
         print("  " + _site_said(i, sites[i]))
 

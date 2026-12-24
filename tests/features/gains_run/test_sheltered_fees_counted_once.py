@@ -9,33 +9,15 @@ import tempfile
 import unittest
 from pathlib import Path
 import _paths
+from _support.qt_projects import qt_margin_rrsp_project as _pipeline_project
 
 REPO_ROOT = _paths.REPO
-
-
-_QT_HEADER = ("Transaction Date,Settlement Date,Action,Symbol,"
-              "Description,Quantity,Price,Gross Amount,Commission,"
-              "Net Amount,Currency,Account #,Activity Type,Account Type\n")
 
 
 def _qt_row(d, action, sym, qty, price, comm, net):
     return (f"{d} 09:30:00 AM,{d} 12:00:00 AM,{action},{sym},DESC,"
             f"{qty},{price},{abs(qty)*price},{comm},{net},CAD,1,"
             f"Trades,Individual\n")
-
-
-def _pipeline_project(root, margin_rows, rrsp_rows):
-    (root / "inputs" / "margin").mkdir(parents=True)
-    (root / "inputs" / "rrsp").mkdir(parents=True)
-    (root / "taxjson.toml").write_text(
-        '[settings]\nyear = 2025\ncountry = "canada"\n'
-        'base_currency = "CAD"\nsource_currencies = []\n'
-        '[accounts.margin]\ntype = "taxable"\n'
-        '[accounts.rrsp]\ntype = "sheltered"\n')
-    (root / "inputs" / "margin" / "questrade.csv").write_text(
-        _QT_HEADER + "".join(margin_rows))
-    (root / "inputs" / "rrsp" / "questrade.csv").write_text(
-        _QT_HEADER + "".join(rrsp_rows))
 
 
 def _run_cli(root, *args):

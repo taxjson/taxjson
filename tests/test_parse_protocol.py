@@ -38,6 +38,11 @@ class _Stub(BaseBrokerage):
     def read(self, path):
         return self.rows
 
+    def money_of(self, row):
+        # (the stub's rows have no cells: none carries money. The template's
+        # money rule: tests/features/parsers/test_money_rows_never_plain_skips.py)
+        return ""
+
     def classify(self, row):
         if row.kind == "consumed":
             return Outcome.consumed([{"action": "BUYSELL", "symbol": "ZQQ", "from": 4}])
@@ -89,7 +94,7 @@ class TestTemplate(unittest.TestCase):
         # returns rows (or []) would count it twice (TJ-2374, TJ-2391).
         class Counts(_Stub):
             def build(self, row):
-                self.count_nonevent("dust")
+                self.count_nonevent("dust", money_ok="a made-up reason")
                 return []
         with self.assertRaisesRegex(TypeError, "build counted the row itself"):
             _parse(Counts([_Row(2, "build")]))
@@ -97,7 +102,7 @@ class TestTemplate(unittest.TestCase):
         class Moves(_Stub):         # a move keeps the total: allowed
             def build(self, row):
                 if row.line == 3:
-                    self.recount(Outcome.nonevent("paired"))
+                    self.recount(Outcome.nonevent("paired", money_ok="a made-up reason"))
                 return super().build(row)
         out, _err = _parse(Moves([_Row(2, "build"), _Row(3, "build")]))
         self.assertEqual(len(out), 2)
@@ -283,7 +288,8 @@ class TestTemplate(unittest.TestCase):
     def test_a_consumed_row_found_a_non_event_in_finish_moves_its_count(self):
         class Pairing(_Stub):
             def finish(self, transactions, path):
-                self.recount(Outcome.nonevent("leg booked with its counter-leg elsewhere"))
+                self.recount(Outcome.nonevent("leg booked with its counter-leg elsewhere",
+                                              money_ok="a made-up reason"))
                 return transactions
         p = Pairing([_Row(2, "consumed"), _Row(3, "build")])
         _parse(p)
@@ -295,7 +301,7 @@ class TestTemplate(unittest.TestCase):
         class Footered(_Stub):
             def read(self, path):
                 self._rows_seen = 1                 # a footer dropped here
-                self.count_nonevent("footer")
+                self.count_nonevent("footer", money_ok="a made-up reason")
                 return super().read(path)
         p = Footered([_Row(2, "build"), _Row(3, "skip", "blank")])
         _parse(p)
@@ -406,7 +412,7 @@ class TestTemplate(unittest.TestCase):
     def test_moving_more_rows_than_consumed_is_a_parser_bug(self):
         class Over(_Stub):
             def finish(self, transactions, path):
-                self.recount(Outcome.nonevent("leg"), 2)         # one row was consumed
+                self.recount(Outcome.nonevent("leg", money_ok="a made-up reason"), 2)    # one row was consumed
                 return transactions
         with self.assertRaises(TypeError):
             _parse(Over([_Row(2, "consumed")]))
@@ -450,16 +456,16 @@ class TestTemplate(unittest.TestCase):
                 with self.assertRaisesRegex(TypeError, "class's prefix"):
                     _parse(_Stub([_Row(2, "skip", prefix + "a footer")]))
                 with self.assertRaisesRegex(TypeError, "class's prefix"):
-                    BaseBrokerage().count_skip(prefix + "a footer")
+                    BaseBrokerage().count_skip(prefix + "a footer", money_ok="a made-up reason")
         p = BaseBrokerage()
-        p.count_nonevent("a footer")
-        p.count_skip("blank")
+        p.count_nonevent("a footer", money_ok="a made-up reason")
+        p.count_skip("blank", money_ok="a made-up reason")
         self.assertEqual(p.skip_classes(), ({"a footer": 1}, {}, {"blank": 1}))
 
     def test_a_consumed_row_found_a_skip_in_finish_moves_its_count(self):
         class Orphan(_Stub):
             def finish(self, transactions, path):
-                self.recount(Outcome.skip("orphan leg"), 1)
+                self.recount(Outcome.skip("orphan leg", money_ok="a made-up reason"), 1)
                 return transactions
         p = Orphan([_Row(2, "consumed")])
         _parse(p)

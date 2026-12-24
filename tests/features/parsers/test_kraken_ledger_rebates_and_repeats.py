@@ -387,7 +387,7 @@ class TestKrakenSubsecondOrder(unittest.TestCase):
                     [T(**{k: v for k, v in x.items() if k in fields})
                      for x in txs],
                     req=GainsRequest(country="canada", year=2025,
-                                     taxable=True, phantom_hint=False))
+                                     taxable=True, phantom_hint=False), unconverged='caller')
                 self.assertAlmostEqual(res["summary"]["total_gain"], 50.0,
                                        places=6)
 

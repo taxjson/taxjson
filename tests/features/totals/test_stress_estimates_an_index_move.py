@@ -769,7 +769,10 @@ class TestTheOutputs(unittest.TestCase):
         from taxjson.lib.json_contract import SCHEMAS
         doc = _json("-10", "--benchmark", INDEX)
         self.assertEqual(doc["schema_version"], SCHEMAS["stress"])
-        self.assertEqual(sorted(doc), sorted(JSON_KEYS))
+        # Through the command line the document says the state of the
+        # books it read too (`books_state`, TJ-5722): clean ones here.
+        self.assertEqual(sorted(doc), sorted(JSON_KEYS + ["books_state"]))
+        self.assertEqual(doc["books_state"], {"clean": True, "problems": []})
         self.assertEqual(doc["currency"], "CAD")
         self.assertEqual(doc["benchmark"]["symbol"], INDEX)
         self.assertEqual(doc["model"], {
@@ -1121,6 +1124,8 @@ class TestTheEdges(unittest.TestCase):
         code, out, err = self._run("-10", "--json", held={})
         self.assertEqual(code, 0, err)
         doc = json.loads(out)
+        # (cmd_stress called as a function: no check of the books was
+        # made, so the document carries no `books_state`.)
         self.assertEqual(sorted(doc), sorted(JSON_KEYS))
         self.assertEqual((doc["rows"], doc["history"], doc["total_value"],
                           doc["long_value"], doc["left_out_value"]),

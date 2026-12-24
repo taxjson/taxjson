@@ -137,6 +137,67 @@ class TestCaPerDisposition(unittest.TestCase):
         got = _losses(_ca(rows))
         self.assertEqual([u for _d, u, _a, _p in got], [10.0, 10.0])
 
+    @rule(RID.CA_SL_08, RID.CA_SL_01, RID.CA_SL_09)
+    def test_fills_settling_apart_are_two_sales(self):
+        # The owner's ruling on TJ-5995: one trade day's fills that
+        # settle on different days are separate sales, each with its own
+        # window (counted from its own settlement, CA-SL-01).
+        def book(*more):
+            fills = [_row('2025-02-06', -50, 8, t='09:30:00'),
+                     _row('2025-02-06', -50, 7, t='11:00:00')]
+            fills[0].date_settle, fills[1].date_settle = '2025-02-07', '2025-02-10'
+            return [_row('2024-10-01', 100, 10)] + fills + list(more)
+        # A registered purchase in the first fill's window only, a taxable
+        # one in the second's only: the first fill's loss (100) is lost
+        # for good, the second's (150) is added to the March purchase.
+        res = _ca(book(_row('2025-03-12', 100, 5)),
+                  [_row('2025-01-08', 100, 5, 'rrsp')])
+        self.assertEqual(_losses(res), [('2025-02-06', 50.0, 100.0, 100.0),
+                                        ('2025-02-06', 50.0, 150.0, 0.0)])
+        self.assertEqual([(r['qty'], r['total_cost']) for r in res['inventory']],
+                         [(100.0, 650.0)])
+        # One taxable purchase in both windows backs each sale on its own
+        # (the same held unit may back two sales): 50 units each.
+        res = _ca(book(_row('2025-02-20', 50, 5)))
+        self.assertEqual([(u, a) for _d, u, a, _p in _losses(res)],
+                         [(50.0, 100.0), (50.0, 150.0)])
+        self.assertEqual([(r['qty'], r['total_cost']) for r in res['inventory']],
+                         [(50.0, 500.0)])
+
+    @rule(RID.CA_SL_08)
+    def test_interleaved_settlement_days(self):
+        # Three fills by the clock settling 02-07, 02-10, 02-07: the walk
+        # goes in settlement order, so the two 02-07 fills are one sale
+        # of 100 units and the 02-10 fill another.
+        def book(*more):
+            f = [_row('2025-02-06', -50, px, t=t)
+                 for px, t in ((8, '09:30:00'), (7, '10:00:00'), (6, '11:00:00'))]
+            for r, d in zip(f, ('2025-02-07', '2025-02-10', '2025-02-07')):
+                r.date_settle = d
+            return sorted([_row('2024-10-01', 150, 10)] + f + list(more),
+                          key=lambda r: (r.date, r.time))
+        # 30 bought 03-12, in the 02-10 sale's window only: 30 of its 50.
+        res = _ca(book(_row('2025-03-12', 30, 5)))
+        self.assertEqual([u for _d, u, _a, _p in _losses(res)], [0.0, 0.0, 30.0])
+        # 30 bought 01-09, in the 02-07 sale's window only: 30 of its
+        # 100 units, 15 on each of its fills.
+        res = _ca(book(_row('2025-01-09', 30, 5)))
+        self.assertEqual([u for _d, u, _a, _p in _losses(res)], [15.0, 15.0, 0.0])
+
+    @rule(RID.CA_SL_08)
+    def test_a_sale_is_one_trade_day_and_one_settlement_day(self):
+        from taxjson.lib.sale_groups import disposition_groups
+        a, b, c = (_row('2025-02-06', -10, 5, t=t)
+                   for t in ('09:30:00', '10:00:00', '11:00:00'))
+        c.date_settle = '2025-02-10'
+        g = disposition_groups([a, b, c])
+        self.assertEqual([g[id(r)] for r in (a, b, c)], [id(a), id(a), id(c)])
+        # One settlement day, two trade days: two sales too.
+        d = _row('2025-02-07', -10, 5)
+        d.date_settle = c.date_settle
+        g = disposition_groups([c, d])
+        self.assertEqual([g[id(r)] for r in (c, d)], [id(c), id(d)])
+
     @rule(RID.CA_SL_08)
     def test_fills_never_exceed_the_units_held(self):
         # One sale in two fills: 50 acquired in the window, 30 held at

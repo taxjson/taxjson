@@ -283,7 +283,7 @@ class TestSightings(unittest.TestCase):
 class TestRenameAttribution(unittest.TestCase):
 
     def test_tobase_lines_are_tobase_maps_and_same_base_is_quiet(self):
-        from taxjson.lib.map_file import _parse_map_file
+        from taxjson.lib.map_file import parse_map_file
         from taxjson.lib import dated_events as DE
         from taxjson.lib.rename_decl import DatedRename, SOURCE_TT
         with tempfile.TemporaryDirectory() as td:
@@ -291,7 +291,7 @@ class TestRenameAttribution(unittest.TestCase):
                 _line("TOBASE QZOLD.US QZA.TO", F1) + "\n"
                 + _line("TOBASE QZNEW.US QZA.TO", F1) + "\n"
                 + _line("TOBASE QZX.US QZX.TO", F2) + "\n"))
-            tmap = _parse_map_file(root / "ticker.map")[0]
+            tmap = parse_map_file(root / "ticker.map")[0]
 
             def warns(old, new):
                 decl = DE.Declarations()

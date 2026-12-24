@@ -23,12 +23,17 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, NamedTuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, NamedTuple
 
 from taxjson.lib.row_types import STOCK_DIVIDEND
+from taxjson.model.transaction import (WITHHOLDING_ASSUMED,
+                                       WITHHOLDING_ASSUMED_RATE)
 # The description helpers Questrade read through RBC's privates until
 # step 5f: the toolbox's now.
-from taxjson.parsers.toolbox.money import implied_commission_bounds
+from taxjson.parsers.toolbox.money import (RefundPlanRow,
+                                           fold_commission_refund,
+                                           implied_commission_bounds,
+                                           plan_refunds, refund_advice)
 from taxjson.model import money as M
 from taxjson.parsers.toolbox.descriptions import (
     PIL_DESC_RE, REINV_CUR, REINV_CUR_RE, REINV_PRICE_RE,
@@ -37,7 +42,8 @@ from taxjson.parsers.toolbox.expiry import (non_option_expiry_booking_date,
                                             option_expiry_booking_date)
 from taxjson.parsers.protocol import Outcome, builds
 from taxjson.lib.brokerages.base import (BaseBrokerage, BrokerageParseError,
-                                         names_underlying,
+                                         carried_text,
+                                         names_underlying, rows_cells,
                                          ticker_map_joins,
                                          warrant_exercise_tt_hint,
                                          pair_warrant_legs,
@@ -151,6 +157,23 @@ _RBC_TRANSFER_OUT_RE = re.compile(
 _RBC_OPEN_CLOSE_RE = re.compile(r'\b(OPEN|CLOSE)\s+CONTRACT\b', re.I)
 _RBC_CIL_FRACTION_RE = re.compile(
     r'CASH\s+IN\s+LIEU\s+(?:OF\s+)?(?:A\s+)?FRAC', re.I)
+# A commission refunded on a trade, posted under a cash activity (the
+# owner's ruling of 2026-12-05, backlog TJ-5689): RBC's event code ADJ
+# and, at the start of its text, the adjustment's own code and words,
+# "ADJ - ACCOUNT ADJUSTMENT CAF - TRADE REBATES", on a row of no quantity
+# (class 'refund'). It is no income and no deposit: it lowers the
+# commission of the trade it refunds. The rule is the description's
+# codes, never a word in a security's name: another ADJ row, another
+# adjustment code or none, and the same words under an activity that is
+# not cash stay what they were. The pattern reads the event code itself,
+# as `_RBC_CODE_RE` does and in either case, as it reads the words (a row
+# in lower case was a deposit: the review of TJ-5689).
+_RBC_CASH_ACTIVITIES = ('transfers', 'deposits & contributions',
+                        'withdrawals & de-registrations')
+_RBC_REFUND_CODE = 'ADJ'
+_RBC_REFUND_RE = re.compile(
+    r'^\s*ADJ\s*-\s+ACCOUNT\s+ADJUSTMENT\s+CAF\s*-\s*TRADE\s+REBATES?\b',
+    re.I)
 
 # Row classes that are recognised NON-events (cash moves, statement
 # furniture): counted, never booked, never reported as unclassified.
@@ -158,6 +181,17 @@ _NONEVENT_CLASSES = {
     'footer': 'footer/disclaimer line',
     'cash': 'cash deposit/withdrawal/transfer',
     'mtm': 'mark-to-market cash journal',
+}
+# Why each may carry money (parsers.protocol `Outcome.money_ok`, the
+# template's money rule: backlog TJ-5668).
+_NONEVENT_MONEY_OK = {
+    'footer': 'a footer or disclaimer line, not a row',
+    'cash': ("a deposit, a withdrawal or a cash transfer (no symbol, no "
+             "quantity): a cash move the file's cash events hold, no income"),
+    'mtm': ("a mark-to-market cash journal (code MKT, no symbol, no quantity): "
+            "whether it is a cash move the books or the cash events should "
+            "hold is not decided (the owner's ruling is pending, backlog); "
+            "it is in neither, and an ATTENTION line names the row"),
 }
 
 _BASE_TIME = datetime(2000, 1, 1, 9, 30, 0)
@@ -192,11 +226,26 @@ class RbcRow:
     # the cell is blank. Its sign is a trade's direction (`_refuse_trade_side`).
     gross: Optional[float] = None
     qty_blank: bool = False    # the Quantity cell was EMPTY (not "0")
+    # The row's cells as read (a Description an unquoted comma split
+    # re-joined): the key of its UNBOOKED line hashes them (base
+    # `row_key`, TJ-5652).
+    cells: Tuple[str, ...] = ()
 
     def label(self) -> str:
-        return (f"line {self.line}: {self.date_raw} {self.activity or '?'} "
+        return f"line {self.line}: {self.facts()}"
+
+    def facts(self) -> str:
+        """The row's facts as a message names them: its date, activity,
+        symbol, quantity, value, currency and description (an UNBOOKED
+        line's, before why it is not booked: TJ-5663)."""
+        return (f"{self.date_raw} {self.activity or '?'} "
                 f"{self.symbol or '-'} qty={self.qty:g} value={self.value:g} "
                 f"{self.currency} {self.desc[:70]!r}")
+
+
+# What to do with a row the parser could not book, said once per export
+# (base `say_unbooked_advice`, TJ-5663).
+_RBC_BOOK_IT = "book each such row by hand in a .tt file."
 
 
 @dataclass
@@ -602,7 +651,7 @@ def read_rbc_rows(path: Path) -> RbcExport:
             date_raw=cell.get('Date', ''),
             account=cell.get('Account', ''), gross=_gross_cell(cell, num),
             value_blank=value_blank, qty_blank=not cell.get('Quantity'),
-        )
+            cells=tuple(cells))
         r.settle_raw = cell.get('Settlement Date', '')
         if not r.date_raw:
             raise _err(path, line, "row has no Date")
@@ -744,8 +793,8 @@ RBC_TERMS: Dict[Optional[str], Dict[str, str]] = {
 
 def rbc_terms(country: Optional[str]) -> Dict[str, str]:
     """The note words for `country` ('canada' | 'usa' | None); the cost
-    noun is lib/country's COST_TERM, the one every report uses."""
-    from taxjson.lib.country import COST_TERM
+    noun is the country leaf's COST_TERM, the one every report uses."""
+    from taxjson.rules.country import COST_TERM
     terms = dict(RBC_TERMS.get(country, RBC_TERMS[None]))
     terms['cost'] = COST_TERM.get(country, COST_TERM[None])
     return terms
@@ -881,12 +930,19 @@ def rbc_time(k: int) -> str:
 
 # ---------------------------------------------------------- classification
 
-def rbc_cash_move(r: 'RbcRow', name: str) -> Optional[Dict[str, Any]]:
+def rbc_cash_move(r: 'RbcRow', name: str, booked: bool = False,
+                  row: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """The cash event of one 'cash' row (`classify_rbc_row`: a deposit, a
     withdrawal, a cash transfer — WIR, DEP, TFI ...) for the FX-on-cash
     ledger v2 (lib/cash_events, tax-logic CA-FX-07): a CASHMOVE, signed,
     dated by its settlement date; None for a row that moves no money or
-    names no currency. `name`: the export as diagnostics show it. RBC's
+    names no currency. A commission refund (class 'refund', backlog
+    TJ-5689) is never a deposit to declare: one no trade took, left
+    UNBOOKED, is a FLOW, cash received at the day's rate; one `booked`
+    against its trade moves none of its own (the trade's row carries it,
+    `commission_refunds`); each is marked for the .tt lines once written
+    for it (cash_lines `refund`), one left UNBOOKED with its row's key
+    (`row`). `name`: the export as diagnostics show it. RBC's
     activity export carries no cash balance: a CASHBAL .tt line gives the
     ledger one to reconcile against. The parse builds the file's events
     from the rows it read (the finish, PLAN step 16 commit 7: once
@@ -900,8 +956,13 @@ def rbc_cash_move(r: 'RbcRow', name: str) -> Optional[Dict[str, Any]]:
         return None
     acct = hash_broker_account(r.account) if r.account.strip() else ''
     desc = re.sub(r'\d', '#', (r.code or r.activity or '').strip())
-    ev = CL.move(r.date, cur, r.value, settle=r.settle or r.date,
-                 where=name, account=acct, desc=desc)
+    if r.cls == 'refund':
+        ev = CL.refund(r.date, cur, r.value, booked=booked,
+                       settle=r.settle or r.date, where=name, account=acct,
+                       desc=f"{_RBC_REFUND_CODE} commission refund", row=row)
+    else:
+        ev = CL.move(r.date, cur, r.value, settle=r.settle or r.date,
+                     where=name, account=acct, desc=desc)
     ev['line_where'] = f"{name}:{r.line}"
     return ev
 
@@ -911,7 +972,7 @@ def classify_rbc_row(r) -> str:
     code (never by words in the security name). Returns one of:
     trade, expiry, assignment, retraction, split, reorg, cil, spinoff,
     rights, reinvest, book-adjust, roc, dividend, tax, interest, fee,
-    transfer, cash, mtm, unknown."""
+    transfer, cash, refund, mtm, unknown."""
     a = (r.activity or '').strip().lower()
     code = r.code
     d = (r.desc or '').upper()
@@ -926,6 +987,11 @@ def classify_rbc_row(r) -> str:
         # (A name starting FRAC — FRACTYL HEALTH — used to make its
         # CASH IN LIEU OF DIVIDEND a fractional-share CIL; audit S064-05.)
         return 'cil'
+    if (a in _RBC_CASH_ACTIVITIES and abs(q) < 1e-12
+            and _RBC_REFUND_RE.match(r.desc or '')):
+        # A commission refunded on a trade (TJ-5689), with a symbol or
+        # without: never the deposit its activity says.
+        return 'refund'
     if a == 'transfers':
         if has_sym and abs(q) > 1e-12:
             return 'transfer'
@@ -1040,6 +1106,9 @@ def _extract_words(symdesc: str, desc: str) -> str:
 # the same rules.
 
 # Rows that move (or prove) a position in a listed security.
+# The classes `_build_trade` builds (`RbcBrokerage._dispatch`), each on
+# the listing `_planned_listing` names.
+_TRADE_BUILT = ('trade', 'expiry', 'assignment', 'retraction')
 _POSITION_CLASSES = ('trade', 'expiry', 'assignment', 'retraction',
                      'reinvest', 'rights', 'transfer', 'reorg',
                      'stock-dividend', 'reinvest-in-kind')
@@ -1218,6 +1287,17 @@ class RbcAccountContext:
     # and of the CANCEL rows paired.
     rei_drop: set = field(default_factory=set)
     rei_paired: set = field(default_factory=set)
+    # Commission refunds (class 'refund', backlog TJ-5689) planned over ALL
+    # of the account's files at the first parse (`plan_commission_refunds`),
+    # by the id of each copy of a row, a dropped duplicate included: the
+    # refunds booked against a trade (-> the file as messages name it and
+    # the row of that trade), the ones no trade took (-> why), and each
+    # trade's refunds [(day, cash)].
+    refund_trade: Dict[int, Tuple[str, 'RbcRow']] = field(default_factory=dict)
+    refund_unmatched: Dict[int, str] = field(default_factory=dict)
+    trade_refunds: Dict[int, List[Tuple[str, float]]] = field(
+        default_factory=dict)
+    refunds_planned: bool = False
 
     def rows(self, key: str) -> List['RbcRow']:
         dup = self.duplicate_of.get(key, {})
@@ -1484,6 +1564,54 @@ def _plan_reinvest_reversals(ctx: RbcAccountContext, chrono) -> None:
             opened[key].remove(hit)
             ctx.rei_drop.add(id(hit))
             ctx.rei_paired.add(id(r))
+
+
+def plan_commission_refunds(ctx: RbcAccountContext, helper: Any) -> None:
+    """Book each commission refund row (class 'refund') of the account's
+    exports against the one trade it names, or say why none (the toolbox's
+    `plan_refunds`; backlog TJ-5689): once per account, at the first parse
+    (`RbcBrokerage.read`). A refund is netted into a purchase or a sale (a
+    row of class 'trade' whose side `rbc_trade_side` reads), whose
+    commission is the one its builder books (`_planned_commission`); every
+    other row of a symbol with a Quantity (an Exercise or an Assignment
+    leg, an Other / ASN leg, a reinvested dividend, a transfer, a split: a
+    row that books shares, and an RBC row's commission is in its Value
+    beside its Quantity) counts as a trade of its listing and takes none
+    (the review of TJ-5689). The broker accounts the exports name are those of every
+    row, a deposit's and a dividend's too. Each
+    row goes in as the books key it: the listing it is booked on
+    (`_planned_listing`: SAMPLQ and SAMPLQ.TO are one), its Account (none
+    in an export without the column), its day and content, and what else a
+    booked trade's id holds (its time in the day, its description, an
+    extra copy's tag); a copy `_plan_overlaps` drops is its kept row's."""
+    if ctx.refunds_planned:
+        return
+    ctx.refunds_planned = True
+    at = {id(r): (k, r) for k in ctx.files for r in ctx.exports[k].rows
+          if r.cls in ('refund', 'trade')
+          or (abs(r.qty) > 1e-12 and (r.symbol or '').strip())}
+    if not any(r.cls == 'refund' for _k, r in at.values()):
+        return                          # nothing to plan: no trade is read
+    rows: Dict[bool, List[RefundPlanRow]] = {True: [], False: []}
+    for k, r in at.values():
+        ck, refund = _row_content_key(r), r.cls == 'refund'
+        built = (rbc_time(r.k), r.desc or r.symdesc.strip(),
+                 ctx.extra_tag.get(k, {}).get(r.order))
+        named = helper._planned_listing(r, False)
+        rows[refund].append(RefundPlanRow(
+            id(r), k, _norm_account(r.account), named, r.date, ck[1:2] + ck[4:],
+            '' if refund else helper._planned_listing(r) if r.cls in _TRADE_BUILT else named,
+            None if r.order in ctx.duplicate_of.get(k, {}) else () if refund else built,
+            r.value, r.currency, f"{shown_name(ctx.exports[k].path)} line {r.line}",
+            '' if refund or rbc_trade_side(r) in ('buy', 'sell')
+            else f"activity {r.activity.strip() or '?'}"))
+    folds, booked, unmatched = plan_refunds(
+        rows[True], rows[False], lambda key: helper._planned_commission(at[key][1]),
+        {_norm_account(r.account) for k in ctx.files for r in ctx.exports[k].rows})
+    ctx.trade_refunds.update(folds)
+    ctx.refund_unmatched.update(unmatched)
+    for key, trade in booked.items():
+        ctx.refund_trade[key] = (shown_name(ctx.exports[at[trade][0]].path), at[trade][1])
 
 
 # RBC posts an option's expiry row the next business day: exports that
@@ -2024,20 +2152,32 @@ class RbcBrokerage(BaseBrokerage):
 
     # ----------------------------------------------------------- warnings
     def _warn(self, msg: str, *, lint: bool = False,
-              unbooked: bool = False, attention: bool = False) -> None:
-        """`unbooked`: a real row the parser did NOT book. The
-        'warning: UNBOOKED:' prefix is what `tjs run` echoes to the
-        console and what `run --strict` refuses on — a lint finding
-        alone reached only the .sum banner, and run never passes --lint
-        (audit S016-00 / S064-17). `attention`: booked, but on a guess
+              unbooked: "Optional[RbcRow | Sequence[RbcRow]]" = None,
+              attention: bool = False, advice: str = "") -> None:
+        """`unbooked`: the real row (or the rows of one event) the parser
+        did NOT book. The 'warning: UNBOOKED:' prefix is what `tjs run`
+        echoes to the console and what `run --strict` refuses on — a lint
+        finding alone reached only the .sum banner, and run never passes
+        --lint (audit S016-00 / S064-17); the line names the row by its
+        key (its first row's line, the rows' cells: base `unbooked`,
+        TJ-5652), its first row's facts first (`RbcRow.facts`), then `msg`,
+        why it is not booked; `advice`, what to do, once per file
+        (TJ-5663). `attention`: booked, but on a guess
         or with money the books leave out (a listing, a temporary code,
         a notional distribution's income) — the 'warning: ATTENTION:'
         prefix `tjs run` prints on the console (re-audit A2-0005,
         A2-0007, A2-0612; owner decision S065-12: not an error)."""
-        tag = ('UNBOOKED: ' if unbooked
-               else 'ATTENTION: ' if attention else '')
+        if unbooked is not None:
+            rows = [unbooked] if isinstance(unbooked, RbcRow) else list(unbooked)
+            self.unbooked(self._rbc_path, rows[0].line,
+                          rows_cells([r.cells for r in rows]),
+                          f"{rows[0].facts()}: {msg}",
+                          advice=advice or _RBC_BOOK_IT)
+            self.lint_findings.append(msg)
+            return
+        tag = 'ATTENTION: ' if attention else ''
         emit_line(f"warning: {tag}{self._fname}: {msg}")
-        if lint or unbooked or attention:
+        if lint or attention:
             self.lint_findings.append(msg)
 
     def _note(self, msg: str) -> None:
@@ -2091,6 +2231,7 @@ class RbcBrokerage(BaseBrokerage):
     def read(self, path: Path) -> list:
         path = Path(path)
         self._fname = path.name
+        self._rbc_path = path       # (the key of an UNBOOKED row: `_warn`)
         self._spinoffs = 0
         self.lint_findings: List[str] = []
         self.zero_tx_reason = None
@@ -2100,6 +2241,7 @@ class RbcBrokerage(BaseBrokerage):
             ctx = build_rbc_account_context([path], helper=self)
             ctx.emit()
         self._ctx = ctx
+        plan_commission_refunds(ctx, self)      # once per account (TJ-5689)
         exp = ctx.exports[key]
         dups = ctx.duplicate_of.get(key, {})
         self._extra_tag = ctx.extra_tag.get(key, {})
@@ -2117,14 +2259,18 @@ class RbcBrokerage(BaseBrokerage):
         # download holds; each counted as a non-event here.
         self._rows_seen += exp.n_footers + len(dups)
         for _ in range(exp.n_footers):
-            self.count_nonevent(_NONEVENT_CLASSES['footer'])
+            self.count_nonevent(_NONEVENT_CLASSES['footer'],
+                                money_ok=_NONEVENT_MONEY_OK['footer'])
         for other in dups.values():
-            self.count_nonevent(f"row already in the overlapping download "
-                                f"{other}")
+            self.count_nonevent(
+                f"row already in the overlapping download {other}",
+                money_ok="the same row of the same account in an overlapping "
+                         "download, which the parse of that file books")
         # A dropped copy's cash is this file's event too (the ledger keeps
-        # one of the two, lib/cash_events dedup_across_files).
+        # one of the two, lib/cash_events dedup_across_files): a cash row's,
+        # and a commission refund's.
         for r in exp.rows:
-            if r.order in dups and r.cls == 'cash':
+            if r.order in dups and r.cls in ('cash', 'refund'):
                 self.note_cash(r)
 
         # Identity maps shared by every file of the account.
@@ -2161,17 +2307,19 @@ class RbcBrokerage(BaseBrokerage):
                 spinoff_cil += 1
         for leg in pairing.unmatched:
             self._warn(
-                f"UNMATCHED reorganization leg — {leg.label()}. RBC books a "
-                f"reorganization as a removal (negative quantity) plus a "
-                f"receipt (positive); this one has no partner within 7 days, "
-                f"so NOTHING was booked for it. Add the event by hand (a .tt "
-                f"SPLIT/BUYSELL) or include the statement with the other leg.",
-                unbooked=True)
+                "an UNMATCHED reorganization leg (RBC books a "
+                "reorganization as a removal, a negative quantity, plus a "
+                "receipt, a positive one): no partner within 7 days — "
+                "NOTHING was booked for it.", unbooked=leg,
+                advice="add a reorganization leg with no partner by hand (a "
+                       ".tt SPLIT/BUYSELL), or include the statement with "
+                       "the other leg.")
         for c in pairing.unmatched_cil:
             self._warn(
-                f"cash-in-lieu row with no reorganization to fold into — "
-                f"{c.label()}. The cash was NOT booked; add the fractional "
-                f"disposition by hand.", unbooked=True)
+                "a cash-in-lieu row with no reorganization to fold into — "
+                "the cash was NOT booked.", unbooked=c,
+                advice="add the fractional disposition a cash-in-lieu row "
+                       "pays by hand in a .tt file.")
 
         # What the loop and the finish read of this export (the parse
         # template calls them with the row alone); cleared by finish.
@@ -2185,15 +2333,29 @@ class RbcBrokerage(BaseBrokerage):
         counted, an unmatched reorganization or cash-in-lieu skipped (warned
         in read), a spin-off left to taxjson-corp-actions, an unknown row
         skipped and warned when it moves shares or cash; the rest build. A
-        cash row (a non-event) is noted for the file's cash events first."""
+        cash row (a non-event) is noted for the file's cash events first; a
+        commission refund is `_classify_refund`'s."""
         st = self._rbc
         cls = r.cls
         if cls == 'cash':
             self.note_cash(r)           # its event the finish's (cash_events)
+        if cls == 'refund':
+            return self._classify_refund(r)
         if id(r) in st.leg_done:
             return Outcome.consumed(st.reorg_out.get(r.order, ()))
         if cls in _NONEVENT_CLASSES:
-            return Outcome.nonevent(_NONEVENT_CLASSES[cls])
+            if cls == 'mtm' and self.money_of(r):
+                # Not certified as figure-free: said on the console, where
+                # `run --strict` does not count it (the review of TJ-5668).
+                # (an ATTENTION warning is a lint finding too: `--lint` shows
+                # the row until the ruling)
+                self._warn(
+                    f"line {r.line}: {r.facts()}: a mark-to-market cash "
+                    f"journal is in neither the books nor the account's cash "
+                    f"events (the FX-on-cash ledger does not see it); check "
+                    f"it against the statement.", attention=True)
+            return Outcome.nonevent(_NONEVENT_CLASSES[cls],
+                                    money_ok=_NONEVENT_MONEY_OK[cls])
         if cls in ('reorg', 'cil'):
             # Unmatched legs / CIL: warned above, nothing booked.
             return Outcome.reported(f"unmatched {cls} row (see warning)")
@@ -2212,32 +2374,129 @@ class RbcBrokerage(BaseBrokerage):
                 # the superficial-loss guard on the transfer-in
                 # (audit S063-21).
                 self._warn(
-                    f"Transfers row for {r.symbol} has no quantity — "
-                    f"{r.label()}. It was NOT booked; fix the "
-                    f"Quantity cell (a transfer always moves shares).",
-                    unbooked=True)
-            elif abs(r.qty) > 1e-12 or abs(r.value) > 0.005:
+                    f"a Transfers row for {r.symbol} with no quantity — "
+                    f"NOT booked.", unbooked=r,
+                    advice="fix the Quantity cell of a Transfers row (a "
+                           "transfer always moves shares).")
+            elif (abs(r.qty) > 1e-12 or abs(r.value) > 0.005
+                  # The Value cell beside an Amount of 0 is money too: a
+                  # row of a Value and no Amount was a skip (TJ-5614).
+                  or abs(r.gross or 0.0) > 0.005):
                 self._warn(
-                    f"UNCLASSIFIED row that moves "
-                    f"{'shares' if abs(r.qty) > 1e-12 else 'cash'} — "
-                    f"{r.label()}. It was NOT booked. If it is a trade, "
-                    f"income or corporate action, the RBC parser needs a "
-                    f"new branch (see CONTRIBUTING).", unbooked=True)
+                    f"an UNCLASSIFIED row that moves "
+                    f"{'shares' if abs(r.qty) > 1e-12 else 'cash'} — NOT "
+                    f"booked.", unbooked=r,
+                    advice="a row the parser cannot classify that is a "
+                           "trade, income or corporate action needs a new "
+                           "branch of the RBC parser (see CONTRIBUTING): "
+                           "book it in a .tt file meanwhile.")
             else:
                 return Outcome.skip(f"activity {r.activity.strip() or '?'}")
             # Warned UNBOOKED above: counted, not listed again (TJ-2401).
             return Outcome.reported(f"activity {r.activity.strip() or '?'}")
         return Outcome.build()
 
+    def _classify_refund(self, r) -> Outcome:
+        """A commission refund row (class 'refund', the owner's ruling of
+        2026-12-05, backlog TJ-5689): one of no amount is a non-event; one
+        the account's plan booked against its trade
+        (`plan_commission_refunds`) is consumed, with a note naming that
+        trade, whose row carries it (`build`); any other is UNBOOKED with
+        its key and why no trade took it, never income and never a silent
+        cash move, its cash a FLOW in the file's cash events. Either way the
+        row is noted for those events, which mark it `refund`
+        (`rbc_cash_move`)."""
+        if abs(r.value) < 0.005:
+            return Outcome.nonevent("commission refund of no amount")
+        self.note_cash(r)       # its event the finish's (`rbc_cash_move`)
+        hit = self._ctx.refund_trade.get(id(r))
+        if hit is not None:
+            where, t = hit
+            self._note(
+                f"line {r.line}: a commission refund of "
+                f"{M.shown(r.value, 2):,.2f} {r.currency} dated {r.date} is "
+                f"booked against the trade its row names, {where} line "
+                f"{t.line} ({t.date} {t.activity.strip()} {t.symbol} "
+                f"{t.qty:g}): that trade's commission is lower by it (a "
+                f"purchase costs less, a sale brings in more).")
+            return Outcome.consumed()
+        why = self._ctx.refund_unmatched.get(id(r)) or "no one trade takes it"
+        self._warn(f"a commission refund (a trade rebate) tied to no one "
+                   f"trade: {why} — NOT booked.", unbooked=r,
+                   advice=refund_advice(self.country))
+        return Outcome.reported("commission refund tied to no one trade "
+                                "(see warning)")
+
+    def _planned_commission(self, r) -> float:
+        """The commission a trade row's money implies, as `_build_trade`
+        books it (its `fee`: the contract and its size read the same way,
+        a mini's 10 only where the standard 100 cannot fit the row), with
+        none of the builder's notes or refusals (0 for a contract the row's
+        own parse refuses): what a commission refund is held against before
+        any row is built (`plan_commission_refunds`; the booking,
+        `fold_commission_refund`, refuses a refund larger than the fee the
+        builder then books)."""
+        code = rbc_is_option_code(r.symbol) and r.symbol in self._ctx.occ_by_code
+        try:
+            occ = self._ctx.occ_by_code[r.symbol] if code else self._row_occ(r)
+        except BrokerageParseError:
+            return 0.0                  # the row's own parse refuses it
+        qty, mult = _signed_qty(r), None
+        if occ and r.price and abs(qty) > 1e-12:
+            def fits(m: float) -> bool:
+                return not self._trade_money_problem(r, qty, r.price, r.value,
+                                                     True, False, m)
+            mini = float(self.MINI_OPTION_MULTIPLIER)
+            mult = (mini if not fits(float(self.OPTION_MULTIPLIER))
+                    and fits(mini) else float(self.OPTION_MULTIPLIER))
+        return self.back_compute_fee(qty, r.price, r.value,
+                                     is_option=bool(occ), multiplier=mult)
+
+    def _planned_listing(self, r, booked: bool = True) -> str:
+        """The listing `_build_trade` books a trade row on (an option's OCC
+        form, a temporary code's ticker, a ticker.map EXTRACT line's
+        symbol, else the Symbol cell under its currency's suffix), with
+        none of the builder's notes; `booked=False`: the listing the row's
+        Symbol cell names in its currency, a refund row's too. What the
+        refund plan keys a row on (`plan_commission_refunds`): the books'
+        spelling, never the cell's."""
+        code = rbc_is_option_code(r.symbol) and r.symbol in self._ctx.occ_by_code
+        try:
+            occ = booked and (self._ctx.occ_by_code[r.symbol] if code
+                              else self._row_occ(r))
+        except BrokerageParseError:
+            occ = None                  # the row's own parse refuses it
+        sym = occ or (rbc_is_temp_symbol(r.symbol)
+                      and temp_symbol_ticker(self._ctx, r)) or r.symbol
+        return (booked and not occ and self._extract_symbol(r.desc, r.currency)
+                or self.apply_currency_suffix(sym, r.currency))
+
+    def money_of(self, r) -> str:
+        """What the row carries (the template's money rule, TJ-5668): the
+        three cells classify tests for a row it cannot place (the
+        Quantity, the Amount or Value, the Value beside an Amount), after
+        the row's facts."""
+        carried = carried_text((("Quantity", r.qty, True), ("Amount", r.value, False),
+                                ("Value", r.gross or 0.0, False)))
+        return f"{r.facts()} {carried}" if carried else ""
+
     def build(self, r) -> "List[Dict[str, Any]] | Outcome":
         """The row's schema rows (_dispatch), each stamped with the row's
         broker account, its description when the builder gave none and
-        the overlap tag; an expiry is kept for the template's settlement
-        clamp (`_expiries`). A row warned UNBOOKED while building is the
-        dispatcher's Outcome, passed to the template."""
+        the overlap tag; a trade's commission refunds netted into it (the
+        account's plan, `plan_commission_refunds`); an expiry is kept for
+        the template's settlement clamp (`_expiries`). A row warned
+        UNBOOKED while building is the dispatcher's Outcome, passed to the
+        template."""
         out = self._dispatch(r)
         if isinstance(out, Outcome):
             return out
+        for day, cash in self._ctx.trade_refunds.get(id(r), ()):
+            # A commission refund booked against this trade (TJ-5689): the
+            # one booking every parser makes of one (a trade that built no
+            # row has no commission: refused there).
+            fold_commission_refund(out[0] if out else {}, cash, day,
+                                   where=self._at(r))
         tag = self._extra_tag.get(r.order)
         for tx in out:
             if id(r) in self._open_close_k:
@@ -2312,8 +2571,12 @@ class RbcBrokerage(BaseBrokerage):
         self._check_emitted_symbols(transactions)
         # The file's cash events, in its rows' order (`note_cash`).
         name = shown_name(path)
-        self.cash_events = [ev for c in sorted(self._cash_rows, key=lambda c: c.order)
-                            if (ev := rbc_cash_move(c, name)) is not None]
+        booked = self._ctx.refund_trade
+        self.cash_events = [
+            ev for c in sorted(self._cash_rows, key=lambda c: c.order)
+            if (ev := rbc_cash_move(c, name, id(c) in booked,
+                                    self.asked_key(path, c.line, rows_cells([c.cells])))
+                ) is not None]
         return transactions
 
     def release(self) -> None:
@@ -2551,7 +2814,7 @@ class RbcBrokerage(BaseBrokerage):
     # ---------------------------------------------------------- dispatch
     def _dispatch(self, r) -> "List[Dict[str, Any]] | Outcome":
         cls = r.cls
-        if cls in ('trade', 'expiry', 'assignment', 'retraction'):
+        if cls in _TRADE_BUILT:
             tx = self._build_trade(r)
             return [tx] if tx else []
         if cls == 'split':
@@ -2562,9 +2825,10 @@ class RbcBrokerage(BaseBrokerage):
                    "count is missing" if abs(r.qty) < 1e-9 else
                    "gives no positive split factor from its 'ON N SHS' "
                    "base and Quantity")
-            self._warn(f"stock-split row {why} — {r.label()}. NOT booked; "
-                       f"fix the row or book the split in a .tt file.",
-                       unbooked=True)
+            self._warn(f"a stock-split row that {why} — NOT booked.",
+                       unbooked=r,
+                       advice="fix a stock-split row the parser cannot read, "
+                              "or book the split in a .tt file.")
             return Outcome.reported("stock-split row not understood (see warning)")
         if cls == 'stock-dividend':
             return [self._build_stock_dividend(r)]
@@ -3336,7 +3600,12 @@ class RbcBrokerage(BaseBrokerage):
         out: List[Dict[str, Any]] = []
         if is_net_tax:
             # RBC doesn't expose the treaty rate; 15% is the common case.
-            gross_amount = M.units(net / 0.85, 2)
+            # Assumed, so marked on both rows: the run and every report
+            # showing the figure say it (lib/assumed_withholding; TJ-5548).
+            # A ticker.map WITHHOLD line re-grosses it at the payer's rate
+            # once the rows read as the books spell them (taxjson-brokerage,
+            # parsers/toolbox/withholding `restate_withholding`; TJ-6176).
+            gross_amount = M.units(net / (1 - WITHHOLDING_ASSUMED_RATE), 2)
             tax_withheld = M.units(gross_amount - net, 2)
         qty, rate = _parse_div_qty_rate(desc, gross_amount)
         if is_net_tax:
@@ -3347,6 +3616,7 @@ class RbcBrokerage(BaseBrokerage):
                 'net_amount': tax_withheld, 'type': 'tax',
                 'account': self.DEFAULT_ACCOUNT,
                 'description': f"{desc} (Implied Tax)",
+                'withholding_basis': WITHHOLDING_ASSUMED,
             })
         # A payment in lieu of a dividend is its own income kind (re-
         # audit A2-0098: booked as a dividend, a PIL on a US issuer got a
@@ -3367,6 +3637,8 @@ class RbcBrokerage(BaseBrokerage):
         }
         if pil:
             div['dealer_country'] = 'CA'
+        if is_net_tax:
+            div['withholding_basis'] = WITHHOLDING_ASSUMED
         # "REC mm/dd/yy" and the "Distribution" activity / "DIST ON"
         # label, as neutral facts (characterize/income_dating dates the row).
         div.update(income_facts_from_description(desc, r.activity or ''))
@@ -3448,9 +3720,8 @@ class RbcBrokerage(BaseBrokerage):
         new_own = self._occ_own.get(rc.symbol)
         described = self._row_occ(rc)
         if not old:
-            self._warn(f"option adjustment on {rem.date}: cannot tell which "
-                       f"contract {rem.symbol} is — {rem.label()}. Nothing "
-                       f"booked.", unbooked=True)
+            self._warn(f"an option adjustment: cannot tell which contract "
+                       f"{rem.symbol} is — NOTHING was booked.", unbooked=rem)
             return []
         if abs(abs(rem.qty) - rc.qty) > 1e-9:
             self._warn(f"option adjustment on {rem.date} removes "
@@ -3561,10 +3832,9 @@ class RbcBrokerage(BaseBrokerage):
         else:
             for leg in (rem, rc):
                 if abs(leg.value) > 0.005:
-                    self._warn(f"reorganization leg carries cash "
+                    self._warn(f"a reorganization leg carries cash "
                                f"{M.shown(leg.value, 2):,.2f} that the parser does not "
-                               f"understand — NOT booked: {leg.label()}",
-                               unbooked=True)
+                               f"understand — NOT booked.", unbooked=leg)
 
         ratio = ev.ratio
         # SIGNED: a reversal CIL row (negative) cancels a posting; abs()
@@ -3572,9 +3842,9 @@ class RbcBrokerage(BaseBrokerage):
         cil_total = sum(c.value for c in ev.cil)
         if ev.cil and cil_total < -0.005:
             self._warn(f"cash in lieu after the {rem.date} reorganization "
-                       f"of {rem.symbol} nets NEGATIVE ({M.shown(cil_total, 2):,.2f}) "
-                       f"— a reversal with no posting; NOT booked.",
-                       unbooked=True)
+                       f"of {rem.symbol} nets NEGATIVE ({M.shown(cil_total, 2):,.2f}): "
+                       f"a reversal with no posting — NOT booked.",
+                       unbooked=ev.cil)
         frac = (removed * ratio - received) if ratio else 0.0
         sell = None
         if ratio and cil_total > 0.005 and frac > 1e-6:
@@ -3605,12 +3875,12 @@ class RbcBrokerage(BaseBrokerage):
                            lint=True)
             if cil_total > 0.005:
                 self._warn(f"cash in lieu {M.shown(cil_total, 2):,.2f} after the "
-                           f"{rem.date} reorganization of {src} cannot be "
+                           f"{rem.date} reorganization of {src}: it cannot be "
                            f"tied to a fractional share (no stated ratio) "
-                           f"— NOT booked.", unbooked=True)
+                           f"— NOT booked.", unbooked=ev.cil)
         if factor <= 0:
-            self._warn(f"reorganization {src}→{tgt} on {rem.date} has no "
-                       f"usable factor — NOT booked: {rem.label()}", unbooked=True)
+            self._warn(f"reorganization {src}→{tgt} on {rem.date}: no "
+                       f"usable factor — NOT booked.", unbooked=rem)
             return out
         if tgt == src and abs(factor - 1.0) < 1e-12:
             self._note(f"{rem.date}: {rem.code} {src} {removed:g}→{received:g} "

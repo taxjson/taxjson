@@ -28,6 +28,7 @@ from decimal import Decimal
 
 import _golden
 from _support.filing_mixed_currency_project import MARGIN_TT, TFSA_TT, Project, cents, usd_cad_rate
+from _support.filing_run_record import rates_converted_at
 
 from taxjson.lib import gains_cra as GC
 from taxjson.lib import json_contract as J
@@ -310,10 +311,11 @@ class TestTheBooksAndTheCountry(unittest.TestCase):
 
 class TestTheNativeBooksMissing(unittest.TestCase):
     """The mixed project with its native gains file deleted, then its rates
-    too: a cell with no native figure or FX shows a dash with the note why,
-    never 0.00 (a future's P/L has no parsed sale to stand in for it), the
-    currency's subtotal says how many rows its native total leaves out, and
-    an FX column empty on every row stays with a line naming why."""
+    with no USD rate: a cell with no native figure or FX shows a dash with
+    the note why, never 0.00 (a future's P/L has no parsed sale to stand in
+    for it), the currency's subtotal says how many rows its native total
+    leaves out, and an FX column empty on every row stays with a line naming
+    why."""
 
     @classmethod
     def setUpClass(cls):
@@ -323,7 +325,10 @@ class TestTheNativeBooksMissing(unittest.TestCase):
         (work / "margin_raw_gains.json").unlink()
         cls.doc = cls.p.json("gains-cra")
         cls.text = cls.p.tjs("gains-cra").stdout
-        (work / "to_base.csv").rename(work / "to_base.csv.moved")
+        # Rates that held no USD rate, as the run converted the books at
+        # them: a rates file removed or replaced after the run that wrote it
+        # is refused as not the run's (TJ-6184).
+        rates_converted_at(cls.p.root, "")
         cls.doc2 = cls.p.json("gains-cra")
         cls.text2 = cls.p.tjs("gains-cra").stdout
 

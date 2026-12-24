@@ -4,9 +4,10 @@ The row listings' and the totals' tests of an ACCOUNT list (`tjs divs-sum
 alpha,beta`, lib/account_list) read these projects, built by `tjs run`.
 
 Shared from: features/listings/test_account_lists_in_row_listings,
-features/totals/test_account_lists_in_totals
+features/totals/test_account_lists_in_totals, test_account_list
 """
 import json
+import re
 import shutil
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
@@ -199,6 +200,28 @@ class Views:
         if code != 0:
             raise AssertionError(f"tjs {' '.join(args)} --json: exit {code}\n{err}")
         return json.loads(out)
+
+
+# The books warning of a command whose books are not clean.
+_BOOKS_WARNING = re.compile(r"tjs [a-z0-9-]+: warning: these books are not the clean result "
+                            r".*?before using them\.\n\n?", re.S)
+
+
+def without_idle(err: str) -> str:
+    """`err` with the books warning that names idle taken out. A taxable
+    account with nothing in inputs/ builds no books, so every view of a
+    project with such an idle account (the .tt project, test_account_list's)
+    warns of it once while lib/checklist EMPTY_TAXABLE_FOLDER_REFUSED is on,
+    and never when it is off (TJ-6002)."""
+    from taxjson.lib.checklist import EMPTY_TAXABLE_FOLDER_REFUSED
+    blocks = _BOOKS_WARNING.findall(err)
+    want = ("no activity export or .tt for taxable account(s) idle in inputs/idle",
+            "or remove [accounts.idle] from taxjson.toml if you hold none")
+    if len(blocks) != (1 if EMPTY_TAXABLE_FOLDER_REFUSED else 0) or not all(
+            b.count("\n  - ") == 1 and all(w in " ".join(b.split()) for w in want)
+            for b in blocks):
+        raise AssertionError(f"not one books warning naming idle alone:\n{err}")
+    return _BOOKS_WARNING.sub("", err)
 
 
 def canon(rows: List[Any]) -> List[str]:

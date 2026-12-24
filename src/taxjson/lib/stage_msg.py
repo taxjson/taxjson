@@ -293,6 +293,15 @@ _CONCISE = [
                 r"\((?P<a>[^()]+)\)(?P<rest>.*)"),
      lambda m: f"Warning: Short position: {m['s']} ({m['a']}): its purchase "
                f"is missing — `tjs find-missing-history`"),
+    # A dividend's gross and foreign tax inferred at an assumed rate
+    # (lib/assumed_withholding): the fact first, at any width; the
+    # payments and their figures are in --details (backlog TJ-5548).
+    (re.compile(r"(?:[\w./-]+: )?warning: ATTENTION: assumed (?P<r>\S+) "
+                r"withholding: (?P<a>[^:]+): (?P<n>\d+) "
+                r"(?P<w>dividends?|payments?(?: in lieu)?) "
+                r"\((?P<l>[^()]*)\): .*"),
+     lambda m: f"Warning: Assumed {m['r']} withholding: {m['a']}: {m['n']} "
+               f"{m['w']} ({m['l']}) — `tjs run --details`"),
     (re.compile(r"(?:[\w./-]+: )?note: pending elections written to "
                 r"(?P<p>.*/)?(?P<f>work/[^/]+)"),
      lambda m: f"Info: pending elections written to {m['f']} — "

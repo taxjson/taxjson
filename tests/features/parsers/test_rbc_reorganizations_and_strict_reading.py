@@ -444,9 +444,13 @@ class TestOptionIdentity(unittest.TestCase):
 
 class TestAccountingAndSpinoffs(unittest.TestCase):
     def test_known_cash_codes_and_footers_are_non_events(self):
+        # (The first row was a trade rebate, "ADJ - ACCOUNT ADJUSTMENT CAF -
+        # TRADE REBATES": a commission refund since the owner's ruling of
+        # 2026-12-05, never a deposit; backlog TJ-5689,
+        # test_commission_refunds_under_a_cash_activity.)
         txs, err, par = parse(
             row("March 15, 2024", "Deposits & Contributions", "", "", "", "", "6.95",
-                "CAD", "ADJ - ACCOUNT ADJUSTMENT CAF - TRADE REBATES")
+                "CAD", "CON - CONTRIBUTION")
             + row("March 14, 2024", "Withdrawals & De-registrations", "", "", "", "",
                   "-500", "CAD", "WIR - TRANSFER FUNDS TO RBC")
             + row("March 13, 2024", "Transfers", "", "", "", "", "385.77", "USD",
@@ -459,7 +463,20 @@ class TestAccountingAndSpinoffs(unittest.TestCase):
                          + sum(par._skip_counts.values()))
         self.assertTrue(all(k.startswith('non-event ') for k in par._skip_counts))
         self.assertNotIn('unclassified', err)
-        self.assertEqual(par.lint_findings, [])
+        # One finding, the mark-to-market journal's ATTENTION line: the row
+        # is in neither the books nor the cash events, and whether it
+        # should be is the owner's ruling, which is pending (the backlog
+        # item on RBC's MKT journal, from the review of TJ-5668). Until
+        # then it is said on the console and to --lint, never certified
+        # as figure-free. The deposit, the withdrawal and the transfer
+        # leave none.
+        [finding] = par.lint_findings
+        self.assertIn("line 5: March 12, 2024 Other - qty=0 value=425.3 CAD 'MKT - MARK TO "
+                      "MARKET': a mark-to-market cash journal is in neither the books nor "
+                      "the account's cash events", finding)
+        self.assertEqual([ln for ln in err.splitlines()
+                          if ln.startswith("warning: ATTENTION:")],
+                         [f"warning: ATTENTION: {par._fname}: {finding}"])
 
     def test_unclassified_row_with_cash_is_loud_and_fails_lint(self):
         body = row("March 15, 2024", "Fancy New Thing", "ZZZ", "", "", "", "12.00",

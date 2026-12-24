@@ -81,8 +81,13 @@ class TestExportRemoved(unittest.TestCase):
             with contextlib.redirect_stdout(out):
                 pipeline_stages._sweep_retired_exports(root / "reports")
             left = sorted(p.name for p in ex.iterdir())
+            kept = sorted(p.name for p in (root / "work" / "kept").iterdir())
         self.assertEqual(left, ["my_notes.txt"])
-        self.assertIn("removed 4 old watchlist file(s)", out.getvalue())
+        # No record shows taxjson wrote them: moved aside, never removed
+        # (TJ-6194).
+        self.assertEqual(kept, ["AAll_TV.txt", "ALong_TV.txt",
+                                "AOptionsLong_TV.txt", "AOptionsShort_TV.txt"])
+        self.assertIn("moved 4 old watchlist file(s)", out.getvalue())
 
 
 if __name__ == "__main__":

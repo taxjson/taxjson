@@ -6,7 +6,8 @@ filing commands in the same folder refused them.
 The demo project (`tjs init --demo`), run once; its last full run's record
 then names other code (a made-up fingerprint), or none (an older taxjson
 wrote it). `tjs gains` and `tjs sell-check` say so on stderr, by the filing
-commands' rule and words, exit 0, and print the same figures (`--json` too);
+commands' rule and words, exit 0, and print the same figures (`--json` too,
+whose `books_state` says it as well: TJ-5722);
 `tjs sum` refuses as before; the checklist's run-clean step names it; a
 `tjs run` clears it. Every checklist Ctx the commands build hands the
 running taxjson's fingerprint in (lib may not import the pipeline): a Ctx
@@ -80,8 +81,18 @@ class TestViewsWarnOnBooksAnotherTaxjsonBuilt(unittest.TestCase):
                 for argv, (out, err) in after.items():
                     self.assertIn("these books are not the clean result", err, argv)
                     self.assertIn(f"- {BUILT_BY_OTHER_CODE}", err, argv)
-                    self.assertEqual(out, before[argv][0], argv)
-                json.loads(after[("gains", "--json")][0])
+                    if "--json" not in argv:
+                        self.assertEqual(out, before[argv][0], argv)
+                # The document: the same figures, and the warning's problem
+                # in `books_state` (clean before: TJ-5722).
+                was = json.loads(before[("gains", "--json")][0])
+                now = json.loads(after[("gains", "--json")][0])
+                self.assertEqual(was.pop("books_state"), {"clean": True, "problems": []})
+                self.assertEqual(now.pop("books_state"),
+                                 {"clean": False, "problems": [
+                                     {"kind": "built-by-other-code",
+                                      "text": BUILT_BY_OTHER_CODE}]})
+                self.assertEqual(now, was)
 
     def test_shown_to_a_person_the_headline_names_it(self):
         self._code(_OTHER_CODE)

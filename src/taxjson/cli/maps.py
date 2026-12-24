@@ -2,19 +2,23 @@
 import argparse
 import sys
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 
 from taxjson.project.toml_io import read_toml
 from taxjson.lib import out as _o
 from taxjson.lib import project_layout as _PL
 from taxjson.lib.command_log import ask as _ask_logged
 
+from taxjson.cli.books_checks import (_refuse_stale_write, _warn_run_state,
+                                     _warn_years_run_state, note_books)
 from taxjson.cli.common import _raise_requirements, _shared_inputs_note
 from taxjson.pipeline.config import _config_shown, load_config, load_settings
 from taxjson.pipeline.messages import (
     _details, _die, _die_input, _out_wrap, _PROG, _say,
 )
-from taxjson.pipeline.sanity import _json_out
+from taxjson.lib.json_contract import said_by
+from taxjson.lib.json_out import json_out
+from taxjson.lib.exit_codes import EXIT_FAILURE
 
 
 def cmd_ticker_map(args: argparse.Namespace) -> None:
@@ -27,7 +31,10 @@ def cmd_ticker_map(args: argparse.Namespace) -> None:
     to ticker.map (one by one on a terminal: y/n/q, and for a pair to
     verify t/d/s/q; --all: every evidence line, never a pair to
     verify), a comment line above each, never a line the map already
-    answers, through safe_write with a backup of the old file."""
+    answers, through safe_write with a backup of the old file. On books
+    older than the inputs --write is refused (exit 1, nothing written),
+    as every write flag that carries the books' data is (BOOKS_STATE
+    `write`: the owner's decision of 2026-12-09, backlog TJ-5854)."""
     from taxjson.lib import ticker_map_suggest as TS
     from taxjson.lib.out import Doc
     root = Path(args.dir).resolve()
@@ -35,12 +42,24 @@ def cmd_ticker_map(args: argparse.Namespace) -> None:
         _die_input("ticker-map: say what to do: --suggest lists the "
                    "ticker.map lines the last run suggested",
                    "`tjs ticker-map --suggest --write` appends them.")
-    load_config(root)
+    cfg = load_config(root)
     from taxjson.lib.clean import no_books
     missing = no_books(root / "work")
     if missing:
         _die(f"{missing} — run `tjs run` first",
              "The suggestions come from the run's messages.")
+    # --write appends the last run's suggestions to ticker.map, and a line
+    # there changes the next run's books: refused on books older than the
+    # inputs, alone, before any output (TJ-5854). A change of the map
+    # itself does not count, by hand or by an earlier --write (the
+    # suggestions are matched against the map as it is now), as
+    # find-missing-history's files.
+    if args.write:
+        _refuse_stale_write("ticker-map", "write", root, cfg,
+                            "The lines would be the last run's suggestions from them")
+    # The suggestions and the unused rules are the books' (cli/books_state:
+    # a warn entry, TJ-5664): the run-state banner on stderr, --json kept.
+    note_books(args, _warn_run_state(root, cfg))
     offer, skipped = TS.pending(root)
     # The listing pairs the map does not answer (MAP-GAP): to verify,
     # asked on a terminal, never added by --all.
@@ -86,7 +105,7 @@ def cmd_ticker_map(args: argparse.Namespace) -> None:
         # append; `verify`: the pairs only you can answer (TOBASE or its
         # `alternative`) — apart, so a script appending every suggestion
         # never writes an unproven TOBASE.
-        _json_out({"suggestions": [s.record() for s in offer],
+        json_out({"suggestions": [s.record() for s in offer],
                    "verify": [s.record() for s in verify],
                    "skipped": [dict(s.record(), why=w, by=(
                        "suggestion" if TS.covered_by_suggestion(w)
@@ -96,7 +115,7 @@ def cmd_ticker_map(args: argparse.Namespace) -> None:
                                 "tobase": c.where} for c in tob_covered],
                    "unused_unread": list(unread),
                    "map_gap_unread": list(gap_unread)},
-                  schema="ticker-map --suggest")
+                  schema="ticker-map --suggest", said=said_by(args))
         if not args.write:
             return
     elif not args.write or not (offer or (verify and interactive)
@@ -423,35 +442,21 @@ def cmd_format_map(args: argparse.Namespace) -> None:
     if tm.is_dir():
         _die_input(f"{tm} is a directory, not a file")
     text, res = _format_map_read(tm, read_text_utf8, format_map, FormatError, prog)
-    # Where each moved RENAME goes (a .tt RENAME applies to every account
-    # of its kind holding the old symbol), and whether the run would book
-    # the same events after the move (lib/rename_migration.plan_migration).
     from taxjson.lib import dated_events as DE, rename_migration as RMG
     plan = RMG.MigrationPlan()
     pending = res.migration_pending
     if args.check:
         _format_map_check(res, pending, prog)
         return
-    if res.moved:
-        cfg = load_config(root)
-        accounts = cfg.get("accounts") or {}
-        if not accounts:
-            _die_input("ticker.map's dated RENAME lines move to an "
-                       "account's .tt file, and taxjson.toml has no "
-                       "account", "Nothing was written.")
-        plan = RMG.plan_migration(root, accounts, text, res.moved)
-        if plan.refused:
-            _die_input("moving ticker.map's dated RENAME lines to .tt "
-                       "files would change the books — nothing was "
-                       "written",
-                       *[f"- {m}" for m in plan.refused],
-                       *[f"- {m}" for m in plan.twins],
-                       "Make the map line and the .tt line(s) of each "
-                       "change say the same (or delete one), run "
-                       "`tjs run`, then format the map again. An "
-                       "account without books yet (no work/<account>_"
-                       "base.json) is compared on every change of its "
-                       "kind: run `tjs run` first.")
+    if res.moved or res.journals:
+        accounts = _format_map_accounts(root) if res.moved else {}
+        # The move reads the books (the accounts that hold each symbol, the
+        # events they book), and a legacy JOURNAL line's advice the last
+        # run's holdings (`_journal_gaps`): their state is said and marked,
+        # never refused (backlog TJ-5821, TJ-5850).
+        note_books(args, _warn_years_run_state([root], root))
+        if res.moved:
+            plan = _format_map_plan(root, accounts, text, res)
     doc = _o.Doc(exact=True, width_=0, live=True)
     if not res.changed and not pending:
         doc.line("ticker.map is already formatted.")
@@ -563,6 +568,42 @@ def _format_map_read(tm: Path, read_text_utf8: Any, format_map: Any, FormatError
     return text, res
 
 
+def _format_map_accounts(root: Path) -> Dict[str, Any]:
+    """tjs format-map: the accounts whose .tt files ticker.map's dated
+    RENAME lines move to; a taxjson.toml with none stops it (exit 2,
+    nothing written)."""
+    accounts = load_config(root).get("accounts") or {}
+    if not accounts:
+        _die_input("ticker.map's dated RENAME lines move to an "
+                   "account's .tt file, and taxjson.toml has no "
+                   "account", "Nothing was written.")
+    return accounts
+
+
+def _format_map_plan(root: Path, accounts: Dict[str, Any], text: str, res: Any) -> Any:
+    """tjs format-map: where each moved RENAME goes (a .tt RENAME applies
+    to every account of its kind holding the old symbol), and whether the
+    run would book the same events after the move
+    (lib/rename_migration.plan_migration); a move that would change them
+    stops the command (exit 2, nothing written). After the check of the
+    books it reads (`cmd_format_map`)."""
+    from taxjson.lib import rename_migration as RMG
+    plan = RMG.plan_migration(root, accounts, text, res.moved)
+    if plan.refused:
+        _die_input("moving ticker.map's dated RENAME lines to .tt "
+                   "files would change the books — nothing was "
+                   "written",
+                   *[f"- {m}" for m in plan.refused],
+                   *[f"- {m}" for m in plan.twins],
+                   "Make the map line and the .tt line(s) of each "
+                   "change say the same (or delete one), run "
+                   "`tjs run`, then format the map again. An "
+                   "account without books yet (no work/<account>_"
+                   "base.json) is compared on every change of its "
+                   "kind: run `tjs run` first.")
+    return plan
+
+
 def _format_map_check(res: Any, pending: Any, prog: str) -> None:
     """tjs format-map --check: a warning while dated events wait to
     migrate or the map is not formatted, or the line saying it is; a
@@ -588,7 +629,7 @@ def _format_map_check(res: Any, pending: Any, prog: str) -> None:
              f"{len(res.problems)} problem(s), listed above",
              "Fix each line, then check again.", prog=prog)
     if pending or res.changed or res.problems:
-        sys.exit(1)
+        sys.exit(EXIT_FAILURE)
 
 
 def _format_map_tt_texts(plan: Any, root: Path, read_text_utf8: Any, DE: Any
@@ -708,7 +749,9 @@ def _journal_gaps(root: Path, map_text: str,
     """(account, FROM, TO, qty) for each legacy JOURNAL pair a format-map
     migration rewrites whose listings the last run's holdings
     (reports/<acct>_holdings.toml) show with opposite signs: the long one
-    is FROM, the quantity the smaller of the two."""
+    is FROM, the quantity the smaller of the two. The command checks the
+    books before (`cmd_format_map`: a quantity from books older than the
+    inputs is said under the warning, backlog TJ-5850)."""
     if not res.journals:
         return []
     from taxjson.lib.ticker_map_rules import _parse_map_text
@@ -798,7 +841,7 @@ def cmd_update_tobase_map(args: argparse.Namespace) -> None:
     (lib/country COMMAND_COUNTRY)."""
     from taxjson.lib import tobase_map as TB
     from taxjson.lib.safe_write import write_user_file
-    from taxjson.lib.ticker_map_suggest import books_symbols
+    from taxjson.lib.ticker_map_suggest import book_source_files, books_symbols
     root = Path(args.dir).resolve()
     if not _PL.has_config(root):
         root = _tobase_root_year(root, args.json)
@@ -816,9 +859,15 @@ def cmd_update_tobase_map(args: argparse.Namespace) -> None:
     _yrs_text = ", ".join(p.name for p in readers)
     boundary = root.parent if shared else root
     master = TB.load_master()
+    # The books of every year it reads, each checked (backlog TJ-5804): a
+    # warning, no refusal, since what --write writes reads none of them.
+    note_books(args, _warn_years_run_state(readers, root, str(args.dir)))
     books: Set[str] = set()
+    unread: List[str] = []
     for _r in readers:
-        books |= books_symbols(_r)
+        _miss: List[str] = []
+        books |= books_symbols(_r, _miss)
+        unread += [f"{_r.name}/{m}" if len(readers) > 1 else m for m in _miss]
     tm = _PL.ticker_map_path(root)
     from taxjson.lib.cli_diag import read_text_utf8
     ticker_text = read_text_utf8(tm) if tm.is_file() else ""
@@ -844,14 +893,18 @@ def cmd_update_tobase_map(args: argparse.Namespace) -> None:
     head = (f"The installed interlisted master (generated "
             f"{master.generated}): {nsec} Canadian securities, {exch} with "
             f"a US exchange listing, {otc} with OTC listings only.")
-    no_run = not books
+    # Built or not by the books themselves (the run's source books in
+    # work/), never by the symbols, which the holdings files add to: a
+    # positions file listed before any run named symbols of no book (the
+    # review of TJ-5851); each year's, the years with none named (TJ-5875).
+    read = _BooksRead.of(readers, book_source_files, unread)
     if tob is None:
         text = TB.render(master, shared=shared)
         n_lines = sum(1 for ln in text.splitlines()
                       if ln.split("#", 1)[0].strip())
         changes = TB.books_changes(master, books, ticker_text)
         ov = TB.compute_overlay(ticker_text, TB.parse_tobase(text), True)
-        _tobase_map_first_report(args, master, n_lines, changes, ov, _det, head, no_run)
+        _tobase_map_first_report(args, master, n_lines, changes, ov, _det, head, read)
         if not args.write:
             if not args.json and not _det:
                 doc.line(_act("Nothing written: create tobase.map, then "
@@ -885,9 +938,9 @@ def cmd_update_tobase_map(args: argparse.Namespace) -> None:
         write_user_file(tm, init_template(), root, backup=False)
         made_map = True
     if args.json:
-        _tobase_map_update_json(master, plan, in_books, made_map, args)
+        _tobase_map_update_json(master, plan, in_books, made_map, args, read)
     else:
-        _tobase_map_update_text(_det, head, plan, master, in_books, _act, TB)
+        _tobase_map_update_text(_det, head, plan, master, in_books, _act, TB, read)
     stale = plan.old_stamp != plan.new_stamp
     if not args.write:
         if (plan.changes or stale) and not args.json and not _det:
@@ -916,23 +969,65 @@ def cmd_update_tobase_map(args: argparse.Namespace) -> None:
     _raise_requirements(root, dirs=readers, quiet=args.json)
 
 
+class _BooksRead(NamedTuple):
+    """What `tjs update-tobase-map` read of the books of the years that read
+    its tobase.map (backlog TJ-5875): `built`, every year's books built (True),
+    none (False: the lists are null, TJ-5851) or some (None); `not_built`,
+    the year folders with none (their symbols are in no list); `unread`, the
+    source books it could not read (lib/ticker_map_suggest `books_symbols`:
+    the lists are short of their symbols)."""
+    built: Optional[bool]
+    not_built: List[str]
+    unread: List[str]
+
+    @classmethod
+    def of(cls, readers: List[Path], sources: Callable[[Path], Any],
+           unread: List[str]) -> "_BooksRead":
+        missing = [r.name for r in readers if not sources(r)]
+        built = (True if not missing else False if len(missing) == len(readers) else None)
+        return cls(built, missing, list(unread))
+
+    def doc(self) -> Dict[str, Any]:
+        """The document's keys for it."""
+        return {"books_built": self.built, "books_not_built": list(self.not_built),
+                "books_unread": list(self.unread)}
+
+    def lines(self) -> List[str]:
+        """The text's sentences for it, when some books are not read: the
+        years not built (some only: none built is said apart), the books
+        not read."""
+        out = []
+        if self.built is None:
+            out.append(f"The books of {', '.join(self.not_built)} are not built yet (`tjs "
+                       f"run` there): their symbols are not among those named here.")
+        if self.unread:
+            out.append(f"Could not read {', '.join(self.unread)}: its symbols are not "
+                       f"among those named here (`tjs run` builds it again).")
+        return out
+
+
 def _tobase_map_first_report(args: argparse.Namespace, master: Any, n_lines: int,
                               changes: Any, ov: Any, _det: bool, head: str,
-                              no_run: bool) -> None:
+                              read: _BooksRead) -> None:
     """tjs update-tobase-map with no tobase.map yet: the JSON form, or
     the text: how many pair lines a new file would hold, which of them
-    change these books (or that the books are not built yet), and the
-    pairs ticker.map decides otherwise."""
+    change these books (or that the books are not built yet: `books_built`
+    false and `changes_books` null, never an empty list read from no
+    books; the owner's decision of 2026-12-09, backlog TJ-5851), and the
+    pairs ticker.map decides otherwise; each year's books built or not, and
+    the books it could not read (`read`, TJ-5875)."""
+    no_run = read.built is False
     doc = _o.Doc(exact=True, width_=0, live=True)
     if args.json:
-        _json_out({"exists": False,
+        json_out({"exists": False,
                    "master_generated": master.generated,
                    "lines": n_lines,
-                   "changes_books": [{"line": g.rule, "how": how}
-                                     for g, how in changes],
+                   **read.doc(),
+                   "changes_books": None if no_run else [
+                       {"line": g.rule, "how": how} for g, how in changes],
                    "ticker_map_decides": [{"line": r, "why": w}
                                           for r, w in ov.overridden],
-                   "written": bool(args.write)}, schema="update-tobase-map")
+                   "written": bool(args.write)}, schema="update-tobase-map", said=said_by(args))
     else:
         if _det:
             for _ln in _out_wrap(head):
@@ -946,6 +1041,11 @@ def _tobase_map_first_report(args: argparse.Namespace, master: Any, n_lines: int
                     "The books are not built yet (`tjs run`): "
                     "what the pairs change in them cannot be shown."):
                 doc.line(_ln)
+        for _s in read.lines():
+            for _ln in _out_wrap(_s):
+                doc.line(_ln)
+        if no_run:
+            pass                # (said above: nothing to list)
         elif changes:
             doc.line(f"{len(changes)} of them change these books (read "
                      f"over their full history, every year the exports "
@@ -974,17 +1074,20 @@ def _tobase_map_first_report(args: argparse.Namespace, master: Any, n_lines: int
 
 
 def _tobase_map_update_json(master: Any, plan: Any, in_books: List[Any], made_map: bool,
-                            args: argparse.Namespace) -> None:
+                            args: argparse.Namespace, read: _BooksRead) -> None:
     """tjs update-tobase-map --json, a tobase.map there: what the
     installed master changes in it, line by line, and whether it is
-    written."""
-    _json_out({
+    written. With no books built `added_in_books` is null and `books_built`
+    false (TJ-5851); with some, `books_built` null and the years with none in
+    `books_not_built`; the books it could not read in `books_unread` (TJ-5875)."""
+    json_out({
         "exists": True,
         "master_generated": master.generated,
         "file_master_generated": plan.old_stamp or None,
+        **read.doc(),
         "added": [{"line": g.rule, "figi": g.figi,
                    "section": g.section.strip("#- ")} for g in plan.added],
-        "added_in_books": [g.rule for g in in_books],
+        "added_in_books": None if read.built is False else [g.rule for g in in_books],
         "ended": [{"line": ln.rule, "until": g.until} for ln, g in
                   plan.ended],
         "retracted": [{"line": ln.rule, "why": w}
@@ -1007,12 +1110,12 @@ def _tobase_map_update_json(master: Any, plan: Any, in_books: List[Any], made_ma
         "written": bool(args.write and (plan.changes or
                                         plan.old_stamp !=
                                         plan.new_stamp))},
-              schema="update-tobase-map")
+              schema="update-tobase-map", said=said_by(args))
 
 
 def _tobase_map_update_text(_det: bool, head: str, plan: Any, master: Any,
-                            in_books: List[Any], _act: Callable[..., str], TB: Any
-                            ) -> None:
+                            in_books: List[Any], _act: Callable[..., str], TB: Any,
+                            read: _BooksRead) -> None:
     """tjs update-tobase-map, a tobase.map there: the master it was made
     from, the lines added (those naming a symbol of these books first),
     ended, retracted, edited, kept and removed, each ticker change, the
@@ -1029,6 +1132,15 @@ def _tobase_map_update_text(_det: bool, head: str, plan: Any, master: Any,
                  + (" (new interlistings or listings)" if _det else "")
                  + (f"; {len(in_books)} name a symbol of "
                                  f"these books:" if in_books else "."))
+        if read.built is False:
+            # (TJ-5851: never "none of them" read from no books)
+            for _ln in _out_wrap("The books are not built yet (`tjs run`): "
+                                 "which of them name a symbol of the books "
+                                 "cannot be shown."):
+                doc.line(_ln)
+        for _s in read.lines():
+            for _ln in _out_wrap(_s):
+                doc.line(_ln)
         for g in in_books:
             doc.line(f"  + {g.rule}")
         if len(plan.added) <= 30:

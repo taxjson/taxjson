@@ -92,8 +92,10 @@ class TestUnknownTypes(unittest.TestCase):
             _BUY + "a3,2025-06-03 12:00:00 UTC,Airdrop,ETH,0.1,CAD,"
                    "$3400.00,$340.00,$340.00,$0.00,\n")
         self.assertEqual(len(tx), 1)
-        self.assertIn("warning: UNBOOKED: Coinbase", err)
-        self.assertIn("Airdrop x1", err)
+        # One line a row, named by its key first (TJ-5652), then its
+        # date, type and amount (TJ-5663).
+        self.assertRegex(err, r"warning: UNBOOKED: \[row=cb_2025\.csv:4:[0-9a-f]{16}\] "
+                              r"2025-06-03 Airdrop 0\.1 ETH: a Coinbase row of type 'Airdrop'")
         self.assertTrue(parser.lint_findings)
 
     def test_known_non_event_is_not_unbooked(self):

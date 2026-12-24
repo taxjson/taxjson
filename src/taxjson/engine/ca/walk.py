@@ -11,7 +11,9 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 from datetime import datetime
 
-from taxjson.lib.corporate_timeline import event_sort_key
+from taxjson.lib.corporate_timeline import (
+    DELIVERED_RATIOS, event_sort_key, split_in_settle_lag, split_ratios_close,
+)
 from decimal import Decimal
 
 from taxjson.lib.numeric import D
@@ -33,6 +35,12 @@ from taxjson.engine.consts import (
 )
 from taxjson.engine.journal import _opening_source, _is_listing_journal
 from taxjson.engine.rows import _currency_mismatch_advice
+# The empty split's country-neutral parts (both walks' word, TJ-5970); `splits_given` is
+# the memo's record (`SPLITS_GIVEN`), which `compute_gains` takes from here.
+from taxjson.engine.split_word import (
+    _hand_row, _listing_root, _same_split, split_dest, split_key, split_on_nothing_text,
+    splits_given as splits_given,
+)
 from taxjson.engine.ca.pools import _pools_copy, pool_is_flat
 from taxjson.engine.ca.run_helpers import (
     _futures_names, _ca_short_lot_open, _ca_open_short_option, _ca_walk_date, _ca_stock_short_key,
@@ -567,11 +575,14 @@ def _walk_split(*, is_other_scope: bool, it: _CanadaIteration, pool: AcbPool, qt
     _SHORT_SFX, _ = _futures_names()
     _carried = False
     if not is_other_scope:
+        if it.iteration == 0 and run.pool_words:    # (each pass walks the book: said once)
+            _first_pass_split_word(it, run, pool, symbol, qty, tx)
+            _say_folded_delivery(it, pool, symbol, qty, tx)
         pool.split(qty)
         # A marked short's own pool (TJ-0721) splits
         # and follows a rename with the shares.
         _tgt = (tx.symbol_new or '').strip() or symbol
-        it._msr.split(symbol, _tgt, qty)
+        it._msr.split(symbol, _tgt, qty, tx)
         _carried = _split_short_pool(it.global_pools, symbol + _SHORT_SFX,
                                      _tgt + _SHORT_SFX, qty, symbol, _tgt)
     # Rename the pool when symbol_new is set and differs
@@ -602,6 +613,173 @@ def _walk_split(*, is_other_scope: bool, it: _CanadaIteration, pool: AcbPool, qt
                     f"# {tx.date} SPLIT-RENAME {symbol}→{target_symbol} "
                     f"ratio={qty:.6g} | pool moved to new ticker")
     return (it.global_pools[target_symbol], target_symbol) if renamed else (pool, symbol)
+
+
+# The first pass's taxable SPLIT rows that met units, on the run's evidence memo (`run._ev_memo`):
+# (root, listing, date, ratio, where it renames to, the person's line or not, its walk position)
+# each; `_same_split_met` reads them.
+_SPLIT_MET = '_split_met'
+# The memo's SPLIT rows of the taxable book as given, before CA-CORP-12 keeps one copy of a
+# split (`splits_given`, recorded by `compute_gains`): which account's export row or line books
+# a split on which listing, whichever copy the walk kept.
+SPLITS_GIVEN = '_splits_given'
+
+
+def _held_under_root(it: _CanadaIteration, symbol: str) -> Dict[str, Set[str]]:
+    """{listing: its sides} of each other share listing of `symbol`'s root (`_listing_root`)
+    whose pool or short pool holds units as the walk stands (`pool_is_flat`): 'long' for
+    units held, 'short' for units owed."""
+    sfx, _ = _futures_names()
+    root = _listing_root(symbol)
+    held: Dict[str, Set[str]] = {}
+    for key, p in it.global_pools.items():
+        base = key[:-len(sfx)] if key.endswith(sfx) else key
+        if _listing_root(base) == root and not pool_is_flat(base, p.qty, p.total_cost):
+            held.setdefault(base, set()).add('long' if p.qty > 0 else 'short')
+    return held
+
+
+def _split_redenominates(it: _CanadaIteration, run: _CanadaRun, tx: TaxTransaction) -> bool:
+    """Whether a taxable trade of the split's symbol was executed before it and settles after
+    it: the prepare re-denominated it through the split (`split_in_settle_lag`, on the split's
+    sort date, as `CanadaTaxRules._prepare` reads it), so the split takes effect on those units
+    with the pool empty at its place."""
+    day = tx.date_settle or tx.date
+    return any(t.action in ('BUYSELL', 'ASSIGN') and t.symbol == tx.symbol
+               and t.id not in run.sheltered_ids and t.id not in run.affiliated_ids
+               and split_in_settle_lag(t.date, t.time, t.date_settle, day, tx.time)
+               for t in it.current_tx_list)
+
+
+def _trade_between(it: _CanadaIteration, run: _CanadaRun, listing: str, a: int, b: int) -> bool:
+    """Whether a taxable trade of `listing` is walked between the rows at positions `a` and `b`
+    (`_pos`, either order)."""
+    lo, hi = min(a, b), max(a, b)
+    return any(t.action in ('BUYSELL', 'ASSIGN') and t.symbol == listing
+               and t.id not in run.sheltered_ids and t.id not in run.affiliated_ids
+               and lo < it._pos.get(id(t), -1) < hi for t in it.current_tx_list)
+
+
+def _same_split_met(it: _CanadaIteration, run: _CanadaRun, tx: TaxTransaction, symbol: str,
+                    ratio: float, held: Dict[str, Set[str]]) -> List[Tuple[str, bool]]:
+    """(listing, the person's line or not: `_hand_row`) of each other taxable row
+    that books the same split (`_same_split`) on another listing of the ticker root, where it
+    meets units: one walked before this row as the first pass recorded it (`_SPLIT_MET`), one
+    still to come on a listing that holds units now (`held`). A registered or affiliated
+    account's row is not the taxable pool's. Not the person's line with a taxable trade of
+    its listing walked between it and this row (`_trade_between`): a line off the split's day
+    books that trade on the wrong side of the split, so it neither answers nor books it. The
+    person's line answers the warning; any such row says the split is booked there
+    (`_say_split_on_nothing`)."""
+    me = split_key(tx, symbol, ratio)
+    root = _listing_root(symbol)
+    here = it._pos.get(id(tx), -1)
+    rows = [(r_sym, hand, pos) for r_root, r_sym, r_day, r_ratio, r_new, hand, pos
+            in run._ev_memo.get(_SPLIT_MET, ())
+            if r_root == root and r_sym != symbol and _same_split((r_day, r_ratio, r_new), me)]
+    rows += [(t.symbol, _hand_row(t), it._pos.get(id(t), -1))
+             for t in it.current_tx_list
+             if t.action == 'SPLIT' and t.symbol in held
+             and it._pos.get(id(t), -1) > here
+             and t.id not in run.sheltered_ids and t.id not in run.affiliated_ids
+             and _same_split(split_key(t, t.symbol, float(t.quantity or 0)), me)]
+    return [(s, hand) for s, hand, pos in rows
+            if not (hand and _trade_between(it, run, s, pos, here))]
+
+
+def _first_pass_split_word(it: _CanadaIteration, run: _CanadaRun, pool: AcbPool, symbol: str,
+                           ratio: float, tx: TaxTransaction) -> None:
+    """A taxable SPLIT row on the walk's first pass, before it scales the pool, in a walk that
+    books the taxable pool (`run.pool_words`, read by `_walk_split`): one that meets units is
+    recorded (`_SPLIT_MET`, for `_same_split_met`); one that meets none is said
+    (`_say_split_on_nothing`), unless a trade is re-denominated through it
+    (`_split_redenominates`) or the person's own line books the same split where it meets
+    units. An option series' row (an adjustment of a series closed before it) and a ratio of
+    1 (a pure rename scales nothing by design) are neither."""
+    if is_option_symbol(symbol) or split_ratios_close(ratio, 1.0):
+        return
+    sfx, _ = _futures_names()
+    short = it.global_pools.get(symbol + sfx)
+    if not pool_is_flat(symbol, pool.qty, pool.total_cost) or (
+            short is not None and not pool_is_flat(symbol, short.qty, short.total_cost)):
+        run._ev_memo.setdefault(_SPLIT_MET, []).append(
+            (_listing_root(symbol), symbol, tx.date, ratio,
+             split_dest(symbol, tx.symbol_new), _hand_row(tx),
+             it._pos.get(id(tx), -1)))
+        return
+    held = _held_under_root(it, symbol)
+    same = _same_split_met(it, run, tx, symbol, ratio, held)
+    listings = {s for s, _h in same}
+    # This account's rows as given (CA-CORP-12 may have kept another copy): its own line on a
+    # listing where the split is booked answers, unless its export's row books it there too:
+    # then the line would silence the warning while this row's units stay missing (the
+    # owner's rule: nothing silent while units are missing; backlog TJ-5945).
+    me = split_key(tx, symbol, ratio)
+    mine = [(s, hand) for s, acct, d, r, n, hand in run._ev_memo.get(SPLITS_GIVEN, ())
+            if acct == tx.account and s in listings and _same_split((d, r, n), me)]
+    exported = {s for s, hand in mine if not hand}
+    if not _split_redenominates(it, run, tx) and not {s for s, hand in mine if hand} - exported:
+        several = len({t.account for t in it.current_tx_list if t.id in run.taxable_ids}) > 1
+        broker = {s for s, hand in same if not hand} | exported
+        _say_split_on_nothing(run, symbol, ratio, tx, held, (exported, listings - exported,
+                                                              broker), several)
+
+
+def _say_folded_delivery(it: _CanadaIteration, pool: AcbPool, symbol: str, ratio: float,
+                         tx: TaxTransaction) -> None:
+    """A merger folded at the holdings-weighted ratio (engine/splits `_folded_row`, whose row keeps
+    each account's delivered ratio): the pool's delivery, its units at that ratio, against the
+    accounts', each taxable account's position as the walk holds it (`_MarkedShortRouter.long`:
+    an unmarked sale nets in it, a marked short is apart; a split at the merger's moment already
+    applied) at its own ratio. Shares the pool receives that no account does are said, never
+    silent (backlog TJ-6087), with the cause where the walk sees it: the accounts' longs net of
+    their shorts weigh the row's ratio exactly. Silent where an account holding the shares has no
+    row of its own: its delivery is unknown (the weights take the first row's ratio)."""
+    own_r = getattr(tx, DELIVERED_RATIOS, None)
+    eps = pool_qty_eps(symbol, pool.qty)
+    pos = {k[1]: q for k, q in it._msr.long.items() if k[0] == symbol and abs(q) > eps}
+    if own_r is None or any(a not in own_r for a in pos):
+        return
+    gives = sum(q * own_r[a] for a, q in pos.items())
+    off = pool.qty * ratio - gives
+    if abs(off) <= pool_qty_eps(symbol, gives):
+        return
+    marked = {k[1]: q for k, q in it._msr.short.items() if k[0] == symbol and abs(q) > eps}
+    short = {a: marked.get(a, 0.0) + max(-pos.get(a, 0.0), 0.0) for a in set(pos) | set(marked)}
+    short = {a: q for a, q in short.items() if q > eps}
+    net = {a: pos.get(a, 0.0) - marked.get(a, 0.0) for a in pos}
+    net = {a: q for a, q in net.items() if q > eps}
+    weighed = sum(q * own_r[a] for a, q in net.items()) / sum(net.values()) if net else 0.0
+    new = tx.symbol_new or symbol
+    each = ", ".join(f"{a} {q:g} at {own_r[a]:g}" for a, q in sorted(pos.items()))
+    said = (f"warning: ATTENTION: merger: {symbol} to {new} on {tx.date}: the pool receives "
+            f"{pool.qty * ratio:g} {new} ({pool.qty:g} {symbol} at the weighted ratio {ratio:.6g}) "
+            f"where the taxable accounts' positions give {gives:g} ({each}): ")
+    then = (f". The books' {new} after it are off by {abs(off):g}, and the gains of its sales "
+            f"with them")
+    if short and split_ratios_close(weighed, ratio):
+        emit_line(said + ", ".join(f"{a} was short {q:g} {symbol}" for a, q in sorted(short.items()))
+                  + ", and the ratio's weights count each account's long net of its short" + then
+                  + ": `tjs sanity` shows the holdings against the broker's; report those sales "
+                    "by hand.")
+        return
+    emit_line(said + "the ratio's weights count other units than these positions" + then
+              + f": check each account's {symbol} rows before the merger against its statement (a "
+                "transfer in with no cost weighs in the ratio and is not booked); where they agree, "
+                "`tjs sanity` shows the holdings against the broker's: report those sales by hand.")
+
+
+def _say_split_on_nothing(run: _CanadaRun, symbol: str, ratio: float, tx: TaxTransaction,
+                          held: Dict[str, Set[str]], booked: Tuple[Set[str], Set[str], Set[str]],
+                          several: bool) -> None:
+    """The word of a taxable SPLIT row that finds no units of its symbol held, long or
+    short (backlog TJ-5945, TJ-5946), in the words both engines share
+    (engine/split_word `split_on_nothing_text`): the day the pool is read at is the row's
+    settle date when it has one (`get_sort_date`), and a split after a sell-out is still
+    read by the superficial-loss rule within 30 days of a loss."""
+    read = str(run.get_sort_date(tx) or tx.date)[:10]
+    emit_line(split_on_nothing_text(symbol, ratio, tx, read, held, booked, several,
+                                    "within 30 days of a loss the superficial-loss rule"))
 
 
 def _split_short_pool(pools: PoolBook, key: str, target: str, ratio: float,

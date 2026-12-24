@@ -2,6 +2,7 @@
   "account": "crypto",
   "basis": "wash-adjusted",
   "gains": {
+    "assumed_withholding": [],
     "manual_rows": [],
     "option_fees": {
       "CAD": 0.0
@@ -58,7 +59,7 @@
       },
       "ETH": {
         "CAD": {
-          "cap": 322.29200000000003,
+          "cap": 322.292,
           "cost": 4148.557,
           "div": 23.5575,
           "hold_days": [
@@ -82,6 +83,7 @@
   },
   "generated_at": "<stamp>",
   "income": {
+    "assumed_withholding": [],
     "interest_paid_totals": {},
     "interest_totals": {},
     "missing_amount": [],

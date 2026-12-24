@@ -21,6 +21,8 @@ from tax_rules import rule
 from taxjson.rules import ids as R
 from _style import CapturedWidth
 import _paths
+from _support.ca_box18_split import write_split
+from _support.suite_projects import append_capital_gains_dividends as _cgd
 
 
 # Captured output (TAXJSON_WIDTH=0, as scripts/ci.sh runs the suite):
@@ -134,17 +136,8 @@ def _report_project(td):
         g("AAA.TO", "2025-08-01", 200.0), g("BBB.TO", "2025-09-01", 300.0)],
         summary={"year": "all", "tax_date_basis": "settle"})
     _cgd(root, ("ZZS.TO", ""), ("ZZT.TO", ""))
+    write_split(root, base_books=False)     # the run's split, as every view reads it
     return root
-
-
-def _cgd(root, *entries):
-    """[[capital_gains_dividends]] entries (symbol, account) for 2025,
-    amount "all", appended to taxjson.toml."""
-    with (root / "taxjson.toml").open("a") as f:
-        for sym, acct in entries:
-            f.write(f'\n[[capital_gains_dividends]]\nsymbol = "{sym}"\n'
-                    f'year = 2025\namount = "all"\n'
-                    + (f'account = "{acct}"\n' if acct else ""))
 
 
 class TestPrintedReportTotals(unittest.TestCase):
@@ -224,8 +217,9 @@ class TestUnreadableBooksStopTheView(unittest.TestCase):
     `gains` reads <acct>_raw_gains.json through _load_json_or_die
     (cmd_gains); A2-1604: the same die-on-unreadable load in
     _dist_adjust_rows (roc / roc-sum), _box18_split (divs-sum,
-    estimate, carryover) and cmd_option_boundary. A warn-and-continue load
-    made each answer from the readable part with exit 0.
+    estimate, carryover: the run's work/box18.json, TJ-5674) and
+    cmd_option_boundary. A warn-and-continue load made each answer from
+    the readable part with exit 0.
 
     Formerly: test_fix_a2_pins3_g6b.TestUnreadableBooksStopTheView"""
 
@@ -267,22 +261,23 @@ class TestUnreadableBooksStopTheView(unittest.TestCase):
         self.assertIn("work/cash_base.json", err.getvalue())
 
     @rule(R.CA_INC_06)
-    def test_box18_split_stops_on_a_truncated_native_book(self):
+    def test_box18_split_stops_on_a_truncated_split(self):
+        # The views read the run's split, never the native books (TJ-5674).
         from taxjson.cli import common as cli_common
         with tempfile.TemporaryDirectory() as td:
             root = self._proj(td)
             _doc(root / "work" / "margin_raw.json", [
                 _t("DIVIDEND", "2025-03-10", "ZZS.TO", net=60.0,
                    gross_amount=60.0, id="d1")])
-            (root / "work" / "cash_raw.json").write_text('{"transac')
             _cgd(root, ("ZZS.TO", "margin"))
+            write_split(root, base_books=False).write_text('{"rows": [')
             err = io.StringIO()
             with self.assertRaises(SystemExit) as cm, \
                     contextlib.redirect_stderr(err):
-                cli_common._box18_split(root)
+                cli_common._box18_split(root, refuse=False)
         # (exit 2, an input that cannot be read: backlog TJ-0596)
         self.assertEqual(cm.exception.code, 2)
-        self.assertIn("work/cash_raw.json", err.getvalue())
+        self.assertIn("work/box18.json", err.getvalue())
 
     def test_option_boundary_stops_on_a_truncated_base_book(self):
         with tempfile.TemporaryDirectory() as td:

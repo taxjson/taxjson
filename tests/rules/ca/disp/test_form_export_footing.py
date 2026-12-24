@@ -21,9 +21,11 @@ from tax_rules import rule
 from taxjson.rules import ids as R
 
 from taxjson.bin import taxjson_form_export as FE
+from taxjson.lib import filing_figures as FF
 from taxjson.lib import tax_forms
 from _style import CapturedWidth
 import _paths
+from _support.cli_inproc import tool_inproc
 from _support.filing_run_record import record_full_run
 
 
@@ -67,14 +69,7 @@ def ca(symbol, proceeds, cost, gain=None, disallowed=0.0, commission=0.0,
 
 
 def _main(argv):
-    out, err = io.StringIO(), io.StringIO()
-    rc = 0
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        try:
-            rc = FE.main(argv)
-        except SystemExit as e:
-            rc = e.code if isinstance(e.code, int) else 1
-    return rc, out.getvalue(), err.getvalue()
+    return tool_inproc(FE.main, argv)
 
 
 def _write(td, name, rows, **doc):
@@ -199,11 +194,11 @@ class TestScheduleThreeCells(unittest.TestCase):
     def test_filing_totals_acb_is_never_a_negative_residual(self):
         # net 9.02, fee 0.025 -> proceeds 9.045, outlays 0.025, gain 9.02
         rows = [ca(f"Z{i}.TO", 9.02, 0.0, fee=0.025) for i in range(3)]
-        t = FE.filing_totals(rows, 2025)
+        t = FF.filing_totals(rows, 2025)
         self.assertGreaterEqual(t["acb"], 0.0)
         self.assertAlmostEqual(t["proceeds"] - t["acb"] - t["outlays"],
                                t["gain"], places=6)
-        lines = FE.filing_lines(rows, 2025)
+        lines = FF.filing_lines(rows, 2025)
         self.assertGreaterEqual(lines[0]["acb"], 0.0)
 
     @rule(R.CA_DISP_08)
@@ -486,7 +481,7 @@ class TestDocstrings(unittest.TestCase):
         for line in doc.splitlines():
             if line.strip().startswith("taxjson-form-export --form"):
                 self.assertIn("--country", line)
-        self.assertNotIn("|amounts|", FE.filing_totals.__doc__)
+        self.assertNotIn("|amounts|", FF.filing_totals.__doc__)
 
 
 if __name__ == "__main__":

@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from taxjson.cli.common import _FROZEN_NOTE_PREFIX, _raise_requirements
-from taxjson.cli.file import (
+from taxjson.cli.freeze import (
     _config_rewrite_target, _FROZEN_NOTE_2, _gitignore_hides_filed_reports,
 )
 from taxjson.lib import project_layout as _PL

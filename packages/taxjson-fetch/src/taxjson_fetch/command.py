@@ -662,18 +662,21 @@ def _qt_merged(existing: str, new_csv: str
 _QT_DROPPED_SHOWN = 3     # dropped rows a message names; the rest counted
 
 
-def _qt_say_merged(say, name: str, added: int, downloaded: int,
+def _qt_say_merged(request, out: Path, added: int, downloaded: int,
                    blank: Dict[str, int], gone: List[str],
                    backup: Optional[Path] = None) -> None:
-    """What `tjs fetch` says of a merge into the file `name`: the rows
-    added, then the blank-Symbol rows it replaced (`symbol_filled`) or
-    left out (`gone`: each named, the first _QT_DROPPED_SHOWN), with the
-    file. `backup`: the copy of the file as it was; None on a dry run,
-    which says what it would do."""
+    """What `tjs fetch` says (`request.say`) of a merge into the file
+    `out`: the rows added, then the blank-Symbol rows it replaced
+    (`symbol_filled`) or left out (`gone`: each named, the first
+    _QT_DROPPED_SHOWN), with the file. `backup`: the copy of the file as
+    it was; None on a dry run, which says what it would do, and where
+    (`_dry_run_where`)."""
+    say, name = request.say, out.name
     would = backup is None
     if would:
         say(f"  would add {added} row(s) to {name} "
-            f"({downloaded} activities downloaded)")
+            f"({downloaded} activities downloaded)"
+            f"{_dry_run_where(request, out)}")
     else:
         say(f"  {name}: +{added} new row(s) ({downloaded} downloaded)")
     filled = blank["symbol_filled"]
@@ -917,7 +920,7 @@ def _row_date_in_window(first_field: str, start_iso: str,
 
 
 def _qt_trim_file(path: Path, start_iso: str, end_iso: str, number: str, *,
-                  backups: Optional[List[Path]] = None) -> int:
+                  backups: Optional[List[Path]] = None, dry: bool = False) -> int:
     """Rewrite a Questrade CSV keeping only rows dated OUTSIDE the
     fetch window (the fetched file owns the window — and nothing
     else) or belonging to ANOTHER Questrade account than `number`
@@ -926,7 +929,9 @@ def _qt_trim_file(path: Path, start_iso: str, end_iso: str, number: str, *,
     Account # column is refused (ValueError) rather than trimmed by
     date alone. The original is kept as <name>.bak (or the next free
     <name>.bakN; its path is appended to `backups`). Returns the number
-    of rows removed; unparseable rows are kept (safe side)."""
+    of rows removed; unparseable rows are kept (safe side). `dry`: the
+    same reading, refusals and count, nothing written (a dry run's
+    preview, `_qt_say_trim_preview`)."""
     import csv as _csv
     import io as _io
     # Decoded like the parser (A2-1040): a UTF-16 export read as UTF-8
@@ -960,7 +965,7 @@ def _qt_trim_file(path: Path, start_iso: str, end_iso: str, number: str, *,
                                 and _row_of_account(r, acol, number)
                                 and not _row_from_api(r, tcol))]
     removed = len(rows) - len(keep)
-    if removed:
+    if removed and not dry:
         # Never clobber an existing backup: a second --trim-overlap
         # run would replace the FULL original with the already-trimmed
         # copy, silently destroying the only copy of the trimmed rows.
@@ -1145,6 +1150,67 @@ def _run(request) -> Dict[str, Any]:
             return _run_locked(request)
 
 
+def _dry_run_where(request, path: Path) -> str:
+    """What a dry run's line adds of the file `path` it would write: that it
+    is in the exports folder every year's project shares (the request's
+    `shared_inputs`), its path from the project; else nothing. A real
+    write hands the file to the core (`_wrote`), which says the one note
+    of such a file; a dry run writes nothing to hand (TJ-5914)."""
+    if not getattr(request, "shared_inputs", False):
+        return ""
+    return (f", in the exports folder every year's project shares: "
+            f"{_shown(path, Path(request.root))}")
+
+
+def _qt_unusable_why(unusable: List[str]) -> str:
+    """Why a download holding activities the strict parser cannot read
+    (`F.qt_unusable_activities`) trims no manual export (TJ-0868)."""
+    return (f"{len(unusable)} downloaded activit"
+            f"{'y' if len(unusable) == 1 else 'ies'} cannot "
+            f"be read: " + "; ".join(unusable[:3])
+            + ("; ..." if len(unusable) > 3 else ""))
+
+
+def _qt_say_trim_preview(request, overlap: List[Tuple[Path, int]], acts,
+                         start_iso: str, end_iso: str, number: str) -> None:
+    """What a dry run says of each sibling export holding rows of the
+    fetched account inside the window (`overlap`): without --trim-overlap,
+    that it does; with it, the trim the fetch would make, by the same
+    checks and count (`_qt_trim_file` with `dry`; a download holding
+    activities the parser cannot read trims nothing, `_qt_unusable_why`),
+    the file named as the other dry runs name theirs (`_dry_run_where`: in
+    the exports folder every year's project shares, TJ-5933)."""
+    say, trim = request.say, getattr(request.args, "trim_overlap", False)
+    unusable = F.qt_unusable_activities(acts) if trim and overlap else []
+    for sib, n in overlap:
+        if not trim:
+            say(f"  note: {sib.name} has {n} row(s) inside "
+                f"the window (see --trim-overlap)")
+            continue
+        try:
+            if unusable:
+                raise ValueError(f"{sib.name}: would not be trimmed — "
+                                 f"{_qt_unusable_why(unusable)}")
+            cut = _qt_trim_file(sib, start_iso, end_iso, number, dry=True)
+        except ValueError as e:
+            say(f"  {e}")
+            continue
+        say(f"  would trim {cut} row(s) of {sib.name} inside the fetched "
+            f"window (the original kept as a .bak)"
+            f"{_dry_run_where(request, sib)}")
+
+
+def _wrote(request, path: Path) -> None:
+    """A download written under the request's `inputs`, or a manual export
+    there that --trim-overlap rewrote (TJ-5933), handed to the core
+    (FetchRequest `shared_write`): in exports every year's project
+    shares, it says the one note of such a file, naming the filed years
+    it does not reach (TJ-5914). An older core sends none."""
+    note = getattr(request, "shared_write", None)
+    if note is not None:
+        note(path)
+
+
 def _run_locked(request) -> Dict[str, Any]:
     """Download every account in request.accounts (each declares
     `brokerage = "questrade"` or `"ibkr_flex"`) into inputs/<account>/:
@@ -1155,8 +1221,10 @@ def _run_locked(request) -> Dict[str, Any]:
     the core's cmd_fetch, which is now the plugin dispatcher.
 
     `inputs/` is request.inputs: with `[settings] inputs_dir` the folder
-    of exports every year's project shares (said once: the download
-    applies to every year); an older core sends none (root/inputs)."""
+    of exports every year's project shares; an older core sends none
+    (root/inputs). Each download written there, and each manual export
+    there --trim-overlap rewrites, is handed to the core (`_wrote`), which
+    says the one note of a file every year reads."""
     args = request.args
     root = request.root
     cache = request.work
@@ -1199,10 +1267,6 @@ def _run_locked(request) -> Dict[str, Any]:
     http = F.default_http_get
     qt_session = None
     import os as _os
-    if shared and wanted:
-        say(f"  note: the downloads go to {_shown(inputs, root)}/, the "
-            f"exports folder shared by every year's project: they apply "
-            f"to every year.")
     for a in wanted:
         fc = fetch_cfg[a]
         source = fc["source"]
@@ -1294,13 +1358,13 @@ def _run_locked(request) -> Dict[str, Any]:
                              for sib, n in overlap_now],
             }
             if getattr(args, "dry_run", False):
-                _qt_say_merged(say, out.name, added, len(acts), _blank, _gone)
-                for sib, n in overlap_now:
-                    say(f"  note: {sib.name} has {n} row(s) inside "
-                        f"the window (see --trim-overlap)")
+                _qt_say_merged(request, out, added, len(acts), _blank, _gone)
+                _qt_say_trim_preview(request, overlap_now, acts,
+                                     start.isoformat(), end.isoformat(), number)
                 continue
-            _qt_say_merged(say, out.name, added, len(acts), _blank, _gone,
+            _qt_say_merged(request, out, added, len(acts), _blank, _gone,
                            _qt_write_merged(out, merged, _gone))
+            _wrote(request, out)
             _restated = _qt_restatement_suspects(existing, new_csv)
             for _line in _restated[:5]:
                 say(f"  note: possible broker RESTATEMENT — an "
@@ -1323,10 +1387,7 @@ def _run_locked(request) -> Dict[str, Any]:
                          else [])
             if _unusable:
                 results[a]["trimmed"] = []
-                _why = (f"{len(_unusable)} downloaded activit"
-                        f"{'y' if len(_unusable) == 1 else 'ies'} cannot "
-                        f"be read: " + "; ".join(_unusable[:3])
-                        + ("; ..." if len(_unusable) > 3 else ""))
+                _why = _qt_unusable_why(_unusable)
                 for sib, n in overlap:
                     results[a]["trimmed"].append(
                         {"file": sib.name, "rows": 0,
@@ -1367,6 +1428,9 @@ def _run_locked(request) -> Dict[str, Any]:
                     say(f"  {sib.name}: trimmed {cut} row(s) inside "
                         f"the fetched window (original kept as "
                         f"{_baks[0].name if _baks else sib.name + '.bak'})")
+                    if cut:
+                        # Rewritten: a shared export's note (TJ-5933).
+                        _wrote(request, sib)
             elif overlap:
                 for sib, n in overlap:
                     print(f"tjs fetch: WARNING: {a}/{sib.name} has "
@@ -1466,8 +1530,8 @@ def _run_locked(request) -> Dict[str, Any]:
                          f"{_lost[0]}..{_lost[-1]} too, or move "
                          f"{out.name} aside to accept the new file.")
             if getattr(args, "dry_run", False):
-                say(f"  would write {out.name} "
-                    f"({len(text.splitlines())} lines, {_span})")
+                say(f"  would write {out.name} ({len(text.splitlines())} lines, "
+                    f"{_span}){_dry_run_where(request, out)}")
                 continue
             if _existing and _existing != text:
                 # Never lose the previous statement: numbered backups,
@@ -1478,6 +1542,7 @@ def _run_locked(request) -> Dict[str, Any]:
             # Atomic like the Questrade path: a crash mid-write must
             # not leave a truncated statement for the next run.
             F.write_private(out, text)
+            _wrote(request, out)
             say(f"  {out.name}: {len(text.splitlines())} lines, {_span} "
                 f"(overwritten — a Flex query re-covers its whole "
                 f"configured period"

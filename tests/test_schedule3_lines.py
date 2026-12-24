@@ -9,6 +9,7 @@ Every exported row must foot: proceeds − ACB − outlays = allowed gain.
 import csv
 import io
 import json
+import math
 import subprocess
 import sys
 import tempfile
@@ -17,8 +18,8 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 from taxjson.lib.tax_forms import build_8949, build_schedule3, mark_crypto, property_class
-from taxjson.bin.taxjson_form_export import (filing_lines, filing_parts_8949, filing_totals,
-                                             main)
+from taxjson.bin.taxjson_form_export import main
+from taxjson.lib.filing_figures import filing_lines, filing_parts_8949, filing_totals
 from tax_rules import rule
 from taxjson.rules import ids as R
 import _paths
@@ -245,6 +246,53 @@ class TestSumReturnBlock(unittest.TestCase):
             self.assertNotIn("COST includes", t.stdout)
             self.assertIn("COST(ACB) is already REDUCED", " ".join(t.stdout.split()))
             self.assertIn("fx-cash", t.stdout.split("FOR THE RETURN")[1])
+
+    def test_gains_cra_reads_the_return_row(self):
+        """TJ-5911: `tjs gains-cra`'s Schedule 3 lines and totals, TOTAL COST
+        and DENIED (INFO) with them, are the filing figures `tjs sum`'s block
+        reads (lib/filing_figures `schedule3_return`), not a sum of the
+        view's own. Lines whose gains add to a float a hair below zero
+        (-0.10, -0.20 and 0.30 on lines 4, 6 and 7) give a RETURN GAIN of 0.0
+        in both: `tjs sum --json` printed -0.0 where gains-cra printed 0.0."""
+        from unittest import mock
+        from taxjson.lib import filing_figures as FF
+        from taxjson.lib import gains_cra as GC
+        ents = [SHARE, OPTION, DENIED] + mark_crypto([COIN])
+        got = []
+
+        def one(*a, **k):
+            got.append(FF.schedule3_return(*a, **k))
+            return got[-1]
+        with mock.patch.object(GC, "schedule3_return", one):
+            rep = GC.report(ents, [GC.Native(currency="CAD") for _ in ents], year=2025,
+                            date_key="date_settle", base="CAD")
+        (lines, total), = got
+        self.assertIs(rep["totals"], total)
+        cells = ("proceeds", "acb", "outlays", "total_cost", "gain", "denied", "denied_all")
+        self.assertEqual([{k: ln[k] for k in cells} for ln in rep["lines"]],
+                         [{k: ln[k] for k in cells} for ln in lines])
+        self.assertEqual(set(total), set(cells))
+        near = [ent("SHOP.TO", 100.0, 100.1), ent("AAPL250620C00200000.US", 50.0, 50.2)]
+        coin = mark_crypto([ent("BTC", 10.3, 10.0, account="kr1")])
+        with tempfile.TemporaryDirectory() as td:
+            root = _project(td, crypto=True)
+            (root / "work" / "margin_gains.json").write_text(json.dumps(
+                {"summary": {"year": 2025}, "transactions": near}))
+            (root / "work" / "kr1_gains.json").write_text(json.dumps(
+                {"summary": {"year": 2025}, "transactions": coin}))
+            record_full_run(root)
+            r = _cli(root, "sum", "--json")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            f = json.loads(r.stdout)["filing"]
+            self.assertEqual([ln["gain"] for ln in f["lines"]], [-0.1, -0.2, 0.3])
+            c = _cli(root, "gains-cra", "--json")
+            self.assertEqual(c.returncode, 0, c.stderr)
+            cra = json.loads(c.stdout)["totals"]
+            self.assertEqual({k: f["totals"][k] for k in cells}, cra)
+            for k in cells:
+                with self.subTest(column=k):
+                    self.assertEqual(json.dumps(f["totals"][k]), json.dumps(cra[k]))
+            self.assertEqual(math.copysign(1.0, f["totals"]["gain"]), 1.0)
 
     def test_us_block_is_8949_totals(self):
         us = [dict(ent("AAPL.US", 9000.0, 9600.0, disallowed=250.0),

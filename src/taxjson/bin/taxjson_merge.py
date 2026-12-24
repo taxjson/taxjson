@@ -6,6 +6,7 @@ from pathlib import Path
 
 from taxjson.lib import cli_diag
 from taxjson.lib import out as _out
+from taxjson.lib.exit_codes import EXIT_FAILURE, EXIT_INPUT
 
 PROG = "taxjson-merge"
 
@@ -80,7 +81,7 @@ def main():
                              "unreadable; refusing to emit a partial "
                              "merge.")
         # exit 2: an input that cannot be read, not a finding (A2-0164)
-        sys.exit(2)
+        sys.exit(EXIT_INPUT)
 
     if args.opening_cutoff:
         # Each account's merge (taxjson-merge2) cut its own rows at its
@@ -94,7 +95,7 @@ def main():
                 tax_date=args.tax_date, earlier_cut=opening_cut)
         except OpeningError as e:
             cli_diag.error(PROG, str(e))
-            sys.exit(1)
+            sys.exit(EXIT_FAILURE)
 
     output = {
         "transactions": merged_transactions,

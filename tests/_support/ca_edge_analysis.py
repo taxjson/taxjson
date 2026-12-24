@@ -38,7 +38,7 @@ def _edge(books, sheltered=None, *, year=2025, timing="close"):
                         req=GainsRequest(country="canada", year=year,
                                          taxable=True, tax_date="settle",
                                          option_premium_timing=timing,
-                                         option_grant_since=year))
+                                         option_grant_since=year), unconverged='caller')
     accounts = {n: {"type": "taxable"} for n in books}
     accounts.update({n: {"type": "sheltered"} for n in sheltered})
     with tempfile.TemporaryDirectory() as tmp:

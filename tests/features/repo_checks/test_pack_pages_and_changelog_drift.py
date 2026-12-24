@@ -10,26 +10,37 @@ the release history no longer does.
 - TJ-0059: the line counts AGENTS.md and the architecture map give for
   the large files, and scripts/ci.sh's own --quick usage line.
 - TJ-0129: where an upgrade-only fix is recorded (troubleshooting.md's
-  "Fixed in"), said the same way by both pages.
+  "Fixed in"), said the same way by both pages; the entries are read from
+  both troubleshooting pages, since a release's prepare moves the released
+  ones out of the main page (backlog TJ-5631).
 - TJ-0170: the taxjson-diff --by "unhashable type" crash has its
-  troubleshooting entry.
+  troubleshooting entry (in docs/troubleshooting-history.md since an
+  upgrade to the stable release fixes it: backlog TJ-5631).
 - TJ-0171: a figure change is under "Changed: tax figures" with its rule.
 - TJ-0172: no audit finding cited as "#N" (a GitHub issue link in the
-  release notes) from v0.31.0 on.
+  release notes) from v0.31.0 on, and none as "(issue #N)" in either
+  troubleshooting page.
 - TJ-0181: README's command rows link to their own commands.md section.
 
 Formerly: test_fix_backlog_kpack
 """
 import ast
 import re
+import shutil
+import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 import _paths
+from _support.suite_troubleshooting_pages import MAIN, PAGES, all_entries, entries
+from _support.release_changelog import cancelled_copy, sections
 
 ROOT = _paths.REPO
 
 
-def _read(rel):
-    return (ROOT / rel).read_text(encoding="utf-8")
+def _read(rel, root=ROOT):
+    return (Path(root) / rel).read_text(encoding="utf-8")
 
 
 def _section(doc, heading, level="## "):
@@ -45,11 +56,10 @@ def _version(v):
     return tuple(int(x) for x in v.split("."))
 
 
-def _changelog_sections():
-    """[(name, text)] of CHANGELOG.md: 'Unreleased' and 'vX.Y.Z'."""
-    doc = _read("CHANGELOG.md")
-    parts = re.split(r"^## ", doc, flags=re.M)[1:]
-    return [(p.split(None, 1)[0], p) for p in parts]
+def _changelog_sections(doc=None):
+    """[(name, text)] of CHANGELOG.md (or `doc`): 'Unreleased' and 'vX.Y.Z',
+    a cancelled version's section left out (backlog TJ-5830)."""
+    return sections(_read("CHANGELOG.md") if doc is None else doc)
 
 
 class TestFxCashCloseKeys(unittest.TestCase):
@@ -150,22 +160,67 @@ class TestDeveloperDocCounts(unittest.TestCase):
         self.assertNotIn("only", line)
 
 
+def _upgrade_fixed(texts):
+    """The releases that fixed the entries TEXTS whose Fix starts with
+    "upgrade" and whose Fixed in names a release."""
+    fixed = []
+    for e in texts:
+        fx = re.search(r"^- \*\*Fix:\*\*\s*(.*)$", e, re.M)
+        fi = re.search(r"^- \*\*Fixed in:\*\*\s*`v(\d+\.\d+\.\d+)`", e,
+                       re.M)
+        if fx and fi and fx.group(1).lower().startswith("upgrade"):
+            fixed.append(_version(fi.group(1)))
+    return fixed
+
+
 class TestUpgradeFixRecord(unittest.TestCase):
     """TJ-0129: since v0.28.0 an upgrade-only fix is recorded by its
-    troubleshooting entry's Fixed in, not in upgrading.md's list."""
+    troubleshooting entry's Fixed in, not in upgrading.md's list. The
+    entries are those of both troubleshooting pages: once a release is
+    stable, the next prepare moves its upgrade fixes out of the main page
+    (scripts/troubleshooting_history.py, backlog TJ-5631)."""
 
     def test_both_pages_say_where_upgrade_fixes_are(self):
-        up = _read("docs/upgrading.md")
+        self.record_holds(ROOT)
+
+    def test_a_cancelled_version_is_no_section(self):
+        # Backlog TJ-5830: the record `scripts/release.sh --cancel` leaves,
+        # "## vX.Y.Z (cancelled)", is no release: not the newest one the
+        # move below is made at, nor a section of figure changes.
+        copy = cancelled_copy(_read("CHANGELOG.md"))
+        self.assertIn(" (cancelled)\n", copy)
+        self.assertEqual([n for n, _ in _changelog_sections(copy)],
+                         [n for n, _ in _changelog_sections()])
+
+    def test_the_record_holds_once_every_released_upgrade_fix_moved(self):
+        # The move at the newest release's cut leaves the main page no
+        # released upgrade fix: a prepare made after that release became
+        # stable, with no upgrade fix of its own.
+        newest = max(_version(n[1:]) for n, _ in _changelog_sections()
+                     if re.fullmatch(r"v\d+\.\d+\.\d+", n))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for rel in ("AGENTS.md", "README.md", "docs/upgrading.md") + PAGES:
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                if (ROOT / rel).is_file():
+                    shutil.copyfile(ROOT / rel, root / rel)
+            r = subprocess.run(
+                [sys.executable, "-I",
+                 str(ROOT / "scripts" / "troubleshooting_history.py"),
+                 "--root", str(root),
+                 "--stable", "v" + ".".join(map(str, newest))],
+                capture_output=True, text=True, stdin=subprocess.DEVNULL)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(_upgrade_fixed(
+                e.text for e in entries(_read(MAIN, root))), [])
+            self.record_holds(root)
+
+    def record_holds(self, root):
+        up = _read("docs/upgrading.md", root)
         listed = [_version(v) for v in
                   re.findall(r"^#### Fixed in v(\d+\.\d+\.\d+)$", up, re.M)]
-        ts = _read("docs/troubleshooting.md")
-        fixed = []
-        for e in re.split(r"^### ", ts, flags=re.M)[1:]:
-            fx = re.search(r"^- \*\*Fix:\*\*\s*(.*)$", e, re.M)
-            fi = re.search(r"^- \*\*Fixed in:\*\*\s*`v(\d+\.\d+\.\d+)`", e,
-                           re.M)
-            if fx and fi and fx.group(1).lower().startswith("upgrade"):
-                fixed.append(_version(fi.group(1)))
+        ts = _read(MAIN, root)
+        fixed = _upgrade_fixed(e.text for e in all_entries(root))
         self.assertTrue(listed and fixed)
         if max(fixed) <= max(listed):
             return              # the list is current: either form is true
@@ -179,9 +234,9 @@ class TestUpgradeFixRecord(unittest.TestCase):
         self.assertIn("troubleshooting.md", intro)
         self.assertIn("Fixed in", intro)
         self.assertIn(f"stops at {stop}", intro)
-        agents = " ".join(_read("AGENTS.md").split())
+        agents = " ".join(_read("AGENTS.md", root).split())
         self.assertNotIn("one only an upgrade fixes gets a line", agents)
-        readme = _read("README.md")
+        readme = _read("README.md", root)
         self.assertNotIn("upgrading.md#problems-an-upgrade-fixes", readme)
 
 
@@ -189,10 +244,8 @@ class TestDiffUnhashableEntry(unittest.TestCase):
     """TJ-0170."""
 
     def test_entry_carries_the_message(self):
-        ts = _read("docs/troubleshooting.md")
-        hits = [e for e in re.split(r"^### ", ts, flags=re.M)[1:]
-                if "unhashable type" in e.split("\n", 1)[0]
-                and "taxjson-diff" in e.split("\n", 1)[0]]
+        hits = [e.text[4:] for e in all_entries(ROOT)
+                if "unhashable type" in e.title and "taxjson-diff" in e.title]
         self.assertEqual(len(hits), 1)
         e = hits[0]
         self.assertRegex(e, r"(?m)^- \*\*Fix:\*\* upgrade")
@@ -247,7 +300,7 @@ class TestChangelogCitations(unittest.TestCase):
     'audit 81' / 'audit D02' / 'audit 2026-10-25 year-end#2' (a '#' after
     a letter is not a link). From v0.24.1 on (decided 2026-10-29: the
     v0.24.1 to v0.30.1 sections' numbers, the earlier repository's, read
-    "audit N" too); docs/troubleshooting.md cites none as "(issue #N)"."""
+    "audit N" too); the troubleshooting pages cite none as "(issue #N)"."""
 
     _LINK = re.compile(r"(?<![\w/&#`])#\d+\b")
 
@@ -262,8 +315,10 @@ class TestChangelogCitations(unittest.TestCase):
         self.assertEqual(bad, [])
 
     def test_no_issue_citation_in_troubleshooting(self):
-        text = _read("docs/troubleshooting.md")
-        self.assertEqual(re.findall(r"\(issue #\d+", text), [])
+        # Both pages: a release's prepare moves entries to the history page.
+        for rel in PAGES:
+            with self.subTest(page=rel):
+                self.assertEqual(re.findall(r"\(issue #\d+", _read(rel)), [])
 
 
 class TestReadmeCommandLinks(unittest.TestCase):

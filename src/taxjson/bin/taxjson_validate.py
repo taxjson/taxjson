@@ -21,7 +21,9 @@ from datetime import datetime
 from collections import defaultdict
 
 from taxjson.lib import cli_diag
+from taxjson.lib import sum_lines as SL
 from taxjson.lib.futures_prefixes import FUTURES_PREFIXES
+from taxjson.lib.exit_codes import EXIT_FAILURE, EXIT_INPUT, EXIT_OK
 
 PROG = "taxjson-validate"
 
@@ -304,7 +306,7 @@ def main():
         global_total_warnings += total_warnings
         
         if total_issues == 0 and (total_warnings == 0 or not args.warnings):
-            d.line(f"OK: {filename}: {num_tx} transactions validated.")
+            d.line(SL.passed_line(filename, num_tx))
         
         if total_issues > 0 or (total_warnings > 0 and args.warnings):
             d.line(f"Validation found {total_issues} errors and {total_warnings} warnings in {filename} ({num_tx} transactions):\n")
@@ -329,16 +331,16 @@ def main():
             d.line(f"OK: Validation passed. No obvious issues found across {len(args.files)} files.")
             if global_total_warnings > 0:
                 d.line(f"   (There are {global_total_warnings} warnings hidden. Run with --warnings to see them)")
-            sys.exit(0)
+            sys.exit(EXIT_OK)
         else:
             # We had warnings and user wanted them, but no issues.
             # The individual file warnings were already printed.
-            sys.exit(0)
+            sys.exit(EXIT_OK)
     else:
-        cli_diag.error(PROG, f"validation failed with {global_total_issues} total errors")
+        cli_diag.error(PROG, SL.failed_text(global_total_issues))
         # An input that could not be read at all is exit 2, not the
         # validation finding 1 (re-audit A2-0164).
-        sys.exit(2 if unreadable else 1)
+        sys.exit(EXIT_INPUT if unreadable else EXIT_FAILURE)
 
 if __name__ == "__main__":
     main()

@@ -1,4 +1,5 @@
-"""The Summaries commands but sum and estimate: amt, div-estimate, fx-cash, instalments, option-yield, plot-tax, stats, win-rates."""
+"""The Summaries commands but sum and estimate and the two built on it (amt, instalments:
+cli/amt_instalments): div-estimate, fx-cash, option-yield, plot-tax, stats, win-rates."""
 import argparse
 import re
 import sys
@@ -6,7 +7,7 @@ from datetime import date as date_cls
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
-from taxjson.project.accounts import account_of, accounts_of, estimate_of
+from taxjson.project.accounts import account_of, accounts_of
 from taxjson.project.settings import Settings, settings_of
 from taxjson.lib import out as _out
 from taxjson.lib import project_layout as _PL
@@ -15,215 +16,45 @@ from taxjson.model.result import GainRow, Holding
 from taxjson.model import money as M
 from taxjson.lib.stage_msg import emit_line
 
+from taxjson.cli.books_checks import (
+    _refuse_cash_older_than_inputs, _warn_artifact_year, _warn_run_state, note_books,
+)
+from taxjson.cli.books_state import CASH_CHECKED
+from taxjson.cli.estimate_inputs import (
+    _box18_into_estimate, _carry_inputs, _estimate_deductions, _estimate_inputs,
+    _estimate_lt_losses, _nonneg_money, _section_1256_of_docs, _warn_config_tables,
+)
 from taxjson.cli.common import (
-    _refuse_cash_older_than_inputs, _rerun_hint, _side_doc_or_die,
-    _account_group_of, _base_currency, _box18_split, _child_error,
-    _accounts, _relay_child_stderr, _discover_tx_accounts, _gains_all_file,
+    _rerun_hint, _side_doc_or_die,
+    _account_group_of, _base_currency, _box18_view,
+    _accounts, _discover_tx_accounts, _gains_all_file,
     _gains_row_date, _is_period, _ISO_DATE_RE,
     _load_json_or_die, _option_openings, _out_act_prefix,
-    _require_listed, _self_cmd, _settle_basis,
+    _require_listed, _settle_basis,
     _split_pool_of, _tt_openings, _tx_period_cutoff, _view_income_rules,
     _view_msg, _view_scope, _warn_accounts_without_books, _window_of,
-    _warn_artifact_year, _warn_period_or_account, _warn_run_state,
+    _warn_period_or_account,
     _window_gains_files, _work_read_why, _year_keep, _OTHER_LOSSES_HELP,
     _PERIOD_HELP, _add_deduction_flags,
 )
 from taxjson.lib.account_list import is_account_list, unknown_accounts_text
-from taxjson.pipeline import run_state
 from taxjson.pipeline.config import (
     load_settings,
-    _config_table_warnings, _country,
+    _country,
     _use_project_ticker_map, load_config,
 )
 from taxjson.pipeline.freshness import timeline_beside
-from taxjson.pipeline.inputs import _base
 from taxjson.pipeline.messages import _current_cmd, _details, _die, _die_input
 from taxjson.pipeline.run import (
     _fx_cash_doc, _fx_cash_ledger_choice, _fx_cash_v2_doc, _native_tx_file,
     FX_CASH_LEDGERS,
 )
-from taxjson.pipeline.sanity import _has_inputs, _json_out
+from taxjson.pipeline.sanity import _has_inputs
+from taxjson.lib.json_contract import said_by
+from taxjson.lib.json_out import json_out
 from taxjson.pipeline.stages import (
-    _read_work_doc, _tax_date_basis,
+    _read_work_doc,
 )
-from taxjson.lib.cli_diag import tax_year as _tax_year_arg
-
-
-def _warn_config_tables(root: Path) -> None:
-    """Print _config_table_warnings once for a project (estimate reads
-    [estimate] twice; instalments reads both tables)."""
-    for msg in _config_table_warnings(load_config(root, missing_ok=True)):
-        if msg in run_state.current.config_warned:
-            continue
-        run_state.current.config_warned.add(msg)
-        _cmd = _current_cmd()
-        _pfx = f"tjs {_cmd}" if _cmd else "tjs"
-        emit_line(f"{_pfx}: warning: taxjson.toml: {msg}", file=sys.stderr)
-
-
-def _nonneg_money(value: Any, what: str) -> float:
-    """A config money figure: a finite, non-negative number (a TOML
-    boolean is refused — float(True) is 1.0). Dies naming `what`."""
-    import math as _math
-    # A TOML number only: float() also read the string "5_000" as 5000
-    # and "nan" as nan (S043-05).
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        _die(f"{what} must be a number, got {value!r}")
-    try:
-        f = float(value)
-    except (TypeError, ValueError):
-        _die(f"{what} must be a number, got {value!r}")
-    if not _math.isfinite(f) or f < 0:
-        _die(f"{what} must be a non-negative finite number (enter it as "
-             f"a positive amount), got {value!r}")
-    return f
-
-
-def _estimate_deductions(root: Path, args) -> Tuple[float, float]:
-    """(deductions, carrying_charges) for the Canada estimate: CLI
-    flags win, else the [estimate] table, else zero. `deductions` are
-    lines 20700-23500 the AMT allows in full (RRSP 20800, FHSA, RPP);
-    `carrying_charges` is line 22100 (50% under the post-2024 AMT).
-    other_income stays >= 0: deductions are their own input, not a
-    negative income (R1-213)."""
-    import math as _math
-    _warn_config_tables(root)
-    est = estimate_of(load_config(root, missing_ok=True))
-    out = []
-    for key in ("deductions", "carrying_charges"):
-        v = getattr(args, key, None)
-        src = f"--{key.replace('_', '-')}"
-        if v is None:
-            v, src = getattr(est, key), f"[estimate] {key}"
-        if isinstance(v, bool):
-            _die(f"{src} must be a number, got {v!r}")
-        try:
-            f = float(v or 0.0)
-        except (TypeError, ValueError):
-            _die(f"{src} must be a number, got {v!r}")
-        if not _math.isfinite(f) or f < 0:
-            _die(f"{src} must be a non-negative finite number (the "
-                 f"amount you deduct, as a positive figure), got {v!r}")
-        out.append(f)
-    return out[0], out[1]
-
-
-def _estimate_lt_losses(root: Path, args) -> float:
-    """The US long-term capital loss carryover (Schedule D line 14):
-    --long-term-losses, else [estimate] long_term_losses, else 0
-    (`--other-losses` is then the short-term carryover; tax-logic
-    US-EST-CARRY-TERM, re-audit A2-0481 / A2-0809). Both are refused in
-    a Canada project (lib/country FLAG_COUNTRY / CONFIG_COUNTRY)."""
-    import math as _math
-    v = getattr(args, "long_term_losses", None)
-    src = "--long-term-losses"
-    if v is None:
-        est = estimate_of(load_config(root, missing_ok=True))
-        v, src = est.long_term_losses, "[estimate] long_term_losses"
-    if isinstance(v, bool):
-        _die(f"{src} must be a number, got {v!r}")
-    try:
-        f = float(v or 0.0)
-    except (TypeError, ValueError):
-        _die(f"{src} must be a number, got {v!r}")
-    if not _math.isfinite(f) or f < 0:
-        _die(f"{src} must be a non-negative finite number (enter loss "
-             f"carryovers as positive amounts), got {v!r}")
-    return f
-
-
-def _carry_inputs(root: Path, args, cfg: Dict[str, Any], ol: float,
-                  ltl: float):
-    """The carry-forwards the estimate uses (lib/carryforward):
-    explicit input wins (--other-losses / --long-term-losses, their
-    [estimate] keys; [estimate] amt_carryover),
-    else the latest close-year lock before the project year. Returns
-    (other_losses, lt_losses, amt_carryover_by_year | None, sources) —
-    `sources` says where each figure came from (printed and in --json;
-    tax-logic CA-CARRY-03, CA-AMT-08, US-CARRY-02)."""
-    from taxjson.lib import carryforward as CF
-    settings = settings_of(cfg)
-    country = _country(settings)
-    est_cfg = estimate_of(cfg)
-
-    def _given(flag_attr: str, key: str) -> Optional[str]:
-        if getattr(args, flag_attr, None) is not None:
-            return "--" + flag_attr.replace("_", "-")
-        if est_cfg.has(key):
-            return f"[estimate] {key}"
-        return None
-    src: Dict[str, Any] = {
-        "other_losses": _given("other_losses", "other_losses"),
-        "long_term_losses": (_given("long_term_losses", "long_term_losses")
-                             if country == "usa" else None),
-        "amt_carryover": None, "notes": [],
-        "other_income_entered": _given("other_income", "other_income")
-        is not None,
-        "other_income_value": None}
-    explicit = bool(src["other_losses"] or src["long_term_losses"])
-    try:
-        lr = CF.resolve_losses(root, settings, country, explicit)
-    except CF.CarryInputError as e:
-        _die(str(e))
-    if "other_losses" in lr:
-        ol = float(lr["other_losses"])
-        src["other_losses"] = lr["source"]
-        if country == "usa":
-            ltl = float(lr.get("lt_losses") or 0.0)
-            src["long_term_losses"] = lr["source"]
-        src["notes"] += lr["notes"]
-        if lr.get("partial_lock"):
-            src["partial_lock"] = lr["partial_lock"]
-    amt = None
-    if country == "canada":
-        try:
-            a = CF.resolve_amt(root, settings, est_cfg)
-        except CF.CarryInputError as e:
-            _die(str(e))
-        amt = a["by_year"]
-        src["amt_carryover"] = a["source"]
-        if a.get("partial_lock"):
-            src["partial_lock"] = a["partial_lock"]
-        for n in a["notes"]:
-            if n not in src["notes"]:
-                src["notes"].append(n)
-    return ol, ltl, amt, src
-
-
-def _estimate_inputs(root: Path, args) -> Tuple[float, float]:
-    """(other_income, other_losses) for the tax estimate: CLI flags
-    win, else the [estimate] table, else zero. Shared by cmd_summary
-    and cmd_instalments — `tjs instalments` shells out to the
-    estimate, and without a common resolution the two commands
-    reported different net tax owing for anyone with employment
-    income (5.5x on the auditor's fixture)."""
-    _warn_config_tables(root)
-    est = estimate_of(load_config(root, missing_ok=True))
-    import math as _math
-    out = []
-    for key in ("other_income", "other_losses"):
-        v = getattr(args, key, None)
-        src = f"--{key.replace('_', '-')}"
-        if v is None:
-            v, src = getattr(est, key), f"[estimate] {key}"
-        # float(True) is 1.0: `other_income = true` was read as $1
-        # (R1-217).
-        if isinstance(v, bool):
-            _die(f"{src} must be a number, got {v!r}")
-        try:
-            f = float(v or 0.0)
-        except (TypeError, ValueError):
-            _die(f"{src} must be a number, got {v!r}")
-        # The ONE guard for flags and config alike (A2-1123: cmd_summary
-        # kept a second copy this one masked): a NEGATIVE other_losses
-        # (the "-10,000 carryover" sign trap) fabricates taxable gains,
-        # and nan/inf poisons every downstream figure (REVIEW #25/#42).
-        if not _math.isfinite(f) or f < 0:
-            _die(f"{src} must be a non-negative finite number (enter "
-                 f"loss carryovers as positive amounts), got {v!r}")
-        out.append(f)
-    oi_f, ol_f = out
-    return oi_f, ol_f
 
 
 def cmd_stats(args: argparse.Namespace) -> None:
@@ -263,14 +94,14 @@ def cmd_stats(args: argparse.Namespace) -> None:
     who, sheltered, shel = _closed_trade_who(inp, usa)
     rule = "wash-sale" if usa else "superficial-loss"
     if getattr(args, "json", False):
-        _json_out(dict(res, scope=scope, currency=base,
+        json_out(dict(res, scope=scope, currency=base,
                        accounts=sorted(resolved),
                        sheltered=sheltered, **_closed_trade_names(inp, shel),
                        basis=f"economic P/L before any {rule} denial",
                        option_premium_timing=(
                            None if usa else
                            settings.option_premium_timing
-                           or "grant")), schema="stats")
+                           or "grant")), schema="stats", said=said_by(args))
         return
     money = fmt_money
 
@@ -517,7 +348,7 @@ def cmd_div_estimate(args: argparse.Namespace) -> None:
     for n in sorted(accounts_cfg):
         if accounts_cfg[n].crypto:
             continue
-        native = _native_tx_file(cache, n)
+        native = _native_tx_file(cache, n, False)
         inv = cache / f"{n}_raw_gains.json"
         if native is not None:
             data = _load_json_or_die(native)
@@ -595,7 +426,7 @@ def cmd_div_estimate(args: argparse.Namespace) -> None:
                       income_date=rules.income_date if rules else None,
                       fx_on=_fx_on, held=held)
     if getattr(args, "json", False):
-        _json_out(doc, schema="div-estimate")
+        json_out(doc, schema="div-estimate", said=said_by(args))
         return
     DE.render(doc, _details(args), country=_country(settings)).print()
 
@@ -1060,7 +891,7 @@ def cmd_win_rates(args: argparse.Namespace) -> None:
                moved_in_kind={k: res["moved_in_kind"][k]
                               for k in ("count", "net_pl")})
     if getattr(args, "json", False):
-        _json_out(doc, schema="win-rates")
+        json_out(doc, schema="win-rates", said=said_by(args))
         return
     money = fmt_money
 
@@ -1175,7 +1006,7 @@ def cmd_option_yield(args: argparse.Namespace) -> None:
     for n in _discover_tx_accounts(cache):
         if account_of(accounts_cfg, n).crypto:
             continue
-        native = _native_tx_file(cache, n)
+        native = _native_tx_file(cache, n, False if n in accounts_cfg else None)
         if native is None:
             continue
         _ntx = [t for t in (_load_json_or_die(native).get("transactions")
@@ -1266,7 +1097,7 @@ def cmd_option_yield(args: argparse.Namespace) -> None:
                      groups=_account_group_of(root), shares=shares,
                      unknown_shares=unknown_shares, aliases=aliases)
     if getattr(args, "json", False):
-        _json_out(doc, schema="option-yield")
+        json_out(doc, schema="option-yield", said=said_by(args))
         return
     # (A message on stderr owes its own blank line: lib/out
     # settling_streams. An unconditional one here was an empty stderr
@@ -1312,8 +1143,11 @@ def _issuer_facts(cache: Path, acct: str) -> Dict[str, Any]:
     from taxjson.characterize.income_dating import is_canadian_issuer
     by_id: Dict[str, bool] = {}
     by_sym: Dict[str, List[Tuple[str, bool]]] = {}
+    from taxjson.lib.assumed_withholding import WithholdingBasisError
     try:
         data = _read_work_doc(cache / f"{acct}_base.json")
+    except WithholdingBasisError as e:
+        _die_input(str(e))      # never read as no mark (TJ-5548)
     except (OSError, ValueError):
         return {"by_id": by_id, "by_symbol": by_sym}
     for t in data.get("transactions", []) or []:
@@ -1369,79 +1203,6 @@ def _issuer_split(rows, issuer: Optional[Dict[str, Any]]
         cell = out.setdefault((sym, t.get("currency") or "?"), [0.0, 0.0])
         cell[0 if ca else 1] += float(GainRow(t).dividend or 0)
     return out
-
-
-def _section_1256_of_docs(docs, year, settings: Settings
-                          ) -> Tuple[float, float]:
-    """`_section_1256_gain` over gains documents already read (plot-tax
-    passes each month's slice, so its months split the §1256 P/L as the
-    year's estimate does)."""
-    from taxjson.lib.futures import section_1256_kind
-    key = ("date" if _tax_date_basis(settings) == "trade"
-           else "date_settle")
-    ystr = str(year or "")
-    total = long_term = 0.0
-    for data in docs:
-        for t in data.get("transactions", []) or []:
-            if not isinstance(t, dict) or t.get("action", "BUYSELL") in (
-                    "DIVIDEND", "DIVIDEND_IN_LIEU"):
-                continue
-            d = str(t.get(key) or t.get("date") or "")
-            if ystr and not d.startswith(ystr):
-                continue
-            if section_1256_kind(str(t.get("symbol") or "")):
-                gain = float(GainRow(t).gain or 0.0)
-                total += gain
-                if t.get("term") == "LONG_TERM":
-                    long_term += gain
-    return total, long_term
-
-
-def _box18_into_estimate(root: Path, est: Dict[str, float], accounts,
-                         year, foreign_by_acct: Dict[str, float],
-                         foreign_by_security: Optional[
-                             Dict[str, Dict[str, float]]] = None) -> None:
-    """Move the tax year's T5 box 18 capital-gains dividends named in
-    [[capital_gains_dividends]] out of the estimate's dividends and into
-    `est["cg_div"]` (taxed as capital gains by estimate_canada). Base-
-    currency amounts from each taxable account's base book (the native
-    row's id is the base row's id; lib/cg_dividends.box18_split, as
-    carryover and close-year take them: a base book that is missing or
-    cannot be read stops it, exit 2); a foreign one out of its security's
-    dividends in `foreign_by_security` too. No map: nothing changes."""
-    split = _box18_split(root, accounts=accounts, base=True)
-    est.setdefault("cg_div", 0.0)
-    if not split or not split.rows:
-        return
-    # Each bucket's mapped amounts are netted first and taken out once:
-    # floored row by row, a 100 dividend and its -60 reversal took
-    # max(0, 40 - 100) = 0, then 0 + 60 = 60 of phantom dividends
-    # (backlog TJ-1020).
-    ca_cg = foreign_cg = 0.0
-    acct_cg: Dict[str, float] = {}
-    sec_cg: Dict[Tuple[str, str], float] = {}
-    for r in split.of_year(year):
-        cg = r.box18
-        # The issuer test the dividend split uses (A2-0319).
-        if r.canadian:
-            ca_cg += cg
-        else:
-            foreign_cg += cg
-            acct_cg[r.account] = acct_cg.get(r.account, 0.0) + cg
-            sec_cg[(r.account, r.symbol)] = sec_cg.get(
-                (r.account, r.symbol), 0.0) + cg
-        est["cg_div"] += cg
-    if ca_cg:
-        est["div_ca"] = max(0.0, est["div_ca"] - ca_cg)
-    if foreign_cg:
-        est["div_foreign"] = max(0.0, est["div_foreign"] - foreign_cg)
-    for acct, cg in acct_cg.items():
-        foreign_by_acct[acct] = max(0.0, foreign_by_acct.get(acct, 0.0)
-                                    - cg)
-    for (acct, sym), cg in sec_cg.items():
-        by = (foreign_by_security or {}).get(acct)
-        if by is not None and sym in by:
-            by[sym] = max(0.0, by[sym] - cg)
 
 
 def _fold_estimate_income(res: Dict[str, Any], acct: str,
@@ -1546,7 +1307,7 @@ def cmd_plot_tax(args: argparse.Namespace) -> None:
         _die_input("no gains files for a taxable account in work/",
                    "Run `tjs run` first.")
     _warn_artifact_year(files, year)
-    _warn_run_state(root, cfg)
+    note_books(args, _warn_run_state(root, cfg))
     oi, ol = _estimate_inputs(root, args)
     ded, cc = _estimate_deductions(root, args)
     ltl = _estimate_lt_losses(root, args)
@@ -1593,7 +1354,10 @@ def cmd_plot_tax(args: argparse.Namespace) -> None:
     # dividends are dated to the year (the US §1256 split is each
     # month's own, in inputs()).
     est, fba, fbs = inputs(None)
-    _box18_into_estimate(root, est, set(docs), year, fba, fbs)
+    # plot-tax warns on stale books (its BOOKS_STATE entry): a stale split
+    # is no box 18 part, under the banner, and its --json says so (TJ-5722).
+    _split, _box18_said = _box18_view(root, refuse=False)
+    _box18_into_estimate(root, est, set(docs), year, fba, fbs, split=_split)
     # The foreign tax withheld, as `estimate` reads it (the base books'
     # TAX rows; the 15% assumption only for an account with none in
     # the year): with no such argument every month and the year ran on
@@ -1603,7 +1367,8 @@ def cmd_plot_tax(args: argparse.Namespace) -> None:
     # TJ-0422). Each security's withholding counts up to 15% of its own
     # dividends (backlog TJ-0638).
     wh_noncash: Dict[str, List[Tuple]] = {}
-    wh_rows = (_withholding_rows(cache, set(docs), year, fba, wh_noncash)
+    wh_rows = (_withholding_rows(cache, set(docs), year, fba, wh_noncash,
+                                 rules=_view_income_rules(root))
                if country == "canada" else None)
 
     def withheld(fb, fs, through=None) -> Dict[str, Any]:
@@ -1625,12 +1390,20 @@ def cmd_plot_tax(args: argparse.Namespace) -> None:
     base = _base_currency(root)
     label = (f"canada/{prov.upper()}" if country == "canada" else "usa")
     n_routed, n_inline = _plot_tax_unknown_cost(docs)
+    # The income whose gross and tax the books inferred at an assumed
+    # withholding rate, each with the month the month table counts its
+    # row in (`date_of`; TJ-6179; the gains reader refused a mark it does
+    # not know): gains_entries is marked_income's rows, in their order.
+    from taxjson.lib.assumed_withholding import gains_entries, marked_income
+    _marked = [(date_of(r)[:7], e) for a, d in sorted(docs.items())
+               for r, e in zip(marked_income(d.get("transactions") or [], a),
+                               gains_entries(d, a))]
     doc = TP.build(points, year=year, base=base,
                    year_estimate=ry["estimated_tax"],
                    year_income=ry["investment_income"], label=label,
                    accounts=docs, with_amt=ry.get("estimated_tax_with_amt"),
                    other_income=oi, unknown_cost_routed=n_routed,
-                   unknown_cost_included=n_inline)
+                   unknown_cost_included=n_inline, assumed_withholding=_marked)
     if getattr(args, "json", False):
         if n_routed:
             from taxjson.lib import out as _out
@@ -1641,7 +1414,7 @@ def cmd_plot_tax(args: argparse.Namespace) -> None:
                       details=["`tjs form-export` lists them in its "
                                "MANUAL REPORTING section; report them by "
                                "hand."])
-        _json_out(doc, schema="plot-tax")
+        json_out({**doc, **_box18_said}, schema="plot-tax", said=said_by(args))
         return
     from taxjson.lib import out as _out
     TP.render(doc, _out.width(sys.stdout)).print()
@@ -1887,237 +1660,21 @@ def _instalments_doc(root: Path, r: Dict[str, Any], year,
     return doc
 
 
-def cmd_instalments(args: argparse.Namespace) -> None:
-    """`tjs instalments`: the year's instalment schedule, what each
-    date calls for, what has been paid, and the offset interest /
-    s.163.1 penalty that follows from the gap. The current-year basis
-    is driven by `tjs estimate` itself (AMT included), so the two
-    commands can never disagree."""
-    import json as _json
-    from taxjson.bin import taxjson_instalments as INST
-    from taxjson.pipeline.dispatch import run_cmd as _run
-    root = Path(args.dir).resolve()
-    icfg = _instalment_config(root, load_settings(root, missing_ok=True).year)
-    if not icfg:
-        _die("no [instalments] section in taxjson.toml",
-             "Add one with basis, withheld and paid (docs/settings.md, "
-             "[instalments]).")
-    settings = load_settings(root, missing_ok=True)
-    year = settings.year
-    base = str(_base(settings))
-    if _country(settings) \
-            not in ("canada", "ca"):
-        _die("instalments are modeled for canada only",
-             "US estimated taxes use a different regime — see "
-             "docs/limits.md.")
-    _oi, _ol = _estimate_inputs(root, args)
-    _ded, _cc = _estimate_deductions(root, args)
-    _argv = _self_cmd(root, "estimate", "--json")
-    if _oi:
-        _argv += ["--other-income", repr(_oi)]
-    if _ol:
-        _argv += ["--other-losses", repr(_ol)]
-    if _ded:
-        _argv += ["--deductions", repr(_ded)]
-    if _cc:
-        _argv += ["--carrying-charges", repr(_cc)]
-    res = _run(_argv, capture_output=True)
-    if res.returncode != 0:
-        # The estimate's exit 2 (a work/ file it cannot read, a usage
-        # error) stays 2: 1 is a command's finding (backlog TJ-0641).
-        (_die_input if res.returncode == 2 else _die)(
-            "could not compute the estimate it builds on",
-            _child_error(res.stderr))
-    # The estimate's own warnings (an unreadable or stale-year gains
-    # file, tainted sales EXCLUDED, a run that failed) are caveats on
-    # every figure below: relay them, never swallow them (S005-05,
-    # S007-04, S043-17, S047-22).
-    if (res.stderr or "").strip():
-        _relay_child_stderr(res.stderr)
-    r = (_json.loads(res.stdout) or {}).get("estimate") or {}
-    if not r:
-        _die("the estimate produced no result",
-             "Run `tjs run` first, and set [settings] province.")
-    doc = _instalments_doc(root, r, year, icfg)
-    if doc is None:
-        _die("no `year` under [settings] in taxjson.toml",
-             "The instalment schedule is per tax year.")
-    # A year the built-in tables do not cover (a 2023 project on the
-    # 2024 tables and the post-2024 AMT) must say so here too (S043-16).
-    from taxjson.lib.tax_estimate import vintage_notes
-    doc["vintage"] = r.get("vintage")
-    doc["vintage_notes"] = (vintage_notes(year, str(r.get("vintage")))
-                            if r.get("vintage") else [])
-    # The verdict rests on TOTAL net tax owing. Unset other income and
-    # withholding were read as 0 without a word, so an employee was
-    # told "no instalments required" on the investment tax alone
-    # (S041-00): name what was assumed.
-    _est_cfg = estimate_of(load_config(root, missing_ok=True))
-    _assumed = []
-    # `instalments` has no --other-income: the advice named one, and the
-    # parser refused it (backlog TJ-0407). The toml key is the input.
-    if (getattr(args, "other_income", None) is None
-            and not _est_cfg.has("other_income")):
-        _assumed.append("other income (employment, pension, business) "
-                        "is not set — assumed 0: set [estimate] "
-                        "other_income in taxjson.toml")
-    if "withheld" not in icfg:
-        _assumed.append("tax withheld at source is not set — assumed 0: "
-                        "set [instalments] withheld")
-    doc["assumed_zero"] = _assumed
-    # Not modelled at all (S043-15, S048-12): CPP/EI payable on
-    # self-employment earnings is part of the instalment amount CRA
-    # asks for (not of net tax owing or the $3,000 test), and the FX
-    # result on foreign cash (line 15300) is outside the estimate.
-    doc["not_modelled"] = [
-        "CPP/EI payable on self-employment earnings (T1 lines 42100 / "
-        "42120) — CRA adds it to the instalments due; add it yourself",
-        "FX gains/losses on foreign cash (s.39(1.1), line 15300 — "
-        "`tjs fx-cash`) and capital gains on T3/T5 slips are not in "
-        "the estimate this schedule is built on"]
-    if getattr(args, "json", False):
-        _json_out(doc, schema="instalments")
-        return
-    from taxjson.lib import out as _out
-    # The report: a live exact Doc prints each line as the raw print()
-    # did, when it is added (the notes' items print through their own:
-    # a Doc is never read by a nested function).
-    d = _out.Doc(exact=True, width_=0, live=True)
-    if not _details(args):
-        # Essentials first (docs/output-style.md): the explanations,
-        # the assumptions and what is not modelled with --details.
-        d.line(INST.render_brief(doc, base))
-        if _assumed:
-            d.line(_out.act("Assumed 0: " + ", ".join(
-                 a.split(" (")[0].split(" is ")[0] for a in _assumed),
-                 "tjs instalments --details"))
-        if doc["vintage_notes"]:
-            d.line(_out.act("Rate tables of another year used",
-                            "tjs instalments --details"))
-        d.line("Not modelled: self-employed CPP/EI, FX on cash, slip "
-               "gains — tjs instalments --details")
-        return
-    d.line(INST.render(doc, base))
-
-    def _items(texts) -> None:
-        di = _out.Doc(exact=True, width_=0, live=True)
-        for _t in texts:
-            for _ln in _out.wrap(_t, None, "  - ", "    "):
-                di.line(_ln)
-
-    if _assumed:
-        d.blank()
-        d.line("  Assumed zero — the figures above cover the investment "
-               "income only")
-        _items(_n[:1].upper() + _n[1:] + "." for _n in _assumed)
-    d.blank()
-    d.line("  Not modelled")
-    _items(_n + "." for _n in doc["not_modelled"])
-    if doc["vintage_notes"]:
-        d.blank()
-        d.line("  Rate tables")
-        _items(doc["vintage_notes"])
-
-
-def cmd_amt(args: argparse.Namespace) -> None:
-    """`tjs amt [YEAR]`: the year's Canadian minimum tax line by
-    line — regular tax, adjusted taxable income, exemption, rate,
-    credits, whether it binds, the provincial AMT, the carryover
-    created, the carryovers available by year of origin with their
-    7-year limit, what is recovered and what carries forward. Every
-    figure is the estimate's own (`tjs estimate --json`), so the
-    two agree to the cent (tax-logic CA-AMT-01). A closed earlier
-    year prints what its close-year lock recorded."""
-    import json as _json
-    from taxjson.lib import amt_report as AR
-    from taxjson.lib import carryforward as CF
-    from taxjson.pipeline.dispatch import run_cmd as _run
-    root = Path(args.dir).resolve()
-    settings = load_settings(root, missing_ok=True)
-    if settings.empty:
-        _die("no taxjson.toml here", "Run it in a project.")
-    py = settings.year
-    year = args.year if args.year is not None else py
-    if year is None:
-        _die("no `year` under [settings] in taxjson.toml",
-             "Pass YEAR.")
-    if py is None or int(year) != int(py):
-        from taxjson.bin import taxjson_filed
-        from taxjson.lib import filed_locks
-        try:
-            lk = taxjson_filed.lock_for_year(root, settings, int(year))
-        except filed_locks.PriorRecordError as e:
-            _die(str(e))
-        if lk is None:
-            _die(f"this project's books are for {py}; {year} has no "
-                 f"close-year lock here",
-                 f"Neither filed/{year}.json nor [settings] "
-                 f"prior_year_record. Run `tjs amt` in the {year} "
-                 f"project.")
-        try:
-            # The one lock check, under this project's country: a US
-            # lock is refused by name, not "records no minimum tax"
-            # (2026-10-25 audit year-end#1).
-            block = CF.lock_block(lk[0], _country(settings))
-        except CF.CarryInputError as e:
-            _die(str(e))
-        mt = (block or {}).get("minimum_tax")
-        label = filed_locks.lock_label(root, lk[0])
-        if not isinstance(mt, dict):
-            _die(f"{label} records no minimum tax",
-                 f"It was closed before taxjson recorded carry-forwards, "
-                 f"or with no province set. Run `tjs amt` in the "
-                 f"{year} project, or re-close {year} there.")
-        if getattr(args, "json", False):
-            _json_out({"year": int(year), "recorded": True,
-                       "lock": label, "minimum_tax": mt, "law": AR.LAW},
-                      schema="amt YEAR")
-            return
-        d = _out.Doc(exact=True, width_=0, live=True)
-        for ln in AR.render_recorded(int(year), label, mt):
-            d.line(ln)
-        return
-    argv = _self_cmd(root, "estimate", "--json")
-    for flag, attr in (("--other-income", "other_income"),
-                       ("--other-losses", "other_losses"),
-                       ("--deductions", "deductions"),
-                       ("--carrying-charges", "carrying_charges"),
-                       ("--province", "province")):
-        v = getattr(args, attr, None)
-        if v is not None:
-            argv += [flag, str(v) if isinstance(v, str) else repr(v)]
-    res = _run(argv, capture_output=True)
-    if res.returncode != 0:
-        # The estimate's exit 2 (a work/ file it cannot read, a usage
-        # error) stays 2: 1 is a command's finding (backlog TJ-0641).
-        (_die_input if res.returncode == 2 else _die)(
-            "could not compute the estimate it builds on",
-            _child_error(res.stderr))
-    if (res.stderr or "").strip():
-        _relay_child_stderr(res.stderr)
-    r = (_json.loads(res.stdout) or {}).get("estimate") or {}
-    if not r or not r.get("amt"):
-        _die("the estimate produced no minimum tax result",
-             "Run `tjs run` first, and set [settings] province.")
-    doc = AR.build(r, int(year), str(_base(settings)))
-    if getattr(args, "json", False):
-        _json_out(doc, schema="amt")
-        return
-    # The report: live exact Docs print each line as the raw print()
-    # did, when it is added.
-    d = _out.Doc(exact=True, width_=0, live=True)
-    for ln in AR.render(doc, details=_details(args)):
-        d.line(ln)
-
-
 def _withholding_rows(cache: Path, taxable_accounts, year,
                       foreign_by_account=None,
-                      noncash: Optional[Dict[str, List[Tuple]]] = None
-                      ) -> Dict[str, Optional[List[Tuple]]]:
-    """{account: [(date, net TAX amount, symbol)] of the tax year in its
+                      noncash: Optional[Dict[str, List[Tuple]]] = None,
+                      *, rules: Any = None) -> Dict[str, Optional[List[Tuple]]]:
+    """{account: [(date, net TAX amount, symbol, inferred)] of the tax year in its
     BASE book, or None when the book holds no TAX row in the year} — the
     withholding `_withholding_total` credits, each row with the security
     it was withheld on ("" when the row names none; backlog TJ-0638).
+    Each row is in the year, and at the date, the books count it in:
+    with its payment's income where `rules` (the project's IncomeRules,
+    `_view_income_rules`: every command passes them) date that in another
+    year (`withholding_dates`, as the run, the summaries and the slip
+    audit read it: a Canadian trust's distribution of a December record
+    date paid in January; TJ-6182), else its own (no `rules`: books with
+    no project, its own date).
     The base books, not the
     gains files: the gains engine does not carry TAX rows through, so
     reading its output silently found nothing and the estimator always
@@ -2129,6 +1686,7 @@ def _withholding_rows(cache: Path, taxable_accounts, year,
     from taxjson.lib.corp_actions import FMV_SPINOFF_ELECTIONS
     from taxjson.characterize.income_dating import is_canadian_issuer
     from taxjson.lib.tax_estimate import CA_FOREIGN_WITHHOLDING
+    from taxjson.lib.assumed_withholding import WithholdingBasisError, is_assumed
     ystr = str(year or "")
     foreign_by_account = foreign_by_account or {}
     out: Dict[str, Optional[List[Tuple]]] = {}
@@ -2138,6 +1696,10 @@ def _withholding_rows(cache: Path, taxable_accounts, year,
         p = Path(cache) / f"{acct}_base.json"
         try:
             data = _read_work_doc(p)
+        except WithholdingBasisError as e:
+            # A row's mark another word: refused, never the 15% fallback
+            # below (TJ-5548).
+            _die_input(str(e))
         except (OSError, ValueError) as e:
             # Skipping the account dropped its withholding AND its 15%
             # fallback while its foreign dividends were still taxed
@@ -2150,8 +1712,10 @@ def _withholding_rows(cache: Path, taxable_accounts, year,
             data = {}
         rows: List[Tuple] = []
         acct_seen = False
-        for t in data.get("transactions", []):
-            d = str(t.get("date") or "")
+        book = data.get("transactions", [])
+        moved = rules.withholding_dates(book) if rules is not None else {}
+        for t in book:
+            d = str(moved.get(id(t)) or t.get("date") or "")
             if ystr and not d.startswith(ystr):
                 continue
             sym = str(t.get("symbol") or "")
@@ -2166,7 +1730,10 @@ def _withholding_rows(cache: Path, taxable_accounts, year,
             if t.get("action") != "TAX":
                 continue
             acct_seen = True
-            rows.append((d, float(t.get("net_amount") or 0.0), sym))
+            # Its fourth: the tax inferred from a net at an assumed rate,
+            # never an amount withheld the books saw (TJ-5548; the read
+            # above checked the mark).
+            rows.append((d, float(t.get("net_amount") or 0.0), sym, is_assumed(t)))
         out[acct] = rows if acct_seen else None
     return out
 
@@ -2290,6 +1857,15 @@ def _withholding_by_security(
     withheld: Dict[str, List[float]] = {}
     assumed: Dict[str, List[float]] = {}
     unpaired: Dict[str, List[float]] = {}
+    # Of each, the tax inferred at an assumed rate (TJ-5548): the limit
+    # says whether what it counts draws on it. An entry carries it only
+    # when one of its rows was inferred.
+    inferred: Dict[str, List[float]] = {}
+
+    def _with_inferred(e: Dict[str, Any], key: str) -> Dict[str, Any]:
+        if key in inferred:
+            e["inferred"] = _math.fsum(inferred[key])
+        return e
     # The securities each account's own TAX rows name.
     named: Dict[str, set] = {}
     for acct in sorted(rows):
@@ -2305,10 +1881,13 @@ def _withholding_by_security(
                 named.setdefault(acct, set()).add(s)
             else:
                 unpaired.setdefault(acct, []).append(float(r[1]))
+            if len(r) > 3 and r[3]:
+                inferred.setdefault(s if s in named.get(acct, ()) else "\0" + acct,
+                                    []).append(float(r[1]))
     out: List[Dict[str, Any]] = [
-        {"security": s, "dividends": income.get(s, 0.0),
-         "withheld": _math.fsum(withheld.get(s) or ()),
-         "assumed": _math.fsum(assumed.get(s) or ())}
+        _with_inferred({"security": s, "dividends": income.get(s, 0.0),
+                        "withheld": _math.fsum(withheld.get(s) or ()),
+                        "assumed": _math.fsum(assumed.get(s) or ())}, s)
         for s in sorted(set(income) | set(withheld) | set(assumed))]
     # Each security's dividends whose 15% room its paired (and assumed)
     # withholding leaves: an account's unpaired withholding may use it
@@ -2327,8 +1906,8 @@ def _withholding_by_security(
               for s, c in _cash(acct).items() if s not in own}
         room = _math.fsum(by.values())
         w = _math.fsum(unpaired[acct])
-        out.append({"security": "", "account": acct, "dividends": room,
-                    "withheld": w, "assumed": 0.0})
+        out.append(_with_inferred({"security": "", "account": acct, "dividends": room,
+                                   "withheld": w, "assumed": 0.0}, "\0" + acct))
         # The room this account's withholding takes, off each security
         # pro rata, so another account's cannot take it again.
         cap = CA_FOREIGN_WITHHOLDING * room
@@ -2360,31 +1939,38 @@ def _withholding_kwargs(split: Tuple[Optional[float], float, float]
 
 
 def _actual_withholding(cache: Path, taxable_accounts, year,
-                        foreign_by_account=None) -> Optional[float]:
+                        foreign_by_account=None, *, rules: Any = None) -> Optional[float]:
     """Net TAX withheld (base currency) across the taxable accounts'
     BASE books for the tax year (`_withholding_rows`,
     `_withholding_total`)."""
     return _withholding_of_year(cache, taxable_accounts, year,
-                                foreign_by_account)["actual_withheld"]
+                                foreign_by_account, rules=rules)["actual_withheld"]
 
 
 def _withholding_of_year(cache: Path, taxable_accounts, year,
                          foreign_by_account=None,
                          foreign_by_security: Optional[
-                             Dict[str, Dict[str, float]]] = None
-                         ) -> Dict[str, Any]:
+                             Dict[str, Dict[str, float]]] = None,
+                         *, rules: Any = None) -> Dict[str, Any]:
     """`_withholding_kwargs` for the tax year: the taxable accounts'
     BASE books' TAX rows, the 15% assumption for an account with none
     and its spin-off deemed dividends, which take none. With
     `foreign_by_security` ({account: {symbol: foreign dividends}}), the
     same withholding paired with each security's dividends as well
     (`withholding_by_security`: the 15% limit is each security's,
-    backlog TJ-0638)."""
+    backlog TJ-0638). `rules`: `_withholding_rows`' (TJ-6182)."""
     nc: Dict[str, List[Tuple]] = {}
     rows = _withholding_rows(cache, taxable_accounts, year,
-                             foreign_by_account, nc)
+                             foreign_by_account, nc, rules=rules)
     kw = _withholding_kwargs(
         _withholding_split(rows, foreign_by_account, None, nc))
+    # Of the TAX rows read, the tax a parser inferred at an assumed rate
+    # (lib/assumed_withholding): the estimate never calls the rows actual.
+    # The key only when one was read, its net sum (TJ-5548).
+    import math as _math
+    _inf = [r[1] for rs in rows.values() for r in rs or () if len(r) > 3 and r[3]]
+    if _inf:
+        kw["withheld_inferred"] = _math.fsum(_inf)
     if foreign_by_security is not None:
         kw["withholding_by_security"] = _withholding_by_security(
             rows, foreign_by_security, None, nc)
@@ -2403,7 +1989,8 @@ def _tax_estimate_result(cfg: Dict[str, Any], est: Dict[str, float], *,
                          federal_only: bool = False,
                          withheld_assumed: float = 0.0,
                          foreign_div_noncash: float = 0.0,
-                         withholding_by_security=None
+                         withholding_by_security=None,
+                         withheld_inferred: Optional[float] = None
                          ) -> Dict[str, Any]:
     """Resolve country/province and run the estimator — shared by the
     text block and `sum --json` so the two can never disagree. For usa,
@@ -2437,6 +2024,7 @@ def _tax_estimate_result(cfg: Dict[str, Any], est: Dict[str, float], *,
                                    province=prov,
                                    actual_withheld=actual_withheld,
                                    withheld_assumed=withheld_assumed,
+                                   withheld_inferred=withheld_inferred,
                                    foreign_div_noncash=foreign_div_noncash,
                                    withholding_by_security=(
                                        withholding_by_security),
@@ -2533,7 +2121,8 @@ def _carry_sources_doc(cs: Dict[str, Any]) -> Dict[str, Any]:
 
 def _cmd_fx_cash_v2(root: Path, cache: Path, args) -> None:
     from taxjson.lib import fx_cash_v2 as V2
-    _refuse_cash_older_than_inputs(root, load_config(root, missing_ok=True))
+    if not getattr(args, CASH_CHECKED, False):     # (the dispatcher's, once: TJ-5664)
+        _refuse_cash_older_than_inputs(root, load_config(root, missing_ok=True))
     doc, verdict, cash, base, year, country = _fx_cash_v2_doc(root, cache)
     evs = None
     if getattr(args, "cash_events", False):
@@ -2551,7 +2140,7 @@ def _cmd_fx_cash_v2(root: Path, cache: Path, args) -> None:
         if evs is not None:
             out["cash_events"] = [{k: v for k, v in e.items()
                                    if not k.startswith("_")} for e in evs]
-        _json_out(out, schema="fx-cash --ledger v2")
+        json_out(out, schema="fx-cash --ledger v2", said=said_by(args))
         return
     # The report: live exact Docs print each line as the raw print()
     # did, when it is added.
@@ -2559,13 +2148,16 @@ def _cmd_fx_cash_v2(root: Path, cache: Path, args) -> None:
     d.line(V2.render(doc, verdict, country, cash_events=evs))
     if getattr(args, "events", False) and doc["events"]:
         from taxjson.lib import out as _o
+        from taxjson.lib.assumed_withholding import event_label
         d.blank()
         d.line("EVENTS")
+        # A spend of a tax the books inferred at an assumed withholding
+        # rate says so (TJ-6178).
         d.line("\n".join(_o.fit_table(
              ["DATE", "BOOK", "CUR", "UNITS", "RATE", "GAIN", "WHAT"],
              [[e["date"], e["book"], e["currency"], f"{M.shown(e['units'], 2):,.2f}",
                f"{e['rate']:g}" if e["rate"] is not None else "-",
-               f"{M.shown(e['gain'], 2):+,.2f}", e["what"] or "-"]
+               f"{M.shown(e['gain'], 2):+,.2f}", event_label(e["what"] or "-", e)]
               for e in doc["events"]],
              aligns=["<", "<", "<", ">", ">", ">", "<"], key=0)))
 
@@ -2589,7 +2181,7 @@ def cmd_fx_cash(args: argparse.Namespace) -> None:
     ledger, verdict, base, year, country = _fx_cash_doc(root, cache)
     st = FX.unreliable_status(ledger, year, verdict)
     if getattr(args, "json", False):
-        _json_out({"ledger": "v1", "status": st["status"],
+        json_out({"ledger": "v1", "status": st["status"],
                    "reliable": False, "active": st["active"],
                    "headline": st["headline"],
                    "reasons": st["reasons"],
@@ -2604,7 +2196,7 @@ def cmd_fx_cash(args: argparse.Namespace) -> None:
                    "unrated": ledger["unrated"],
                    "open_pools": ledger["pools"],
                    "pools_year_end": ledger.get("pools_year_end") or {},
-                   "currency": base, "year": year}, schema="fx-cash")
+                   "currency": base, "year": year}, schema="fx-cash", said=said_by(args))
         return
     # The report: live exact Docs print each line as the raw print()
     # did, when it is added.
@@ -2615,31 +2207,6 @@ def cmd_fx_cash(args: argparse.Namespace) -> None:
         d.blank()
         d.line("EVENTS")
         d.line("\n".join(FX.render_events(ledger["events"])))
-
-
-def _own_filed_lock(root: Optional[Path], cfg: Dict[str, Any], year: Any
-                    ) -> Optional[Dict[str, Any]]:
-    """The net capital loss block of the year's own lock, when that lock records
-    a return filed with another tool, and None for no such lock, a damaged one
-    or a partial-year snapshot (backlog TJ-1489). The estimate is the books';
-    this is what it says beside them."""
-    from taxjson.bin import taxjson_filed
-    from taxjson.lib import filed_locks
-    if root is None or not year:
-        return None
-    path = taxjson_filed.snapshot_path(root, year)
-    if not path.exists():
-        return None
-    try:
-        doc = filed_locks.read_lock(path, settings_of(cfg),
-                                      prior=True, carried=True)
-    except filed_locks.LockProblem:
-        return None
-    ncl = (doc.get("carryforwards") or {}).get("net_capital_loss")
-    if (not isinstance(doc.get("filed_totals"), dict) or not isinstance(ncl, dict)
-            or filed_locks.partial_year_note(doc, doc.get("year"))):
-        return None
-    return ncl
 
 
 def _register_plot_tax(sub: argparse._SubParsersAction) -> None:
@@ -2671,50 +2238,6 @@ def _register_plot_tax(sub: argparse._SubParsersAction) -> None:
     p_pt.add_argument("--json", action="store_true",
                       help="Emit the document as JSON")
     p_pt.set_defaults(func=cmd_plot_tax)
-
-
-def _register_amt(sub: argparse._SubParsersAction) -> None:
-    p_amt = sub.add_parser(
-        "amt",
-        help="The year's minimum tax (AMT), line by line",
-        description="Canada: the year's minimum tax (AMT) line by line — "
-             "adjusted taxable income, exemption, rate, credits, whether "
-             "it binds, the provincial AMT, and the carryover (ITA "
-             "s.120.2): available by year of origin with its 7-year "
-             "limit, recovered this year, carried forward. The "
-             "estimate's own figures; YEAR = a closed year prints what "
-             "its lock recorded.")
-    p_amt.add_argument("year", nargs="?", type=_tax_year_arg, default=None,
-                       help="Tax year (default: [settings] year)")
-    p_amt.add_argument("--other-income", type=float, default=None,
-                       metavar="AMT",
-                       help="Employment/other income (default: [estimate] "
-                            "other_income, else 0)")
-    p_amt.add_argument("--other-losses", type=float, default=None,
-                       metavar="AMT", help=_OTHER_LOSSES_HELP)
-    _add_deduction_flags(p_amt)
-    p_amt.add_argument("--province", default=None,
-                       help="ON|BC|AB (default: `province` under "
-                            "[settings])")
-    p_amt.add_argument("--json", action="store_true",
-                       help="Emit the breakdown as JSON")
-    p_amt.set_defaults(func=cmd_amt)
-
-
-def _register_instalments(sub: argparse._SubParsersAction) -> None:
-    p_inst = sub.add_parser(
-        "instalments",
-        help="Instalments due, paid, and interest owed",
-        description="Canadian tax instalments: what each of the four "
-             "dates (Mar/Jun/Sep/Dec 15) calls for under your chosen "
-             "basis, what you have paid, and the offset interest plus "
-             "s.163.1 penalty that follow from any gap. The "
-             "current-year basis is driven by `tjs estimate` "
-             "itself (AMT included). Configure [instalments] in "
-             "taxjson.toml.")
-    p_inst.add_argument("--json", action="store_true",
-                        help="Emit the schedule and interest as JSON")
-    p_inst.set_defaults(func=cmd_instalments)
 
 
 def _register_div_estimate(sub: argparse._SubParsersAction) -> None:
@@ -2868,8 +2391,6 @@ def _register_fx_cash(sub: argparse._SubParsersAction) -> None:
 def register(sub: argparse._SubParsersAction) -> None:
     """This group's commands, for the `tjs` parser."""
     _register_plot_tax(sub)
-    _register_amt(sub)
-    _register_instalments(sub)
     _register_div_estimate(sub)
     _register_option_yield(sub)
     _register_stats(sub)

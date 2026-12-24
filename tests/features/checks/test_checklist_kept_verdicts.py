@@ -12,7 +12,6 @@ import json
 import subprocess
 import tempfile
 import threading
-import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
@@ -25,6 +24,7 @@ from taxjson.lib import checklist as cl
 from taxjson.lib.dispatch import python_module_argv
 
 from _support.filing_checklist_run_project import _ctx, _project
+from _support.suite_child_env import child_env
 import _paths
 
 REPO_ROOT = _paths.REPO
@@ -32,15 +32,14 @@ REPO_ROOT = _paths.REPO
 
 def _cli(root, *a):
     """`tjs -C ROOT checklist ...` as a child of THIS tree's code
-    (PYTHONPATH names src/, as
-    tests/features/checks/test_checklist_run_state_and_gates.py does)."""
+    (tests/_support/suite_child_env `child_env`: src/ on PYTHONPATH, no
+    bytecode written into it)."""
     cmd = python_module_argv("taxjson.bin.taxjson_run",
                              ["-C", str(root), "checklist", *a])
     return subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True,
                           text=True, stdin=subprocess.DEVNULL,
-                          env={"TAXJSON_WIDTH": "0", "NO_COLOR": "1",
-                               "PATH": "/usr/bin:/bin", "HOME": str(root),
-                               "PYTHONPATH": str(REPO_ROOT / "src")})
+                          env=child_env(TAXJSON_WIDTH="0", NO_COLOR="1",
+                                        PATH="/usr/bin:/bin", HOME=str(root)))
 
 
 def _store(ctx):
@@ -212,20 +211,31 @@ class TestKeptVerdicts(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td); _project(root); ctx = _ctx(root, {})
             cl.save_results(ctx, [cl.Result("install", "done")])
-            original = cl._load_results_doc
-            first = threading.Lock()
-            first.acquire()
+            original, enter = cl._load_results_doc, cl._StateLock.__enter__
+            entered, reads = [], []
+            other = threading.Event()   # the other save is at the lock, or has read
+
+            def at_lock(lock):
+                entered.append(lock)
+                if len(entered) == 2:
+                    other.set()
+                return enter(lock)
 
             def slow_read(c):
                 doc = original(c)
-                if first.locked():
-                    # The first reader dawdles: unlocked, the second
-                    # read the same document meanwhile and one of the
-                    # two writes lost the other's step.
-                    first.release()
-                    time.sleep(0.3)
+                reads.append(c)
+                if len(reads) == 1:
+                    # The first reader holds on until the other save has
+                    # reached the lock: unlocked, it reads the same document
+                    # meanwhile, and one of the two writes loses the other's
+                    # step. On that, not on a timer (backlog TJ-5710): a
+                    # run where the two never overlap fails here.
+                    self.assertTrue(other.wait(60), "the two saves never overlapped")
+                else:
+                    other.set()
                 return doc
-            with patch.object(cl, "_load_results_doc", side_effect=slow_read):
+            with patch.object(cl, "_load_results_doc", side_effect=slow_read), \
+                    patch.object(cl._StateLock, "__enter__", at_lock):
                 with ThreadPoolExecutor(2) as pool:
                     list(pool.map(
                         lambda sid: cl.save_results(ctx, [cl.Result(sid, "done")]),

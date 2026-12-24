@@ -1,5 +1,9 @@
 {
   "bad_dates": 0,
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "rows": [
     {
       "account": "margin",

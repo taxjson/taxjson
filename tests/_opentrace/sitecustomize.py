@@ -106,11 +106,15 @@ if _DIR:
     # helper a stage imports (`_read_work_stamp`, a stage's stamp) is the
     # stage's read, judged. The records' own module is the API too (a wash
     # pass keeps its field in its wash file's record: TJ-1804); its hasher
-    # is not (a wash pass hashes what it read with it).
+    # is not (a wash pass hashes what it read with it). So is the note a
+    # writer leaves of what it published (`note_written`, which reads only
+    # the record of the file just written, and `drop_note`, the record of
+    # one gone: TJ-6186).
     _API = ("needs_rebuild", "mark_built", "commit_records", "record_now",
             "unmark", "package_fingerprint")
     _RECORDS = "taxjson.lib.records"
-    _RECORDS_API = ("read_record", "write_record", "set_record_field")
+    _RECORDS_API = ("read_record", "write_record", "set_record_field",
+                    "note_written", "drop_note")
 
     def _wrap(module) -> None:
         def inside(fn):
@@ -125,6 +129,12 @@ if _DIR:
         if module.__name__ == _RECORDS:
             for name in _RECORDS_API:
                 setattr(module, name, inside(getattr(module, name)))
+            # The noter the module gave lib/safe_write as it loaded is the
+            # API's too: the wrapped one in its place.
+            from taxjson.lib import safe_write
+            safe_write._NOTERS[:] = [module.note_written if getattr(n, "__name__", "") ==
+                                     "note_written" and getattr(n, "__module__", "") == _RECORDS
+                                     else n for n in safe_write._NOTERS]
             return
         for name in _API:
             setattr(module, name, inside(getattr(module, name)))

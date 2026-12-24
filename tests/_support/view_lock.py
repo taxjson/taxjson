@@ -85,7 +85,7 @@ def _docs():
         for name, txs, shel in _books():
             for country in ("canada", "usa"):
                 req = GainsRequest(country=country, taxable=True)
-                doc = run_gains(list(txs), list(shel), (), req)
+                doc = run_gains(list(txs), list(shel), (), req, unconverged='caller')
                 # The runs end flat: holdings shaped from their sales.
                 if not doc.get("inventory"):
                     doc["inventory"] = [

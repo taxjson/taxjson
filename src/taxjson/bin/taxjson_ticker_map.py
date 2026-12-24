@@ -36,6 +36,7 @@ from taxjson.lib.ticker_map import map_ticker
 from taxjson.lib.ticker_map_rules import bare_target_warnings, map_symbol, merge_renames
 from taxjson.lib.map_file import load_map_file
 from taxjson.model import money as M
+from taxjson.lib.exit_codes import EXIT_FAILURE, EXIT_INPUT
 
 
 def apply_drops(transactions: List[TaxTransaction], drops) -> List[TaxTransaction]:
@@ -242,7 +243,7 @@ def main():
         # (audit S053-00).
         emit_line("taxjson-ticker-map: error: give the map once — either "
               "the positional MAP_FILE or --map, not both")
-        sys.exit(2)
+        sys.exit(EXIT_INPUT)
     if args.map_flag:
         args.map_file = args.map_flag
 
@@ -280,7 +281,7 @@ def main():
                     transactions, Path(args.incomplete_history))
             except TtOpeningError as e:
                 emit_line(f"taxjson-ticker-map: error: {e}")
-                sys.exit(1)
+                sys.exit(EXIT_FAILURE)
         transactions = apply_drops(transactions, tmap.delete)
         # Dated RENAME lines are events (lib/renames), booked on the raw
         # symbols like taxjson-merge2 does.
@@ -292,7 +293,7 @@ def main():
                                                mapping=mapping)
         except RenameConflict as e:
             emit_line(f"taxjson-ticker-map: error: {e}")
-            sys.exit(1)
+            sys.exit(EXIT_FAILURE)
         if held_openings:
             from taxjson.lib.missing_history import release_declared_openings
             transactions = release_declared_openings(transactions,

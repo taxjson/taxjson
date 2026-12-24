@@ -14,6 +14,7 @@ from decimal import Decimal
 
 from taxjson.lib.numeric import D
 from taxjson.model import money as M
+from taxjson.lib.corporate_timeline import split_ratios_close
 from taxjson.lib.option_symbols import exercise_target, is_option_symbol
 from taxjson.lib.row_types import LOT_MOVE_TYPE, SPINOFF_355_TYPE, is_stock_dividend
 from taxjson.engine.assign import _day_gap
@@ -24,6 +25,9 @@ from taxjson.engine.journal import (
 )
 from taxjson.engine.replacement import receives_on_buy
 from taxjson.engine.rows import after_cover_record
+from taxjson.engine.split_word import (
+    _hand_row, _listing_root, _same_split, split_dest, split_key, split_on_nothing_text,
+)
 from taxjson.engine.us.lot_store import (
     _us_ikey_on, _us_insert_lots, _us_inv_keys_for,
 )
@@ -256,6 +260,12 @@ def _us_walk_split(*, _main_split_groups: Set[_RenameKey], run: _USRun, symbol: 
     # into a stranded long under the old symbol plus a
     # phantom short under the new one.
     inv: _USInventory       # the long lots, then the short ones
+    # Whether the split meets lots, long or short, of the keys it scales: one that meets
+    # none is said (TJ-5970).
+    _us_split_word(run, tx, symbol, any(
+        abs(float(lot['qty'])) > run.epsilon
+        for _inv in (run.inventory_long, run.inventory_short)
+        for _k in _split_keys(_inv) for lot in _inv[_k]))
     if ratio:
         # Scale every existing lot's qty by ratio and its
         # cost-per-share by 1/ratio (so total cost stays put).
@@ -324,6 +334,108 @@ def _us_walk_split(*, _main_split_groups: Set[_RenameKey], run: _USRun, symbol: 
         if symbol in run.symbol_currency:
             run.symbol_currency.setdefault(target_symbol, run.symbol_currency[symbol])
             del run.symbol_currency[symbol]
+
+
+def _us_split_word(run: _USRun, tx: TaxTransaction, symbol: str, met: bool) -> None:
+    """A taxable SPLIT row of the walk, before it scales the lots (backlog TJ-5970, the
+    Canadian engine's word, TJ-5945): one that meets lots (`met`, of the keys it scales) is
+    recorded (`_SplitWord.met`, for `_us_same_split_met`); one that meets none is said, once (the
+    walk passes each row once), in the words both engines share (engine/split_word
+    `split_on_nothing_text`), unless the person's own line books the same split on another
+    listing of the ticker where it meets lots, and no export row of the row's account books
+    it there too (the owner's rule: nothing silent while units are missing; the rows as given,
+    `_SplitWord.given`). Not for an option series' row or a ratio of 1 (a pure rename scales
+    nothing by design), nor a sheltered or affiliated book's row, which the taxable walk
+    applies to its lots alone (US-CORP-01, US-CORP-13): that account's own pass says it. The
+    walk reads on trade dates, so a trade in a split's settle lag is no answer to port from
+    the Canadian engine. Not in a taxable account's own pass of several (`pooled_elsewhere`,
+    TJ-5973's rule): the pass across the accounts, where a split reaches every account's
+    lots, says it where no account holds the units, naming the account; a single taxable
+    account's own pass says it."""
+    ratio = float(tx.quantity or 0)
+    if run._split_word.pooled_elsewhere or is_option_symbol(symbol) \
+            or split_ratios_close(ratio, 1.0):
+        return
+    if tx.id not in _us_taxable_ids(run):
+        return
+    if met:
+        run._split_word.met.append(
+            (_listing_root(symbol), symbol, tx.date, ratio,
+             split_dest(symbol, tx.symbol_new), _hand_row(tx),
+             run._ev_pos.get(id(tx), -1)))
+        return
+    held = _us_held_under_root(run, symbol)
+    same = _us_same_split_met(run, tx, symbol, ratio, held)
+    listings = {s for s, _h in same}
+    me = split_key(tx, symbol, ratio)
+    mine = [(s, hand) for s, acct, d, r, n, hand in run._split_word.given
+            if acct == tx.account and s in listings and _same_split((d, r, n), me)]
+    exported = {s for s, hand in mine if not hand}
+    if {s for s, hand in mine if hand} - exported:
+        return
+    several = len({t.account for t in run.transactions}) > 1
+    broker = {s for s, hand in same if not hand} | exported
+    emit_line(split_on_nothing_text(
+        symbol, ratio, tx, str(run.get_sort_date(tx) or tx.date)[:10], held,
+        (exported, listings - exported, broker), several,
+        # The wash-sale rule's clause only where this pass applies it (not to crypto, §1091).
+        "within 30 days of a loss the wash-sale rule" if run.detect_wash_sales else ""))
+
+
+def _us_taxable_ids(run: _USRun) -> Set[Optional[str]]:
+    """The taxable rows' ids, built once a walk, at its first SPLIT row (`_SplitWord.taxable`):
+    a sheltered or affiliated book's split row is not the taxable walk's word."""
+    if run._split_word.taxable is None:
+        run._split_word.taxable = {t.id for t in run.transactions}
+    return run._split_word.taxable
+
+
+def _us_held_under_root(run: _USRun, symbol: str) -> Dict[str, Set[str]]:
+    """{listing: its sides} of each other share listing of `symbol`'s root (engine/split_word
+    `_listing_root`) whose lots hold units as the walk stands, in any account it books: 'long'
+    for units held, 'short' for units owed."""
+    root = _listing_root(symbol)
+    held: Dict[str, Set[str]] = {}
+    for side, inv in (('long', run.inventory_long), ('short', run.inventory_short)):
+        for key, lots in inv.items():
+            listing = key[1] if isinstance(key, tuple) else key
+            if (listing != symbol and _listing_root(listing) == root
+                    and any(abs(float(lot['qty'])) > run.epsilon for lot in lots)):
+                held.setdefault(listing, set()).add(side)
+    return held
+
+
+def _us_trade_between(run: _USRun, listing: str, a: int, b: int) -> bool:
+    """Whether a taxable trade of `listing` is walked between the rows at places `a` and `b`
+    of `all_events` (`_ev_pos`, either order)."""
+    lo, hi = min(a, b), max(a, b)
+    return any(t.action in ('BUYSELL', 'ASSIGN') and t.symbol == listing
+               and lo < run._ev_pos.get(id(t), -1) < hi for t in run.taxable_sorted)
+
+
+def _us_same_split_met(run: _USRun, tx: TaxTransaction, symbol: str, ratio: float,
+                       held: Dict[str, Set[str]]) -> List[Tuple[str, bool]]:
+    """(listing, the person's line or not: `_hand_row`) of each other taxable row that books
+    the same split (engine/split_word `_same_split`) on another listing of the ticker root,
+    where it meets lots: one walked before this row (`_SplitWord.met`), one still to come on a
+    listing that holds lots now (`held`). A sheltered or affiliated book's row is not the
+    taxable walk's. Not the person's line with a taxable trade of its listing walked between
+    it and this row (`_us_trade_between`): a line off the split's day books that trade on
+    the wrong side of the split, so it neither answers nor books it."""
+    me = split_key(tx, symbol, ratio)
+    root = _listing_root(symbol)
+    here = run._ev_pos.get(id(tx), -1)
+    taxable = _us_taxable_ids(run)
+    rows = [(r_sym, hand, pos) for r_root, r_sym, r_day, r_ratio, r_new, hand, pos
+            in run._split_word.met
+            if r_root == root and r_sym != symbol and _same_split((r_day, r_ratio, r_new), me)]
+    rows += [(t.symbol, _hand_row(t), run._ev_pos.get(id(t), -1))
+             for t in run.taxable_sorted
+             if t.action == 'SPLIT' and t.symbol in held and t.id in taxable
+             and run._ev_pos.get(id(t), -1) > here
+             and _same_split(split_key(t, t.symbol, float(t.quantity or 0)), me)]
+    return [(s, hand) for s, hand, pos in rows
+            if not (hand and _us_trade_between(run, s, pos, here))]
 
 
 def _us_walk_adjust(*, ikey: _IKey, run: _USRun, symbol: str, symbol_traces: Dict[str, List[str]], tx: TaxTransaction) -> None:

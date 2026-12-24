@@ -12,12 +12,14 @@ from _qa_project import project, tj
 from _support.qt_trades import QT_HEAD, QT_ROWS
 
 from taxjson.lib import readiness as RD
+from taxjson.lib.run_problems import RunProblem
 
 
 class TestBuild(unittest.TestCase):
     def test_complete_only_with_no_issue(self):
         self.assertEqual(RD.build(), {"complete": True, "issues": []})
-        r = RD.build(run_state=["inputs changed since the last full run"],
+        r = RD.build(run_state=[RunProblem("inputs-changed",
+                                           "inputs changed since the last full run")],
                      unknown_cost=2, no_purchase=1,
                      conservation=["X.US pool is EMPTY but carries 5.00"])
         self.assertFalse(r["complete"])
@@ -26,6 +28,17 @@ class TestBuild(unittest.TestCase):
                           "conservation"])
         self.assertEqual(r["issues"][1]["count"], 2)
         self.assertTrue(all(i.get("fix") for i in r["issues"]))
+
+    def test_a_run_state_issue_names_its_problems_kind(self):
+        # One vocabulary for the problem in one document: the issue's
+        # `problem` is the run-state problem's kind, as `books_state.problems`
+        # says it; a problem with no kind is refused (the second review of
+        # TJ-5853).
+        r = RD.build(run_state=[RunProblem("solver-not-converged", "the solver did not converge")])
+        self.assertEqual([(i["kind"], i["problem"], i["detail"]) for i in r["issues"]],
+                         [("run-state", "solver-not-converged", "the solver did not converge")])
+        with self.assertRaises(TypeError):
+            RD.build(run_state=["a text with no kind"])
 
     def test_conservation_lines_beside_the_gains_files(self):
         with tempfile.TemporaryDirectory() as td:
@@ -121,7 +134,7 @@ class TestCli(unittest.TestCase):
                 r = tj(root, cmd, "--json", check=False)
                 self.assertEqual(r.returncode, 1, cmd)
                 self.assertEqual(r.stdout, "", cmd)
-                self.assertIn("older than the inputs", r.stderr, cmd)
+                self.assertIn("inputs changed since the last full run", r.stderr, cmd)
 
     def test_money_the_us_engine_leaves_out(self):
         """The US twin of audit #101: rows under 1e-8 units carrying

@@ -364,6 +364,8 @@ class TestDustRefusalStopsRun(unittest.TestCase):
                             for d in range(1, 29))
             (root / "work").mkdir(exist_ok=True)
             (root / "work" / "to_base.csv").write_text(lines)
+            from _planted_rates import as_a_run_wrote
+            as_a_run_wrote(root / "work" / "to_base.csv")   # (TJ-6212)
             r = cli(root, "run", "--no-input")
             out = r.stdout + r.stderr
             self.assertNotEqual(r.returncode, 0, out)
@@ -410,6 +412,8 @@ class TestDustSweepRun(unittest.TestCase):
                             for d in range(1, 29))
             (ps["canada"] / "work").mkdir(exist_ok=True)
             (ps["canada"] / "work" / "to_base.csv").write_text(lines)
+            from _planted_rates import as_a_run_wrote
+            as_a_run_wrote(ps["canada"] / "work" / "to_base.csv")   # (TJ-6212)
             for country, root in ps.items():
                 r = cli(root, "run", "--no-input")
                 self.assertEqual(r.returncode, 0,

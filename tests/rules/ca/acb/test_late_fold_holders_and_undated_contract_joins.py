@@ -22,6 +22,7 @@ Every fixture is SYNTHETIC: invented QZ* tickers, fake account names.
 Formerly: test_fix_review2_renames
 """
 import json
+import os
 import tempfile
 import unittest
 
@@ -333,13 +334,34 @@ class TestFormatMapComparesReachableBooks(unittest.TestCase):
                                  files=files)["canada"]
             _run(self, root)
             self.assertFalse((root / "work/kx_base.json").exists())
-            before = _sum(root)
+
+            def whole():
+                # `tjs sum --json`'s whole document (gains, income, totals),
+                # read in this process with an empty taxable folder the run's
+                # warning alone: with EMPTY_TAXABLE_FOLDER_REFUSED True it
+                # refuses kx, whose folder holds nothing (TJ-6002).
+                from unittest import mock
+                from _support.cli_inproc import inproc
+                from taxjson.lib import checklist
+                saved = dict(os.environ)     # (load_config sets the project's)
+                try:
+                    with mock.patch.object(checklist, "EMPTY_TAXABLE_FOLDER_REFUSED", False):
+                        code, out, err = inproc(root, "sum", "--json")
+                finally:
+                    os.environ.clear()
+                    os.environ.update(saved)
+                self.assertEqual(code, 0, err[-2000:])
+                doc = json.loads(out)
+                self.assertTrue(doc["books_state"]["clean"], doc["books_state"])
+                self.assertAlmostEqual(doc["totals"]["realized"], 10.0, delta=0.011)
+                return doc
+            before = whole()
             w = cli(root, "format-map", "--write", "--no-backup")
             self.assertEqual(w.returncode, 0, _out(w))
             self.assertIn(f"RENAME 2025-04-01 QZOLD.{x} QZNEW.{x}",
                           (root / "inputs/margin/renames.tt").read_text())
             _run(self, root, "--strict")
-            self.assertEqual(_sum(root), before)
+            self.assertEqual(whole(), before)
 
     def test_a_home_whose_own_lines_agree(self):
         # The map line says late=fold; aa's own .tt line late=separate;

@@ -68,6 +68,16 @@ from taxjson.lib.trade_cancel import TRADE_CANCEL_TYPE
 
 
 KINDS = ("skip", "nonevent", "reported", "consumed", "build")
+# The kinds the template holds to the money rule: an answer of one of them
+# books nothing, so a row that carries money or shares
+# (`BaseBrokerage.money_of`) is never answered so without a reason
+# (`Outcome.money_ok`); the template takes such a row as UNBOOKED and keeps
+# it in `money_fallbacks` (backlog TJ-5668). A skip and a non-event say
+# nothing of the row; a `reported` answer says the parser's own line did,
+# which the template holds it to: the row's UNBOOKED key asked by then
+# (`BaseBrokerage.unbooked`, `unbooked_key`, in `read` or in the row's own
+# turn), or the reason (the open half of TJ-5657).
+MONEY_CHECKED_KINDS = ("skip", "nonevent", "reported")
 
 # The kinds of row a parse books (PLAN step 16), each one a name the rows
 # already carry: an action the schema knows (lib/brokerages/schema
@@ -85,7 +95,8 @@ ROW_KINDS = ("trade", "expiry", "assign", "split", "rename", "stock_dividend",
 # The kinds of the cash events a broker's export holds (lib/cash_lines
 # `conv`, `move`, `balance`, `flow`; Interactive Brokers' statement period
 # and its notes; Kraken's Hybrid Earn rows of cash, PARKED: no move, the
-# cash stays in the book), claimed as `cash_kinds`.
+# cash stays in the book; a commission refund netted into its trade is
+# PARKED too, lib/cash_lines `refund`), claimed as `cash_kinds`.
 CASH_KINDS = ("FXCONV", "CASHMOVE", "CASHBAL", "FLOW", "PERIOD", "NOTE", "PARKED")
 _ACTION_KINDS = {"ASSIGN": "assign", "DIVIDEND": "dividend",
                  "DIVIDEND_IN_LIEU": "dividend_in_lieu", "TAX": "tax",
@@ -155,6 +166,13 @@ def parser_kinds(cls: type) -> Tuple[str, ...]:
 # Interactive Brokers since step 5h (8) (TJ-2410, TJ-2486).
 KNOWN_NONEVENT_PREFIX = 'non-event '
 REPORTED_PREFIX = 'reported '
+# The line a parse (or a later stage: the corporate actions, the crypto
+# sends) writes for a row that is a tax event it could not book, its row
+# key first (lib/brokerages/base `unbooked_text`): `tjs run` echoes it,
+# `--strict`, the checklist and close-year count it (base `count_unbooked`).
+# The one spelling: lib reads it through lib/brokerages/base, the run's
+# pipeline from here (backlog TJ-5663).
+UNBOOKED_PREFIX = 'warning: UNBOOKED:'
 
 # What taxjson-brokerage passes the account phase by keyword, the one list
 # (TJ-2424): the tool's calls pass these (tests/test_parser_check.py reads its
@@ -168,28 +186,42 @@ COVERAGE_KEYWORDS = ("country", "year_end_posting")
 # helper is an edit here, reviewed as a change to the protocol.
 SURFACE = {
     # The parse a parser writes: the hooks it overrides.
+    # `money_of`: what money or shares a row carries, asked of every row
+    # answered a skip or a non-event (backlog TJ-5668).
     "hooks": ("read", "classify", "build", "finish", "after_marks", "release",
-              "row_line_of", "new_transactions"),
+              "row_line_of", "new_transactions", "money_of"),
     # The account phase taxjson-brokerage runs once per account, and what
-    # the caller hands each parse (the account context, the sibling finder).
+    # the caller hands each parse (the account context, the sibling finder,
+    # `key_names`: the name a row key gives each export, TJ-6004).
     "account": ("prepare_files", "coverage_messages", "reconcile_files", "configure",
-                "account_context", "statement_accounts", "sibling_finder"),
+                "account_context", "statement_accounts", "sibling_finder", "key_names"),
     # The parse the tools run and what they read after it: `cash_events`,
     # the file's cash events where the parse builds them (PLAN step 16
     # commits 7 to 11; None for a parser that builds none: the registry's
     # builds_cash), and
     # `cash_problem`, why they could not be built ("" when they were;
     # commit 8); `symbol_spellings`, the symbol spellings the parse read
-    # (lib/symbol_case, backlog TJ-4606).
+    # (lib/symbol_case, backlog TJ-4606); `transfer_row_key`, the key of a
+    # TRANSFER row's export row, which the transfer sidecar keeps (TJ-5663);
+    # `money_fallbacks`, the rows the template took as UNBOOKED because the
+    # parser answered a skip or a non-event for a row that carries money
+    # (the conformance kit reports each: TJ-5668).
     "result": ("parse_file", "parse_rows", "row_counts", "skip_classes",
                "emit_skip_summary", "lint_findings", "instant_of_line", "expiry_rows",
                "broker_name", "zero_tx_reason", "cash_events", "cash_problem",
-               "symbol_spellings"),
+               "symbol_spellings", "transfer_row_key", "money_fallbacks"),
     # The counting a parser does beside its Outcomes: the rows read drops,
     # the finish's moves, the export line of a row, the rows its cash
-    # events are built from (`note_cash`).
+    # events are built from (`note_cash`), and a row it leaves UNBOOKED
+    # (`unbooked`, its line with the row's key; `unbooked_key`, the key:
+    # backlog TJ-5652; `asked_key`, the key the parse asked for a row, None
+    # where it asked none, and it asks nothing itself: what an UNBOOKED
+    # commission refund's cash event keeps of its row, TJ-5689;
+    # `say_unbooked_advice`, what to do with such rows, once per file:
+    # TJ-5663).
     "counting": ("count_skip", "count_nonevent", "note_row_consumed", "recount",
-                 "note_row_line", "row_line", "rows_noting_lines", "note_cash"),
+                 "note_row_line", "row_line", "rows_noting_lines", "note_cash",
+                 "unbooked", "unbooked_key", "asked_key", "say_unbooked_advice"),
     # The settings `configure` sets (every parsers.settings.ParseSettings
     # name), the law the country gives and the basis fields the rows
     # depend on (`BASIS_INPUTS`, which the conformance check holds).
@@ -251,32 +283,61 @@ class Row:
 
 @dataclass(frozen=True, slots=True)
 class Outcome:
-    """What `classify` says of a row. Built through the four constructors
+    """What `classify` says of a row. Built through the constructors
     below; a kind outside KINDS is a parser bug, refused when the Outcome
     is built (a TypeError, which no refusal catch swallows as the file's
-    fault)."""
+    fault). A skip or a non-event of a row that carries money or shares
+    (the parser's `money_of`) says why that is right (`money_ok`: a
+    subtotal, a cash transfer that is no income); without it the template
+    takes the row as UNBOOKED (backlog TJ-5668). A `reported` answer for
+    such a row has asked the row's UNBOOKED key by then, or says in
+    `money_ok` where the row is said instead."""
     kind: str                   # one of KINDS
     label: str = ""             # the skip or non-event category
     txs: Sequence[dict] = ()    # a consumed row's rows, booked elsewhere
+    # why a skip or non-event may carry money; for a reported row, where
+    # it is said when not by an UNBOOKED line with the row's key
+    money_ok: str = ""
 
     def __post_init__(self) -> None:
         if self.kind not in KINDS:
             raise TypeError(f"an Outcome's kind is one of {KINDS}, not "
                             f"{self.kind!r} (a parser bug: parsers.protocol)")
+        if not isinstance(self.money_ok, str) or (
+                self.money_ok and self.kind not in MONEY_CHECKED_KINDS):
+            raise TypeError(f"money_ok is the reason a skip, a non-event or a "
+                            f"reported row may carry money, a string, not "
+                            f"{self.money_ok!r} on {self.kind!r} (a parser bug: "
+                            f"parsers.protocol)")
 
     @classmethod
-    def skip(cls, label: str) -> "Outcome":
-        return cls("skip", label)
+    def skip(cls, label: str, *, money_ok: str = "") -> "Outcome":
+        """A row the parser does not know: listed in the summary as
+        unclassified. `money_ok`: why it may carry money (the generic
+        importer's mapping sends the action to skip); without it a row
+        that does is UNBOOKED (`BaseBrokerage.money_of`)."""
+        return cls("skip", label, (), money_ok)
 
     @classmethod
-    def reported(cls, label: str) -> "Outcome":
+    def reported(cls, label: str, *, money_ok: str = "") -> "Outcome":
         """A skip the parser's own note already reports (an UNBOOKED
-        warning, a note of its own): counted, not in the summary."""
-        return cls("reported", label)
+        warning, a note of its own): counted, not in the summary. For a
+        row that carries money or shares the template checks it: the
+        parse has asked the row's UNBOOKED key by then
+        (`BaseBrokerage.unbooked`, `unbooked_key`: in `read`, or in the
+        row's own turn), or `money_ok` says where the row is said (a note
+        of the parser's own) or why it needs no line; with neither the row
+        is UNBOOKED by the template (`BaseBrokerage.money_of`)."""
+        return cls("reported", label, (), money_ok)
 
     @classmethod
-    def nonevent(cls, label: str) -> "Outcome":
-        return cls("nonevent", label)
+    def nonevent(cls, label: str, *, money_ok: str = "") -> "Outcome":
+        """A row the parser recognizes as no tax event. `money_ok`: why it
+        is none though its cells carry money or shares (a subtotal of rows
+        read on their own, a deposit, a currency conversion the cash events
+        hold); without it a row that does is UNBOOKED
+        (`BaseBrokerage.money_of`)."""
+        return cls("nonevent", label, (), money_ok)
 
     @classmethod
     def consumed(cls, txs: Sequence[dict] = ()) -> "Outcome":

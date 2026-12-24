@@ -24,7 +24,8 @@ from taxjson.pipeline.config import _country, load_config, load_settings
 from taxjson.pipeline.freshness import timeline_beside
 from taxjson.pipeline.messages import _details, _die, _die_input
 from taxjson.pipeline.run import _project_base_files
-from taxjson.pipeline.sanity import _json_out
+from taxjson.lib.json_contract import said_by
+from taxjson.lib.json_out import json_out
 from taxjson.pipeline.stages import (
     _read_work_doc, _tax_date_basis,
 )
@@ -129,7 +130,7 @@ def cmd_shares(args: argparse.Namespace) -> None:
     # sibling of list's R1-282).
     horizon = _books_horizon(cache, list(files))
     if getattr(args, "json", False):
-        _json_out({"basis": basis, "year": year, "as_of": horizon,
+        json_out({"basis": basis, "year": year, "as_of": horizon,
                    "currency": base,
                    "scope": want or "all",
                    "options_included": bool(getattr(args, "options",
@@ -139,7 +140,7 @@ def cmd_shares(args: argparse.Namespace) -> None:
                              "unknown_cost": e["unknown_cost"],
                              "accounts": {a: M.units(q, 8) for a, q in
                                           sorted(e["accounts"].items())}}
-                            for sym, e in rows]}, schema="shares")
+                            for sym, e in rows]}, schema="shares", said=said_by(args))
         return
     from taxjson.lib.out import Doc
     scope = f" ({want} accounts)" if want else ""
@@ -239,16 +240,20 @@ def _dated_inventory(cache: Path, acct: str, gains: Path, as_of: str,
             if base_p.exists() else [])
     if split:
         from taxjson.bin.taxjson_split_gains import (
-            _missing_history_openings, _position_starts, _split_inventory)
-        from taxjson.lib.positions_check import (blended_pool_rows,
-                                                 pool_splits,
-                                                 without_pool_cut)
-        _pool = blended_pool_rows(cache, acct)
-        book = without_pool_cut(book, _pool, acct)
-        book += _missing_history_openings(_load_json_or_die(combined), acct)
-        # The splits another account of the pool reports: the engine
-        # split this account's shares too (backlog TJ-0696).
-        book += pool_splits(_pool, acct)
+            _position_starts, _split_inventory, _walked_books, account_book)
+        from taxjson.lib.positions_check import blended_pool_rows
+        # The account's rows as taxjson-split-gains walks them at the
+        # books' end (`_walked_books`, `account_book`): each split on the
+        # date the engine applied it (the blended file's `split_dates`,
+        # CA-CORP-12; TJ-6029), the splits another account of the pool
+        # reports (TJ-0696), a stock dividend the pass booked as no shares
+        # or as owed on a short counted so (CA-STKDIV-02; backlog TJ-6103:
+        # a covered short's was shares here, 60 where `tjs list` held 50).
+        _comb = _load_json_or_die(combined)
+        _own, _walked_pool, _cut = _walked_books(_comb, acct, book,
+                                                 blended_pool_rows(cache, acct))
+        _pool = _walked_pool or []
+        book = account_book(_comb, acct, _own, _pool) or []
         dk = "date_settle" if basis == "settle" else "date"
         upto = [r for r in book
                 if str(r.get(dk) or r.get("date") or "")[:10] <= as_of]
@@ -348,7 +353,7 @@ def cmd_positions(args: argparse.Namespace) -> None:
                           "unknown_cost_positions": n_unknown}}
         if negative_only:
             doc["filter"] = "negative"
-        _json_out(doc, schema="list")
+        json_out(doc, schema="list", said=said_by(args))
         return
 
     # The report: a live exact Doc prints each line as the raw print()

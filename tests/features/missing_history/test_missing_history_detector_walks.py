@@ -57,7 +57,7 @@ def _gains(rows, listed, country="canada", year=2025):
             res = run_gains([TaxTransaction(**t.to_dict()) for t in rows],
                             (), (), GainsRequest(country=country, year=year,
                                                  taxable=True,
-                                                 incomplete_history=ph))
+                                                 incomplete_history=ph), unconverged='caller')
     return res, err.getvalue()
 
 

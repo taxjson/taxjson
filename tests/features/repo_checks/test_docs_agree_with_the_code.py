@@ -11,9 +11,12 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 from contextlib import redirect_stderr
 import _paths
+from _support.release_changelog import cancelled_copy, section, sections
 
 REPO = _paths.REPO
 
@@ -22,16 +25,15 @@ def _read(rel):
     return (REPO / rel).read_text(encoding="utf-8")
 
 
-def _unreleased():
-    """The CHANGELOG's current entry: Unreleased, or — right after a release
-    promoted it and left it empty — the newest version's entry."""
-    text = _read("CHANGELOG.md")
-    start = text.index("## Unreleased")
-    end = text.index("\n## v", start)
-    if re.search(r"^[-#]", text[start:end].split("\n", 1)[1], re.M):
-        return text[start:end]
-    nxt = text.find("\n## v", end + 1)
-    return text[end + 1:nxt if nxt != -1 else len(text)]
+def _unreleased(text=None):
+    """The CHANGELOG's (or `text`'s) current entry: Unreleased, or — right
+    after a release promoted it and left it empty — the newest version's
+    entry; a cancelled version's section is neither (backlog TJ-5830)."""
+    secs = sections(_read("CHANGELOG.md") if text is None else text)
+    i = next(n for n, (name, _s) in enumerate(secs) if name == "Unreleased")
+    if re.search(r"^[-#]", secs[i][1].split("\n", 1)[1], re.M) or i + 1 == len(secs):
+        return "## " + secs[i][1].rstrip("\n")
+    return "## " + secs[i + 1][1].rstrip("\n")
 
 
 def _bullets(section):
@@ -239,12 +241,15 @@ class TestChangelogUnreleased(unittest.TestCase):
 class TestChangelogReleasedSections(unittest.TestCase):
     """A change made after a release goes under ## Unreleased: the newest
     tag's own section gains no bullet and loses none after the tag (an
-    erratum may reword a bullet's body; its title stays). Skipped
+    erratum may reword a bullet's body; its title stays). A tag of a
+    version the CHANGELOG records as cancelled is passed over: the dev clone
+    keeps it after `scripts/release.sh --cancel` deleted it from origin, and
+    its section is "## vX.Y.Z (cancelled)" now (backlog TJ-5830). Skipped
     without git or tags (an sdist)."""
 
-    def _git(self, *args):
+    def _git(self, *args, repo=REPO):
         try:
-            r = subprocess.run(["git", "-C", str(REPO), *args],
+            r = subprocess.run(["git", "-C", str(repo), *args],
                                capture_output=True, text=True,
                                stdin=subprocess.DEVNULL, timeout=60)
         except (OSError, subprocess.SubprocessError):
@@ -253,33 +258,83 @@ class TestChangelogReleasedSections(unittest.TestCase):
 
     @staticmethod
     def _section(text, tag):
-        start = text.find(f"## {tag} ")
-        if start == -1:
-            start = text.find(f"## {tag}\n")
-        if start == -1:
-            return None
-        end = text.find("\n## ", start + 1)
-        return text[start:end if end != -1 else len(text)]
+        return section(text, tag)
 
     @staticmethod
     def _titles(section):
         heads = re.findall(r"^### (.+)$", section, re.M)
         return heads, [b[:60] for b in _bullets(section)]
 
+    def test_a_cancelled_version_is_no_entry(self):
+        # Backlog TJ-5830: the record `scripts/release.sh --cancel` leaves
+        # (the notes back under "## Unreleased", "## vX.Y.Z (cancelled)"
+        # above the newest release) reads as the CHANGELOG it was made from.
+        real = _read("CHANGELOG.md")
+        copy = cancelled_copy(real)
+        gone = re.search(r"^## (\S+) \(cancelled\)$", copy, re.M).group(1)
+        self.assertEqual(_bullets(_unreleased(copy)), _bullets(_unreleased()))
+        self.assertIsNone(self._section(copy, gone))
+        newest = re.search(r"^## (v\S+) \(\d", real, re.M).group(1)
+        self.assertEqual(self._section(copy, newest), self._section(real, newest))
+        # An empty "## Unreleased" over a cancelled section: the newest release's entry.
+        bare = "# Changelog\n\n## Unreleased\n\n## v9.0.1 (cancelled)\n\nNot released.\n\n## v9.0.0 (2026-01-01)\n\n- Old.\n"
+        self.assertEqual(_unreleased(bare), "## v9.0.0 (2026-01-01)\n\n- Old.")
+
     def test_newest_release_section_matches_its_tag(self):
-        tags = self._git("tag", "--list", "v*", "--sort=-v:refname")
+        self.newest_release_check(REPO, _read("CHANGELOG.md"))
+
+    def test_a_cancelled_versions_tag_is_passed_over(self):
+        """Backlog TJ-5830: after `scripts/release.sh v9.0.1 --cancel` the
+        clone keeps its tag v9.0.1, the newest, and the CHANGELOG (the record
+        the cancel leaves, made by its own merge) holds "## v9.0.1
+        (cancelled)": the check reads v9.0.0's section, and still holds it."""
+        env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+                   GIT_AUTHOR_NAME="Sam", GIT_AUTHOR_EMAIL="sam@example.com",
+                   GIT_COMMITTER_NAME="Sam", GIT_COMMITTER_EMAIL="sam@example.com")
+        for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+            env.pop(k, None)
+        old = "## v9.0.0 (2026-01-01)\n\n### Fixed\n\n- **One** fixed.\n"
+        prepared = ("# Changelog\n\n## Unreleased\n\n## v9.0.1 (2026-01-02)\n\n### Fixed\n\n"
+                    "- **Two** fixed.\n\n" + old)
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+
+            def git(*args):
+                r = subprocess.run(["git", *args], cwd=repo, env=env, capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
+
+            git("init", "-q")
+            for text, tag in (("# Changelog\n\n## Unreleased\n\n" + old, "v9.0.0"), (prepared, "v9.0.1")):
+                (repo / "CHANGELOG.md").write_text(text)
+                git("add", "CHANGELOG.md")
+                git("commit", "-q", "-m", f"release {tag}")
+                git("tag", "-a", tag, "-m", f"taxjson {tag}")
+            now = cancelled_copy("# Changelog\n\n## Unreleased\n\n### Fixed\n\n- **Two** fixed.\n\n" + old,
+                                 "v9.0.1")
+            self.assertIn("\n## v9.0.1 (cancelled)\n", now)
+            self.newest_release_check(repo, now)
+            # A bullet added to v9.0.0's section after its tag still fails.
+            with self.assertRaises(AssertionError):
+                self.newest_release_check(repo, now.replace("- **One** fixed.\n", "- **One** fixed.\n- **Late** added.\n"))
+
+    def newest_release_check(self, repo, changelog):
+        """The newest release tag of `repo` that `changelog` (the CHANGELOG.md
+        of now) does not record as cancelled: its own section at the tag and
+        in `changelog` have the same headings and bullets."""
+        gone = set(re.findall(r"^## (v\d+\.\d+\.\d+) \(cancelled\)$", changelog, re.M))
+        tags = self._git("tag", "--list", "v*", "--sort=-v:refname", repo=repo)
         tags = [t for t in (tags or "").split()
-                if re.fullmatch(r"v\d+\.\d+\.\d+", t)]
+                if re.fullmatch(r"v\d+\.\d+\.\d+", t) and t not in gone]
         if not tags:
             self.skipTest("no git checkout with release tags")
         tag = tags[0]
-        then = self._git("show", f"{tag}:CHANGELOG.md")
+        then = self._git("show", f"{tag}:CHANGELOG.md", repo=repo)
         if then is None:
             self.skipTest(f"{tag} has no CHANGELOG.md")
         was = self._section(then, tag)
         if was is None:
             self.skipTest(f"{tag}'s CHANGELOG has no {tag} section")
-        now = self._section(_read("CHANGELOG.md"), tag)
+        now = self._section(changelog, tag)
         self.assertIsNotNone(now, f"the {tag} section is gone")
         heads_was, bullets_was = self._titles(was)
         heads_now, bullets_now = self._titles(now)

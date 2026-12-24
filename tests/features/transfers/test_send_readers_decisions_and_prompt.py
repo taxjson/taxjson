@@ -257,8 +257,10 @@ class TestRates(unittest.TestCase):
     def test_lookup_labels_and_text(self):
         # m1152 (an unknown source keeps its own name), m1064 (the
         # "latest before" wording).
+        # (A later rate closes the span: none past the last one, TJ-6213.)
         r = BR.Rates({"USD": {"2025-01-02": (1.35, "yahoo"),
-                              "2025-01-06": (1.4, "boc")}}, "cad")
+                              "2025-01-06": (1.4, "boc"),
+                              "2025-01-10": (1.41, "boc")}}, "cad")
         self.assertEqual(r.get("CAD", "2025-01-03"), (1.0, "2025-01-03", ""))
         self.assertEqual(r.get("usd", "2025-01-03"),
                          (1.35, "2025-01-02", "yahoo"))

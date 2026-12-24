@@ -27,8 +27,8 @@ PASS_FIELDS = sorted([
 WALK_FIELDS = sorted([
     "_assign_underlying", "_grant_mode", "_lot_seq", "_move_notes", "_short_routed", "affiliated_ids",
     "cost_timeline", "final_virtual_txs", "get_sort_date", "grant_on_trade",
-    "option_buyback_loss_superficial", "option_grant_since", "sheltered_ids", "taxable_ids",
-    "taxable_stock_symbols", "trace", "year_end", "year_end_basis"])
+    "option_buyback_loss_superficial", "option_grant_since", "pool_words", "sheltered_ids",
+    "taxable_ids", "taxable_stock_symbols", "trace", "year_end", "year_end_basis"])
 # The run's module helpers (step 4r, TJ-1964): each takes `run` first and reads its
 # inputs from it; a stage that calls one reads those fields through it.
 RUN_HELPERS = ("_ca_ev_key", "_ca_write_year", "_ca_grant_applies", "_ca_short_lot_open",
@@ -144,6 +144,9 @@ US_RUN_HELPERS = ("_us_ikey_on", "_us_rkey_on", "_us_allot_sold_shares", "_us_ap
                   "_us_stkdiv_no_shares", "_us_delivered_cost", "_us_with_delivery",
                   "_us_no_shares_key", "_us_conserved_rows",
                   "_us_walk_opening",
+                  # a SPLIT that meets no lots is said (TJ-5970)
+                  "_us_split_word", "_us_held_under_root", "_us_trade_between",
+                  "_us_same_split_met", "_us_taxable_ids",
                   )
 US_HOLDING_HELPERS = ("_head", "_longs", "_reserve", "open_short", "acquire",
                       "cover_quantity", "_reset_held", "cover_terms", "dispose",

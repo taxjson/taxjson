@@ -5,7 +5,9 @@ own (its own TMPDIR and synthetic HOME), longest first, and fails unless
 every process passed and the tests run add up to the tests collected.
 scripts/gate-record.sh records a full PASS of a clean tree by its tree
 hash; scripts/release.sh skips the gate when the tree it releases has
-one, after proving its own edits touch only version, tag and date lines.
+one, after proving its own edits touch only version, tag and date lines
+and the troubleshooting move (backlog TJ-5631), made again on a copy of
+the tree.
 Every repository here is a temporary one; nothing is pushed anywhere
 but a local bare repository.
 """
@@ -21,9 +23,11 @@ import textwrap
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import _hermetic  # noqa: F401  (the synthetic HOME first)
 from _support.release_repo import _ReleaseRepo, _PY_STUB
+from _support import suite_troubleshooting_pages as tsp
 import _paths
 
 REPO = _paths.REPO
@@ -137,6 +141,18 @@ class TestPlan(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             self.assertEqual(R.child_env(Path(d))["PYTHONUNBUFFERED"], "1")
 
+    def test_bytecode_goes_to_the_run_s_folder_unless_the_caller_chose(self):
+        # TJ-5960 (TestRunner `test_no_bytecode_lands_beside_the_modules`).
+        root = Path("/made-up/run")
+        own = {"PYTHONPYCACHEPREFIX": str(root / "pycache")}
+        self.assertEqual(R.bytecode_env(root, {}), own)
+        self.assertEqual(R.bytecode_env(root, {"PYTHONDONTWRITEBYTECODE": ""}), own)
+        self.assertEqual(R.bytecode_env(root, {"PYTHONDONTWRITEBYTECODE": "1"}), {})
+        self.assertEqual(R.bytecode_env(root, {"PYTHONPYCACHEPREFIX": "/made-up/mine"}), {})
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(R.child_env(Path(d), own)["PYTHONPYCACHEPREFIX"],
+                             own["PYTHONPYCACHEPREFIX"])
+
     def test_a_status_line_a_test_printed_after_the_summary_is_not_read(self):
         # A part's stdout is buffered: what a test printed lands after
         # unittest's stderr summary (TJ-3712).
@@ -159,9 +175,15 @@ class TestRunner(unittest.TestCase):
     def write(self, name, text):
         (self.suite / f"{name}.py").write_text(textwrap.dedent(text))
 
-    def run_it(self, *args):
+    def run_it(self, *args, drop=(), **extra):
+        # Never this run's cache folder (PYTHONPYCACHEPREFIX, the gate's and
+        # CI's, TJ-5960): an inner run makes one of its own, gone with it. A
+        # module a test writes again at one path, at the same size in the same
+        # second (`collect`), would be read from the outer folder's bytecode,
+        # which outlives the suite folder.
         env = {k: v for k, v in os.environ.items()
-               if k != "TAXJSON_TEST_HOME"}
+               if k not in ("TAXJSON_TEST_HOME", "PYTHONPYCACHEPREFIX") and k not in drop}
+        env.update(extra)
         return subprocess.run(
             [sys.executable, str(RUNNER), "-s", str(self.suite),
              "--durations", str(self.durations), *args],
@@ -209,6 +231,69 @@ class TestRunner(unittest.TestCase):
         rec = json.loads(self.durations.read_text())["parts"]
         self.assertEqual(set(rec), {"test_ok"})
 
+    def test_no_bytecode_lands_beside_the_modules(self):
+        # TJ-5960: the gate and CI set neither PYTHONDONTWRITEBYTECODE nor
+        # PYTHONPYCACHEPREFIX, so every process wrote its cache into the tree
+        # and tests/_hermetic's child guard slept. Each process the run starts
+        # (the collect, every part, the serial run) writes into a folder of the
+        # run's own now, and the guard is on; a caller's own setting stays.
+        seen = self.d / "seen.txt"
+        self.write("helper_mod", "VALUE = 1\n")
+        self.write("test_cache", f"""
+            import sys, unittest
+            import helper_mod
+            class T(unittest.TestCase):
+                def test_where(self):
+                    with open({str(seen)!r}, "a") as f:
+                        f.write(repr(sys.pycache_prefix) + "\\n")
+                    self.assertEqual(helper_mod.VALUE, 1)
+            """)
+        bytecode = ("PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX")
+        mine = self.d / "mine"
+        for args, extra in (((), {}), (("--serial",), {}),
+                            ((), {"PYTHONPYCACHEPREFIX": str(mine)}),
+                            ((), {"PYTHONDONTWRITEBYTECODE": "1"})):
+            with self.subTest(args=args, extra=extra):
+                seen.unlink(missing_ok=True)
+                r = self.run_it(*args, drop=bytecode, **extra)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(sorted(self.suite.rglob("__pycache__")), [])
+                got = seen.read_text().split()
+                self.assertEqual(len(got), 1, got)
+                if "PYTHONDONTWRITEBYTECODE" in extra:
+                    self.assertEqual(got, ["None"])
+                elif extra:
+                    self.assertEqual(got, [repr(str(mine))])
+                    self.assertTrue(any(mine.rglob("helper_mod*.pyc")))
+                else:
+                    self.assertNotEqual(got, ["None"])
+                    self.assertFalse(got[0].strip("'").startswith(str(self.suite)), got)
+
+    def test_an_inner_run_caches_apart_from_this_run(self):
+        # The gate's and CI's cache folder outlives a suite folder a test
+        # removes; an inner run inheriting it read a module written again at
+        # one path, the same size within a second, from the first text's
+        # bytecode (`collect`; the review of TJ-5960). Each inner run caches in
+        # a folder of its own.
+        seen = self.d / "seen.txt"
+        outer = self.d / "outer"
+        self.write("test_where", f"""
+            import sys, unittest
+            class T(unittest.TestCase):
+                def test_where(self):
+                    with open({str(seen)!r}, "a") as f:
+                        f.write(repr(sys.pycache_prefix) + "\\n")
+            """)
+        with mock.patch.dict(os.environ, {"PYTHONPYCACHEPREFIX": str(outer)}):
+            os.environ.pop("PYTHONDONTWRITEBYTECODE", None)
+            r = self.run_it()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = seen.read_text().split()
+        self.assertEqual(len(got), 1, got)
+        self.assertNotIn(str(outer), got[0])
+        self.assertNotEqual(got, ["None"])
+        self.assertFalse(outer.exists() and any(outer.rglob("*.pyc")))
+
     def test_a_class_named_runs_alone_and_every_class_named_runs_the_module(self):
         # The no-extras stage names a split module's classes
         # (`module.Class`; scripts/ci_no_extras.sh EXTRAS_TESTS).
@@ -231,6 +316,33 @@ class TestRunner(unittest.TestCase):
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
         self.assertIn("not test modules or classes here: test_two_kinds.TestC",
                       r.stdout)
+
+    def test_a_package_named_runs_its_modules_and_a_name_with_no_tests_is_refused(self):
+        # A package's name ran its own (empty) suite: "0 tests in 1 modules"
+        # and OK, whatever its modules held (2026-12-04 review of N3).
+        for pkg in ("pkg", "pkg/sub", "empty"):
+            (self.suite / pkg).mkdir()
+            (self.suite / pkg / "__init__.py").write_text("")
+        test = """
+            import unittest
+            class T(unittest.TestCase):
+                def test_a(self): pass
+            """
+        self.write("pkg/test_p", test)
+        self.write("pkg/sub/test_q", test)
+        self.write("test_top", test)
+        r = self.run_it("-j", "2", "pkg")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("2 tests in 4 modules", r.stdout)
+        self.assertIn("Ran 2 of 2 tests", r.stdout)
+        r = self.run_it("-j", "1", "pkg.sub", "test_top")
+        self.assertIn("Ran 2 of 2 tests", r.stdout)
+        r = self.run_it("-j", "1", "empty")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("no tests in: empty\n", r.stdout)
+        out, unknown = R.select({"pkg.test_p": {"count": 1, "classes": {"T": 1}},
+                                 "pkg2.test_r": {"count": 1, "classes": {"T": 1}}}, ["pkg"])
+        self.assertEqual((list(out), unknown), (["pkg.test_p"], []))
 
     def test_select_reads_a_module_its_classes_and_nothing_else(self):
         collected = {"test_m": {"count": 3, "classes": {"TestA": 2, "TestB": 1}},
@@ -533,6 +645,9 @@ class TestRunner(unittest.TestCase):
                 @unittest.skip("demo")
                 def test_1(self): pass
             """)
+        # Held: a skip the held list does not hold fails the run
+        # (tests/features/suite/test_every_skip_is_held.py).
+        (self.suite / "skips_held.txt").write_text("test_skips :: demo\n")
         self.durations.write_text(json.dumps({"parts": {"test_skips": 100.0}}))
         r = self.run_it("-v")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -547,6 +662,14 @@ class TestGateWiring(unittest.TestCase):
         self.assertIn("SUITE_ARGS=(--serial)", ci)
         self.assertIn("bash scripts/gate-record.sh write", ci)
         self.assertIn("--release-edits) MODE=release-edits", ci)
+
+    def test_the_gate_keeps_bytecode_out_of_the_tree(self):
+        # TJ-5960: every stage's Python caches under CI_TMP, unless the caller
+        # turned bytecode off or chose a folder.
+        ci = (REPO / "scripts" / "ci.sh").read_text()
+        self.assertIn('if [ -z "${PYTHONDONTWRITEBYTECODE:-}" ] && [ -z "${PYTHONPYCACHEPREFIX:-}" ]; '
+                      'then\n  export PYTHONPYCACHEPREFIX="$CI_TMP/pycache"\nfi\n', ci)
+        self.assertLess(ci.index("export PYTHONPYCACHEPREFIX"), ci.index("stage lint"))
 
     def test_durations_cache_is_gitignored(self):
         r = subprocess.run(["git", "check-ignore", "-q",
@@ -759,6 +882,111 @@ class TestReleaseReusesAPass(_ReleaseRepo):
         r = self.release("v0.2.0", "--prepare", "--gate-max-age", "soon")
         self.assertEqual(r.returncode, 1)
         self.assertIn("--gate-max-age must be a whole number", r.stdout)
+
+
+_ALPHA = '"Error: alpha" on a made-up input'
+_DELTA = '"Error: delta" for a coin'
+
+
+class TestPrepareMovesTheTroubleshootingEntries(_ReleaseRepo):
+    """Backlog TJ-5631: --prepare moves the troubleshooting entries the
+    stable release (channels.json: v0.1.0 here) fixes into the history
+    page, inside the version commit, and records the cut there. The PASS of
+    the tree before still holds when the move, made again on a copy of
+    HEAD's tree, gives the same pages; a link it rewrites in code runs the
+    gate."""
+
+    def setUp(self):
+        super().setUp()
+        s = self.dev / "scripts"
+        shutil.copy(REPO / "scripts" / "gate-record.sh", s)
+        self.ci_log = self.d / "ci.log"
+        self._stub("ci.sh", "#!/usr/bin/env bash\n"
+                   f"echo \"ci $*\" >> '{self.ci_log}'\necho '== ci: PASS =='\n", where=s)
+        self.py = self._stub("python-stub", _PY_STUB_V, where=self.d)
+        self.env["PYTHON"] = str(self.py)
+        self.env["TAXJSON_GATE_CACHE"] = str(self.d / "records")
+
+    def commit(self, extra=None):
+        """The pages (alpha fixed in v0.1.0, delta unreleased), a user page
+        linking to alpha, EXTRA and the mover committed and pushed, and a
+        PASS of that tree recorded."""
+        files = {tsp.MAIN: "# Troubleshooting\n\nMade up.\n\n## Setting up\n\n"
+                 + tsp.entry(_ALPHA, "`v0.1.0`") + "\n" + tsp.entry(_DELTA, "unreleased"),
+                 "docs/commands.md": "# Commands\n\nSee [alpha](troubleshooting.md"
+                                     "#error-alpha-on-a-made-up-input).\n"}
+        files.update(extra or {})
+        tsp.commit_pages(self.dev, self.git, files)
+        self.tree = self.git(self.dev, "rev-parse", "HEAD^{tree}")
+        r = subprocess.run(["bash", "scripts/gate-record.sh", "write", self.tree, "default",
+                            "3.12.3", "60"], cwd=self.dev, capture_output=True, text=True,
+                           env=self.env)
+        self.assertIn("gate record:", r.stdout)
+
+    def ci_calls(self):
+        return self.ci_log.read_text().splitlines() if self.ci_log.exists() else []
+
+    def landed(self, rel):
+        return self.git(self.dev, "show", f"origin/main:{rel}") + "\n"
+
+    def test_the_move_is_in_the_version_commit_and_the_pass_still_holds(self):
+        self.commit()
+        r = self.prepare()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("Info: moved 1 entry an upgrade fixes, fixed by v0.1.0 or earlier, to "
+                      "docs/troubleshooting-history.md", r.stdout)
+        self.assertIn("Info: docs/troubleshooting-history.md records the cut at v0.1.0 (none "
+                      "recorded before)", r.stdout)
+        self.assertIn(f"reusing the PASS of tree {self.tree[:12]}", r.stdout)
+        self.assertEqual(self.ci_calls(), ["ci --release-edits"])
+        self.git(self.dev, "fetch", "-q", "origin")
+        self.assertEqual(self.git(self.dev, "log", "-1", "--format=%s", "origin/main"),
+                         "release v0.2.0")
+        self.assertEqual(sorted(self.git(self.dev, "diff", "--name-only", self.tree,
+                                         "origin/main").split()), [
+            "CHANGELOG.md", "docs/commands.md", "docs/troubleshooting-history.md",
+            "docs/troubleshooting.md", "packages/taxjson-fetch/pyproject.toml", "pyproject.toml"])
+        main, hist = self.landed(tsp.MAIN), self.landed(tsp.HISTORY)
+        self.assertEqual(main, "# Troubleshooting\n\nMade up.\n\n## Setting up\n\n"
+                         + tsp.entry(_DELTA, "`v0.2.0`") + "\n#### Fixed in older releases (1)\n\n"
+                         f"- {_ALPHA} — fixed in v0.1.0: in troubleshooting-history.md\n")
+        self.assertTrue(hist.startswith("# Troubleshooting: fixed in older releases\n\n"
+                                        "<!-- cut at: v0.1.0 -->\n"), hist)
+        self.assertTrue(hist.endswith("## Setting up\n\n" + tsp.entry(_ALPHA, "`v0.1.0`")), hist)
+        self.assertIn("(troubleshooting-history.md#error-alpha-on-a-made-up-input)",
+                      self.landed("docs/commands.md"))
+        self.assertEqual(self.git(self.dev, "status", "--porcelain"), "")
+
+    def test_a_link_the_move_rewrites_in_code_runs_the_gate(self):
+        self.commit({"src/taxjson/msg.py": 'TEXT = "docs/troubleshooting.md'
+                                           '#error-alpha-on-a-made-up-input"\n'})
+        r = self.prepare()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("src/taxjson/msg.py is changed by the move (a link in code)", r.stdout)
+        self.assertIn("not reusing", r.stdout)
+        self.assertEqual(self.ci_calls(), ["ci "])
+        self.assertIn("docs/troubleshooting-history.md#error-alpha", self.landed("src/taxjson/msg.py"))
+
+    def test_a_page_it_refuses_or_a_missing_mover_stops_with_nothing_changed(self):
+        self.commit({tsp.HISTORY: "# Troubleshooting: fixed in older releases\n\n"
+                                  "<!-- cut at: v0.1.0 -->\n\n## Elsewhere\n\n"
+                                  + tsp.entry("old", "`v0.1.0`")})
+        r = self.prepare()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn('Error: docs/troubleshooting-history.md: the section "Elsewhere" is no section '
+                      "of docs/troubleshooting.md", r.stderr)
+        self.assertIn("scripts/troubleshooting_history.py refused (above) — nothing changed", r.stdout)
+        self.assertEqual(self.git(self.dev, "status", "--porcelain"), "")
+        (self.dev / "scripts" / "troubleshooting_history.py").unlink()
+        self.git(self.dev, "commit", "-q", "-am", "no mover")
+        self.git(self.dev, "push", "-q", "origin", "main")
+        r = self.prepare()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("scripts/troubleshooting_history.py is missing from this checkout, which has "
+                      "docs/troubleshooting-history.md — nothing changed", r.stdout)
+        self.assertEqual(self.git(self.dev, "status", "--porcelain"), "")
+        self.assertIn('version = "0.1.0"', self.origin_version())
+        self.assertEqual(self.ci_calls(), [])
 
 
 if __name__ == "__main__":

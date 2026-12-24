@@ -19,8 +19,10 @@ account ids, no network.
 
 Formerly: test_fix_prerelease_018
 """
-import time
+import re
 import unittest
+
+from _support.symbols_regex_reads import LINEAR, regex_reads, whitespace_runs
 
 
 class TestQuestradeDescKeyLinear(unittest.TestCase):
@@ -33,15 +35,20 @@ class TestQuestradeDescKeyLinear(unittest.TestCase):
                          "SAMPLE CORP CL B")
         self.assertEqual(_get_desc_key("SAMPLE\tCORP WE ACTED AS AGENT"),
                          "SAMPLE CORP")
-        desc = "SAMPLE" + " " * 40000 + "X"
-        t0 = time.perf_counter()
-        key = _get_desc_key(desc)
-        self.assertLess(time.perf_counter() - t0, 0.5)
-        self.assertEqual(key, "SAMPLE X")
-        t0 = time.perf_counter()
-        _get_desc_key(" " * 40000)
-        _get_desc_key("A" + "\t \n" * 15000 + "TRANSFER")
-        self.assertLess(time.perf_counter() - t0, 0.5)
+        # What a 0.5-second bound stood for, read from the texts the regexes
+        # are given (backlog TJ-5710): the `\s+SUFFIX.*$` patterns, quadratic
+        # on a long whitespace run, read the description collapsed, never
+        # longer than it; only the collapse reads the run.
+        for desc, want in (("SAMPLE" + " " * 40000 + "X", "SAMPLE X"),
+                           (" " * 40000, ""),
+                           ("A" + "\t \n" * 15000 + "TRANSFER", "A")):
+            with self.subTest(desc=desc[:8]), regex_reads() as reads:
+                self.assertEqual(_get_desc_key(desc), want)
+                self.assertGreater(len(reads), 5)
+                self.assertEqual(whitespace_runs(reads), [])
+                collapsed = re.sub(r"\s+", " ", desc)
+                self.assertLessEqual(max(len(t) for p, t in reads if p not in LINEAR), len(collapsed))
+                self.assertIn((r"\s+", desc), reads)
 
 
 if __name__ == "__main__":

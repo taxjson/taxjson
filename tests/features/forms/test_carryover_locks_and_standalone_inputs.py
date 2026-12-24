@@ -20,6 +20,8 @@ from tax_rules import rule
 from taxjson.rules import ids as R
 from _style import CapturedWidth
 import _paths
+from _support.filing_run_record import record_full_run
+from _support.suite_work_projects import base_book_project as _project
 
 
 # Captured output (TAXJSON_WIDTH=0, as scripts/ci.sh runs the suite):
@@ -46,20 +48,10 @@ def _row(i, date, sym, qty, net, action="BUYSELL", **kw):
     return r
 
 
-def _project(root, year, rows, extra="", country="canada", cur="CAD"):
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "inputs" / "margin").mkdir(parents=True, exist_ok=True)
-    (root / "work").mkdir(exist_ok=True)
-    (root / "taxjson.toml").write_text(
-        f'[settings]\nyear = {year}\ncountry = "{country}"\n'
-        f'base_currency = "{cur}"\nsource_currencies = []\n{extra}'
-        f'[accounts.margin]\ntype = "taxable"\n')
-    (root / "work" / "margin_base.json").write_text(
-        json.dumps({"transactions": rows}))
-    return root
-
-
 def _carryover(root, *extra):
+    # The hand-built books (and locks) as a full run of these inputs left
+    # them: carryover refuses books no full run recorded (TJ-5617).
+    record_full_run(root)
     return subprocess.run(
         [sys.executable, "-m", "taxjson.bin.taxjson_run", "-C", str(root),
          "carryover", *extra], cwd=REPO_ROOT, capture_output=True,

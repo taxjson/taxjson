@@ -40,7 +40,9 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from taxjson.project.accounts import typed_accounts
 from taxjson.project.settings import as_settings, settings_of
-from taxjson.engine.assign import _make_assign_underlying_resolver
+from taxjson.engine.readers import (
+    make_assign_underlying_resolver as _make_assign_underlying_resolver,
+)
 from taxjson.model.transaction import TaxTransaction
 from taxjson.lib.option_symbols import is_option_symbol, parse_option_expiry
 from taxjson.lib.corporate_timeline import dedupe_split_events, event_sort_key

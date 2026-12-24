@@ -924,11 +924,18 @@ def ca_withholding_limit(entries) -> Dict[str, Any]:
     foreign tax counted (`creditable`), its assumed part, the
     withholding above the limit (`over_cap`, by security in
     `over_by_security`) and the unpaired TAX rows: withheld, counted,
-    their accounts."""
+    their accounts. `rows_inferred`: whether the tax counted from the TAX
+    rows draws on a security's (or an account's unpaired) rows whose
+    "inferred" part, tax a parser inferred from a net at an assumed rate,
+    is not nothing, either sign (one that lowers the count counts too),
+    both at calculation precision, before any cut (backlog TJ-5548): a
+    flag, as the cap takes the rows together, never one row before
+    another."""
     creditable = assumed = over = 0.0
     over_by: Dict[str, float] = {}
     unpaired = unpaired_counted = 0.0
     unpaired_accts: List[str] = []
+    rows_inferred = False
     for e in entries:
         cap = CA_FOREIGN_WITHHOLDING * max(0.0, float(
             e.get("dividends") or 0.0))
@@ -937,6 +944,8 @@ def ca_withholding_limit(entries) -> Dict[str, Any]:
         cred = min(w, cap)
         creditable += cred
         assumed += min(a, cred)
+        rows_inferred = rows_inferred or (
+            cred - min(a, cred) > 0 and (e.get("inferred") or 0.0) != 0)
         o = w - cred
         over += o
         sym = str(e.get("security") or "")
@@ -953,7 +962,7 @@ def ca_withholding_limit(entries) -> Dict[str, Any]:
             "over_cap": over, "over_by_security": over_by,
             "unpaired_withheld": unpaired,
             "unpaired_counted": unpaired_counted,
-            "unpaired_accounts": unpaired_accts}
+            "unpaired_accounts": unpaired_accts, "rows_inferred": rows_inferred}
 
 
 def _over_cap_parts(over_by: Dict[str, float], unpaired_over: float,
@@ -1296,13 +1305,13 @@ def estimate_canada(*, realized: float, eligible_div: float,
                     amt_carryover_source: Optional[str] = None,
                     withheld_assumed: float = 0.0,
                     foreign_div_noncash: float = 0.0,
-                    withholding_by_security=None
+                    withholding_by_security=None, withheld_inferred: Optional[float] = None
                     ) -> Dict[str, Any]:
     """`actual_withheld`: the foreign tax withheld (the books' TAX rows,
     plus the 15% assumption for an account whose books carry none);
     None: no account has a TAX row, 15% is assumed on all of
     `foreign_div` but `foreign_div_noncash`. `withheld_assumed`: of
-    `actual_withheld`, the part assumed. `foreign_div_noncash`: of
+    `actual_withheld`, the part assumed (`withheld_inferred`: `_rows_inferred`). `foreign_div_noncash`: of
     `foreign_div`, the spin-off deemed dividends of the accounts with
     no TAX row — no cash paid, so no withholding is assumed on them.
     `withholding_by_security`: `ca_withholding_limit`'s entries — the
@@ -1598,7 +1607,7 @@ def estimate_canada(*, realized: float, eligible_div: float,
         notes += _canada_notes(prov_key, prov, with_inv, base, amt,
                                staking, over_cap=over_cap, limit=limit,
                                year=year)
-    return {
+    return _rows_inferred(limit, withheld_inferred, {
         "country": "canada", "province": prov_key,
         "federal_only": prov_key is None,
         "amt": amt,
@@ -1674,7 +1683,45 @@ def estimate_canada(*, realized: float, eligible_div: float,
         "investment_income": M.shown(inv_income, 2),
         "avg_rate_pct": M.units(est / inv_income * 100, 2)
         if inv_income > 0 else None,
-    }
+    })
+
+
+def _rows_inferred(limit: Optional[Dict[str, Any]], inferred: Optional[float],
+                   r: Dict[str, Any]) -> Dict[str, Any]:
+    """estimate_canada's result `r`, said of the TAX rows a parser inferred
+    from a dividend's net at an assumed withholding rate (lib/
+    assumed_withholding; backlog TJ-5548). `inferred`: their net sum
+    when one was read, else None. `foreign_tax_rows_inferred` is whether
+    the tax counted from the TAX rows draws on them (`limit`'s
+    `rows_inferred`, by security and account, through the netting and
+    the caps; without `limit`, the rows counted at all with a net
+    inferred part, either sign): a flag and no amount, which the cap on
+    a security's rows taken together cannot give. Once one is read, `ftc_source` never
+    calls the rows actual and says whether any counted;
+    `foreign_withholding_inferred` is whether one was read at all, counted
+    or not (a TAX row kept in a year its dividend is not in is said there
+    too), and a note gives their net. The credit is the same: the rows
+    count as they are."""
+    from taxjson.lib.assumed_withholding import RATE_TEXT
+    from taxjson.lib.report_fmt import fmt_money as m
+    r["foreign_withholding_inferred"] = inferred is not None
+    if limit is not None:
+        flag = bool(limit.get("rows_inferred"))
+    else:
+        flag = (inferred is not None and inferred != 0
+                and (r.get("foreign_tax_from_rows") or 0.0) > 0)
+    r["foreign_tax_rows_inferred"] = flag
+    if inferred is not None:
+        r["ftc_source"] = (f"{str(r['ftc_source']).removeprefix('actual ')}; "
+                           + ("some" if flag else "none")
+                           + f" of the tax counted is in TAX rows inferred at an "
+                             f"assumed {RATE_TEXT} withholding from a dividend's net")
+        r["notes"] = list(r.get("notes") or []) + [
+            f"Foreign tax inferred: of the tax the TAX rows withheld, a net {m(inferred)} "
+            f"is inferred from a dividend's net at an assumed {RATE_TEXT} withholding (the "
+            f"export gave only the net); only a statement that gives each payment's gross "
+            f"and tax confirms it. `tjs run --details` lists the payments."]
+    return r
 
 
 # ---------------------------------------------------------------- USA

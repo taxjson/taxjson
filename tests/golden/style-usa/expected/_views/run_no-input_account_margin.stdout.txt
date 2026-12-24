@@ -1,0 +1,31 @@
+==> Checking the project
+==> Loading currency rates
+==> margin  (taxable, first pass: transfers between your accounts)
+  inputs/margin/ib_demo.csv → Interactive Brokers (content: "Statement,Header" preamble)
+  inputs/margin/ib_extra.csv → Interactive Brokers (content: "Statement,Header" preamble)
+==> Reading 2 files
+  warning: ATTENTION: ib_demo.csv: the statement has no Cash Report — parsed money is NOT reconciled against IB's own totals. Include the Cash Report section in the export (Flex: add it to the query).
+  warning: ATTENTION: ib_extra.csv: the statement has no Cash Report — parsed money is NOT reconciled against IB's own totals. Include the Cash Report section in the export (Flex: add it to the query).
+  ib_demo.csv: 9 tax objects
+  ib_extra.csv: 12 tax objects
+==> roth  (sheltered, first pass: transfers between your accounts)
+==> qt  (taxable, first pass: transfers between your accounts)
+  inputs/qt/questrade_2024.csv → Questrade (content: columns Transaction Date,Settlement Date,Action…)
+==> Reading 1 file
+  questrade_2024.csv: 2 tax objects
+==> margin  (taxable)
+==> Processing corporate actions
+==> Reading margin_extra.tt
+  warning: ATTENTION: transfer-in: margin: 1 transfer-in(s) from outside your books have NO cost in the books (30 XYZQ.US (2024-05-01)): the row states no book value (a VALUE column is the market value, never your basis), so the shares are kept out and a later sale reads as a short. Add the original purchase as a .tt BUYSELL line (date and basis from the sending broker) dated on or before the transfer; this line then stops (docs/getting-started.md, step 5c).
+==> Sorting, de-duplicating, mapping tickers, converting currency
+==> Calculating capital gains
+==> Writing holdings reports/margin_holdings.toml
+==> Writing summary reports/margin.sum
+==> Checking for missing purchase history
+  warning: ATTENTION: short: OLDCO.US (margin): the broker codes the sale on 2024-04-01 CLOSING (IB code C, IB Basis 600.00 USD), but the data holds no position to close — it is reported by hand, out of the totals, and adds no short, until the missing purchase is supplied (the earlier export, or a .tt purchase line: `tjs find-missing-history --write-purchases` drafts one from the broker's own cost).
+  note: 1 position(s) go short in margin's data (GHOSTQ.US)
+    Sales with no purchase in your files, unless they were real short sales. Until the purchase is supplied their gain is in no total — `tjs find-missing-history` lists them with the fixes.
+==> Writing fees report reports/fees.rpt
+==> Checking the filed years
+  note: filed 2024: not checked (a single-account run skips the wash pass; run without --account)
+==> Done. Reports are in reports/

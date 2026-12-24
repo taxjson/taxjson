@@ -2,6 +2,7 @@
   "account": "crypto",
   "basis": "pre-wash",
   "gains": {
+    "assumed_withholding": [],
     "manual_rows": [],
     "option_fees": {
       "USD": 0.0
@@ -117,6 +118,7 @@
   },
   "generated_at": "<stamp>",
   "income": {
+    "assumed_withholding": [],
     "interest_paid_totals": {},
     "interest_totals": {},
     "missing_amount": [],

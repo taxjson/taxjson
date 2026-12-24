@@ -1,4 +1,8 @@
 {
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "country": "usa",
   "currency": "USD",
   "excluded_unknown_cost": [
@@ -33,6 +37,6 @@
       "year": 2024
     }
   ],
-  "schema_version": 2,
+  "schema_version": 3,
   "scope_note": "Net ST/LT count the dispositions in these books only. Capital gain distributions (1099-DIV box 2a -> Schedule D line 13) are NOT included; in a loss year they change the carryover shown."
 }

@@ -46,7 +46,12 @@
       "type": "sheltered"
     }
   ],
+  "assumed_withholding_sheltered": [],
   "basis": "wash-adjusted",
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "currency": "USD",
   "estimate": {
     "avg_rate_pct": 0.0,
@@ -170,11 +175,6 @@
     "complete": false,
     "issues": [
       {
-        "detail": "inputs changed since the last full run (added: filed/ (locked years))",
-        "fix": "tjs run, then tjs checklist --run",
-        "kind": "run-state"
-      },
-      {
         "count": 1,
         "detail": "1 sale(s) with an unknown cost are not in the totals",
         "fix": "tjs find-missing-history; report them by hand once their cost is known",
@@ -188,10 +188,7 @@
       }
     ]
   },
-  "run_state_problems": [
-    "inputs changed since the last full run (added: filed/ (locked years))"
-  ],
-  "schema_version": 1,
+  "schema_version": 2,
   "sheltered_included": [
     "roth"
   ],

@@ -21,6 +21,7 @@ from taxjson.lib.brokerages.detect import (  # noqa: F401
     IB_SECTIONS, SCAN_ROWS as _SCAN_ROWS, AmbiguousBroker,
     ambiguity_message, content_matches, csv_rows as _csv_rows, detect,
     looks_like_ib_rows, looks_like_ib_text)
+from taxjson.lib.exit_codes import EXIT_FAILURE, EXIT_INPUT, EXIT_OK
 
 PROG = "taxjson-detect-brokerage"
 
@@ -83,13 +84,13 @@ def main():
     if not file_path.exists():
         emit_line(f"taxjson-detect-brokerage: error: no such file: "
                   f"{file_path}", file=sys.stderr)
-        sys.exit(2)                 # a missing input (A2-0164)
+        sys.exit(EXIT_INPUT)                 # a missing input (A2-0164)
 
     try:
         det = detect(file_path)
     except BrokerageParseError as e:
         cli_diag.error(PROG, str(e))
-        sys.exit(1)
+        sys.exit(EXIT_FAILURE)
     if det.error and det.broker is None:
         cli_diag.error(PROG, det.error)
     # stdout: the parser id, each line written where its print() was
@@ -98,7 +99,7 @@ def main():
         # A positions report: no parser reads it as activity.
         _out.put(f"positions:{det.positions}")
         print(det.line(), file=sys.stderr)
-        sys.exit(0)
+        sys.exit(EXIT_OK)
     if det.broker:
         d = _out.Doc(exact=True, width_=0, live=True)
         d.line(det.broker)
@@ -109,7 +110,7 @@ def main():
         _out.put("unknown", sys.stderr)
         if not det.error:
             print(cannot_detect_message(det), file=sys.stderr)
-        sys.exit(1)
+        sys.exit(EXIT_FAILURE)
 
 
 if __name__ == "__main__":

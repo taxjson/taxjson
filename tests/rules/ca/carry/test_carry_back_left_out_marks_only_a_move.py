@@ -28,6 +28,7 @@ from tax_rules import rule
 from taxjson.rules import ids as R
 
 from _support.years_carryover_ledger import _TOML, _cli
+from _support.cli_captured_runs import handed
 
 
 def _net(net, n=2):
@@ -334,12 +335,11 @@ class TestTheWords(unittest.TestCase):
                          {2024: 9})
 
     def test_the_one_reader_of_the_child_refuses_a_damaged_count(self):
-        import subprocess
         from unittest import mock
-        from taxjson.cli.common import LedgerUnavailable, _ledger_doc
+        from taxjson.cli.carry_ledger import LedgerUnavailable, _ledger_doc
         doc = {"rows": [], "carry_back_left_out_unchecked": {"2024": -1}}
-        done = subprocess.CompletedProcess([], 0, json.dumps(doc), "")
-        with mock.patch("taxjson.pipeline.dispatch.run_cmd", return_value=done):
+        done = handed(doc)
+        with mock.patch("taxjson.cli.carry_ledger._ledger_run", return_value=done):
             with self.assertRaises(LedgerUnavailable) as e:
                 _ledger_doc(Path("."))
         self.assertIn("carry_back_left_out_unchecked", str(e.exception))

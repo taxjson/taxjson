@@ -56,6 +56,7 @@ from __future__ import annotations
 
 
 import json
+import os
 import re
 from dataclasses import dataclass
 from datetime import date as _date
@@ -537,20 +538,25 @@ def book_source_files(root: Path) -> List[Path]:
     return sorted(out)
 
 
-def books_symbols(root: Path) -> Set[str]:
+def books_symbols(root: Path, unread: Optional[List[str]] = None) -> Set[str]:
     """Every symbol the project's books name before ticker.map renames
     them — the evidence a conditional hint needs: the configured
     accounts' parsed exports and transfer sidecars, corporate-action
     rows and .tt files (OPENING balances too) in work/ (book_source_files;
     never a derived book: those carry the map's renames), plus the
     holdings files (_holdings_files). An option adds its underlying
-    listing."""
+    listing. `unread`, when given, gets each source book it could not read
+    (its path from the project, `work/...`): the symbols are then short of
+    its, which a caller says (`tjs update-tobase-map`'s `books_unread`,
+    backlog TJ-5875)."""
     from taxjson.lib.option_symbols import parse_option_underlying
     syms: Set[str] = set()
     for p in book_source_files(root):
         try:
             doc = json.loads(p.read_text(encoding="utf-8"))
         except (OSError, ValueError, RecursionError):
+            if unread is not None:
+                unread.append(Path(os.path.relpath(p, Path(root))).as_posix())
             continue
         rows = doc.get("transactions") if isinstance(doc, dict) else None
         for t in rows if isinstance(rows, list) else []:
@@ -591,9 +597,9 @@ def map_state(path: Path) -> MapState:
                         {frozenset((dr.old.upper(), dr.new.upper()))
                          for dr in tt_renames(Path(path).parent)})
     from taxjson.lib.ticker_map_rules import named_symbols
-    from taxjson.lib.map_file import _parse_map_file
+    from taxjson.lib.map_file import parse_map_file
     from taxjson.lib.ticker_map import read_side_rules
-    tm = _parse_map_file(Path(path))[0]
+    tm = parse_map_file(Path(path))[0]
     renamed: Dict[str, str] = {}
     for d in (tm.glob, tm.tobase, tm.journal):
         renamed.update({k.upper(): v.upper() for k, v in d.items()})

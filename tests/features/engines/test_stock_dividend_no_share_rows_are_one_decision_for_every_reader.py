@@ -23,7 +23,7 @@ from pathlib import Path
 from tax_rules import rule
 from taxjson.rules import ids as R
 
-from taxjson.lib.stock_dividend_cover import (booked_rows, entitlement_date,
+from taxjson.lib.stock_dividend_cover import (NetPositions, booked_rows, entitlement_date,
                                               no_share_rows, no_share_rows_of,
                                               presize_disagreements, presized,
                                               without_no_share_rows)
@@ -46,16 +46,24 @@ SHORT = [_row('s', '2025-03-03', -100), _row('c', '2025-03-25', 100)]
 
 def _gone(rows, **kw):
     return sorted(no_share_rows(rows, entitled_lots=kw.pop('entitled_lots', False),
-                                **kw)[0])
+                                positions=kw.pop('positions', NetPositions), **kw)[0])
 
 
 class TestTheDecisionFromTheRowsAlone(unittest.TestCase):
+
+    def test_a_caller_that_names_no_position_reader_is_refused(self):
+        # The reader says whose book it is (NetPositions: the US way). With
+        # no default, a Canadian caller that leaves it out is refused, never
+        # read as the US (backlog TJ-5677).
+        with self.assertRaises(TypeError) as c:
+            no_share_rows(SHORT + [_div(ex_date='2025-03-20')], entitled_lots=False)
+        self.assertIn("positions", str(c.exception))
 
     @rule(R.CA_STKDIV_02)
     def test_a_short_on_the_entitlement_date_bought_back_since(self):
         gone, near = no_share_rows(SHORT + [_div(ex_date='2025-03-20',
                                                  delivered_cost=45.0)],
-                                   entitled_lots=False)
+                                   entitled_lots=False, positions=NetPositions)
         self.assertEqual(near, {})
         self.assertEqual(gone['d'], {
             'symbol': 'SYQ', 'account': 'm', 'date': '2025-04-01',
@@ -89,11 +97,11 @@ class TestTheDecisionFromTheRowsAlone(unittest.TestCase):
 
     @rule(R.CA_STKDIV_02)
     def test_an_undated_row_beside_a_cover_is_named_not_dropped(self):
-        gone, near = no_share_rows(SHORT + [_div()], entitled_lots=False)
+        gone, near = no_share_rows(SHORT + [_div()], entitled_lots=False, positions=NetPositions)
         self.assertEqual((gone, near['d']['covered']), ({}, ['2025-03-25']))
         self.assertEqual(no_share_rows(
             [_row('s', '2024-11-04', -100), _row('c', '2024-12-02', 100), _div()],
-            entitled_lots=False), ({}, {}))
+            entitled_lots=False, positions=NetPositions), ({}, {}))
 
     @rule(R.CA_STKDIV_02)
     def test_each_accounts_own_position_decides_unless_pooled(self):
@@ -139,8 +147,30 @@ class TestTheDecisionFromTheRowsAlone(unittest.TestCase):
                          ['s', 'c'])
         plain = SHORT + [_div()]
         self.assertEqual(without_no_share_rows(plain, 'canada'), plain)
-        # (a book with no stock dividend is returned as it is)
+        # (a book with no stock dividend is returned as it is, whatever the
+        # country: there is no row to decide)
         self.assertEqual(without_no_share_rows(SHORT, None), SHORT)
+
+    def test_no_country_is_refused_where_a_row_is_to_be_decided(self):
+        # No country used to read as Canada (backlog TJ-5677): the marked
+        # reading on a US book, with no word. Every reader that takes a
+        # country refuses None once the book holds a stock dividend row.
+        from taxjson.lib.stock_dividend_cover import CountryRequired
+        book = SHORT + [_div(ex_date='2025-03-20')]
+        for read in (lambda: no_share_rows_of(book, None),
+                     lambda: no_share_rows_of(book, None, registered=True),
+                     lambda: without_no_share_rows(book, None),
+                     lambda: presized(book, None, None)):
+            with self.assertRaises(CountryRequired) as c:
+                read()
+            self.assertIn("needs the project's country", str(c.exception))
+        self.assertIsInstance(c.exception, ValueError)
+        self.assertEqual(no_share_rows_of(SHORT, None), ({}, {}))
+        self.assertEqual(presized(SHORT, None, None), (SHORT, []))
+        # An unknown country is the resolver's own refusal, never Canada.
+        from taxjson.lib.country import CountryError
+        with self.assertRaises(CountryError):
+            no_share_rows_of(book, "atlantis")
 
 
 class TestTheReadersOfTheRows(unittest.TestCase):
@@ -583,10 +613,12 @@ class TestTheExampleLineNamesTheRowsOwnCurrency(unittest.TestCase):
     @rule(R.CA_STKDIV_02)
     def test_the_decisions_facts_carry_the_currency_the_row_was_written_in(self):
         converted = dict(_div(ex_date='2025-03-20'), currency='CAD', trade_currency='USD')
-        self.assertEqual(no_share_rows(SHORT + [converted], entitled_lots=False)[0]
+        self.assertEqual(no_share_rows(SHORT + [converted], entitled_lots=False,
+                                       positions=NetPositions)[0]
                          ['d']['currency'], 'USD')
         plain = dict(_div(ex_date='2025-03-20'), currency='CAD')
-        self.assertEqual(no_share_rows(SHORT + [plain], entitled_lots=False)[0]
+        self.assertEqual(no_share_rows(SHORT + [plain], entitled_lots=False,
+                                       positions=NetPositions)[0]
                          ['d']['currency'], 'CAD')
 
 

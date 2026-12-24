@@ -11,9 +11,7 @@ from taxjson.lib.json_contract import SCHEMAS
 from taxjson.lib.tax_logic import render, sections
 from tax_rules import rule
 from taxjson.rules import ids as R
-import _paths
-
-SRC = _paths.REPO / "src"
+from _support.suite_child_env import child_env
 
 
 class TestTaxLogic(unittest.TestCase):
@@ -64,8 +62,8 @@ class TestTaxLogic(unittest.TestCase):
                 '[settings]\nyear = 2025\ncountry = "usa"\n')
             # The test's synthetic HOME (_hermetic, through tax_rules): a
             # child without one reads the user's own from the password file.
-            env = {"PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin",
-                   "HOME": os.environ["HOME"]}
+            # The tree and no bytecode: `child_env` (TJ-5922).
+            env = child_env(PATH="/usr/bin:/bin", HOME=os.environ["HOME"])
             r = subprocess.run([sys.executable, "-m",
                                 "taxjson.bin.taxjson_run", "-C", td,
                                 "tax-logic", "--json"],

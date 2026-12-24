@@ -1,5 +1,5 @@
 """A later clock for the golden books (tests/_golden.py, `clock_days`), and
-a clock that stands still for the byte proof (scripts/style/byte_proof.py).
+a clock that stands still (tests/test_compare_versions.py, the command-log tests).
 
 On PYTHONPATH it loads in every Python process of a run (`-P`, the children's
 flag, drops the script's folder, not PYTHONPATH). It is idle unless
@@ -10,8 +10,8 @@ ignored): two runs of one tree see one time, so their bytes agree without a
 mask. Either moves time.time / time_ns and what reads them without a time
 given (localtime, gmtime, ctime, strftime), and datetime's today / now /
 utcnow. A file's mtime is not moved: a cache written by the run looks that much
-older, as it would to a person running the book later (the byte proof sets the
-project's file times to its instant itself).
+older, as it would to a person running the book later (a caller that needs
+the file times at its instant sets them itself).
 
 datetime.date and datetime.datetime are replaced by subclasses. isinstance and
 issubclass against those two accept the real classes (a date the C code makes,
@@ -19,6 +19,13 @@ such as datetime.date(), stays a date); a class derived from them keeps its
 own checks; a real date pickles as the replacement. pandas is loaded with the
 real classes in place, when something imports it: its compiled types subclass
 them as they load, and crash on these (taxjson never asks pandas the time).
+
+A moved clock is every process's clock, as a real one is: a child started
+through subprocess with an environment that sets either variable gets this
+folder first on its PYTHONPATH when the environment's own PYTHONPATH leaves
+it out (a test that builds a child's PYTHONPATH from src/ alone; TJ-5629's
+year-edge run, tests/test_year_edge_clocks.py). The caller's dict is not
+changed.
 
 The next sitecustomize on sys.path (the system's: Ubuntu ships one; another
 taxjson test shim) is loaded first, by tests/_shimchain.py: two shims chain
@@ -143,3 +150,45 @@ if _AT or (_DAYS and _DAYS != "0"):
 
     sys.meta_path.insert(0, _RealClassesFor())
     _dt.date, _dt.datetime = date, datetime
+
+    _HERE = os.path.dirname(os.path.abspath(__file__))
+    _CLOCK_VARS = ("TAXJSON_TEST_CLOCK_AT", "TAXJSON_TEST_CLOCK_DAYS")
+
+    def _keep_the_clock(subprocess) -> None:
+        """Popen with an `env` that sets the clock: this folder first on the
+        child's PYTHONPATH, in a copy of `env`, when it is not on it."""
+        init = subprocess.Popen.__init__
+
+        def __init__(self, *args, **kw):
+            env = kw.get("env")
+            if env is not None and any(env.get(k) for k in _CLOCK_VARS):
+                path = [p for p in str(env.get("PYTHONPATH") or "").split(os.pathsep) if p]
+                if _HERE not in (os.path.abspath(p) for p in path):
+                    kw["env"] = dict(env, PYTHONPATH=os.pathsep.join([_HERE] + path))
+            init(self, *args, **kw)
+        subprocess.Popen.__init__ = __init__
+
+    class _ClockForChildren(importlib.abc.MetaPathFinder):
+        """subprocess's own spec and loader, Popen patched once it has run."""
+
+        def find_spec(self, name, path, target=None):
+            if name != "subprocess":
+                return None
+            for finder in sys.meta_path:
+                if finder is self or not hasattr(finder, "find_spec"):
+                    continue
+                spec = finder.find_spec(name, path, target)
+                if spec is not None:
+                    run = spec.loader.exec_module
+
+                    def exec_module(module, _run=run):
+                        _run(module)
+                        _keep_the_clock(module)
+                    spec.loader.exec_module = exec_module
+                    return spec
+            return None
+
+    if "subprocess" in sys.modules:
+        _keep_the_clock(sys.modules["subprocess"])
+    else:
+        sys.meta_path.insert(0, _ClockForChildren())

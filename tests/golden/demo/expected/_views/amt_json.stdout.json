@@ -104,6 +104,11 @@
     "topup": 0.0,
     "topup_attributed": 0.0
   },
+  "assumed_withholding": [],
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "carry_sources": {
     "amt_carryover": null,
     "long_term_losses": null,

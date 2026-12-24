@@ -62,6 +62,7 @@ from pathlib import Path
 from typing import (Any, Callable, Dict, Iterator, List, Mapping, Optional,
                     Sequence, Tuple)
 
+from taxjson.lib.exit_codes import EXIT_FAILURE, EXIT_INPUT
 from taxjson.lib import channels as ch
 from taxjson.lib import safe_write as sw
 
@@ -134,7 +135,7 @@ class VersionsError(ValueError):
     code (2: a usage or input error; 1: an install or removal that
     failed)."""
 
-    def __init__(self, text: str, *details: str, code: int = 2):
+    def __init__(self, text: str, *details: str, code: int = EXIT_INPUT):
         super().__init__(text)
         self.text = text
         self.details = tuple(details)
@@ -263,26 +264,9 @@ def _pointer(name: str, env: Optional[Mapping[str, str]] = None
     link): None with no file; "" for a file in any shape but exactly one
     line and its newline, with no control character and no space at
     either end (damaged: read as not set, by install.sh `pointer` and
-    the shim's and the launcher's `line_of` too: one rule)."""
-    f = versions_dir(env) / name
-    try:
-        if f.is_symlink() or not f.is_file():
-            return None
-    except OSError:
-        return None
-    try:
-        raw = f.read_bytes()[:4097]
-    except OSError:
-        return ""           # there, and not readable: damaged, not absent
-    # (bytes that are no UTF-8 are no control characters: a path's)
-    text = raw.decode("utf-8", errors="surrogateescape")
-    if len(raw) > 4096 or not text.endswith("\n"):
-        return ""
-    body = text[:-1]
-    if (not body or body != body.strip(" ")
-            or any(ord(c) < 32 or ord(c) == 127 for c in body)):
-        return ""
-    return body
+    the shim's and the launcher's `line_of` too: one rule, lib/channels
+    `one_line`)."""
+    return ch.one_line(versions_dir(env) / name)
 
 
 def layout_check(env: Optional[Mapping[str, str]] = None) -> None:
@@ -331,28 +315,39 @@ def _signed(exe: Path, sign: str) -> bool:
 
 
 def _carries(exe: Path, sign: str) -> bool:
-    """`exe`, a link followed, is a file whose first lines carry `sign`
-    (what a shim's `grep` of its manager sees)."""
+    """`exe`, a link followed, is a file that carries `sign` anywhere
+    (what a shim's and install.sh mgr_path_ok's `grep` of a manager sees,
+    the whole file read)."""
+    want = sign.encode()
     try:
         with exe.open("rb") as f:
-            return sign.encode() in f.read(600)
+            tail = b""
+            for chunk in iter(lambda: f.read(1 << 16), b""):
+                if want in tail + chunk:
+                    return True
+                tail = chunk[-len(want):]
     except OSError:
         return False
+    return False
 
 
 def is_launcher(exe: Optional[Path]) -> bool:
     return exe is not None and _signed(exe, LAUNCH_SIGN)
 
 
-_API_RE = re.compile(r"^MANAGER_API = (\d+)\s*$", re.M)
+# (ASCII digits and spaces, as sed's [0-9] and [[:space:]] read them)
+_API_RE = re.compile(r"^MANAGER_API = ([0-9]+)\s*$", re.M | re.ASCII)
 
 
 def knows_layout(folder: Path) -> bool:
     """A copy's release has the version commands for this layout (its
-    own MANAGER_API line, as install.sh knows_layout reads it)."""
+    own MANAGER_API line, the first, as install.sh api_known and the
+    shim's api_ok read it)."""
     try:
+        # (bytes, no newline translation: a line ends at \n alone, as
+        # for sed)
         text = (folder / "src" / "taxjson" / "lib" / "versions.py"
-                ).read_text(encoding="utf-8", errors="replace")
+                ).read_bytes().decode("utf-8", errors="replace")
     except OSError:
         return False
     m = _API_RE.search(text)
@@ -375,13 +370,8 @@ def manager(env: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
         folder = copy_dir(said, env)
         exe = bin_dir(folder) / "tjs"
         out.update(version=said, dir=str(folder), path=str(exe))
-        if not (copy_state(folder, said)[0] == "installed"
-                and exe.is_file() and os.access(exe, os.X_OK)):
-            out["problem"] = "the copy is not installed, or its program is gone"
-        elif not knows_layout(folder):
-            # (a copy's shim refuses it the same way: never handed one)
-            out["problem"] = "its release has no version commands"
-        else:
+        out["problem"] = _manager_problem(folder, said, recorded=True)
+        if out["problem"] is None:
             out["state"] = "ok"
         return out
     out["path"] = said
@@ -416,6 +406,29 @@ def launcher_versions_dir(exe: Path) -> Optional[Path]:
 # The 0.2 s waits `_lock_try` made for a holder with no name yet: counted
 # among the tries, so the wait is what the refusal states.
 _LOCK_SLEPT = [0]
+# A process id as a holder's line names it: no sign, no leading zero, ASCII
+# digits (install.sh lock_try, the launcher).
+_PID_RE = re.compile(r"[1-9][0-9]*\Z", re.ASCII)
+
+
+def _holder(lock: Path) -> str:
+    """The text of a lock folder's pid file, its newlines at the end off,
+    as install.sh lock_try and the launcher read it (`$(cat ...)`): the
+    "PID START" of the run that holds it, compared exactly; "" for none."""
+    try:
+        return (lock / "pid").read_bytes().decode(
+            "utf-8", errors="surrogateescape").rstrip("\n")
+    except OSError:
+        return ""
+
+
+def _live_pid(holder: str) -> Optional[int]:
+    """The process id a lock's holder text names, when that very process
+    lives (`_proc_id` says exactly that text); None otherwise."""
+    pid = holder.split(" ", 1)[0]
+    if _PID_RE.match(pid) and _proc_id(int(pid)) == holder:
+        return int(pid)
+    return None
 
 
 def _lock_try(lock: Path, me: str) -> Optional[int]:
@@ -432,34 +445,26 @@ def _lock_try(lock: Path, me: str) -> Optional[int]:
         raise VersionsError(
             f"the lock folder {lock} cannot be made ({e.strerror or e})",
             "Nothing was done. Nothing else is running: make its folder "
-            "writable and run this again.", code=1) from None
+            "writable and run this again.", code=EXIT_FAILURE) from None
     else:
         with sw.open_new(lock / "pid") as f:    # (a new file: the folder
             f.write(me + "\n")                  # was made a moment ago)
         return None
     holder = ""
     for _ in range(10):         # a holder that has not written its name yet
-        try:
-            holder = " ".join((lock / "pid").read_text(
-                encoding="utf-8").split())
-        except OSError:
-            holder = ""
+        holder = _holder(lock)
         if holder:
             break
         time.sleep(0.2)
         _LOCK_SLEPT[0] += 1
-    pid = holder.split(" ", 1)[0]
-    if pid.isdigit() and _proc_id(int(pid)) == holder:
-        return int(pid)
+    pid = _live_pid(holder)
+    if pid is not None:
+        return pid
     try:
         (lock / "takeover").mkdir()
     except OSError:
         return 0
-    try:
-        now = " ".join((lock / "pid").read_text(encoding="utf-8").split())
-    except OSError:
-        now = ""
-    if now != holder:
+    if _holder(lock) != holder:
         with contextlib.suppress(OSError):
             (lock / "takeover").rmdir()
         return 0
@@ -505,12 +510,7 @@ def state_locked(env: Optional[Mapping[str, str]] = None) -> Iterator[None]:
     try:
         yield
     finally:
-        try:
-            mine = " ".join((lock / "pid").read_text(
-                encoding="utf-8").split()) == me
-        except OSError:
-            mine = False
-        if mine:
+        if _holder(lock) == me:
             with contextlib.suppress(OSError):
                 (lock / "pid").unlink()
             with contextlib.suppress(OSError):
@@ -580,14 +580,10 @@ def copy_dir(tag: str, env: Optional[Mapping[str, str]] = None) -> Path:
 
 
 def _marker(folder: Path, name: str) -> Optional[str]:
-    """A marker file's text (a regular file, never a link), or None."""
-    f = folder / name
-    try:
-        if f.is_symlink() or not f.is_file():
-            return None
-        return f.read_text(encoding="utf-8", errors="replace")[:64].strip()
-    except OSError:
-        return None
+    """A marker file's one line (a regular file, never a link): None with
+    no file; "" for one in any other shape (lib/channels one_line: the
+    rule install.sh copy_installed and the shim's is_copy read it by)."""
+    return ch.one_line(folder / name)
 
 
 def bin_dir(folder: Path) -> Path:
@@ -629,13 +625,7 @@ def lock_holder(tag: str, env: Optional[Mapping[str, str]] = None
     file names a process (`PID START`) and that very process lives, by
     the rule the installer applies. None for no lock, or a dead (or
     reused-id) holder's."""
-    try:
-        said = " ".join((lock_dir(tag, env) / "pid").read_text(
-            encoding="utf-8").split())
-        pid = int(said.split(" ", 1)[0])
-    except (OSError, ValueError, IndexError):
-        return None
-    return pid if pid > 0 and _proc_id(pid) == said else None
+    return _live_pid(_holder(lock_dir(tag, env)))
 
 
 def _lock_text(tag: str, env: Optional[Mapping[str, str]]) -> str:
@@ -677,9 +667,18 @@ def copy_state(folder: Path, tag: str) -> Tuple[str, str]:
             return "broken", ("no bin/ shim folder (made by hand or "
                               "by an earlier build)")
         return "installed", ""
+    if pinned:
+        return "foreign", (f"its {ch.PINNED_MARKER} names {pinned}, "
+                           f"not {tag}")
     if pinned is not None:
-        return "foreign", (f"its {ch.PINNED_MARKER} names "
-                           f"{pinned or 'nothing'}, not {tag}")
+        if copy_checkout(folder, tag) == "at-tag":
+            # This release's copy, its marker damaged: `tjs install`
+            # builds it again in place (install.sh add_copy), as a copy
+            # whose program is gone.
+            return "broken", (f"its {ch.PINNED_MARKER} is not one line "
+                              f"naming {tag} (its checkout is at the tag)")
+        return "foreign", (f"its {ch.PINNED_MARKER} is not one line "
+                           f"naming {tag}")
     if (_marker(folder, ch.BUILDING_MARKER) is not None
             or (folder.parent / f".{tag}.lock" / "building").is_file()):
         # (the lock's `building`: a build stopped before its marker)
@@ -792,11 +791,12 @@ def _git_here(repo: Path, *args: str, how: str = "-C") -> Optional[str]:
     env.update(GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0", LC_ALL="C")
     where = [f"--git-dir={repo}"] if how == "--git-dir" else ["-C", str(repo)]
     try:
+        # (a byte that does not decode is U+FFFD, never a crash: TJ-5726)
         r = subprocess.run(
             ["git", "-c", "core.fsmonitor=false", "-c",
              "core.hooksPath=/dev/null", *where, *args],
-            capture_output=True, text=True, stdin=subprocess.DEVNULL,
-            timeout=60, env=env)
+            capture_output=True, text=True, errors="replace",
+            stdin=subprocess.DEVNULL, timeout=60, env=env)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return r.stdout if r.returncode == 0 else None
@@ -804,17 +804,19 @@ def _git_here(repo: Path, *args: str, how: str = "-C") -> Optional[str]:
 
 def copy_checkout(folder: Path, tag: str) -> str:
     """Is the copy's checkout the release it is marked as: `at-tag`,
-    `moved` (HEAD is not at the tag), `modified` (a tracked file differs)
-    or `unknown` (no git checkout, or git did not answer). Three git
-    calls at most (two rev-parse, one status)."""
+    `moved` (HEAD is not at the tag, or the checkout has no such tag),
+    `modified` (a tracked file differs) or `unknown` (no git checkout, or
+    git did not answer): install.sh git_state, the shim's state_of. Three
+    git calls at most (two rev-parse, one status)."""
     if not ch.is_checkout(folder):
         return "unknown"
     g = _git_here
     head = g(folder, "rev-parse", "HEAD")
-    want = g(folder, "rev-parse", f"refs/tags/{tag}^{{commit}}")
-    if head is None or want is None:
+    if head is None:
         return "unknown"
-    if head.strip() != want.strip():
+    # (git reads the checkout: without its tag, it is not at its tag)
+    want = g(folder, "rev-parse", f"refs/tags/{tag}^{{commit}}")
+    if want is None or head.strip() != want.strip():
         return "moved"
     st = g(folder, "status", "--porcelain", "--untracked-files=no")
     if st is None:
@@ -1933,7 +1935,7 @@ def release_exists(plan: Mapping[str, Any]) -> None:
             timeout=60, env=env)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise VersionsError(f"could not read the releases of {repo} ({e})",
-                            "Nothing was installed.", code=1) from None
+                            "Nothing was installed.", code=EXIT_FAILURE) from None
     if r.returncode != 0:
         lines = [x.strip() for x in (r.stderr or "").splitlines()
                  if x.strip()]
@@ -1941,7 +1943,7 @@ def release_exists(plan: Mapping[str, Any]) -> None:
             f"could not read the releases of {repo}"
             + (f" ({lines[-1]})" if lines else ""),
             "Nothing was installed. Check the network, or name the "
-            "repository: TAXJSON_REPO=URL", code=1)
+            "repository: TAXJSON_REPO=URL", code=EXIT_FAILURE)
     if not r.stdout.strip():
         raise VersionsError(
             f"there is no release {tag} in {repo}",
@@ -2029,7 +2031,7 @@ def run_installer(plan: Mapping[str, Any],
                 env=child, stdin=subprocess.DEVNULL).returncode
         except OSError as e:
             raise VersionsError(f"could not run the installer ({e})",
-                                "Nothing was installed.", code=1) from None
+                                "Nothing was installed.", code=EXIT_FAILURE) from None
         if tag is None:
             try:
                 tag = tag_of(said.read_text(encoding="utf-8"))
@@ -2040,10 +2042,10 @@ def run_installer(plan: Mapping[str, Any],
                     f"{name} was not installed (the installer stopped, "
                     f"exit {rc}, before it named {name}'s release: its "
                     f"messages are above)", "Nothing was installed.",
-                    code=2 if rc == 2 else 1)
+                    code=EXIT_INPUT if rc == EXIT_INPUT else EXIT_FAILURE)
             folder = copy_dir(tag, env)
     state, why = copy_state(folder, tag)
-    if rc == 2 and lock_holder(tag, env) is not None:
+    if rc == EXIT_INPUT and lock_holder(tag, env) is not None:
         raise VersionsError(
             f"another install of {tag} is running (process "
             f"{lock_holder(tag, env)})",
@@ -2053,7 +2055,7 @@ def run_installer(plan: Mapping[str, Any],
             f"{tag} is installed, but the installer stopped (exit {rc}: "
             f"its messages are above)",
             "`tjs versions` shows the state now.",
-            code=2 if rc == 2 else 1)
+            code=EXIT_INPUT if rc == EXIT_INPUT else EXIT_FAILURE)
     if rc != 0 or state != "installed":
         left = ("Nothing is left of it." if state == "absent" else
                 # (a broken copy that was to be built again: put back)
@@ -2067,7 +2069,7 @@ def run_installer(plan: Mapping[str, Any],
             f"{tag} was not installed"
             + (f" (the installer stopped, exit {rc}: its messages are "
                f"above)" if rc else f" ({why})"), left,
-            code=2 if rc == 2 else 1)
+            code=EXIT_INPUT if rc == EXIT_INPUT else EXIT_FAILURE)
     return str(tag)
 
 
@@ -2118,7 +2120,7 @@ def run_default(plan: Mapping[str, Any],
             stdout=subprocess.DEVNULL if quiet else None)
     except OSError as e:
         raise VersionsError(f"could not run the installer ({e})",
-                            "The default was not changed.", code=1) from None
+                            "The default was not changed.", code=EXIT_FAILURE) from None
     # What is said is what the default's file says now, read after the
     # installer ended (it writes that file last).
     now = default_tag(env)
@@ -2130,12 +2132,12 @@ def run_default(plan: Mapping[str, Any],
     if now == tag and now != plan["previous"]:
         raise VersionsError(
             f"the default is {tag} now, but {why}",
-            "`tjs versions` shows the state.", code=1)
+            "`tjs versions` shows the state.", code=EXIT_FAILURE)
     raise VersionsError(
         f"the default was not changed: {why}",
         f"The default is {now}, as before." if now
         else "No default is set, as before.",
-        code=2 if r.returncode == 2 else 1)
+        code=EXIT_INPUT if r.returncode == EXIT_INPUT else EXIT_FAILURE)
 
 
 # What a reading of the remote that failed is, by the installer's words.
@@ -2334,12 +2336,12 @@ def run_upgrade(plan: Mapping[str, Any],
     except OSError as e:
         raise VersionsError(
             f"could not copy the installer to a temporary folder ({e})",
-            "Nothing was changed.", code=1) from None
+            "Nothing was changed.", code=EXIT_FAILURE) from None
     bash = shutil.which("bash", path=env.get("PATH"))
     if bash is None:
         shutil.rmtree(tmp, ignore_errors=True)
         raise VersionsError("there is no bash on PATH to run the installer",
-                            "Nothing was changed.", code=1)
+                            "Nothing was changed.", code=EXIT_FAILURE)
     sys.stdout.flush()
     sys.stderr.flush()
     try:
@@ -2347,7 +2349,7 @@ def run_upgrade(plan: Mapping[str, Any],
     except OSError as e:
         shutil.rmtree(tmp, ignore_errors=True)
         raise VersionsError(f"could not run the installer ({e})",
-                            "Nothing was changed.", code=1) from None
+                            "Nothing was changed.", code=EXIT_FAILURE) from None
 
 
 # ------------------------------------------------------------- uninstall
@@ -2378,7 +2380,9 @@ def uninstall_check(text: Optional[str],
                             "`tjs versions` lists what is.")
     ours = (_marker(folder, ch.PINNED_MARKER) == tag
             or _marker(folder, ch.BUILDING_MARKER) == tag
-            or (lock_dir(tag, env) / "building").is_file())
+            or (lock_dir(tag, env) / "building").is_file()
+            # (its marker damaged, its checkout at the tag: copy_state)
+            or copy_state(folder, tag)[0] == "broken")
     try:
         inside = folder.resolve().parent == root.resolve()
     except OSError:
@@ -2444,13 +2448,37 @@ def manager_successor(tag: str, env: Optional[Mapping[str, str]] = None
 
 def can_manage(row: Mapping[str, Any]) -> bool:
     """A copy (its row of `copies`) can be the manager, by the rule
-    install.sh mgr_tag_ok applies too: installed, its checkout exactly
-    its tag (not moved, not modified, and git says so), its release has
-    the version commands, its program is there."""
-    exe = bin_dir(Path(row["dir"])) / "tjs"
-    return (row["state"] == "installed" and row["checkout"] == "at-tag"
-            and knows_layout(Path(row["dir"]))
-            and exe.is_file() and os.access(exe, os.X_OK))
+    install.sh mgr_tag_ok applies too (`_manager_problem`)."""
+    return _manager_problem(Path(row["dir"]), row["version"],
+                            row.get("checkout")) is None
+
+
+def _manager_problem(folder: Path, tag: str, checkout: Optional[str] = None,
+                     recorded: bool = False) -> Optional[str]:
+    """Why the copy `folder` of `tag` cannot run the version commands for
+    every copy, or None: the rule install.sh mgr_tag_ok applies, and a
+    copy's shim (and the launcher) before it names one: the folder (no
+    link) marked as the tag (one_line), its venv/bin/tjs a program, its
+    release has the version commands for this layout, its checkout
+    exactly its tag (not moved, not modified, and git says so; `checkout`:
+    copy_checkout's answer when it is known). Its bin/ shims are not
+    needed: the manager is run by its venv/bin/tjs (TJ-5632).
+
+    `recorded`: the copy the manager file names, as a shim reads it
+    before it hands one a command: a checkout seen moved or modified is
+    refused, one git cannot read is not checked (as for TAXJSON_VERSION);
+    the installer records only a copy at its tag."""
+    exe = bin_dir(folder) / "tjs"
+    if (folder.is_symlink() or _marker(folder, ch.PINNED_MARKER) != tag
+            or not exe.is_file() or not os.access(exe, os.X_OK)):
+        return "the copy is not installed, or its program is gone"
+    if not knows_layout(folder):
+        # (a copy's shim refuses it the same way: never handed one)
+        return "its release has no version commands"
+    state = checkout or copy_checkout(folder, tag)
+    if state == "at-tag" or (recorded and state == "unknown"):
+        return None
+    return _CHECKOUT_SAID.get(state, _CHECKOUT_SAID["unknown"])
 
 
 def move_manager(tag: str, env: Optional[Mapping[str, str]] = None) -> Path:
@@ -2462,7 +2490,7 @@ def move_manager(tag: str, env: Optional[Mapping[str, str]] = None) -> Path:
                         suffix=f".new.{os.getpid()}")
     except OSError as e:
         raise VersionsError(f"could not write {root / MANAGER_PTR} ({e})",
-                            "Nothing was removed.", code=1) from None
+                            "Nothing was removed.", code=EXIT_FAILURE) from None
     return bin_dir(copy_dir(tag, env)) / "tjs"
 
 
@@ -2477,7 +2505,7 @@ def remove(tag: str, folder: Path,
         os.rename(folder, hidden)
     except OSError as e:
         raise VersionsError(f"could not remove {folder} ({e})",
-                            "Nothing was removed.", code=1) from None
+                            "Nothing was removed.", code=EXIT_FAILURE) from None
     named = ("the default" if default_tag(env) == tag else
              "the manager" if manager(env)["version"] == tag else None)
     if named:
@@ -2488,7 +2516,7 @@ def remove(tag: str, folder: Path,
                 f"{tag} became {named} while it was being removed, and "
                 f"could not be put back ({e})",
                 f"Put it back by hand: mv {hidden} {folder}",
-                code=1) from None
+                code=EXIT_FAILURE) from None
         raise VersionsError(f"{tag} became {named} meanwhile: not removed",
                             "`tjs versions` shows the state now.")
     try:
@@ -2496,7 +2524,7 @@ def remove(tag: str, folder: Path,
     except OSError as e:
         raise VersionsError(
             f"{tag} is uninstalled, but part of it is left ({e})",
-            f"Remove the rest by hand: {hidden}", code=1) from None
+            f"Remove the rest by hand: {hidden}", code=EXIT_FAILURE) from None
     # The lock a dead build left (uninstall_check refused a live one's):
     # its files by name, then the folder.
     lock = folder.parent / f".{tag}.lock"

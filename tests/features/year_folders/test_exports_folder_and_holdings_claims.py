@@ -19,8 +19,10 @@ import io
 import json
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from _tmpfiles import private_dir
+from _support.cli_clean_files import written
 from _support.years_multi_projects import multi, run_ok, tjs
 
 from taxjson.project.settings import Settings
@@ -102,13 +104,15 @@ class TestExportsManifest(unittest.TestCase):
 
     def test_only_the_previous_exports_files_are_replaced(self):
         from taxjson.pipeline import run as pipeline_run
+        from taxjson.pipeline import run_state
         top = Path(private_dir()) / "taxes"
         (top / "inputs" / "margin").mkdir(parents=True)
         y = _year(top, 2025, exports_dir="../exports")
         rep = y / "reports"
-        rep.mkdir()
-        (rep / "margin_holdings.toml").write_text("a\n")
-        (rep / "wash_radar_margin.json").write_text("{}\n")
+        # The reports this run's stages wrote, as they wrote them (the
+        # export copies only those: TJ-6193).
+        hold = written(rep / "margin_holdings.toml", "a\n")
+        radar = written(rep / "wash_radar_margin.json", "{}\n")
         ex = top / "exports"
         ex.mkdir()
         # Files someone else put there, one matching the export's names.
@@ -116,7 +120,11 @@ class TestExportsManifest(unittest.TestCase):
         (ex / "notes.txt").write_text("mine\n")
         settings = Settings.from_table({"year": 2025, "inputs_dir": "../inputs",
                                         "exports_dir": "../exports"})
-        with contextlib.redirect_stdout(io.StringIO()):
+        ran = run_state.RunState()
+        ran.stage_outputs[hold] = ("holdings", "margin", None, None, None)
+        ran.stage_outputs[radar] = ("radar", "margin", None, None, None)
+        with mock.patch.object(run_state, "current", ran), \
+                contextlib.redirect_stdout(io.StringIO()):
             pipeline_run._write_exports(y, settings, rep)
         self.assertEqual((ex / "margin_holdings.toml").read_text(), "a\n")
         man = json.loads((ex / ".taxjson-exports.json").read_text())
@@ -124,8 +132,10 @@ class TestExportsManifest(unittest.TestCase):
                                         "wash_radar_margin.json"])
         # The next export no longer writes the radar: it goes, nothing
         # else does.
-        (rep / "wash_radar_margin.json").unlink()
-        with contextlib.redirect_stdout(io.StringIO()):
+        radar.unlink()
+        del ran.stage_outputs[radar]
+        with mock.patch.object(run_state, "current", ran), \
+                contextlib.redirect_stdout(io.StringIO()):
             pipeline_run._write_exports(y, settings, rep)
         self.assertFalse((ex / "wash_radar_margin.json").exists())
         self.assertTrue((ex / "margin_holdings.toml").is_file())

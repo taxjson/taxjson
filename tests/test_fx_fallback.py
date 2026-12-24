@@ -42,8 +42,9 @@ class TestFxFallbackLogic(unittest.TestCase):
         self.assertAlmostEqual(res['transactions'][0]['net_amount'], 6.75)
 
     def test_fee_weekend_fallback(self):
-        # Rate available Friday 01-03, trade on Saturday 01-04
-        rates = "2025-01-03 16:00:00 USD CAD 1.3500\n"
+        # Rate available Friday 01-03, trade on Saturday 01-04 (Monday's rate
+        # closes the span: none is taken past the file's last rate, TJ-6213)
+        rates = "2025-01-03 16:00:00 USD CAD 1.3500\n2025-01-06 16:00:00 USD CAD 1.3600\n"
         txs = [{"action": "FEE", "date": "2025-01-04", "symbol": "CASH", "currency": "USD", "net_amount": 10.00}]
         res = self.run_converter(txs, rates)
         self.assertAlmostEqual(res['transactions'][0]['net_amount'], 13.50)

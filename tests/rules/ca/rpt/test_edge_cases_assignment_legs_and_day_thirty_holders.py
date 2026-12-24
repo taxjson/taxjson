@@ -53,7 +53,7 @@ def _edge(books, sheltered=None, *, country="canada", year=2025,
             contextlib.redirect_stderr(io.StringIO()):
         doc = run_gains(copy.deepcopy(taxable), copy.deepcopy(shel),
                         req=GainsRequest(country=country, year=year,
-                                         taxable=True, tax_date=tax_date))
+                                         taxable=True, tax_date=tax_date), unconverged='caller')
     accounts = {n: {"type": "taxable"} for n in books}
     accounts.update({n: {"type": "sheltered"} for n in sheltered})
     with tempfile.TemporaryDirectory() as tmp:

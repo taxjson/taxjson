@@ -19,6 +19,7 @@ import os
 import re
 import shutil
 import subprocess
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -46,6 +47,39 @@ def _runs_on_every_pull_request(block):
     m = re.search(r"\n    if: (.+)", block)
     return (m is None or "github.event_name == 'pull_request'" in m.group(1)
             or m.group(1) == SCHEDULE_ON_PUBLIC_ONLY)
+
+
+# The jobs whose suite a change to channels.json alone skips, and a push
+# whose tree a merged pull request's run tested (inside the job:
+# scripts/ci-scope.sh's answer gates the steps).
+FAST_PATH_JOBS = ("test", "test-extras")
+SCOPE_BASE = ("BASE: ${{ github.event.pull_request.base.sha || "
+              "github.event.before }}")
+# The token reaches the scope step on a push alone: a pull request's run
+# never asks GitHub anything (ci-scope.sh gives `tested` for a push only).
+SCOPE_TOKEN = "GH_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}"
+FULL_IF = ("if: steps.scope.outputs.code != 'no' && "
+           "steps.scope.outputs.code != 'tested'")
+CHANNELS_IF = "if: steps.scope.outputs.code == 'no'"
+TESTED_IF = "if: steps.scope.outputs.code == 'tested'"
+# What the suite jobs' token may do, and no other job's: read the pull
+# requests and the Actions runs, for the scope step's two questions.
+SCOPE_PERMISSIONS = {"contents": "read", "pull-requests": "read",
+                     "actions": "read"}
+
+
+def _job_permissions(block):
+    """A job's own `permissions:` ({} when it has none)."""
+    m = re.search(r"\n    permissions:\n((?:      .+\n)+)", block)
+    return dict(re.findall(r"      ([a-z-]+): (\w+)\n", m.group(1))) if m else {}
+
+
+def _steps(block):
+    """The steps of a job block, each its text from `- ` on, comment
+    lines left out (a comment above a step ends the step before it)."""
+    return ["\n".join(ln for ln in step.split("\n")
+                      if not ln.lstrip().startswith("#"))
+            for step in block.split("\n      - ")[1:]]
 
 
 class TestWorkflowPins(unittest.TestCase):
@@ -80,8 +114,10 @@ class TestWorkflowPins(unittest.TestCase):
                         "\n    permissions:\n      contents: write\n", "\n", 1)
                 self.assertNotRegex(text, r":\s*write\b")
                 for job, block in _jobs(text).items():
-                    self.assertRegex(block, r"\n    timeout-minutes: \d+\n",
-                                     job)
+                    # (a number, or one for the public repo and one for the
+                    # dev repo's runner: tests.yml's suite jobs, TJ-5869)
+                    self.assertRegex(block, r"\n    timeout-minutes: (?:\d+|\$\{\{ github\.repository == "
+                                            r"'taxjson/taxjson' && \d+ \|\| \d+ \}\})\n", job)
                     for step in block.split("\n      - "):
                         if "uses: actions/checkout@" in step:
                             self.assertIn("persist-credentials: false", step,
@@ -119,9 +155,21 @@ class TestRunners(unittest.TestCase):
             self.assertIn(labels[0], (self.PUBLIC_OR_DEV, self.MATRIX_OR_DEV), job)
         self.assertIn("\n        os: [ubuntu-24.04]\n", wf)
 
+    def test_the_hosted_suite_jobs_have_room(self):
+        """Backlog TJ-5869: the suite takes about an hour on GitHub's 4-core
+        runners and its jobs' limit was 60 minutes: the public repo's run
+        was cancelled or failed at the limit on every push and night. The
+        suite jobs allow 120 minutes there; the dev repo's runner, 60."""
+        wf = (REPO / ".github" / "workflows" / "tests.yml").read_text()
+        jobs = _jobs(wf)
+        for job in ("test", "test-extras"):
+            with self.subTest(job=job):
+                self.assertIn("\n    timeout-minutes: ${{ github.repository == 'taxjson/taxjson' && 120 || 60 }}\n",
+                              jobs[job])
+
     def test_public_only_workflows_use_hosted_runners(self):
         for name in ("release.yml", "privacy-watch.yml",
-                     "live-install.yml"):
+                     "live-install.yml", "live-install-site.yml"):
             wf = (REPO / ".github" / "workflows" / name).read_text()
             self.assertNotIn("taxjson-dev", wf, name)
             self.assertNotIn("self-hosted", wf, name)
@@ -171,6 +219,14 @@ class TestEveryPullRequestCheck(unittest.TestCase):
                 or "schedule" not in cond and "workflow_dispatch" not in cond,
                 f"{job}: {cond}")
 
+    def test_the_suite_jobs_run_on_every_pull_request_too(self):
+        # The channels-only fast path lives inside them, never as a skip.
+        wf = (REPO / ".github" / "workflows" / "tests.yml").read_text()
+        jobs = _jobs(wf)
+        for job in FAST_PATH_JOBS:
+            self.assertEqual(re.search(r"\n    if: (.+)", jobs[job]).group(1),
+                             SCHEDULE_ON_PUBLIC_ONLY, job)
+
     def test_pii_commit_scan_runs_on_pushes_to_main_too(self):
         wf = (REPO / ".github" / "workflows" / "tests.yml").read_text()
         job = _jobs(wf)["pr-commits"]
@@ -180,6 +236,255 @@ class TestEveryPullRequestCheck(unittest.TestCase):
                       "github.event.before }}", job)
         self.assertIn('git show "$BASE_SHA:scripts/check-pii.sh"', job)
         self.assertIn('range="$HEAD_SHA^!"', job)
+
+
+class TestChannelsOnlyFastPath(unittest.TestCase):
+    """A promote changes channels.json alone, and the suite used to take
+    half an hour on it; and the push of a landing ran the suite again on
+    the very tree its pull request's run had just passed. The suite jobs
+    keep running on every pull request (above); inside each, the first
+    step after the checkout is the scope (scripts/ci-scope.sh, tested in
+    features.repo_checks.test_ci_scope_script), and every later step runs
+    on its answer: the suite unless it said `code=no` or `code=tested`
+    (no answer, or any other, runs it), the channels.json tests only on
+    `no`, a line naming the pull request and its run only on `tested`.
+    Only the setup the channels tests need runs either way. The scope step
+    alone has a token, on a push alone, and the suite jobs alone may read
+    pull requests and runs with it. The other jobs (lint, the gates,
+    secrets, the commit scan) run in full. What the scope step itself
+    runs: TestScopeStepRuns."""
+
+    ALWAYS = ("uses: actions/setup-python@", "name: A fresh virtualenv")
+
+    def setUp(self):
+        self.wf = (REPO / ".github" / "workflows" / "tests.yml").read_text()
+        self.jobs = _jobs(self.wf)
+
+    def test_the_scope_is_the_first_step_after_the_checkout(self):
+        for job in FAST_PATH_JOBS:
+            with self.subTest(job=job):
+                steps = _steps(self.jobs[job])
+                self.assertIn("uses: actions/checkout@", steps[0])
+                self.assertIn("fetch-depth: 2", steps[0])      # the base, mostly
+                scope = steps[1]
+                self.assertIn("name: Scope (the suite, only channels.json "
+                              "changed, or tested by its pull request)", scope)
+                self.assertIn("\n        id: scope\n", scope)
+                # An error in the scope is no answer: the suite runs.
+                self.assertIn("\n        continue-on-error: true\n", scope)
+                self.assertNotIn("\n        if:", scope)
+                self.assertIn("EVENT: ${{ github.event_name }}", scope)
+                self.assertIn(SCOPE_BASE, scope)
+                # The token for its questions to GitHub: in its env only.
+                self.assertIn("\n          " + SCOPE_TOKEN + "\n",
+                              scope[scope.index("\n        env:\n"):
+                                    scope.index("\n        run: |")] + "\n")
+                run = scope[scope.index("run: |"):]
+                self.assertNotIn("${{", run)        # event data only via env
+                # The base commit's copy of the script when it has one
+                # (TestScopeStepRuns runs the block: which copy, when).
+                self.assertIn('git show "$BASE:scripts/ci-scope.sh" > "$s"', run)
+                self.assertIn('bash "$s" "$EVENT" "$BASE" >> "$GITHUB_OUTPUT"', run)
+
+    def test_every_later_step_runs_on_the_scope(self):
+        for job in FAST_PATH_JOBS:
+            with self.subTest(job=job):
+                steps = _steps(self.jobs[job])[2:]
+                full, channels, tested = [], [], []
+                on = {FULL_IF: full, CHANNELS_IF: channels, TESTED_IF: tested}
+                for step in steps:
+                    ifs = re.findall(r"\n        if: (.+)", step)
+                    if any(a in step for a in self.ALWAYS):
+                        self.assertEqual(ifs, [], step)
+                        self.assertNotIn("pip install", step)
+                        continue
+                    self.assertEqual(len(ifs), 1, step)
+                    self.assertIn("if: " + ifs[0], on, step)
+                    on["if: " + ifs[0]].append(step)
+                # The suite, and every install, only when code changed and
+                # no pull request's run tested this tree.
+                self.assertTrue(any("python scripts/run_tests_parallel.py" in s
+                                    for s in full), job)
+                for step in steps:
+                    if "pip install" in step or "run_tests_parallel" in step:
+                        self.assertIn(step, full)
+                self.assertEqual(len(channels), 1, job)
+                run = channels[0]
+                self.assertIn(SCOPE_BASE, run)
+                self.assertIn('echo "only channels.json changed against $BASE: '
+                              "the suite ran on $BASE (its pull request's run "
+                              'or its push run); here only the channels tests '
+                              'run"', run)
+                self.assertIn("bash scripts/ci-scope.sh --tests", run)
+                self.assertIn("python -m unittest -v _hermetic $tests", run)
+                self.assertNotIn("${{", run[run.index("run: |"):])
+                # Tested by its pull request: one step, which only says so.
+                self.assertEqual(len(tested), 1, job)
+                said = tested[0]
+                self.assertIn("PR: ${{ steps.scope.outputs.pr }}", said)
+                self.assertIn("RUN: ${{ steps.scope.outputs.run }}", said)
+                run = said[said.index("run: |"):]
+                self.assertEqual(
+                    [ln.strip() for ln in run.splitlines()[1:] if ln.strip()],
+                    ['echo "this exact tree passed tests.yml in pull request '
+                     "#$PR's run $RUN (https://github.com/$GITHUB_REPOSITORY/"
+                     'actions/runs/$RUN): the suite is not run again"'])
+
+    def test_no_answer_runs_the_suite(self):
+        # Gated on `!= 'no'` and `!= 'tested'`, never `== 'yes'`: a scope
+        # that failed, said nothing or said anything else leaves the suite
+        # on.
+        self.assertNotRegex(self.wf, r"outputs\.code\s*==\s*'yes'")
+        self.assertNotRegex(self.wf, r"outputs\.code\s*!=\s*'yes'")
+        conditions = set(re.findall(r"\n\s+if: (.*steps\.scope\.outputs.*)",
+                                    self.wf))
+        self.assertEqual({"if: " + c for c in conditions},
+                         {FULL_IF, CHANNELS_IF, TESTED_IF})
+        # The scope's other answers are read by the step that says them.
+        self.assertEqual(set(re.findall(r"steps\.scope\.outputs\.(\w+)", self.wf)),
+                         {"code", "pr", "run"})
+
+    def test_the_scope_step_alone_has_a_token(self):
+        # GH_TOKEN (the job's own token) is in the env of the scope step of
+        # the two suite jobs and nowhere else: no other step, no other job,
+        # no job-level or workflow-level env, and no secret.
+        code = "\n".join(ln for ln in self.wf.splitlines()
+                         if not ln.lstrip().startswith("#"))
+        self.assertEqual(code.count("github.token"), len(FAST_PATH_JOBS))
+        self.assertEqual(code.count("GH_TOKEN"), len(FAST_PATH_JOBS))
+        self.assertNotIn("GITHUB_TOKEN", code)
+        self.assertNotIn("secrets.", code)
+        self.assertNotRegex(code, r"\n(  |    )?env:")
+        for job, block in self.jobs.items():
+            steps = _steps(block)
+            with self.subTest(job=job):
+                holders = [n for n, step in enumerate(steps)
+                           if "github.token" in step or "GH_TOKEN" in step]
+                self.assertEqual(holders, [1] if job in FAST_PATH_JOBS else [])
+
+    def test_the_suite_jobs_alone_may_read_pull_requests_and_runs(self):
+        # The workflow's token reads the repository; the two suite jobs'
+        # also reads pull requests and Actions runs (the scope's questions).
+        top = self.wf[self.wf.index("\npermissions:\n"):self.wf.index("\njobs:\n")]
+        self.assertEqual(re.findall(r"\n  ([a-z-]+): (\w+)", top),
+                         [("contents", "read")])
+        for job, block in self.jobs.items():
+            with self.subTest(job=job):
+                self.assertEqual(block.count("\n    permissions:\n"),
+                                 1 if _job_permissions(block) else 0)
+                if job in FAST_PATH_JOBS:
+                    self.assertEqual(_job_permissions(block), SCOPE_PERMISSIONS)
+                else:
+                    self.assertIn(_job_permissions(block),
+                                  ({}, {"contents": "read"}))
+        self.assertNotRegex(self.wf, r":\s*write\b")
+
+    def test_the_other_jobs_run_in_full(self):
+        for job, block in self.jobs.items():
+            if job in FAST_PATH_JOBS:
+                continue
+            with self.subTest(job=job):
+                self.assertNotIn("steps.scope", block)
+                self.assertNotIn("ci-scope.sh", block)
+        kit = (REPO / ".github" / "workflows" / "kit-checks.yml").read_text()
+        self.assertNotIn("scope", kit)
+
+    def test_the_gates_job_has_the_tags_channels_json_names(self):
+        # check-consistency.sh checks that every release channels.json
+        # names is a tag only in a clone that has tags: a shallow checkout
+        # had none, and the check never ran in CI.
+        steps = _steps(self.jobs["gates"])
+        self.assertIn("uses: actions/checkout@", steps[0])
+        self.assertIn("fetch-depth: 0", steps[0])
+        self.assertTrue(any("run: bash scripts/check-consistency.sh" in s
+                            for s in steps))
+
+
+class TestScopeStepRuns(_Sandbox):
+    """The scope step's own `run:` block, run as the runner runs it (bash
+    -e) in a made-up checkout whose two copies of scripts/ci-scope.sh say
+    which one ran. The base commit's copy judges a change (a change cannot
+    weaken the check it is judged by). When that copy cannot be read, a
+    pull request gets no answer — its own copy never runs, the suite does
+    — and any other event (a push, a manual run) this commit's copy."""
+
+    BASES = 'echo "code=yes"\necho "copy=base $*"\n'
+    OWN = 'echo "code=tested"\necho "pr=1"\necho "run=1"\necho "copy=own $*"\n'
+    NONE = ("scope script: none (the base's cannot be read, and a pull request's own "
+            "copy never judges it): no answer, the suite runs\n")
+    LACKING = "a" * 40            # a commit the checkout does not have
+
+    def setUp(self):
+        super().setUp()
+        jobs = _jobs((REPO / ".github" / "workflows" / "tests.yml").read_text())
+        blocks = set()
+        for job in FAST_PATH_JOBS:
+            scope = _steps(jobs[job])[1]
+            run = scope[scope.index("run: |\n") + len("run: |\n"):]
+            blocks.add(textwrap.dedent(run).rstrip() + "\n")
+        self.assertEqual(len(blocks), 1, "the two suite jobs run one block")
+        self.block = blocks.pop()
+        self.repo = self.d / "checkout"
+        self.repo.mkdir()
+        self.git(self.repo, "init", "-q", "-b", "main")
+        self.unscripted = self.commit({"README.md": "made up\n"})
+        self.base = self.commit({"scripts/ci-scope.sh": self.BASES})
+        self.commit({"scripts/ci-scope.sh": self.OWN, "src/code.py": "x = 2\n"})
+
+    def commit(self, files):
+        for name, body in files.items():
+            (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / name).write_text(body)
+        self.git(self.repo, "add", "-A")
+        self.git(self.repo, "commit", "-q", "-m", "change")
+        return self.git(self.repo, "rev-parse", "HEAD")
+
+    def step(self, event, base):
+        """The block run for `event` against `base`: its exit status, what
+        it left in $GITHUB_OUTPUT, and its log."""
+        temp = self.d / "runner-temp"
+        temp.mkdir(exist_ok=True)
+        output = self.d / "github-output"
+        output.write_text("")
+        r = subprocess.run(["bash", "-e", "-c", self.block], cwd=self.repo, text=True,
+                           capture_output=True, timeout=60,
+                           env=dict(self.env, RUNNER_TEMP=str(temp), GITHUB_OUTPUT=str(output),
+                                    EVENT=event, BASE=base))
+        return r.returncode, output.read_text(), r.stdout + r.stderr
+
+    def test_the_base_commits_copy_judges(self):
+        for event in ("pull_request", "push"):
+            with self.subTest(event=event):
+                self.assertEqual(self.step(event, self.base),
+                                 (0, f"code=yes\ncopy=base {event} {self.base}\n",
+                                  "scope script: the base commit's\n"))
+
+    def test_a_pull_request_never_runs_its_own_copy(self):
+        # A base the checkout lacks, a base with no script (the pull
+        # request adds one), no base at all: no answer, so the suite runs
+        # (its steps run unless the answer is `no` or `tested`), and the
+        # pull request's own copy, which says `tested` here, did not run.
+        for base in (self.LACKING, self.unscripted, ""):
+            with self.subTest(base=base):
+                self.assertEqual(self.step("pull_request", base), (0, "", self.NONE))
+
+    def test_any_other_event_falls_back_to_this_commits_copy(self):
+        log = "scope script: this commit's (the base's cannot be read)\n"
+        for event, base in (("push", self.LACKING), ("push", self.unscripted),
+                            ("workflow_dispatch", ""), ("schedule", "")):
+            with self.subTest(event=event, base=base):
+                self.assertEqual(self.step(event, base),
+                                 (0, f"code=tested\npr=1\nrun=1\ncopy=own {event} {base}\n", log))
+
+    def test_a_script_that_fails_leaves_what_it_said(self):
+        # The step may fail (continue-on-error): with no `code=no` or
+        # `code=tested` in its output, the suite runs.
+        self.base = self.commit({"scripts/ci-scope.sh": "exit 3\n"})
+        self.commit({"src/code.py": "x = 3\n"})
+        for event in ("pull_request", "push"):
+            with self.subTest(event=event):
+                self.assertEqual(self.step(event, self.base),
+                                 (3, "", "scope script: the base commit's\n"))
 
 
 class TestGitleaks(unittest.TestCase):
@@ -285,6 +590,13 @@ class TestReleaseWorkflow(unittest.TestCase):
             self.assertEqual(run("v1.2.3"), "- One.\n- Two.\n")
             self.assertEqual(run("v1.2.30"), "- Not this.\n")
             self.assertEqual(run("v9.9.9"), "")
+            # A cancelled version's section (scripts/release.sh --cancel,
+            # above the newest release) is no release's notes (backlog TJ-5830).
+            cl.write_text(cl.read_text().replace(
+                "## Unreleased\n", "## Unreleased\n\n- Given back.\n\n## v1.2.4 (cancelled)\n\n"
+                "Not released: what it held is in the next release.\n", 1))
+            self.assertEqual(run("v1.2.4"), "")
+            self.assertEqual(run("v1.2.3"), "- One.\n- Two.\n")
 
 
 class TestPrivacyWatch(unittest.TestCase):

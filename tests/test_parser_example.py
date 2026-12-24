@@ -29,8 +29,26 @@ class TestSampleParser(unittest.TestCase):
         self.assertEqual([t["quantity"] for t in out if t["action"] == "BUYSELL"], [10.0, -10.0])
         self.assertTrue(all(t["symbol"] == "SAMPLF.TO" for t in out))
         self.assertEqual((p._rows_seen, p._rows_consumed), (5, 3))
-        self.assertEqual(p.skip_classes(), ({"totals footer": 1}, {}, {"action FEE": 1}))
-        self.assertIn("action FEE", err.getvalue())
+        # The footer carries the total and says why it may; the FEE row, an
+        # action the example does not know that carries cash, is UNBOOKED
+        # with its key, never a plain skip (backlog TJ-5668).
+        self.assertEqual(p.skip_classes(), ({"totals footer": 1}, {"action FEE": 1}, {}))
+        self.assertEqual(p.money_fallbacks, [])
+        self.assertRegex(err.getvalue(),
+                         r"warning: UNBOOKED: \[row=sample\.csv:5:[0-9a-f]{16}\] 2025-05-05 FEE "
+                         r"SAMPLF carries -1\.00 \(Amount\): an action the parser does not "
+                         r"know — NOT booked\.")
+
+    def test_an_unknown_action_that_moves_nothing_is_a_skip(self):
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "sample.csv"
+            f.write_text(_CSV.replace("FEE,SAMPLF,0,0,-1.00", "NOTE,SAMPLF,0,0,0"),
+                         encoding="utf-8")
+            p = SampleBrokerage()
+            with redirect_stderr(io.StringIO()) as err:
+                p.parse_file(f)
+        self.assertEqual(p.skip_classes(), ({"totals footer": 1}, {}, {"action NOTE": 1}))
+        self.assertNotIn("UNBOOKED", err.getvalue())
 
 
 if __name__ == "__main__":

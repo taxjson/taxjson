@@ -155,8 +155,12 @@ class TestBuySellCheckStyle(unittest.TestCase):
         r = project("canada").run("sell-check", "SAMPA.TO", "--json")
         doc = json.loads(r.stdout)
         # Its keys, the contract's schema_version among them
-        # (lib/json_contract).
-        self.assertEqual(sorted(doc), ["results", "schema_version", "scope_note"])
+        # (lib/json_contract), and what the command's check of its books
+        # said (`books_state`, TJ-5722: the style project's books are the
+        # run's).
+        self.assertEqual(sorted(doc), ["books_state", "results", "schema_version",
+                                       "scope_note"])
+        self.assertEqual(doc["books_state"], {"clean": True, "problems": []})
         self.assertTrue(doc["scope_note"].startswith("Scope: "))
 
 

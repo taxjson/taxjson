@@ -51,8 +51,17 @@ modules move into packages below tests/).
   aside. A function the import calls is not seen: tests/_tmpfiles.py's
   `isolate_layouts()`, and the plugin's test bootstrap's `_setup()`
   (packages/taxjson-fetch/tests/_bootstrap.py, which puts the plugin on
-  PYTHONPATH)."""
+  PYTHONPATH).
+- A child Python a test starts with an environment of its own (none of
+  os.environ) is given PYTHONDONTWRITEBYTECODE: it does not inherit the
+  runner's, and wrote `__pycache__` folders into src/ (TJ-5922).
+  tests/_support/suite_child_env.py `child_env` gives it beside the
+  tree's src. A quick check of the source (`bytecode_children`); the hold
+  is tests/_hermetic's guard, which refuses such a child at run time
+  (`child_writes_bytecode`), whatever built its environment."""
 import ast
+import functools
+import importlib.util
 import json
 import os
 import re
@@ -195,6 +204,77 @@ def _test_trees():
 def _all_test_tree_files(trees=None):
     return sorted(p for tree in (_test_trees() if trees is None else trees) for p in tree.rglob("*.py")
                   if "__pycache__" not in p.parts)
+
+
+# A test module runs `tjs` in this process through
+# tests/_support/cli_inproc.py's `inproc`, and a stand-alone tool's main()
+# through its `tool_inproc`: through main(), its exit read as a process
+# reads it. Eleven modules kept a runner of their own (a module-level
+# `_inproc`, `_run_capped`, `_tjs`), two of them calling `_main()`, which
+# skips main's top-level handling and gave a refusal's message as the exit
+# code (audit N2, 2026-12-04); nineteen helpers (four in tests/_support/)
+# ran a tool's main() and read its SystemExit themselves, thirteen of them
+# a refusal's message as the code (the re-read of 2026-12-05, finding 3,
+# and its review: two took the main as a parameter `fn`). What a runner is: scripts/check_architecture.py's
+# `cli_runners`, the one definition this rule and the architecture stage's
+# count share. The runners of their own a module keeps for what inproc
+# does not give: the close-year fault injections read the exception an
+# injected fault lets out of main() (a RuntimeError or OSError, not a
+# SystemExit) and a refusal's SystemExit text as raised, which inproc
+# reads as exit 1.
+OWN_CLI_RUNNERS_HELD = {
+    "tests/features/lock/test_close_year_all_or_nothing.py": "_close",
+    "tests/features/lock/test_unclose_year_takes_the_close_back.py": "_tjs",
+}
+# The one module that reads a main()'s SystemExit for the others.
+_CLI_INPROC = "cli_inproc.py"
+
+
+@functools.lru_cache(maxsize=None)
+def _architecture():
+    spec = importlib.util.spec_from_file_location(
+        "_tj_check_architecture_layout", _paths.REPO / "scripts" / "check_architecture.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@functools.lru_cache(maxsize=None)
+def _mains_given():
+    """The helpers of tests/_support/ a test module passes a main() to
+    (scripts/check_architecture.py's `mains_given`, over every test tree)."""
+    trees = {}
+    for p in _all_test_tree_files():
+        try:
+            trees[p.as_posix()] = ast.parse(p.read_text(encoding="utf-8"))
+        except (SyntaxError, UnicodeDecodeError):
+            continue
+    return _architecture().mains_given(trees)
+
+
+def own_cli_runners(path, given=None):
+    """(line, what) for each in-process runner of its own the module at
+    PATH keeps, by scripts/check_architecture.py's `cli_runners`: a
+    function, method or nested function, at any depth, named `_inproc`,
+    calling taxjson.cli.main's `main()` or `_main()`, or running another
+    main() (called, through a parameter its callers pass one to, a nested
+    def, assertRaises' callable form, runpy) and reading the SystemExit
+    itself (`except` SystemExit or BaseException, a bare `except:`,
+    assertRaises, contextlib.suppress); and a call of `_main()` anywhere.
+    GIVEN: the parameters other modules pass a main() to, by function
+    (`mains_given`; for a helper of tests/_support/, read from the test
+    trees when not given). A test that calls main() inline is a case, not
+    a runner; a `_tjs` that runs tjs as a child is counted there, not
+    refused here."""
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+    except (SyntaxError, UnicodeDecodeError):
+        return []
+    if given is None and path.parent.name == "_support":
+        given = _mains_given().get(path.stem)
+    return [(line, "taxjson.cli.main._main() called" if kind == "_main() called"
+             else f"a runner of its own (`{qual}`)")
+            for line, qual, kind in _architecture().cli_runners(tree, given) if kind != "by name"]
 
 
 def _call_name(f):
@@ -849,14 +929,6 @@ class TestPaths(unittest.TestCase):
         loose = (sorted(p.name for p in feats.iterdir() if p.is_file() and p.name != "__init__.py")
                  if feats.is_dir() else [])
         self.assertEqual(loose, [], "a file in tests/features/ itself: a module goes in its area's folder")
-        # The mover refuses a folder outside these areas: it reads this table
-        # (a moved or annotated table must not switch its check off).
-        import importlib.util
-        spec = importlib.util.spec_from_file_location(
-            "move_tests_areas", _paths.REPO / "scripts" / "move_tests.py")
-        mt = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mt)
-        self.assertEqual(mt.feature_areas(_paths.REPO), set(FEATURE_AREAS))
         heads = re.findall(r"^## (.+)$", (_paths.REPO / "docs" / "architecture-map.md")
                            .read_text(encoding="utf-8"), re.M)
         named = [h for hs in FEATURE_AREAS.values() for h in hs]
@@ -957,6 +1029,97 @@ class TestPaths(unittest.TestCase):
                              ["test_a", "test_b", "test_c", "test_d", "test_e", "test_f",
                               "test_g", "test_h", "test_i", "test_j", "test_k", "test_m",
                               "test_n", "test_o", "test_p", "test_q", "test_r", "test_s"])
+
+    def test_one_in_process_cli_runner(self):
+        # Every module, a helper of tests/_support/ too, but cli_inproc.
+        found, held = [], set()
+        for p in _all_test_tree_files():
+            if _in_support(p, _tree_of(p, _test_trees())) and p.name == _CLI_INPROC:
+                continue
+            rel = p.relative_to(_paths.REPO).as_posix()
+            for line, what in own_cli_runners(p):
+                if what == f"a runner of its own (`{OWN_CLI_RUNNERS_HELD.get(rel)}`)":
+                    held.add(rel)
+                else:
+                    found.append(f"{rel}:{line}: {what}")
+        self.assertEqual(found, [], "run `tjs` in this process with _support.cli_inproc.inproc, "
+                                    "a tool's main() with tool_inproc")
+        self.assertEqual(sorted(set(OWN_CLI_RUNNERS_HELD) - held), [],
+                         "OWN_CLI_RUNNERS_HELD names a runner that is gone: take its line out")
+
+    def test_what_counts_as_an_own_cli_runner(self):
+        # Six spellings of taxjson.cli.main; a method, a nested function and
+        # a lambda as well as a module-level function (the rule read
+        # module-level functions only before the re-read of 2026-12-05); a
+        # tool's main() whose SystemExit a helper reads itself, by `except`
+        # or assertRaises. A test calling main() inline, a thin caller of
+        # inproc, a `_tjs` child-process runner and a helper that lets a
+        # tool's SystemExit go are not refused here.
+        src = ("import taxjson.cli.main\n"
+               "import taxjson.cli.main as TM\n"
+               "from taxjson.cli import main as cli_main\n"
+               "from taxjson.cli.main import _main as run_it, main as entry\n"
+               "from taxjson.bin.taxjson_audit import main as audit_main\n"
+               "def _inproc(root, *argv):\n    pass\n"
+               "def helper():\n"
+               "    cli_main._main()\n"
+               "    TM._main()\n"
+               "    taxjson.cli.main._main()\n"
+               "    run_it()\n"
+               "    cli_main.main()\n"
+               "    entry()\n"
+               "    other._main()\n"
+               "    NOTE = 'cli_main._main()'\n"
+               "class T:\n    def _inproc(self):\n        pass\n"
+               "def _capped(root):\n"
+               "    try:\n        cli_main.main()\n"
+               "    except SystemExit as e:\n        return e.code\n"
+               "def _entry(root):\n"
+               "    try:\n        entry()\n"
+               "    except (OSError, SystemExit):\n        return 1\n"
+               "def _thin(root):\n    return inproc(root, 'run')\n"
+               "def _other(root):\n"
+               "    try:\n        other.main()\n"
+               "    except SystemExit:\n        return 1\n"
+               "def _no_exit(root):\n    cli_main.main()\n"
+               "class U:\n"
+               "    def test_inline(self):\n"
+               "        try:\n            audit_main([])\n"
+               "        except SystemExit as e:\n            self.code = e.code\n"
+               "        def run():\n"
+               "            try:\n                audit_main([])\n"
+               "            except SystemExit as e:\n                return e.code\n"
+               "    def _asserted(self):\n"
+               "        with self.assertRaises(SystemExit) as cm:\n            audit_main([])\n"
+               "        return cm.exception.code\n"
+               "    def _lets_it_go(self):\n        return audit_main([])\n"
+               "def _tjs(root, *a):\n    return subprocess.run(['tjs', *a])\n"
+               "go = lambda: entry()\n")
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "test_x.py"
+            p.write_text(src, encoding="utf-8")
+            self.assertEqual(own_cli_runners(p), [
+                (6, "a runner of its own (`_inproc`)"),
+                (8, "a runner of its own (`helper`)"),
+                (9, "taxjson.cli.main._main() called"),
+                (10, "taxjson.cli.main._main() called"),
+                (11, "taxjson.cli.main._main() called"),
+                (12, "taxjson.cli.main._main() called"),
+                (18, "a runner of its own (`T._inproc`)"),
+                (20, "a runner of its own (`_capped`)"),
+                (25, "a runner of its own (`_entry`)"),
+                (32, "a runner of its own (`_other`)"),
+                (37, "a runner of its own (`_no_exit`)"),
+                (45, "a runner of its own (`U.test_inline.run`)"),
+                (50, "a runner of its own (`U._asserted`)"),
+                (58, "a runner of its own (`<lambda>`)")])
+            # A helper that runs whatever it is given is one when a caller
+            # (here: another module's, `mains_given`) passes it a main().
+            q = Path(d) / "books.py"
+            q.write_text("def _quiet(fn, *a):\n    try:\n        return fn(*a)\n"
+                         "    except SystemExit as e:\n        return e.code\n", encoding="utf-8")
+            self.assertEqual(own_cli_runners(q), [])
+            self.assertEqual(own_cli_runners(q, {"_quiet": {0}}), [(1, "a runner of its own (`_quiet`)")])
 
     def test_no_test_class_runs_twice(self):
         # A TestCase class bound in a second module runs there too (10
@@ -1515,12 +1678,108 @@ def environ_leaks(found, setup):
     return line, [h for h in found if (h[0], h[1]) != (setup, line)]
 
 
+# The calls that start a child process (TJ-5922: `bytecode_children`).
+_CHILD_CALLS = frozenset({"run", "Popen", "check_output", "call", "check_call"})
+
+
+def _names_any(node, names):
+    """NODE names one of NAMES: a name, an attribute, a string or a keyword."""
+    return any((isinstance(c, ast.Name) and c.id in names)
+               or (isinstance(c, ast.Attribute) and c.attr in names)
+               or (isinstance(c, ast.Constant) and c.value in names)
+               or (isinstance(c, ast.keyword) and c.arg in names) for c in ast.walk(node))
+
+
+def _fresh_env(env):
+    """ENV is built afresh, with none of os.environ, and does not turn
+    bytecode off: a dict display that unpacks no other mapping, or a
+    `dict(...)` of keywords (or of such displays). A copy of os.environ
+    (`dict(os.environ, ...)`, `{**os.environ, ...}`, `os.environ.copy()`)
+    inherits the runner's variable; a copy of another mapping (`dict(ENV,
+    ...)`, `{**self.env, ...}`) is that mapping's, not followed. One variable
+    read from os.environ (`os.environ["HOME"]`) is a value, not a copy: such
+    a display is fresh (TJ-5922: test_tax_logic's)."""
+    if _names_any(env, ("child_env", "PYTHONDONTWRITEBYTECODE")):
+        return False
+    if isinstance(env, ast.Dict):
+        return all(k is not None for k in env.keys)      # (None: a `**` unpacking)
+    return (isinstance(env, ast.Call) and isinstance(env.func, ast.Name) and env.func.id == "dict"
+            and all(isinstance(a, ast.Dict) and _fresh_env(a) for a in env.args)
+            and all(k.arg is not None for k in env.keywords))
+
+
+def _turns_bytecode_off(cmd):
+    """CMD, a list display headed by the interpreter (`sys.executable`),
+    gives Python -B among the options before what it runs (`-B`, `-IB`):
+    its child writes no bytecode, whatever its environment."""
+    if not isinstance(cmd, (ast.List, ast.Tuple)) or not cmd.elts \
+            or "sys.executable" not in ast.unparse(cmd.elts[0]):
+        return False
+    i = 1
+    while i < len(cmd.elts):
+        e = cmd.elts[i]
+        if not (isinstance(e, ast.Constant) and isinstance(e.value, str)) \
+                or not e.value.startswith("-") or e.value.startswith(("--", "-m", "-c")):
+            return False
+        if "B" in e.value[1:]:
+            return True
+        i += 2 if e.value in ("-X", "-W") else 1
+    return False
+
+
+def bytecode_children(text, name="<source>"):
+    """`name:line` of each call in TEXT that starts a Python that runs
+    taxjson (its command `python_module_argv(...)` or `sys.executable`, at
+    the call or assigned to its name in the function; but one whose command
+    gives Python -B, `_turns_bytecode_off`) with an environment built afresh
+    that does not turn bytecode off (TJ-5922)."""
+    tree = ast.parse(text)
+    parent = {c: n for n in ast.walk(tree) for c in ast.iter_child_nodes(n)}
+
+    def built(node, scope):
+        """What NODE is: itself, or each value assigned to its name in SCOPE."""
+        if not isinstance(node, ast.Name):
+            return [node]
+        return [a.value for a in ast.walk(scope) if isinstance(a, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id == node.id for t in a.targets)]
+    bad = []
+    for n in ast.walk(tree):
+        if not isinstance(n, ast.Call):
+            continue
+        f = n.func
+        if (f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", "")) not in _CHILD_CALLS:
+            continue
+        cmd = n.args[0] if n.args else next((k.value for k in n.keywords if k.arg == "args"), None)
+        env = next((k.value for k in n.keywords if k.arg == "env"), None)
+        if cmd is None or env is None:
+            continue
+        scope = parent.get(n)
+        while scope is not None and not isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            scope = parent.get(scope)
+        cmds = [c for c in built(cmd, scope or tree)
+                if "python_module_argv" in ast.unparse(c) or "sys.executable" in ast.unparse(c)]
+        if not cmds or all(_turns_bytecode_off(c) for c in cmds):
+            continue
+        if any(_fresh_env(v) for v in built(env, scope or tree)):
+            bad.append(f"{name}:{n.lineno}")
+    return bad
+
+
+# The shape that wrote bytecode into src/ (TJ-5922: the checklist's `_cli`).
+_BYTECODE_BEFORE = '''
+def _cli(root, *a):
+    cmd = python_module_argv("taxjson.bin.taxjson_run", ["-C", str(root), *a])
+    return subprocess.run(cmd, capture_output=True,
+                          env={"PATH": "/usr/bin:/bin", "HOME": str(root),
+                               "PYTHONPATH": SRC})
+'''
+
+
 # A child that runs test_kraken_template's tests through unittest (its
 # setUpModule and the module cleanups, as a run calls them), with the zone
 # unset and then set: the zone its tests had and the one left after them
-# (TJ-3952). The module by its name, as a run names it: scripts/move_tests.py
-# does not rewrite it but lists it among the mentions for the batch to fix
-# by hand, and a name left stale fails the child loudly (ModuleNotFoundError).
+# (TJ-3952). The module by its name, as a run names it: a name left stale
+# by a move fails the child loudly (ModuleNotFoundError).
 _KRAKEN = "test_kraken_template"
 _ZONE_AROUND = """
 import importlib, io, json, os, sys, unittest
@@ -1695,6 +1954,60 @@ class TestRunAlone(unittest.TestCase):
             setup.write_text("import os\n\nENVIRON = dict(os.environ)\nENVIRON = dict(os.environ)\n")
             found = environ_at_import([setup])
             self.assertEqual(environ_leaks(found, setup), (None, [(setup, 3, "copies"), (setup, 4, "copies")]))
+
+    def test_no_child_python_writes_bytecode_into_the_tree(self):
+        # TJ-5922: a child Python given an environment of its own does not
+        # inherit the runner's PYTHONDONTWRITEBYTECODE; five modules' children
+        # wrote __pycache__ folders into src/ (fourteen from one module run).
+        files = _all_test_tree_files()
+        self.assertGreater(len(files), 300)
+        self.assertTrue(any(_paths.REPO / "packages" in f.parents for f in files), "the plugin's tests are scanned")
+        bad = [b for p in files
+               for b in bytecode_children(p.read_text(encoding="utf-8"), p.relative_to(_paths.REPO).as_posix())]
+        self.assertEqual(bad, [], "build the child's environment with tests/_support/suite_child_env "
+                                  "`child_env(...)`, or set PYTHONDONTWRITEBYTECODE in it:\n" + "\n".join(bad))
+
+    def test_what_a_child_that_writes_bytecode_is(self):
+        self.assertEqual(bytecode_children(_BYTECODE_BEFORE), ["<source>:4"])
+        for ok in (_BYTECODE_BEFORE.replace('"PYTHONPATH": SRC}', '"PYTHONPATH": SRC, "PYTHONDONTWRITEBYTECODE": "1"}'),
+                   _BYTECODE_BEFORE.replace('env={"PATH"', 'env={**os.environ, "PATH"'),
+                   _BYTECODE_BEFORE.replace('env={"PATH": "/usr/bin:/bin", "HOME": str(root),\n'
+                                            '                               "PYTHONPATH": SRC})',
+                                            'env=child_env(PATH="/usr/bin:/bin", HOME=str(root)))'),
+                   'subprocess.run(["bash", "x.sh"], env={"PATH": "/bin"})\n',     # no Python
+                   'subprocess.run([sys.executable], env=dict(ENV, W="0"))\n',       # a copy
+                   'subprocess.run([sys.executable], env=dict(os.environ, W="0"))\n'):
+            with self.subTest(source=ok):
+                self.assertEqual(bytecode_children(ok), [])
+        named = ('def f():\n    e = {"PATH": "/bin"}\n'
+                 '    subprocess.run([sys.executable, "-m", "x"], env=e)\n')
+        self.assertEqual(bytecode_children(named), ["<source>:3"])
+        self.assertEqual(bytecode_children('subprocess.check_output([sys.executable], env=dict(W="0"))\n'),
+                         ["<source>:1"])
+        # One variable read from os.environ is no copy of it (TJ-5922: the
+        # shape test_tax_logic's child had); a copy of the mapping is.
+        for one in ('subprocess.run([sys.executable], env={"PYTHONPATH": SRC, "HOME": os.environ["HOME"]})\n',
+                    'subprocess.run([sys.executable], env={"PATH": os.environ.get("PATH", "")})\n',
+                    'subprocess.run([sys.executable], env=dict(HOME=os.environ["HOME"]))\n'):
+            with self.subTest(source=one):
+                self.assertEqual(bytecode_children(one), ["<source>:1"])
+        for copy in ('subprocess.run([sys.executable], env=os.environ.copy())\n',
+                     'subprocess.run([sys.executable], env={**os.environ, "HOME": os.environ["HOME"]})\n',
+                     'subprocess.run([sys.executable], env=dict(os.environ, HOME=os.environ["HOME"]))\n'):
+            with self.subTest(source=copy):
+                self.assertEqual(bytecode_children(copy), [])
+        # Python's -B on the command line turns it off whatever the
+        # environment (the runtime guard's rule too); an argument of the
+        # module does not.
+        for off in ('subprocess.run([sys.executable, "-I", "-B", "-c", "x"], env={"PATH": "/bin"})\n',
+                    'subprocess.run([sys.executable, "-X", "utf8", "-IB", "-m", "t"], env={"PATH": "/bin"})\n'):
+            with self.subTest(source=off):
+                self.assertEqual(bytecode_children(off), [])
+        for on in ('subprocess.run([sys.executable, "-m", "t", "-B"], env={"PATH": "/bin"})\n',
+                   'subprocess.run([sys.executable, "-c", "-B"], env={"PATH": "/bin"})\n',
+                   'subprocess.run(python_module_argv("t", ["-B"]), env={"PATH": "/bin"})\n'):
+            with self.subTest(source=on):
+                self.assertEqual(bytecode_children(on), ["<source>:1"])
 
     def test_the_zone_test_kraken_template_sets_is_its_tests_alone(self):
         # TJ-3952: its setUpModule sets the zone, a zone already set kept;

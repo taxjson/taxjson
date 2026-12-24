@@ -19,7 +19,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -563,18 +562,42 @@ class TestTopLevel(unittest.TestCase):
             self.assertEqual(p.returncode, 141)
 
     def test_ctrl_c_in_a_console_script(self):
+        """Ctrl-C while the tool waits on its input. The child says `ready`
+        on stdout as it starts to read stdin, inside the console script's
+        guard; the signal goes then, not after a fixed sleep that a slow
+        import outlasted (backlog TJ-5648)."""
+        import select
+        import signal
         with tempfile.TemporaryDirectory() as td:
-            code = ("import sys; sys.argv[0] = 'taxjson-sort'; "
-                    "from taxjson.bin._entry import taxjson_sort as f; "
+            code = ("import sys; sys.argv[0] = 'taxjson-sort'\n"
+                    "from taxjson.lib import cli_diag\n"
+                    "read = cli_diag.read_stdin_utf8\n"
+                    "def ready(*a, **kw):\n"
+                    "    sys.stdout.write('ready\\n')\n"
+                    "    sys.stdout.flush()\n"
+                    "    return read(*a, **kw)\n"
+                    "cli_diag.read_stdin_utf8 = ready\n"
+                    "from taxjson.bin._entry import taxjson_sort as f\n"
                     "sys.exit(f())")
             p = subprocess.Popen([sys.executable, "-c", code],
                                  stdin=subprocess.PIPE,
                                  stdout=subprocess.PIPE,
-                                 stderr=subprocess.PIPE, env=_env(td))
-            time.sleep(1.5)
-            import signal
-            p.send_signal(signal.SIGINT)
-            _, err = p.communicate(timeout=60)
+                                 stderr=subprocess.PIPE, env=_env(td), cwd=td)
+            try:
+                if select.select([p.stdout], [], [], 300)[0]:
+                    line = p.stdout.readline()
+                else:
+                    line = b""
+                if line != b"ready\n":
+                    p.kill()
+                    _, err = p.communicate(timeout=60)
+                    self.fail(f"no ready line (got {line!r}): {err[-2000:]!r}")
+                p.send_signal(signal.SIGINT)
+                _, err = p.communicate(timeout=60)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                    p.communicate()
             self.assertNotIn(b"Traceback", err)
             self.assertIn(b"interrupted", err)
             self.assertEqual(p.returncode, 130)

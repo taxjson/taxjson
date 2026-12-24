@@ -350,7 +350,7 @@ class CloseYearRunLock(unittest.TestCase):
             r = tjs(p, "run", "--no-input")
             self.assertEqual(r.returncode, 0, out(r))
             gate, release = tmp / "gate", tmp / "release"
-            body = ("import taxjson.cli.file as close\n"
+            body = ("import taxjson.cli.freeze as close\n"
                     "old = close._freeze_inputs\n"
                     "def pause(*a, **kw):\n"
                     f"    Path({str(gate)!r}).write_text('ready')\n"

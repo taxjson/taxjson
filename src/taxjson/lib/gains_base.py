@@ -29,7 +29,7 @@ its P/L as GAIN and no (d), (e) or (g).
 
 The totals add the rows' cents: each account's, the taxable and the
 sheltered accounts' apart; then THE RETURN, `tjs sum`'s own RETURN row
-(cli/estimate `_return_figures`, which the command passes in), in
+(lib/filing_figures `return_figures`, which the command passes in), in
 Canada sum's row cell for cell (lib/gain_columns lays the table out as
 sum's, each money column at sum's offset). Schedule 3 rounds each
 security's total, the rows each sale, so
@@ -96,6 +96,9 @@ def row_ca(acct: str, date: str, g: Dict[str, Any], taxable: bool, year: Optiona
             "denied_contribution": M.of(c["denied_contrib"]),
             "denied_all": denied + M.of(c["denied_contrib"]),
             "gain_unrounded": M.of(GainRow(g).gain or 0),
+            # Cells that cannot foot, said as form-export and gains-cra say
+            # it ('' when they do; TJ-5334).
+            "unfooted": c["unfooted"],
             "days_held": g.get("days_held")}
 
 
@@ -237,6 +240,8 @@ def _cells(r: Dict[str, Any], prefix: bool, us: bool) -> List[str]:
             money[2] += f" {r['code']}"
     else:
         money = [_money(r[k]) for k in CA_SHOWN]
+        if r.get("unfooted"):
+            money[CA_SHOWN.index("allowed")] += _UNFOOTED
         if r["permanently_denied"] > 0:
             money[-1] += "*"
         if r["denied_contribution"] > 0:
@@ -250,12 +255,15 @@ def _cells(r: Dict[str, Any], prefix: bool, us: bool) -> List[str]:
 # in the cell's figure (TJ-5341), marked with its kind, s.40(2)(g)(iv), as
 # `*` marks a superficial loss denied for good (TJ-5340).
 _CONTRIB = "†"
+# A row whose cells do not foot, on its GAIN cell (TJ-5334).
+_UNFOOTED = "‡"
 
 
-def _legend(us: bool, contrib: bool) -> List["GCOL.Forms"]:
+def _legend(us: bool, contrib: bool, unfooted: bool = False) -> List["GCOL.Forms"]:
     """The legend lines, each in forms by width (lib/gain_columns
     `fit_legend`): how a row foots, and what its cells are; Canada's
-    in-kind contribution line when a row is marked `†` (`contrib`)."""
+    in-kind contribution line when a row is marked `†` (`contrib`), and
+    the rows marked `‡` that do not foot (`unfooted`)."""
     if us:
         return [(("Form 8949's cells per sale: (d) PROCEEDS − (e) COST + (g) ADJUSTMENT = (h) "
                   "GAIN, a loss negative.",),
@@ -275,6 +283,12 @@ def _legend(us: bool, contrib: bool) -> List["GCOL.Forms"]:
         # and that COST(ACB) is reduced by it are DENIED (INFO)'s line).
         out.append(((f"{_CONTRIB}: an in-kind contribution to a registered plan, its loss denied "
                      f"for good (s.40(2)(g)(iv)).",),))
+    if unfooted:
+        out.append(((f"{_UNFOOTED}: not so here, nor in its totals: GAIN, the allowed gain cut half "
+                     f"up, is above what COST(ACB) and OUTLAYS leave, shown no lower (--details "
+                     f"says by how much and why).",),
+                    (f"{_UNFOOTED}: not so here, nor in its totals: GAIN is cut half up, above what",
+                     "COST(ACB) and OUTLAYS leave (--details says by how much and why).")))
     return out
 
 
@@ -293,10 +307,11 @@ def render(rows: List[Dict[str, Any]], tot: Dict[str, Any], *, currency: str, sc
     sums = US_SUMS if us else CA_SHOWN
     acts: List[Tuple[str, str]] = []
     contrib = not us and any(r["denied_contribution"] > 0 for r in rows)
+    unfooted = [] if us else [r for r in rows if r.get("unfooted")]
     if not rows:
         d.line(f"No dispositions in {scope}.")
     else:
-        for forms in _legend(us, contrib):
+        for forms in _legend(us, contrib, bool(unfooted)):
             GCOL.legend(d, forms, d.w)
         heads = ((["ACCT"] if prefix else []) + ["DATE", "SYMBOL", "QTY"]
                  + list(_US_HEADS if us else _CA_ROW_HEADS) + ["DAYS"])
@@ -306,6 +321,9 @@ def render(rows: List[Dict[str, Any]], tot: Dict[str, Any], *, currency: str, sc
         d.table(heads, [_cells(r, prefix, us) for r in rows], aligns=aligns,
                 drop=(3 + o + len(sums), 2 + o), key=(0, 1, 2) if prefix else (0, 1),
                 left_out=left_out)
+        if details:
+            for r in unfooted:
+                d.para(f"{_UNFOOTED} {r['date']} {r['symbol']}: {r['unfooted']}.")
         if left_out:
             acts.append((f"{' and '.join(left_out)} left out of the sales at this width",
                          "tjs gains-base --json"))

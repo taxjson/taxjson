@@ -135,11 +135,16 @@ class TestStrictRunFlag(unittest.TestCase):
             "2025-01-15 09:30:00 AM,2025-01-16 12:00:00 AM,Buy,XEI.TO,"
             "ISHARES COMP,100,10.00,1000.00,0.00,-1000.00,CAD,1,"
             "Trades,Individual\n")
-        # Zero-quantity BUYSELL: a validation ERROR the gains engine
-        # tolerates (it skips sub-epsilon rows) — so the default run
-        # publishes reports at exit 0 with only a DIAGNOSTICS banner.
+        # Two SPLIT lines of one holding on one day with different
+        # ratios: one of them is false, a validation ERROR in the merged
+        # books (taxjson-merge2 `warn_duplicate_splits`) that the run
+        # does not stop on — so the default run publishes reports at
+        # exit 0 with a warning and a DIAGNOSTICS banner. (A BUYSELL of
+        # 0 units was this input until the .tt reader refused it,
+        # backlog TJ-6007.)
         (root / "inputs" / "margin" / "start.tt").write_text(
-            "BUYSELL 2025-03-01 09:30:00 ZERO.TO 0 CAD 5.0 0.0\n")
+            "SPLIT 2025-02-03 09:30:00 XEI.TO XEI.TO 2\n"
+            "SPLIT 2025-02-03 09:30:00 XEI.TO XEI.TO 3\n")
         return root
 
     def test_strict_promotes_validation_errors_to_fatal(self):

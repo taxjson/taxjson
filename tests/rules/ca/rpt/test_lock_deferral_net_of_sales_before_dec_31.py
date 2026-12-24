@@ -105,7 +105,7 @@ class TestCaDeferredAtYearEnd(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()):
             res = run_gains(list(rows), [], [], req=GainsRequest(
-                country="canada", year=2025, taxable=True))
+                country="canada", year=2025, taxable=True), unconverged='caller')
         (h,) = res["inventory_year_end"]
         snap = _snapshot(rows, "canada", False, "margin")["equity"]["ZZQ.US"]
         self.assertAlmostEqual(snap["acb"], h["total_cost"], places=2)

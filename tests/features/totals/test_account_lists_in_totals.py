@@ -15,7 +15,7 @@ import unittest
 from pathlib import Path
 
 from _support.view_account_lists import (Views, added, canon, crypto_project, rows_added,
-                                         tt_project)
+                                         tt_project, without_idle)
 
 
 # (command, the rows' key, the keys of its figures) on the .tt project.
@@ -136,7 +136,7 @@ class TestFeesSumReadsEachFileOnce(_Project):
 class TestWinnersAndLosersNameTheList(_Project):
     def test_the_title_and_the_totals_name_each_account(self):
         code, out, err = self.tt.run("winners", "alpha,beta")
-        self.assertEqual((code, err), (0, ""))
+        self.assertEqual((code, without_idle(err)), (0, ""))
         self.assertIn("accounts alpha,beta, top 10", out.splitlines()[0])
         totals = [ln for ln in out.splitlines() if "TOTAL" in ln]
         self.assertEqual(len(totals), 2, out)
@@ -144,13 +144,13 @@ class TestWinnersAndLosersNameTheList(_Project):
 
     def test_one_name_as_before(self):
         code, out, err = self.tt.run("winners", "alpha")
-        self.assertEqual((code, err), (0, ""))
+        self.assertEqual((code, without_idle(err)), (0, ""))
         self.assertIn("account alpha, top 10", out.splitlines()[0])
         self.assertNotIn("accounts", out.splitlines()[0])
 
     def test_losers_with_none_names_the_list(self):
         code, out, err = self.tt.run("losers", "alpha,beta")
-        self.assertEqual((code, err), (0, ""))
+        self.assertEqual((code, without_idle(err)), (0, ""))
         self.assertIn("No realized losers", out)
         self.assertIn("accounts alpha,beta", out)
 
@@ -167,7 +167,7 @@ class TestATotalLineNamesTheList(_Project):
                                     (("rrsp,alpha",), "(accounts rrsp,alpha)"),
                                     (("rrsp",), "(all accounts)"), ((), "(all accounts)")):
                     code, out, err = self.tt.run(cmd, *argv)
-                    self.assertEqual((code, err), (0, ""), argv)
+                    self.assertEqual((code, without_idle(err)), (0, ""), argv)
                     totals = [ln for ln in out.splitlines() if ln.startswith(label + " (")]
                     self.assertEqual(len(totals), 1, out)
                     self.assertTrue(totals[0].startswith(f"{label} {words}:"), totals)

@@ -30,12 +30,13 @@ from taxjson.lib.missing_history import detect_missing_history, format_suggestio
 # Back-compat re-exports: tests and older callers import these from here.
 from taxjson.lib.pipeline import (            # noqa: F401
     GainsRequest,
+    engine_request,
     add_income_dating_args,
     add_loss_override_args,
-    loss_overrides_from_args,
     TransferValidationError,
     _handle_transfers,
     load_stdin_transactions,
+    UNCONVERGED_CALLER,
     run_gains,
 )
 from taxjson.lib.json_input import is_disposition
@@ -44,6 +45,7 @@ from taxjson.lib.trace_format import (
     render_gain_block,
     render_summary_table,
 )
+from taxjson.lib.exit_codes import EXIT_FAILURE, EXIT_INPUT
 
 
 def _day(text: str) -> str:
@@ -61,7 +63,8 @@ def _day(text: str) -> str:
 
 
 def _add_account_type_args(parser: argparse.ArgumentParser) -> None:
-    """--taxable and --registered-book: what kind of account the input book is."""
+    """--taxable, --registered-book and --pooled-elsewhere: what kind of account the
+    input book is, and whether another walk books its taxable pool."""
     parser.add_argument(
         "--taxable",
         action="store_true",
@@ -85,6 +88,13 @@ def _add_account_type_args(parser: argparse.ArgumentParser) -> None:
               "account is never short: a stock dividend posted after a sale "
               "and a purchase is shares received, never a covered short's "
               "obligation (CA-STKDIV-02 / US-STKDIV-06)."))
+    parser.add_argument(
+        "--pooled-elsewhere", action="store_true",
+        help=("The input file is one taxable account's book of several that another "
+              "walk books together (`tjs run`'s pass across the accounts: Canada's one "
+              "pool, the US's split reaching every account's lots), as `tjs run` passes "
+              "for each such account's own pass: what only the books together show (a "
+              "SPLIT that scales no units) is left to that walk. No figure moves."))
 
 
 def _parse_args():
@@ -375,7 +385,7 @@ def _suggest_missing_history_and_exit(args, transactions,
         emit_line(f"taxjson-gains: error: --suggest-missing-history {_out} "
                   f"already exists — not overwritten. Write to a new file, "
                   f"or delete it first.", file=sys.stderr)
-        raise SystemExit(2)
+        raise SystemExit(EXIT_INPUT)
     # 'cannot write <path>: ...' for a directory or a missing folder,
     # not 'cannot read' / 'no such file' (re-audit A2-1432).
     from taxjson.lib.cli_diag import write_text_atomic
@@ -434,32 +444,10 @@ def _timing_default_note(args, prog):
 
 
 def _request(args) -> GainsRequest:
-    """The GainsRequest of the parsed flags (an invalid income-dating
-    override raises ValueError)."""
-    return GainsRequest(
-        country=args.country,
-        year=args.year,
-        taxable=args.taxable,
-        registered_book=args.registered_book,
-        tax_date=args.tax_date,
-        incomplete_history=args.incomplete_history,
-        native_books=args.native_books,
-        trace=bool(args.full_traces),
-        no_wash=args.no_wash,
-        per_account_basis=args.per_account_basis,
-        option_premium_timing=args.option_premium_timing,
-        option_grant_since=args.option_grant_since,
-        option_buyback_loss_superficial=args.option_buyback_wash,
-        corporate_distributions=tuple(args.corporate_distribution or ()),
-        ric_january_dividends=tuple(args.ric_january_dividend or ()),
-        spot_crypto=args.spot_crypto,
-        locked_years=tuple(args.locked_year or ()),
-        locked_records=tuple(args.locked_record or ()),
-        transfers_as_acquisitions=args.transfers_as_acquisitions,
-        loss_overrides=loss_overrides_from_args(args),
-        cost_timeline=bool(getattr(args, "cost_timeline", None)),
-        lots_at=getattr(args, "lots_at", None),
-    )
+    """The GainsRequest of the parsed flags, every field from its flag:
+    the run's own request (lib/pipeline `engine_request`, the one builder;
+    an invalid income-dating override raises ValueError)."""
+    return engine_request(args)
 
 
 @guard_main("taxjson-gains")
@@ -469,7 +457,7 @@ def main():
         _main()
     except (TransferValidationError, AmbiguousTransferDateError) as exc:
         emit_line(f"error: {exc}", file=sys.stderr)
-        sys.exit(1)
+        sys.exit(EXIT_FAILURE)
 
 
 def _main():
@@ -495,6 +483,7 @@ def _main():
     # SPLIT ratio <= 0, corrupt rows) raises ValueError from the
     # loader guards — report it cleanly, never a stack trace
     # (FUZZ #K).
+    req = None      # (read once: --as-of needs it before the books are checked)
     try:
         if args.input:
             transactions = load_transactions(Path(args.input))
@@ -504,12 +493,7 @@ def _main():
             # The same date basis as the year filter (R1-10): a
             # trade-date cutoff on a settle project dropped a Dec-31
             # sale that is a next-year disposition everywhere else.
-            _areq = GainsRequest(
-                country=args.country, tax_date=args.tax_date,
-                corporate_distributions=tuple(
-                    args.corporate_distribution or ()),
-                ric_january_dividends=tuple(
-                    args.ric_january_dividend or ()))
+            _areq = req = _request(args)
             _basis = _areq.effective_tax_date()
             # A Canadian trust's return of capital lowers the ACB on its
             # record date (CA-INC-DATE-ROC-TRUST): the engine moves it
@@ -542,13 +526,13 @@ def _main():
                              + affiliated_transactions)
     except ValueError as e:
         emit_line(f"taxjson-gains: error: {e}", file=sys.stderr)
-        raise SystemExit(2)
+        raise SystemExit(EXIT_INPUT)
 
     try:
-        req = _request(args)
+        req = req or _request(args)
     except ValueError as e:
         emit_line(f"taxjson-gains: error: {e}", file=sys.stderr)
-        raise SystemExit(2)
+        raise SystemExit(EXIT_INPUT)
 
     if args.suggest_missing_history:
         # Transfer handling runs first, exactly as the normal path would —
@@ -575,13 +559,18 @@ def _main():
     # merge) raise ValueError — report cleanly, never a
     # stack trace (FUZZ #K/#F10).
     try:
+        # The run's own walk: an unconverged result is handed back and
+        # written with its verdict (the summary's `wash_solver_converged`),
+        # which the run reads from the file and stops on (pipeline/run
+        # `_stop_on_unconverged_solver`, TJ-5615).
         results = run_gains(
             transactions, sheltered_transactions, affiliated_transactions, req,
+            unconverged=UNCONVERGED_CALLER,
             trace_sink=trace_sink if args.full_traces else None,
         )
     except ValueError as e:
         emit_line(f"taxjson-gains: error: {e}", file=sys.stderr)
-        raise SystemExit(2)
+        raise SystemExit(EXIT_INPUT)
 
     # The cost timeline goes to its own file (backlog TJ-0417): the
     # gains JSON stays as it was.

@@ -1,8 +1,9 @@
 """Step 6c(6b2): the summaries, positions and plan views read rows through model/result views.
 
 cli/summaries (`tjs div-estimate`'s and `tjs option-yield`'s holdings,
-`_issuer_split`'s dividends and `_section_1256_of_docs`' gains, which
-`tjs estimate` and `tjs plot-tax` reach), cli/positions
+`_issuer_split`'s dividends) and cli/estimate_inputs
+(`_section_1256_of_docs`' gains), which `tjs estimate` and `tjs
+plot-tax` reach, cli/positions
 (`tjs shares`, `tjs list` and its dated holdings), cli/plan
 (`_last_loss_by_class`, behind `tjs buy-check`, `tjs sell-check` and
 `tjs rebuy`), cli/common `_capitalized_pil_shares` (`tjs dil-sum`,
@@ -31,22 +32,24 @@ from unittest import mock
 import _golden
 from _support.view_lock import RawRow
 from _support.view_patch import raw_views
+from _support.cli_inproc import inproc
 from taxjson.bin import taxjson_sum_income as SI
 from taxjson.lib import income_summary
 from taxjson.cli import common as CM
+from taxjson.cli import estimate_inputs as EI
 from taxjson.cli import listings as LI
 from taxjson.cli import plan as PL
 from taxjson.cli import positions as PO
 from taxjson.cli import summaries as SU
 from taxjson.cli import totals as TO
-from taxjson.cli.main import main as tjs_main
 
 BOOKS = ("demo", "style-canada", "style-usa", "options", "crypto")
 # "@mid": the middle of the project's year (`tjs list`'s dated holdings).
 COMMANDS = (("estimate",), ("plot-tax",), ("div-estimate",), ("option-yield",),
             ("shares",), ("list",), ("list", "@mid"), ("dil-sum",), ("divs",), ("dil",),
             ("rebuy",), ("buy-check", "ZZQ"), ("sell-check", "ZZQ"))
-VIEWS = [(SU, "GainRow"), (SU, "Holding"), (PO, "Holding"), (PL, "GainRow"), (CM, "GainRow")]
+VIEWS = [(SU, "GainRow"), (SU, "Holding"), (EI, "GainRow"), (PO, "Holding"), (PL, "GainRow"),
+         (CM, "GainRow")]
 # The Canadian books whose taxjson.toml names no province.
 EXTRA = {("options", "estimate"): ["--province", "ON"], ("crypto", "estimate"): ["--province", "ON"],
          ("options", "plot-tax"): ["--province", "ON"], ("crypto", "plot-tax"): ["--province", "ON"]}
@@ -65,15 +68,8 @@ class _Counted(RawRow):
 
 
 def _tjs(root, argv):
-    out, err = io.StringIO(), io.StringIO()
-    code = 0
-    with mock.patch.object(sys, "argv", ["tjs", "-C", str(root), *argv]), \
-            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        try:
-            tjs_main()
-        except SystemExit as e:
-            code = e.code
-    return code, out.getvalue(), err.getvalue()
+    """`tjs -C ROOT ARGV` in this process (_support/cli_inproc)."""
+    return inproc(root, *argv)
 
 
 def _year(root):

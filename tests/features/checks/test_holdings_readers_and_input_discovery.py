@@ -14,6 +14,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from _support.cli_inproc import tool_inproc
 from taxjson.lib.dispatch import python_module_argv
 import _paths
 
@@ -422,21 +423,9 @@ class TestXlsxConversionKeepsTheSheet(unittest.TestCase):
         return path
 
     def _convert(self, *args):
-        import contextlib
-        import io
-        import sys
-        from unittest import mock
         from taxjson.bin import xlsx_to_csv as X
-        err = io.StringIO()
-        with mock.patch.object(sys, "argv", ["taxjson-xlsx-to-csv",
-                                             *args]), \
-                contextlib.redirect_stderr(err):
-            try:
-                X.main()
-                code = 0
-            except SystemExit as e:
-                code = e.code
-        return code, err.getvalue()
+        code, _out, err = tool_inproc(X.main, args, prog="taxjson-xlsx-to-csv")
+        return code, err
 
     def test_duplicate_labels_and_padded_ids_survive(self):
         import csv as _csv

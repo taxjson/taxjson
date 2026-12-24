@@ -13,21 +13,8 @@ from datetime import date, timedelta
 from pathlib import Path
 
 from _qa_project import tj
-
-
-def _project(root, year, accounts=("margin",), prior=None):
-    root.mkdir(parents=True, exist_ok=True)
-    head = ('[settings]\nlocal_timezone = "America/Toronto"\n'
-            f'year = {year}\ncountry = "canada"\nbase_currency = "CAD"\n'
-            'source_currencies = []\n')
-    if prior:
-        head += f'prior_year_record = "{prior}"\n'
-    (root / "taxjson.toml").write_text(head + "".join(
-        f'[accounts.{a}]\ntype = "taxable"\n' for a in accounts))
-    (root / "ticker.map").write_text("")
-    for a in accounts:
-        (root / "inputs" / a).mkdir(parents=True, exist_ok=True)
-    return root
+from _support.suite_projects import prior_record_project as _project
+from _planted_rates import as_a_run_wrote
 
 
 def _rbc_row(day, action, q, cur, desc, price="", value=0):
@@ -71,6 +58,7 @@ class TestJournalsSameDay(unittest.TestCase):
                 rates.append(f"{d} 12:00:00 USD CAD 1.3 boc")
                 d += timedelta(days=1)
             (p / "work/to_base.csv").write_text("\n".join(rates) + "\n")
+            as_a_run_wrote(p / "work/to_base.csv")    # a refresh writes over it (TJ-6212)
             tj(p, "run", "--no-input")
             return json.loads(tj(p, "journals", "--json").stdout)
 

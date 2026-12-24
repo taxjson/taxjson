@@ -1,0 +1,22 @@
+{
+  "accounts": null,
+  "affects": [
+    {
+      "account": "margin",
+      "section": "truncated",
+      "symbol": "SAMPLA.US",
+      "why": null
+    }
+  ],
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
+  "held": [],
+  "not_checked": [],
+  "remove": [],
+  "replaced": [],
+  "schema_version": 1,
+  "stale": [],
+  "year": 2025
+}

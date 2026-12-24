@@ -8,9 +8,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from pathlib import Path
 from _style import CapturedWidth
 import _paths
+from _support.suite_projects import margin_crypto_project as _project
 
 REPO_ROOT = _paths.REPO
 
@@ -28,37 +28,10 @@ def tearDownModule():
     _WIDTH.stop()
 
 
-
 def _tj(root, *args):
     return subprocess.run(
         [sys.executable, "-m", "taxjson.bin.taxjson_run", "-C", str(root),
          *args], cwd=REPO_ROOT, capture_output=True, text=True)
-
-
-_TOML = ('[settings]\nlocal_timezone = "America/Toronto"\nyear = {year}\ncountry = "canada"\n'
-         'base_currency = "CAD"\nsource_currencies = []\n'
-         '[accounts.margin]\ntype = "taxable"\n'
-         '[accounts.crypto]\ntype = "taxable"\ncrypto = true\n')
-
-_GAINS = {"summary": {"year": "2024", "total_gain": 100.0},
-          "transactions": [{"action": "BUYSELL", "symbol": "AAA.TO",
-                            "date": "2024-03-01",
-                            "date_settle": "2024-03-04",
-                            "quantity": -10, "qty": 10, "gain": 100.0,
-                            "proceeds": 1100.0, "cost": 1000.0,
-                            "id": "abc", "account": "margin"}]}
-
-
-def _project(td, year=2024, gains_year="2024"):
-    root = Path(td)
-    (root / "taxjson.toml").write_text(_TOML.format(year=year))
-    (root / "work").mkdir()
-    (root / "inputs" / "margin").mkdir(parents=True)
-    (root / "inputs" / "crypto").mkdir(parents=True)
-    g = json.loads(json.dumps(_GAINS))
-    g["summary"]["year"] = gains_year
-    (root / "work" / "margin_gains.json").write_text(json.dumps(g))
-    return root
 
 
 class TestElect(unittest.TestCase):                  # B12 + polish
@@ -72,9 +45,11 @@ class TestElect(unittest.TestCase):                  # B12 + polish
             r = _tj(self._root(td), "elections", "--pending", "--json")
         self.assertEqual(r.returncode, 0, r.stderr)
         # schema_version 2 since v3.0.0 (an account's `manifest` key is
-        # `elections_file`).
+        # `elections_file`). `wrong_country` is there for none too, an
+        # added key: left out, a reader could not tell none from a key it
+        # no longer knew (the re-read of 2026-12-05, its second review).
         self.assertEqual(json.loads(r.stdout),
-                         {"schema_version": 2, "accounts": {}})
+                         {"schema_version": 2, "accounts": {}, "wrong_country": []})
 
     def test_account_listing_json(self):
         with tempfile.TemporaryDirectory() as td:

@@ -21,7 +21,7 @@ def _row_date(t: dict, date_basis: str) -> str:
 
 
 def balance_on(transactions: List[dict], symbol: str, date: str,
-               date_basis: str = "settle") -> float:
+               date_basis: str = "settle", *, clock: bool = False) -> float:
     """Shares of `symbol` held at end of `date`, from the book's own
     rows: position deltas summed per account and raw symbol, each SPLIT
     applied to its own symbol's shares, renames (symbol_new) moving
@@ -35,7 +35,12 @@ def balance_on(transactions: List[dict], symbol: str, date: str,
     partition INPUTS-10) a sale traded 06-19 that settles 06-22 still
     holds on a 06-19 record date, and a buy traded ON the record date
     (settling after it) is not yet credited. `trade` is a manual
-    override."""
+    override.
+
+    `clock`: the day in the US engine's order (US-DATE-13, a split at
+    its clock stamp), where Canada's walk takes a split at the open
+    (CA-DATE-14): a split stamped 20:25 scales that morning's buy (it
+    counted 50 shares where the lots held 70; backlog TJ-6029)."""
     if date_basis not in DATE_BASES:
         raise ValueError(f"date_basis must be one of {DATE_BASES}, "
                          f"got {date_basis!r}")
@@ -61,9 +66,16 @@ def balance_on(transactions: List[dict], symbol: str, date: str,
             return 1
         d = str(t.get("date") or "")
         return 0 if d and d < _row_date(t, date_basis) else 2
+    # With `clock`: an opening balance and a settle-lagged execution first
+    # still (executed before the day), then the day's splits and trades by
+    # their clock stamps, a split first at one stamp (corporate_timeline
+    # 'us_main').
     rows = sorted(transactions,
-                  key=lambda t: (_row_date(t, date_basis), _phase(t),
-                                 str(t.get("time") or "")))
+                  key=(lambda t: (_row_date(t, date_basis), _phase(t) != 0,
+                                  str(t.get("time") or "00:00:00"), _phase(t)))
+                  if clock else
+                  (lambda t: (_row_date(t, date_basis), _phase(t),
+                              str(t.get("time") or ""))))
     # One corporate event = one application: an account fed by two
     # brokers carries the same SPLIT once per broker CSV (distinct ids,
     # so upstream dedup keeps both). The gains engine dedupes these per

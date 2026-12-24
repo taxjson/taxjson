@@ -18,7 +18,8 @@ from taxjson.cli.common import _warn_accounts_without_books
 from taxjson.cli.positions import _books_horizon, held_by_symbol
 from taxjson.pipeline.config import load_settings
 from taxjson.pipeline.messages import _details, _die, _die_input
-from taxjson.pipeline.sanity import _json_out
+from taxjson.lib.json_contract import said_by
+from taxjson.lib.json_out import json_out
 
 PROG = "tjs technicals"
 HISTORY_CACHE = ".history_cache.json"
@@ -736,8 +737,8 @@ def cmd_technicals(args: argparse.Namespace, *, fetchers=None,
                  default=None)
     horizon = _books_horizon(cache, list(files))
     if getattr(args, "json", False):
-        _json_out(_json_doc(recs, left, bench, bench_hist, bench_why,
-                            horizon, latest), schema="technicals")
+        json_out(_json_doc(recs, left, bench, bench_hist, bench_why,
+                            horizon, latest), schema="technicals", said=said_by(args))
         return
     _text(args, recs, left, bench, bench_hist, ratios, horizon, latest,
           bench_why, today)

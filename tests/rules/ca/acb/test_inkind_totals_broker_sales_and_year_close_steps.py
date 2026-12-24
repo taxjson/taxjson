@@ -283,6 +283,9 @@ class TestFormatMapRunFirst(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertIn("RENAME 2025-06-02 SYNA.TO NEWA.TO",
                               (root / "inputs/margin/renames.tt").read_text())
+                # (a taxable account with no activity input is refused by
+                # the filing commands, TJ-6002: coins gets an empty .tt)
+                (root / "inputs/coins/none.tt").write_text("")
                 r = tj(root, "run", "--no-input")
                 fe = json.loads(tj(root, "form-export", "--json").stdout)
                 self.assertAlmostEqual(fe["gain_unrounded"], 20.0, places=2)

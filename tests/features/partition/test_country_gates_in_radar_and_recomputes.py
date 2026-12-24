@@ -28,6 +28,7 @@ from pathlib import Path
 from tax_rules import rule, rule_absent
 from taxjson.rules import ids as R
 from _style import CapturedWidth
+from _support.planning_toml import _year_of
 import _paths
 
 
@@ -151,9 +152,14 @@ class TestRadarWordingByCountry(unittest.TestCase):
     def setUpClass(cls):
         cls._tmp = tempfile.TemporaryDirectory()
         cls.roots = {}
+        # The year the loss sales eight days back count in, so the books
+        # hold them (on 1 January they were the year before's: backlog
+        # TJ-5629).
+        sold = (date.today() - timedelta(days=8)).isoformat()
         for c in COUNTRIES:
             root = Path(cls._tmp.name) / c
-            _project(root, c, _wash_book(), year=date.today().year)
+            year = _year_of(sold, c, "CAD" if c == "canada" else "USD")
+            _project(root, c, _wash_book(), year=year)
             r = _cli(root, "run", "--no-input")
             assert r.returncode == 0, r.stdout[-1500:] + r.stderr[-1500:]
             cls.roots[c] = root

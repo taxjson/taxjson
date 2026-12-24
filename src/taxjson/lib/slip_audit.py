@@ -74,6 +74,8 @@ from taxjson.lib.account_list import names_of
 from taxjson.lib.futures_prefixes import canonical_futures_symbol
 from taxjson.lib.json_contract import SCHEMAS
 from taxjson.model import money as M
+from taxjson.model.transaction import WITHHOLDING_ASSUMED, WITHHOLDING_STATED
+from taxjson.lib import assumed_withholding as _AW
 
 SCHEMA_VERSION = SCHEMAS["slip-audit"]
 SLIPS_DIR = ("inputs", "slips")
@@ -251,6 +253,13 @@ class BookRow:
     hashes: Tuple[str, ...] = ()
     description: str = ""
     record: str = ""         # the record date the row carries, if any
+    # A dividend whose gross and foreign tax the parse inferred from its
+    # net at an assumed rate: its payment, in its own currency, with its
+    # own net, gross and tax (`_assumed_payment`; TJ-5548); None otherwise.
+    assumed: Optional[Dict[str, Any]] = None
+    # The same of a payment booked at the payer's rate a ticker.map
+    # WITHHOLD line gives (TJ-6176).
+    stated: Optional[Dict[str, Any]] = None
 
 
 # ------------------------------------------------------------ helpers
@@ -298,7 +307,7 @@ def map_roots(root: Path) -> Dict[str, str]:
     roots is left out; {} for a map that cannot be read (`tjs run`
     says why)."""
     from taxjson.lib.ticker_map_rules import merge_renames
-    from taxjson.lib.map_file import _parse_map_file
+    from taxjson.lib.map_file import parse_map_file
     from taxjson.lib.project_layout import EFFECTIVE_MAP
     path = Path(root) / "work" / EFFECTIVE_MAP
     if not path.is_file():
@@ -306,7 +315,7 @@ def map_roots(root: Path) -> Dict[str, str]:
     if not path.is_file():
         return {}
     try:
-        renames = merge_renames(_parse_map_file(path)[0], to_base=True)
+        renames = merge_renames(parse_map_file(path)[0], to_base=True)
     except Exception:                                   # noqa: BLE001
         return {}
     to: Dict[str, set] = {}
@@ -985,15 +994,23 @@ def _load_doc(p: Path) -> Optional[dict]:
     return doc if isinstance(doc, dict) else None
 
 
-_NATIVE_SUFFIXES = ("_raw.json", "_filled.json", "_sorted.json")
-
-
-def _native_doc(cache: Path, acct: str) -> Optional[dict]:
-    for suf in _NATIVE_SUFFIXES:
-        p = cache / f"{acct}{suf}"
-        if p.exists():
-            return _load_doc(p)
-    return None
+def _native_doc(cache: Path, acct: str, crypto: Optional[bool] = None
+                ) -> Tuple[str, Optional[Dict[str, dict]]]:
+    """(the name of `acct`'s native transaction file, {row id: row} of it):
+    the file the views read (lib/cg_dividends native_file, of the kind
+    `crypto`), each row's own currency and amount; None for the rows when
+    it is missing or cannot be read. Then the account is not compared
+    (load_books), as when its base book cannot be read: its rows were
+    compared in the base currency as if native, with no word (backlog
+    TJ-0305, TJ-5674)."""
+    from taxjson.lib.cg_dividends import native_book, native_file
+    p = native_file(cache, acct, crypto)
+    doc = _load_doc(p) if p is not None else None
+    name = (p if p is not None else native_book(cache, acct, bool(crypto))).name
+    if doc is None:
+        return name, None
+    return name, {str(t.get("id")): t for t in doc.get("transactions") or []
+                  if isinstance(t, dict)}
 
 
 def slip_accounts(cfg: Dict[str, Any]) -> List[str]:
@@ -1030,21 +1047,47 @@ def year_sales(root: Path, cfg: Dict[str, Any], year: int
     return out
 
 
-def _no_books_text(acct: str) -> str:
-    return f"{acct}: no readable work/{acct}_base.json — run `tjs run`"
+def _run_box18(cache: Path, cfg: Dict[str, Any]
+               ) -> Tuple[Dict[Tuple[str, str], Any], Dict[str, Any]]:
+    """({(account, row id): its Box18Row in the row's own currency}, the
+    report's key saying whether it was applied: lib/cg_dividends
+    `split_applied`): the T5 box 18 split the last `tjs run` wrote
+    (lib/cg_dividends `run_split`), the one figure every view takes
+    (backlog TJ-5674); {} without entries, and for a split that is
+    missing, stale or a run's that was no full one (stale books: the
+    run-state banner before the audit names it, as slip-audit's entry of
+    the stale-books table warns; its --json says why, TJ-5722). A split that cannot be read is a SlipsError."""
+    from taxjson.lib import cg_dividends as CGD
+    from taxjson.lib.json_input import InputFileError
+    try:
+        split = CGD.run_split(cache, cfg)
+    except CGD.SplitStale as e:
+        return {}, CGD.split_applied(None, e)
+    except InputFileError as e:
+        raise SlipsError(str(e)) from None
+    return (split.native if split is not None else {}), CGD.split_applied(split)
+
+
+def _no_books_text(acct: str, book: Optional[str] = None) -> str:
+    """Why `acct` is not compared: no readable `book` in work/ (its base
+    book by default)."""
+    return f"{acct}: no readable work/{book or acct + '_base.json'} — run `tjs run`"
 
 
 def load_books(root: Path, cfg: Dict[str, Any], year: int,
                accounts: Iterable[str], *,
-               unread: Optional[List[str]] = None
+               unread: Optional[List[Tuple[str, str]]] = None,
+               box18: Optional[Dict[str, Any]] = None
                ) -> Tuple[List[BookRow], List[str]]:
     """The year's income rows of `accounts` (BookRow), and the problems
     (an account with no books). Dividends and payments in lieu by their
     tax date (a Canadian trust's by its record date, CA-INC-DATE-TRUST),
     withholding with its payment, ROC by its ACB date, interest when
-    paid. `unread` gets each account with inputs and no readable books:
-    its income was not compared (backlog TJ-0305)."""
-    from taxjson.lib.cg_dividends import box18_split
+    paid. `unread` gets (account, why) for each account with inputs and no
+    readable books, its base book or beside it its native book (in its
+    own currency: `_native_doc`): its income was not compared (backlog
+    TJ-0305, TJ-5674). `box18` gets the report's key saying whether the
+    run's box 18 split was applied to the rows (`_run_box18`, TJ-5722)."""
     from taxjson.characterize.income_dating import (is_canadian_issuer,
                                                     is_return_of_capital)
     from taxjson.lib.income_dating import IncomeRules
@@ -1052,20 +1095,10 @@ def load_books(root: Path, cfg: Dict[str, Any], year: int,
     rules = IncomeRules.from_settings(settings_of(cfg))
     problems: List[str] = []
     accounts = list(accounts)
-    natives: Dict[str, Dict[str, dict]] = {}
-    native_rows: Dict[str, List[dict]] = {}
-    for acct in sorted(set(accounts) | set(_all_accounts(cache))):
-        doc = _native_doc(cache, acct)
-        if doc is None:
-            continue
-        rows = [t for t in doc.get("transactions") or []
-                if isinstance(t, dict)]
-        natives[acct] = {str(t.get("id")): t for t in rows}
-        native_rows[acct] = rows
-    # Each named row's box 18 part, native, as the views take it
-    # (lib/cg_dividends, backlog TJ-5621).
-    split = box18_split(cfg, native_rows, date_of=rules.income_date)
-    box18 = split.rows if split is not None else {}
+    kinds = {n: bool(a.crypto) for n, a in accounts_of(cfg).items()}
+    cg_rows, applied = _run_box18(cache, cfg)
+    if box18 is not None:
+        box18.update(applied)
     ystr = str(year)
     out: List[BookRow] = []
     for acct in accounts:
@@ -1074,13 +1107,21 @@ def load_books(root: Path, cfg: Dict[str, Any], year: int,
             if (_PL.inputs_dir(Path(root)) / acct).is_dir():
                 problems.append(_no_books_text(acct))
                 if unread is not None:
-                    unread.append(acct)
+                    unread.append((acct, problems[-1]))
+            continue
+        native, nat = _native_doc(cache, acct, kinds.get(acct))
+        if nat is None:
+            # Not compared, said: never its rows in the base currency as if
+            # they were the slip's (TJ-5674).
+            problems.append(_no_books_text(acct, native))
+            if unread is not None:
+                unread.append((acct, problems[-1]))
             continue
         rows = [t for t in base.get("transactions") or []
                 if isinstance(t, dict)]
         file_hashes = _file_hashes(base)
         wh = rules.withholding_dates(rows)
-        nat = natives.get(acct, {})
+        paid, at_rate = _assumed_payments(acct, native, rows, nat, rules)
         units = rules.trust_units(rows)
         for t in rows:
             act = str(t.get("action") or "")
@@ -1138,7 +1179,7 @@ def load_books(root: Path, cfg: Dict[str, Any], year: int,
                         or float(n.get("gross_amount") or 0.0)
             else:
                 ncur, namt = str(t.get("currency") or "CAD").upper(), amt
-            b18 = box18.get((acct, str(t.get("id")))) \
+            b18 = cg_rows.get((acct, str(t.get("id")))) \
                 if act == "DIVIDEND" else None
             sym = str(t.get("symbol") or "")
             out.append(BookRow(
@@ -1155,10 +1196,113 @@ def load_books(root: Path, cfg: Dict[str, Any], year: int,
                         else file_hashes.get(str(t.get("source") or ""),
                                              ())),
                 description=str(t.get("description") or ""),
-                record=str(t.get("record_date") or "")[:10]))
+                record=str(t.get("record_date") or "")[:10],
+                assumed=_assumed_leg(paid, t, cat),
+                stated=_assumed_leg(at_rate, t, cat)))
         _redate_prior_roc([r for r in out if r.account == acct], year,
                           problems)
     return out, problems
+
+
+def _assumed_payments(acct: str, native: str, rows: List[Dict[str, Any]],
+                      nat: Dict[str, dict], rules: Any
+                      ) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]]]:
+    """load_books: the account's payments whose gross and tax were inferred
+    at an assumed rate, in their own currency (lib/assumed_withholding
+    `payments` over the whole native book: each payment's own net, gross
+    and tax as the parser booked them, its income and tax dated as the
+    books date them), by the id of each leg; then the same of those
+    booked at the payer's rate a ticker.map WITHHOLD line gives (TJ-6176).
+    Every row's mark is checked, the base book's and the native one's, by
+    the one reader (another value stops the audit, naming the file and
+    row; TJ-5548); a native row with no mark is marked when its base twin
+    is (same id), so an older native book never drops the mark its base
+    rows carry."""
+    try:
+        marked = {str(t.get("id") or "") for i, t in enumerate(rows)
+                  if _AW.is_assumed(t, f"work/{acct}_base.json: row {i} ({t.get('id')})")}
+        nrows = [dict(n, account=acct, **({"withholding_basis": WITHHOLDING_ASSUMED}
+                                          if _AW.stated_rate(n, f"work/{native}: row {n.get('id')}")
+                                          is None and not n.get("withholding_basis")
+                                          and str(n.get("id") or "") in marked else {}))
+                 for n in nat.values()]
+        wh = rules.withholding_dates(nrows)
+        found = [_AW.payments(nrows, income_date=rules.income_date,
+                              tax_date=lambda r: wh.get(id(r)), ctx=f"work/{native}:",
+                              basis=basis)
+                 for basis in (WITHHOLDING_ASSUMED, WITHHOLDING_STATED)]
+    except _AW.WithholdingBasisError as e:
+        raise SlipsError(str(e)) from None
+    out: Tuple[Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]]] = ({}, {})
+    for by_id, es in zip(out, found):
+        for e in es:
+            by_id[e["id"]] = e
+            if e["tax_id"]:
+                by_id[e["tax_id"]] = e
+    return out
+
+
+def _assumed_leg(paid: Dict[str, Dict[str, Any]], t: Dict[str, Any],
+                 cat: str) -> Optional[Dict[str, Any]]:
+    """load_books: the payment (`_assumed_payments`) a book row is a leg of,
+    None for a row of none; an income leg gives it the category the books
+    book it in (`category`: the slip's boxes, CAT_BOXES)."""
+    e = paid.get(str(t.get("id") or ""))
+    if e is not None and t.get("action") in _AW.INCOME_ACTIONS:
+        e["category"] = cat
+    return e
+
+
+def assumed_withholding(books: List[BookRow], year: int
+                        ) -> List[Dict[str, Any]]:
+    """The year's payments whose gross and foreign tax the books hold at
+    an assumed withholding rate (BookRow.assumed: the export gave only
+    the net; TJ-5548), one per payment whose income or tax the books
+    count in the year (`income_date`, `tax_date`: a TAX leg the books
+    keep on its pay date in another year than its income is in both), in
+    its own currency: `account`, `symbol`, `date` (paid), `income_date`,
+    `tax_date`, `currency`, its own `net`, `gross` and `tax`, `rate` (the
+    rate the rule assumed, as booked), `source` (the export), `action`
+    (its income leg's: the noun the text uses) and `category` (the one
+    the books book its income in, CATEGORIES: the slip's boxes; "" when
+    its income leg is not read)."""
+    return _year_payments([r.assumed for r in books], year)
+
+
+def _year_payments(legs: List[Optional[Dict[str, Any]]], year: int,
+                   keep: Tuple[str, ...] = ()) -> List[Dict[str, Any]]:
+    """The payments of `legs` (BookRow.assumed or .stated) whose income
+    or tax the books count in `year`, once each, as `assumed_withholding`
+    gives them (and `keep`'s keys of each), less a reversal that took its
+    payment's rate and that payment, both of the year (lib/
+    assumed_withholding `unreversed`, as the run's message: TJ-6176)."""
+    ystr = str(year)
+    seen: Dict[str, Dict[str, Any]] = {}
+    for e in legs:
+        if e is not None and ystr in (e["income_date"][:4], e["tax_date"][:4]):
+            seen.setdefault(e["id"], e)
+    return [dict(j, action=e["action"], category=e.get("category", ""),
+                 **{k: e[k] for k in keep})
+            for e in _AW.unreversed(sorted(seen.values(), key=lambda e: (
+                e["account"], e["date"], e["symbol"], e["source"], e["gross"])))
+            for j in _AW.json_entries([e])]
+
+
+def _withholding_keys(books: List[BookRow], year: int) -> Dict[str, Any]:
+    """audit's `assumed_withholding` and, only where a ticker.map WITHHOLD
+    line gave a payment of the year its rate, `stated_withholding`."""
+    stated = stated_withholding(books, year)
+    return {"assumed_withholding": assumed_withholding(books, year),
+            **({"stated_withholding": stated} if stated else {})}
+
+
+def stated_withholding(books: List[BookRow], year: int) -> List[Dict[str, Any]]:
+    """The year's payments booked at the payer's rate a ticker.map WITHHOLD
+    line gives (BookRow.stated; TJ-6176), as `assumed_withholding` gives
+    its own, `rate` the line's, with `line` the one its rows record, as
+    it read when the parse applied it (`ticker.map:3: WITHHOLD ZZQX.US
+    20`), never the map's line now (TJ-6176)."""
+    return _year_payments([r.stated for r in books], year, keep=("line",))
 
 
 def _redate_prior_roc(rows: List[BookRow], year: int,
@@ -1255,15 +1399,6 @@ def suggest_tt_file(root: Path, acct: str) -> Dict[str, Any]:
     folder = _PL.inputs_dir(root)
     return {"file": _PL.shown(folder / acct / SUGGEST_TT, root)
             .replace("\\", "/"), "shared": _PL.shared_inputs(root)}
-
-
-def _all_accounts(cache: Path) -> List[str]:
-    names = set()
-    for suf in _NATIVE_SUFFIXES:
-        for p in cache.glob(f"*{suf}"):
-            if not p.name.startswith("."):
-                names.add(p.name[: -len(suf)])
-    return sorted(names)
 
 
 # ------------------------------------------------------------ audit
@@ -1423,9 +1558,10 @@ def audit(root: Path, cfg: Dict[str, Any], *,
         slips, reports_map, avg_override = load_slips_file(sf, cfg, year)
         sources.append({"kind": "slips.toml", "file": f"inputs/slips/"
                         f"{SLIPS_FILE}", "slips": len(slips)})
-    unread: List[str] = []
+    unread: List[Tuple[str, str]] = []
+    box18: Dict[str, Any] = {}          # (the box 18 split's key: TJ-5722)
     try:
-        books, problems = load_books(root, cfg, year, accts, unread=unread)
+        books, problems = load_books(root, cfg, year, accts, unread=unread, box18=box18)
     except CgDividendMapError as e:
         raise SlipsError(str(e)) from None
     # The problems that leave part of the slips or the books uncompared:
@@ -1435,8 +1571,7 @@ def audit(root: Path, cfg: Dict[str, Any], *,
     # ROC line counted in its record year, a broker_key written
     # unsalted.
     not_compared: List[Dict[str, Any]] = [
-        {"kind": "no-books", "account": a, "text": _no_books_text(a)}
-        for a in unread]
+        {"kind": "no-books", "account": a, "text": why} for a, why in unread]
     # An amended slip replaces its original (backlog TJ-0793).
     slips = apply_amendments(slips, problems, not_compared)
     # IB reports: matched to the account whose books carry the IB account.
@@ -1558,13 +1693,7 @@ def audit(root: Path, cfg: Dict[str, Any], *,
         if acc is not None:
             res_accounts.append(acc)
     t5008 = _t5008(root, slips, year, tolerance, rate)
-    # Something not compared is never "ok" (backlog TJ-0305); a finding
-    # still leads.
-    if not slips:
-        status = "incomplete" if not_compared else "no-slips"
-    else:
-        status = ("attention" if issues
-                  else "incomplete" if not_compared else "ok")
+    status = _audit_status(slips, issues, not_compared)
     return {
         "schema_version": SCHEMA_VERSION,
         "year": year,
@@ -1584,9 +1713,20 @@ def audit(root: Path, cfg: Dict[str, Any], *,
             "notes": fx_notes + notes},
         "problems": problems,
         "not_compared": not_compared,
-        "issues": issues,
-        "status": status,
+        "issues": issues, "status": status,
+        **_withholding_keys(books, year),
+        **box18,
     }
+
+
+def _audit_status(slips: List[Slip], issues: List[Dict[str, Any]],
+                  not_compared: List[Dict[str, Any]]) -> str:
+    """The audit's status: something not compared is never "ok" (backlog
+    TJ-0305); a finding still leads."""
+    if not slips:
+        return "incomplete" if not_compared else "no-slips"
+    return ("attention" if issues
+            else "incomplete" if not_compared else "ok")
 
 
 def _reports(root: Path, books: List[BookRow],
@@ -3218,6 +3358,8 @@ def render(rep: Dict[str, Any], width_: Optional[int] = None,
                    f"fetches them)")
     _render_accounts(rep, d, details)
     _render_coverage(rep, d, details)
+    _render_assumed(rep, d, details)
+    _render_stated(rep, d, details)
     _render_t5008(rep, d)
     sg = rep["suggestions"]
     if sg["capital_gains_dividends"] or sg["tt_lines"]:
@@ -3393,6 +3535,73 @@ def _render_accounts(rep: Dict[str, Any], d: Any, details: bool) -> None:
             if ry and details:
                 d.para("Dated by the record date:")
                 d.items(ry)
+
+
+
+def _render_assumed(rep: Dict[str, Any], d: Any, details: bool) -> None:
+    """render: the year's payments booked at an assumed withholding rate
+    (`assumed_withholding`), every account's, a slip or none: one `! `
+    line, or with `details` a section naming each payment's account,
+    export, own figures and the boxes of the category the books use. The
+    audit compares the year's totals by category and currency, so it
+    cannot confirm a payment's rate: a statement that gives each
+    payment's gross and tax does (TJ-5548)."""
+    from taxjson.lib.out import act_list
+    rows = rep.get("assumed_withholding") or []
+    if not rows:
+        return
+    what = _AW.noun(rows)
+    if not details:
+        d.line(act_list(_AW.head(len(rows), what),
+                        [f"{e['account']} {e['symbol']} {e['date']}" for e in rows],
+                        "tjs slip-audit --details"))
+        return
+    d.section("ASSUMED WITHHOLDING")
+    d.para(f"{_AW.fact(len(rows), what)}: each export gave only the net. This "
+           f"audit compares the year's totals, in the category and currency "
+           f"the books use, so agreement cannot confirm any one payment's "
+           f"rate: a statement that gives each payment's gross and tax does. "
+           f"A difference can also come from the dates, the category, a "
+           f"conversion or the input. {_AW.GIVE_RATE}")
+
+    def _where(e: Dict[str, Any]) -> str:
+        cat = e.get("category") or ""
+        if not cat:
+            return ""
+        return (f"; in {CAT_WORDS.get(cat, cat)} ({CAT_BOXES.get(cat, '?')}), its "
+                f"tax in foreign tax withheld ({CAT_BOXES['foreign_tax']})")
+
+    def _when(e: Dict[str, Any]) -> str:
+        iy, ty = e["income_date"][:4], e["tax_date"][:4]
+        return ((f", income of {iy}" if iy != e["date"][:4] else "")
+                + (f", tax of {ty}" if ty != iy else ""))
+    d.items([f"{e['account']} {e['symbol']} {e['date']}"
+             + (f" ({e['source']}{_when(e)})" if e["source"] or _when(e) else "")
+             + f": net {_m(e['net'])}, gross {_m(e['gross'])}, foreign tax "
+             f"{_m(e['tax'])} {e['currency']}{_where(e)}" for e in rows])
+
+
+def _render_stated(rep: Dict[str, Any], d: Any, details: bool) -> None:
+    """render, with `details` only: the year's payments booked at the
+    payer's rate a ticker.map WITHHOLD line gives (`stated_withholding`),
+    each with its figures, its rate, its line and the boxes of the
+    category the books use; nothing by default (TJ-6176)."""
+    rows = rep.get("stated_withholding") or []
+    if not (rows and details):
+        return
+    d.section("WITHHOLDING AT YOUR RATE")
+    d.para(f"{len(rows)} {_AW.plural(len(rows), 'payment')} with the gross and "
+           f"foreign tax at the payer's rate a ticker.map WITHHOLD line gives "
+           f"(the export gave only the net):")
+    d.items([f"{e['account']} {e['symbol']} {e['date']}"
+             + (f" ({e['source']})" if e["source"] else "")
+             + f": net {_m(e['net'])}, gross {_m(e['gross'])}, foreign tax "
+             f"{_m(e['tax'])} {e['currency']} at your rate of "
+             f"{_AW.percent_text(e['rate'])}%"
+             + (f" ({e['line']})" if e["line"] else " (ticker.map WITHHOLD)")
+             + (f"; in {CAT_WORDS.get(e['category'], e['category'])} "
+                f"({CAT_BOXES.get(e['category'], '?')})" if e.get("category") else "")
+             for e in rows])
 
 
 def _render_coverage(rep: Dict[str, Any], d: Any, details: bool) -> None:

@@ -24,7 +24,7 @@ from pathlib import Path
 from taxjson.pipeline import diagnostics as pipeline_diagnostics
 from taxjson.pipeline.freshness import (
     commit_records, mark_built, needs_rebuild, package_fingerprint,
-    record_now, unmark)
+    record_now, record_written, unmark)
 from taxjson.pipeline import run_state
 from _style import CapturedWidth
 
@@ -66,9 +66,12 @@ class TestNeedsRebuild(unittest.TestCase):
         return p
 
     def _built(self, out: Path, *inputs: Path) -> None:
-        """What a stage does: asks, builds, and the run vouches for it."""
+        """What a stage does: asks, builds, and the run vouches for it (the
+        executor notes the bytes as the build returns, `record_written`: the
+        commit takes the note, TJ-6209)."""
         self.assertTrue(needs_rebuild(out, *inputs))
         out.write_text(out.read_text() if out.exists() else "built")
+        record_written(out)
         commit_records()
 
     def test_missing_output_triggers_rebuild(self):
@@ -142,6 +145,7 @@ class TestNeedsRebuild(unittest.TestCase):
         out = self._file("out.json", "built")
         self._built(out, inp)
         self.assertTrue(needs_rebuild(out, inp, force=True))
+        record_written(out)
         commit_records()
         self.assertFalse(needs_rebuild(out, inp))
 
@@ -158,6 +162,7 @@ class TestNeedsRebuild(unittest.TestCase):
         inp = self._file("in.csv", "a")
         out = self._file("out.json", "built")
         self.assertTrue(needs_rebuild(out, inp))
+        record_written(out)
         inp.write_text("b")                              # saved before the commit
         commit_records()
         self.assertTrue(needs_rebuild(out, inp))
@@ -182,6 +187,7 @@ class TestNeedsRebuild(unittest.TestCase):
         self._built(out, inp)
         out.write_text("rebuilt on the stage's own ground")
         mark_built(out, inp)
+        record_written(out)
         commit_records()
         self.assertFalse(needs_rebuild(out, inp))
         self.assertTrue(needs_rebuild(out, inp, force=True))
@@ -201,6 +207,7 @@ class TestNeedsRebuild(unittest.TestCase):
         run_state.config_path = cfg
         out = self._file("out.json", "built")
         self.assertTrue(needs_rebuild(out))
+        record_written(out)
         cfg.write_text("year = 2026\n")                   # saved during a later stage
         commit_records()
         self.assertTrue(needs_rebuild(out))

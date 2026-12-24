@@ -11,24 +11,10 @@ Formerly: test_fix_1029_r7e_cash
 import json
 import tempfile
 import unittest
-from pathlib import Path
 
 from _qa_project import tj
 from _support.cb_price_fill import _HDR as _CB_HDR
-
-
-def _crypto_project(td, country="canada"):
-    root = Path(td) / "c"
-    (root / "inputs" / "coin").mkdir(parents=True)
-    base = "CAD" if country == "canada" else "USD"
-    src = '[]' if country == "canada" else '["CAD"]'
-    (root / "taxjson.toml").write_text(
-        f'[settings]\nlocal_timezone = "America/Toronto"\nyear = 2025\n'
-        f'country = "{country}"\nbase_currency = "{base}"\n'
-        f'source_currencies = {src}\n'
-        '[accounts.coin]\ntype = "taxable"\ncrypto = true\n')
-    (root / "ticker.map").write_text("")
-    return root
+from _support.crypto_project import coin_account_project as _crypto_project
 
 
 # ============================================== TJ-1227 the repeated hour

@@ -14,21 +14,7 @@ from tax_rules import rule
 from taxjson.rules import ids as R
 
 from _qa_project import tj
-
-
-def _project(td, books, *, country="canada", year=2025):
-    root = Path(td) / "p"
-    for acct, text in books.items():
-        (root / "inputs" / acct).mkdir(parents=True)
-        (root / "inputs" / acct / "trades.tt").write_text(text)
-    (root / "ticker.map").write_text("")
-    (root / "taxjson.toml").write_text(
-        f'[settings]\nyear = {year}\ncountry = "{country}"\n'
-        f'base_currency = "{"USD" if country == "usa" else "CAD"}"\n'
-        'source_currencies = []\n'
-        + "".join(f'[accounts.{a}]\ntype = "taxable"\n' for a in books))
-    tj(root, "run", "--no-input")
-    return root
+from _support.tt_projects import books_run_project as _project
 
 
 def _stats(rows, *, country="canada", year=2025):

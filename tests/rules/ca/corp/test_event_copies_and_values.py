@@ -379,7 +379,9 @@ class TestOneValuation(unittest.TestCase):
 
     def test_rates_converter(self):
         from taxjson.lib.corp_actions import rates_converter
-        path = _tmp_csv('2026-03-02 12:00:00 USD CAD 1.40 boc\n')
+        # A later rate closes the span: none is taken past the last (TJ-6213).
+        path = _tmp_csv('2026-03-02 12:00:00 USD CAD 1.40 boc\n'
+                        '2026-03-09 12:00:00 USD CAD 1.41 boc\n')
         try:
             fx = rates_converter(path, 'CAD')
         finally:

@@ -55,7 +55,7 @@ class TestRepeatedHourKeepsOrder(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             res = run_gains(txs, req=GainsRequest(
                 country="canada", year=2025, taxable=True,
-                phantom_hint=False))
+                phantom_hint=False), unconverged='caller')
         times = {r["id"]: r["time"] for r in rows}
         return res["summary"]["total_gain"], times
 

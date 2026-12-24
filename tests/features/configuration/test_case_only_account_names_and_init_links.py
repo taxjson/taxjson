@@ -16,6 +16,7 @@ from pathlib import Path
 from _style import CapturedWidth
 from taxjson.lib.dispatch import python_module_argv
 import _paths
+from _support.tt_projects import taxable_2024_project as _project
 
 REPO = _paths.REPO
 SRC = str(REPO / "src")
@@ -49,24 +50,6 @@ def _tmp(test) -> Path:
     d = Path(tempfile.mkdtemp())
     test.addCleanup(shutil.rmtree, d, True)
     return d
-
-
-def _config(accounts=("margin",)):
-    return ('[settings]\ncountry = "canada"\nyear = 2024\n'
-            'base_currency = "CAD"\nsource_currencies = []\n'
-            + "".join(f'[accounts.{a}]\ntype = "taxable"\n'
-                      for a in accounts))
-
-
-def _project(root: Path, accounts=("margin",), trades=None) -> Path:
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "taxjson.toml").write_text(_config(accounts))
-    (root / "ticker.map").write_text("")
-    if trades is not None:
-        d = root / "inputs" / accounts[0]
-        d.mkdir(parents=True, exist_ok=True)
-        (d / "trades.tt").write_text(trades)
-    return root
 
 
 class TestInitThroughLinkOutside(unittest.TestCase):

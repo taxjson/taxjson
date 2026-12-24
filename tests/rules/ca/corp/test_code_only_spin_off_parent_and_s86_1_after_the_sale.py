@@ -99,7 +99,7 @@ class TestTJ1026S861OriginalShares(unittest.TestCase):
         err = io.StringIO()
         with contextlib.redirect_stderr(err), contextlib.redirect_stdout(err):
             g = run_gains(copy.deepcopy(book), req=GainsRequest(
-                country="canada", year=year, taxable=True, phantom_hint=False))
+                country="canada", year=year, taxable=True, phantom_hint=False), unconverged='caller')
         return g, err.getvalue()
 
     def _event(self, qty=1, ratio_old=5, ratio_new=1):

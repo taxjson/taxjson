@@ -17,11 +17,11 @@ from taxjson.rules.corporate import is_share_exchange
 from taxjson.lib.option_symbols import is_option_symbol, parse_option_expiry
 from taxjson.lib.contract_size import option_contract_size
 from taxjson.lib.row_types import LOT_MOVE_TYPE, OWN_MOVE_TYPE
-from taxjson.lib.pool_eps import pool_qty_eps
+from taxjson.lib.pool_eps import pool_qty_eps, qty_noise
 from taxjson.model.transaction import TaxTransaction
 from taxjson.engine.assign import class_root_aliases
 from taxjson.rules import ids as R
-from taxjson.engine.consts import _ZERO, _MILLI, _NANO
+from taxjson.engine.consts import _ZERO, _HALF_CENT, _MILLI, _NANO
 from taxjson.engine.rows import AmbiguousTransferDateError, in_kind_record, override_record
 from taxjson.engine.ca.run_helpers import (
     _sl_holder, _sl_holder_rank, _sl_call_und, _sl_pkey, _sl_symbol_asof, _sl_opening_qty,
@@ -36,28 +36,65 @@ if TYPE_CHECKING:
     from decimal import Decimal
 
     from taxjson.engine.rows import RowId, RuleTable
+    from taxjson.lib.corporate_timeline import SplitTimeline
     from taxjson.engine.ca.holders import _CanadaIteration, _CanadaRun
     from taxjson.engine.ca.run_helpers import _EvKey, _Holder, _Renames
 
 
-def _sl_same_fn(run: _CanadaRun, tx: TaxTransaction) -> Callable[[str, Any], bool]:
+def _sl_view(run: _CanadaRun, t: TaxTransaction) -> Optional[str]:
+    """Whose view of the corporate events row `t`'s units take: its
+    registered or affiliated account's, or None, the taxable pool's."""
+    return (t.account if t.id in run.sheltered_ids or t.id in run.affiliated_ids
+            else None)
+
+
+def _sl_timeline(run: _CanadaRun, account: Optional[str]) -> SplitTimeline:
+    """The events as `account` (`_sl_view`) received them: its own ratio and
+    election where its own row of a merger differs from the event's
+    (`_SLIndexes.holder_identity`; CA-SL-07, backlog TJ-6030); else the
+    pool's, an elected exchange's old and new shares apart (TJ-4992)."""
+    own = run._sl_idx.holder_identity.get(account) if account is not None else None
+    return own or run._sl_idx.exchange_identity or run.split_timeline
+
+
+def _sl_same_fn(run: _CanadaRun, tx: TaxTransaction) -> Callable[[str, Any, Optional[str]], bool]:
     """Whether shares of a symbol booked on a trade date are identical
     property to loss row `tx`'s (`SplitTimeline.identical`), one answer
     per pair: the class joins a rename's target whole, and the target's
     own rows before the split window of the rename are another security
     (CA-ACB-RENAME, backlog TJ-2699). An elected exchange keeps the
-    acquired company's shares distinct from the acquirer's (TJ-4992)."""
-    memo: Dict[Tuple[str, Any], bool] = {}
+    acquired company's shares distinct from the acquirer's (TJ-4992), in
+    the view of the holder (`account`: `_sl_view`) whose row elects it
+    (`_sl_timeline`, TJ-6030)."""
+    memo: Dict[Tuple[str, Any, Optional[str]], bool] = {}
 
-    def same(sym: str, date: Any) -> bool:
-        k = (sym, date)
+    def same(sym: str, date: Any, account: Optional[str]) -> bool:
+        k = (sym, date, account)
         v = memo.get(k)
         if v is None:
-            timeline = run._sl_idx.exchange_identity or run.split_timeline
-            v = memo[k] = timeline.identical(
+            v = memo[k] = _sl_timeline(run, account).identical(
                 tx.symbol, tx.date, sym, date)
         return v
     return same
+
+
+def _sl_opens_above(pas: _SLPass, t: TaxTransaction, zero: float) -> bool:
+    """Purchase `t` opens units above both zeros: `zero`, the pool's own for
+    the units sold (the zero `_sl_sale_alloc` takes a trigger's units above),
+    and the pool's own for its own units, which keeps the float noise of a
+    short's cover from counting as an acquisition (CA-SL-07; backlog
+    TJ-6048: with the sale's zero alone, a coin cover's 3.6e-12 units beside
+    a sale of 0.04 counted)."""
+    return _sl_opening_qty(pas, t) > max(zero, pool_qty_eps(t.symbol, t.quantity))
+
+
+def _sl_cover_only(pas: _SLPass, t: TaxTransaction, zero: float) -> bool:
+    """Purchase `t` acquires nothing the count takes (`_sl_opens_above`
+    false) and closes a short, or opens no more than its own zero: the
+    window's `cover` (TJ-6048: the label and the count read one zero)."""
+    opening = _sl_opening_qty(pas, t)
+    return not _sl_opens_above(pas, t, zero) and (
+        opening < t.quantity or opening <= pool_qty_eps(t.symbol, t.quantity))
 
 
 def _sl_trigger_scan(*, loss: Dict[str, Any], pas: _SLPass, run: _CanadaRun) -> _SLLoss:
@@ -90,13 +127,15 @@ def _sl_trigger_scan(*, loss: Dict[str, Any], pas: _SLPass, run: _CanadaRun) -> 
     # Within the class, identical property row by row (TJ-2699).
     same = _sl_same_fn(run, tx)
     potential_triggers = []
+    # A purchase counts above the allocation's zero and its own (TJ-6048).
+    _zero = pool_qty_eps(tx.symbol, pas._grp_units.get(_gid, loss['qty']))
     # The class's purchases dated inside the window, in book
     # order (the walk of the whole book kept exactly these;
     # every date is ISO, require_computable_rows: TJ-2702).
     _trg_rows = pas._sl_trg.get(loss_alias)
     for t in (_trg_rows.within(loss_date.toordinal(), 30)
               if _trg_rows is not None else ()):
-        if not same(t.symbol, t.date):
+        if not same(t.symbol, t.date, _sl_view(run, t)):
             continue
         # The loss row itself is a candidate only when it is
         # a cover that also OPENS a long (buy 150 while short
@@ -127,8 +166,7 @@ def _sl_trigger_scan(*, loss: Dict[str, Any], pas: _SLPass, run: _CanadaRun) -> 
             # Only the OPENING portion is replacement
             # property; a pure cover/close is not a
             # trigger (FUZZ #B).
-            if _sl_opening_qty(pas, t) > pool_qty_eps(
-                    t.symbol, t.quantity):
+            if _sl_opens_above(pas, t, _zero):
                 if getattr(t, 'type', '') \
                         == 'transfer_rewrite':
                     raise AmbiguousTransferDateError(
@@ -193,7 +231,7 @@ def _sl_trigger_scan(*, loss: Dict[str, Any], pas: _SLPass, run: _CanadaRun) -> 
                 continue          # a buy-to-close acquires nothing
             _und = _sl_call_und(pas._cls_root, t.symbol)
             assert _und is not None, "a call row's underlying parses (_SLIndexes.build_calls)"
-            if not same(_und, t.date):
+            if not same(_und, t.date, None):
                 continue          # a call on the target's own shares
             call_triggers.append(t)
     potential_triggers.extend(call_triggers)
@@ -226,13 +264,15 @@ def _sl_pre_exists(t: TaxTransaction, d: str, *, run: _CanadaRun) -> bool:
 
 def _sl_row_loss_units(t: TaxTransaction, q: float, *, rec: _SLLoss, run: _CanadaRun) -> float:
     """`q`, denominated in `t`'s raw symbol at `t`'s sort date, in loss-date
-    loss-symbol units, through the split lineage. A row that pre-exists its
+    loss-symbol units, through the split lineage as `t`'s holder received
+    it (`_sl_timeline`: a registered account at its own merger ratio,
+    backlog TJ-6030). A row that pre-exists its
     sort date (`_sl_pre_exists`) is scaled by a same-date SPLIT, one
     executed that day is not (the day-30 walk's unit helper, backlog
     TJ-1873)."""
     d = run.get_sort_date(t)
     pre = _sl_pre_exists(t, d, run=run)
-    timeline = run._sl_idx.exchange_identity or run.split_timeline
+    timeline = _sl_timeline(run, _sl_view(run, t))
     return q * timeline.lineage_factor(
         t.symbol, d, rec.tx.symbol, rec.loss_sort,
         from_inclusive=pre, ref_inclusive=rec.loss_pre)
@@ -271,7 +311,7 @@ def _sl_gone_by_end(t: TaxTransaction, *, rec: _SLLoss) -> bool:
             <= rec.end_window_date)
 
 
-def _sl_identical_units(cb: _ClassBalances, same: Callable[[str, Any], bool], pas: _SLPass,
+def _sl_identical_units(cb: _ClassBalances, same: Callable[[str, Any, Optional[str]], bool], pas: _SLPass,
                         run: _CanadaRun, units: Callable[[TaxTransaction, float], float]
                         ) -> List[Tuple[TaxTransaction, float]]:
     """The class's balance rows as (row, units) pairs in the loss's units,
@@ -308,7 +348,7 @@ def _sl_identical_units(cb: _ClassBalances, same: Callable[[str, Any], bool], pa
         key = (_sl_holder(run, t), t.symbol)
         kind = (getattr(t, 'type', '') if t.action == 'TRANSFER' else '')
         leg = kind in (OWN_MOVE_TYPE, LOT_MOVE_TYPE)
-        if not same(t.symbol, t.date):
+        if not same(t.symbol, t.date, _sl_view(run, t)):
             own[key] = own.get(key, 0.0) + q
             continue
         if q < 0.0 and own.get(key, 0.0) > 0.0:
@@ -540,8 +580,8 @@ def _sl_window_trace(*, disallowed_qty: float, held: _SLHeld, pas: _SLPass, rec:
         elif (t.action in ('BUYSELL', 'ASSIGN', 'TRANSFER')
               and t.quantity > 0
               and rec.loss['direction'] == 'LONG'
-              and _sl_opening_qty(pas, t) <= pool_qty_eps(
-                  t.symbol, t.quantity)):
+              and _sl_cover_only(pas, t, pool_qty_eps(
+                  rec.tx.symbol, pas._grp_units.get(rec._gid, rec.loss['qty'])))):
             # A buy that only closes a short (a written
             # call bought back) acquires nothing: never
             # a trigger (audit S069-24 — it read
@@ -767,17 +807,49 @@ def _sl_sale_alloc(*, held: _SLHeld, loss_pkey: Tuple[_EvKey, int], pas: _SLPass
     _S = pas._grp_units.get(rec._gid, rec.loss['qty'])
     _rem = min(_S, held.held_substituted)
     _cap_left = dict(held._held_h)
+    # Zero is the pool's own, as for the denial itself (`_sl_fill_denied`):
+    # a millionth of a share, float noise for a coin. A fixed 1e-9 took
+    # no coin fill of 1e-9 units the denial had counted, so a repurchase
+    # split into such fills left the denied amount on no replacement
+    # (the owner's ruling on backlog TJ-5997).
+    _zero = pool_qty_eps(rec.tx.symbol, _S)
+    # Each replacement takes its part however small: the zero is tested
+    # once, on the sale's denied units (`_sl_fill_denied`), and the count
+    # sums every holder's units, so a holder's part at or under the zero is
+    # still its own (CA-SL-09, CA-SL-10). A take is refused only as the
+    # float noise of what bounds it (the denied units left, the
+    # replacement's units left, its holder's units left), each a
+    # difference, the noise never above the pool's zero: a part above it
+    # is always taken. Taken above the zero alone, two holders that kept
+    # 0.0000008 shares each backed 0.0000016 denied units placed on
+    # neither, and after a 10-for-1 split ten fills of 0.000002 shares took
+    # 0.0000002 of the units sold each, and the denial they backed was
+    # placed on none; taken above the noise of the denied units, fills of
+    # 0.0000006 coins beside a replacement of 125000 took none; refused as
+    # the noise of a holder's 500000 shares, its second replacement's
+    # 0.0000049 was placed on none, and the run stopped (backlog TJ-6102).
+    _noise = min(_zero, qty_noise(_rem))
     out = []
     for trg in ordered:
         _h, _hh, _per = _sl_trigger_holder(trg, pas=pas, rec=rec, run=run)
-        take = min(_rem, _per * _sl_avail_native(trg, pas=pas, rec=rec),
-                   _cap_left.get(_h, 0.0))
-        if take > 1e-9:
+        _bounds = ((_rem, _noise),
+                   (_per * _sl_avail_native(trg, pas=pas, rec=rec),
+                    min(_zero, qty_noise(_per * _sl_opening_qty(pas, trg)))),
+                   (_cap_left.get(_h, 0.0),
+                    min(_zero, qty_noise(held._held_h.get(_h, 0.0)))))
+        take = min(b for b, _n in _bounds)
+        if any(take == b and b > n for b, n in _bounds):
             out.append((trg, take))
             _cap_left[_h] -= take
             _rem -= take
-        if _rem <= 1e-9:
+        if _rem <= _noise:
             break
+    # A rest at or under the zero (float noise, or units no replacement can
+    # take) goes to the last one taken, so the takes add to the denied units
+    # exactly: 1.000001 shares sold left their millionth on none, and the
+    # denial was not placed in full (backlog TJ-5997).
+    if out and 0 < _rem <= _zero:
+        out[-1] = (out[-1][0], out[-1][1] + _rem)
     return out
 
 
@@ -937,6 +1009,52 @@ def _sl_mk_adjust(trg: TaxTransaction, amt: Decimal, *, land: Dict[RowId, TaxTra
     return v
 
 
+def _sl_check_placed(rec: _SLLoss, allocations: List[Tuple[TaxTransaction, float, Decimal]],
+                     disallowed_amt: Decimal) -> None:
+    """Every denied amount lands on a replacement: added to its ACB, or
+    lost for good on a registered or affiliated one. A part on none is an
+    engine error, never a figure, so the run stops on it (backlog TJ-5997:
+    a repurchase split into coin fills of 1e-9 units took none of a denial
+    the fills had backed). Tested on the sale's fills so far, together: a
+    sale in twenty fills left 0.004 a fill on none, under half a cent each
+    (backlog TJ-6102)."""
+    _g = rec._grp_state
+    _g['placed_amt'] = _g.get('placed_amt', _ZERO) + sum((a for _t, _q, a in allocations), _ZERO)
+    _g['denied_amt'] = _g.get('denied_amt', _ZERO) + disallowed_amt
+    if abs(_g['placed_amt'] - _g['denied_amt']) > _HALF_CENT:
+        raise ValueError(
+            f"{rec.tx.symbol}: the superficial loss of the {rec.tx.date} sale "
+            f"settling {rec.tx.date_settle or rec.tx.date} ({rec.tx.account}) "
+            f"denies {_g['denied_amt']:.2f} but its replacements take "
+            f"{_g['placed_amt']:.2f} (added to an ACB or lost for good). This is a bug "
+            f"in taxjson: please report it with this line.")
+
+
+def _sl_fill_denied(*, held: _SLHeld, pas: _SLPass, rec: _SLLoss) -> float:
+    """The units this fill denies: the sale's formula, min(S, P, B) / S,
+    shared pro rata by its fills, each fill's denied units its units x that
+    fraction, so the result never depends on the fills' order or prices (the
+    first fill sees the whole backing; later fills draw what is left of it).
+    0 when the sale's denied units are at or under the pool's own zero: 1e-6
+    for shares, float noise for a coin — a 0.0000009 BTC rebuy the pool keeps
+    as a holding backs a denial too (CA-CRYPTO-09/CA-SL-13; A2-0552). The
+    zero is tested once, on the sale's units (CA-SL-08: its fills are one
+    sale), and every fill denies its share: tested on each fill's share, two
+    fills of 1 share denied nothing of a rebuy of 0.000002 that one sale of
+    2 denied (backlog TJ-6101)."""
+    if 'frac' not in rec._grp_state:
+        _S = pas._grp_units.get(rec._gid, rec.loss['qty'])
+        rec._grp_state['frac'] = (min(1.0, held.held_substituted / _S)
+                                  if _S > 1e-12 else 1.0)
+        rec._grp_state['denies'] = (min(_S, held.held_substituted)
+                                    > pool_qty_eps(rec.tx.symbol, _S))
+    if not rec._grp_state['denies']:
+        return 0.0
+    frac: float = rec._grp_state['frac']
+    units: float = rec.loss['qty']
+    return min(units * frac, held.held_substituted)
+
+
 def _sl_allocate(*, held: _SLHeld, pas: _SLPass, rec: _SLLoss, run: _CanadaRun) -> bool:
     """One loss of the denial pass, third part: the sale's min(S, P, B) / S formula
     shared pro rata by its fills, its denied units allocated over the triggers
@@ -947,22 +1065,8 @@ def _sl_allocate(*, held: _SLHeld, pas: _SLPass, rec: _SLLoss, run: _CanadaRun) 
     hands it; it hands back whether a new denial was found (the override tally
     and the row lists it fills in place)."""
     found_new_wash_sale = False       # the result: a denial found for this loss
-    # The sale's formula, min(S, P, B) / S, shared pro rata
-    # by its fills: each fill's denied units are its units x
-    # that fraction, so the result never depends on the
-    # fills' order or prices (the first fill sees the whole
-    # backing; later fills draw what is left of it).
-    if 'frac' not in rec._grp_state:
-        _S = pas._grp_units.get(rec._gid, rec.loss['qty'])
-        rec._grp_state['frac'] = (min(1.0, held.held_substituted / _S)
-                              if _S > 1e-12 else 1.0)
-    _want = min(rec.loss['qty'] * rec._grp_state['frac'],
-                held.held_substituted)
-    # Zero is the pool's own tolerance: 1e-6 for shares, float
-    # noise for a coin — a 0.0000009 BTC rebuy the pool keeps
-    # as a holding backs a denial too (CA-CRYPTO-09/CA-SL-13;
-    # A2-0552).
-    if _want > pool_qty_eps(rec.tx.symbol, rec.loss['qty']):
+    _want = _sl_fill_denied(held=held, pas=pas, rec=rec)
+    if _want > 0.0:
         disallowed_qty = _want
         disallowed_amt = M.of(disallowed_qty) * (rec.loss['loss_amount'] / M.of(rec.loss['qty']))
 
@@ -1022,6 +1126,7 @@ def _sl_allocate(*, held: _SLHeld, pas: _SLPass, rec: _SLLoss, run: _CanadaRun) 
             rec._grp_claim[_h] = rec._grp_claim.get(_h, 0.0) + take
             if _hh != ('taxable',):
                 perm_amt += amt
+        _sl_check_placed(rec, allocations, disallowed_amt)
 
         # Route each kept (deferred) bump onto a pool that
         # actually HOLDS substituted property at +30. The
@@ -1335,7 +1440,8 @@ def _superficial_loss_pass(*, it: _CanadaIteration, run: _CanadaRun) -> Tuple[bo
     if run._sl_idx.trg is None:
         run._sl_idx.build(all_txs=run.all_txs, rows_of_cls=run._rows_of_cls,
                       get_sort_date=run.get_sort_date, row_cls=run.row_cls,
-                      short_routed=run._short_routed)
+                      short_routed=run._short_routed,
+                      holders={t.account for t in run.all_txs if _sl_view(run, t) is not None})
     if run._sl_idx.call is None and any(
             _l.get('direction', 'LONG') == 'LONG'
             and not is_option_symbol(_l['tx'].symbol)

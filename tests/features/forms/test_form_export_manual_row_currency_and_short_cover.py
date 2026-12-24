@@ -17,22 +17,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from _support.cli_inproc import tool_inproc
 from _support.engine_short_cover import _short_cover_gains
 
 
 def _form_main(argv):
     """form-export's main in-process: (rc, stdout, stderr)."""
-    import contextlib
-    import io
     from taxjson.bin import taxjson_form_export as FE
-    out, err = io.StringIO(), io.StringIO()
-    rc = 0
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        try:
-            rc = FE.main(argv)
-        except SystemExit as e:
-            rc = e.code if isinstance(e.code, int) else 1
-    return rc, out.getvalue(), err.getvalue()
+    return tool_inproc(FE.main, argv)
 
 
 def _manual_long(currency, proceeds=100.0):

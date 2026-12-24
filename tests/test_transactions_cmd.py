@@ -7,7 +7,7 @@ import unittest
 from datetime import date, timedelta
 from pathlib import Path
 import _paths
-from _support.filing_run_record import record_full_run
+from _support.filing_run_record import list_books, record_full_run
 
 REPO_ROOT = _paths.REPO
 
@@ -507,6 +507,8 @@ class TestFindMissingHistory(unittest.TestCase):
                                   "net_amount": 5000.0, "currency": "CAD",
                                   "account": "margin"}]}))
             out = root / "inputs" / "margin" / "missing_history.tt"
+            # (The write flags refuse books no full run recorded: TJ-5617.)
+            record_full_run(root)
             r = _runsub(root, "find-missing-history", "margin",
                         "--write-missing-history")
             self.assertEqual(r.returncode, 0, r.stderr)
@@ -537,6 +539,7 @@ class TestFindMissingHistory(unittest.TestCase):
                  "date_settle": "2025-03-01", "time": "09:30:00",
                  "symbol": "XYZ.TO", "quantity": -100, "price": 50.0,
                  "net_amount": 4995.0, "currency": "CAD", "account": "margin"}]}))
+            record_full_run(root)
             r = _runsub(root, "find-missing-history", "margin",
                         "--write-missing-history")
             self.assertEqual(r.returncode, 0, r.stderr)
@@ -568,6 +571,7 @@ class TestFindMissingHistory(unittest.TestCase):
                                       "quantity": -100, "price": 50.0,
                                       "net_amount": 5000.0, "currency": "CAD",
                                       "account": acct}]}))
+            record_full_run(root)
             r = _runsub(root, "find-missing-history",
                         "--write-missing-history")
             self.assertEqual(r.returncode, 0, r.stderr)
@@ -605,6 +609,9 @@ class TestSummaryCmd(unittest.TestCase):
                 "transactions": [{"symbol": "ZZZ.TO", "gain": 999999.0,
                                   "currency": "CAD"}]}))
             record_full_run(root)
+            # As the run that built them listed them: books no run lists
+            # are refused (TJ-6185).
+            list_books(root, ("margin", "rrsp"))
             r = _runsub(root, "sum")
         self.assertEqual(r.returncode, 0, r.stderr)
         out = r.stdout

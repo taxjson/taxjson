@@ -234,6 +234,71 @@ class TestWatchHarvestCoverage(unittest.TestCase):
             self.assertEqual(state["harvest_now"], 400.0)
             self.assertEqual(state["harvest_omitted"], [])
 
+    def test_the_harvest_call_takes_the_harvest_parser_s_arguments(self):
+        # TJ-5920: `_harvest_run`'s arguments are what `tjs -C ROOT harvest
+        # --json [--no-ibkr]` parses to, built from the harvest parser
+        # (cli/plan `_register_harvest`), not by hand beside it.
+        from taxjson.cli import plan as cli_plan
+        from taxjson.cli.parser import _build_parser
+        root = Path("harvest-project")          # (a name only: nothing is read)
+        for extra in ([], ["--no-ibkr"]):
+            with self.subTest(extra=extra):
+                want = _build_parser()[0].parse_args(["-C", str(root), "harvest", "--json", *extra])
+                self.assertEqual(vars(cli_plan._harvest_args(root, no_ibkr=bool(extra))), vars(want))
+
+    def test_the_harvest_is_a_call_not_a_nested_command(self):
+        """TJ-5920: watch reads the harvest by a function call (cli/plan
+        `_harvest_doc`), the document `tjs harvest --json` prints, never a
+        nested `tjs` (the entry point's main, run as a tool in this
+        process, which failed the harvest here before)."""
+        import argparse
+        import os
+        import subprocess
+        from unittest import mock
+        from taxjson.cli import plan as cli_plan
+        from taxjson.lib.dispatch import python_module_argv
+        from taxjson.pipeline import run_state
+        from datetime import date
+        args = argparse.Namespace(json=True, harvest=True, no_ibkr=True,
+                                  threshold=0.0, state=None, exit_code=False)
+
+        def watch(root):
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch("taxjson.bin.taxjson_run.main",
+                            side_effect=AssertionError("a nested tjs")), \
+                    redirect_stdout(out), redirect_stderr(err):
+                cli_plan.cmd_watch(argparse.Namespace(dir=str(root), **vars(args)))
+            return json.loads((root / "work" / ".watch_state.json").read_text()), err.getvalue()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._project(tmp)
+            # Offline with no price: the harvest stops, and watch says why.
+            state, err = watch(root)
+            self.assertIsNone(state.get("harvest_now"))
+            said = " ".join(err.split())
+            self.assertIn("harvest failed — the harvest dimension is skipped this run", said)
+            self.assertIn("TAXJSON_OFFLINE is set and 1 symbol(s) have no current price in "
+                          "the cache: ZZA.TO", said)
+            (root / "work" / ".watch_state.json").unlink()
+            (root / "work" / ".price_cache.json").write_text(json.dumps({"ZZA.TO": {
+                "price": 25.0, "asof": date.today().isoformat(), "source": "yfinance",
+                "currency": "CAD", "quote_symbol": "ZZA.TO"}}), encoding="utf-8")
+            printed = subprocess.run(
+                python_module_argv("taxjson.bin.taxjson_run",
+                                   ["-C", str(root), "harvest", "--json", "--no-ibkr"]),
+                capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                env=dict(os.environ, TAXJSON_WIDTH="0"))
+            self.assertEqual(printed.returncode, 0, printed.stderr)
+            # (inside a command, as in watch: its books' state too)
+            with mock.patch("taxjson.bin.taxjson_run.main",
+                            side_effect=AssertionError("a nested tjs")), \
+                    mock.patch.object(run_state, "in_main", True):
+                run = cli_plan._harvest_doc(root, no_ibkr=True)
+            self.assertEqual(run.doc, json.loads(printed.stdout))
+            state, err = watch(root)
+            self.assertNotIn("harvest failed", err)
+            self.assertEqual(state["harvest_now"], run.doc["totals"]["harvestable"]["now"])
+            self.assertGreater(state["harvest_now"], 0)
+
 
 
 if __name__ == "__main__":

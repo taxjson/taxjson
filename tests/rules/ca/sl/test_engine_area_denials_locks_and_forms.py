@@ -130,7 +130,7 @@ def _gains(main, sheltered, **kw):
     with contextlib.redirect_stderr(io.StringIO()):
         r = run_gains(main, sheltered,
                       req=GainsRequest(country='canada', year=2025,
-                                       taxable=True, **kw))
+                                       taxable=True, **kw), unconverged='caller')
     perm = round(sum(g.get('permanently_disallowed', 0.0) or 0.0
                      for g in r['transactions']), 6)
     return r['summary']['total_gain'], r['summary']['total_disallowed'], perm
@@ -510,16 +510,17 @@ class TestManualRowsReachFormExport(unittest.TestCase):
         self.assertIn("PHX.US", buf.getvalue())
 
     def test_checklist_form_export_step_is_not_done_with_manual_rows(self):
+        from _support.filing_checklist_docs import form_export_doc
         from _support.filing_checklist_run_project import (_ctx,
                                                     _project as _checklist_project)
         from taxjson.lib import checklist as cl
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             _checklist_project(root)
-            fe = {"form": "schedule3", "rows": [{}],
-                  "totals": {"proceeds_all": 100.0, "gain_all": 10.0},
-                  "manual_reporting_required": [{"symbol": "PHX.TO"}],
-                  "manual_proceeds": 500.0}
+            fe = form_export_doc(form="schedule3", rows=[{}],
+                                 totals={"proceeds_all": 100.0, "gain_all": 10.0},
+                                 manual_reporting_required=[{"symbol": "PHX.TO"}],
+                                 manual_proceeds=500.0)
             sm = {"accounts": [{"account": "margin", "realized": 10.0}],
                   "filing": {"totals": {"proceeds": 100.0, "gain": 10.0}}}
             ctx = _ctx(root, {"form-export": (0, json.dumps(fe), ""),

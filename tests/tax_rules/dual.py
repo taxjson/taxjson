@@ -82,7 +82,7 @@ def gains_both(book: Iterable[TaxTransaction], *, sheltered=(),
             contextlib.nullcontext()
         with ctx:
             res = run_gains(copy.deepcopy(book), copy.deepcopy(list(sheltered)),
-                            copy.deepcopy(list(affiliated)), req=r)
+                            copy.deepcopy(list(affiliated)), req=r, unconverged='caller')
         res["_stderr"] = err.getvalue()
         out[c] = res
     return out

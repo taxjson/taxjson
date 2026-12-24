@@ -11,6 +11,9 @@ it (scripts/check_architecture.py's LEAVES).
 - ``foreign_roc_choice(country, explicit)``: how a foreign issuer's
   return of capital is booked (characterize reads it; lib/country.py's
   ``foreign_roc_mode`` is it over a project's settings).
+- ``home_currency(country)`` -> ``"CAD"`` | ``"USD"`` (``HOME_CURRENCY``),
+  and ``COST_TERM``, a report's cost noun: the parse words its notes
+  with them (backlog TJ-5623).
 
 Test hook: ``check_engine_allowed(country)`` is called by both gains
 engines. When the environment variable ``TAXJSON_TEST_ENGINE_COUNTRY``
@@ -33,6 +36,15 @@ ALIASES: Dict[str, str] = {"canada": CANADA, "ca": CANADA,
                            "usa": USA, "us": USA}
 
 DISPLAY_NAME = {CANADA: "Canada", USA: "United States"}
+
+# The currency a country's return is filed in (lib/country.py's
+# base_currency_problem holds [settings] base_currency to it).
+HOME_CURRENCY = {CANADA: "CAD", USA: "USD"}
+# The cost noun a country's reports use: a report never names the other
+# country's cost term (re-audit A2-0735; lib/country.py keeps its form and
+# loss-rule words). The None entry is a standalone tool run without
+# --country: the neutral word.
+COST_TERM = {CANADA: "ACB", USA: "basis", None: "cost"}
 
 ENGINE_GUARD_ENV = "TAXJSON_TEST_ENGINE_COUNTRY"
 
@@ -58,6 +70,12 @@ def canonical_country(value: Any, *, what: str = "country") -> str:
     if canon is None:
         raise CountryError(f"{what} must be {_SPELLINGS}, got {value!r}")
     return canon
+
+
+def home_currency(country: str) -> str:
+    """The currency `country`'s return is filed in (HOME_CURRENCY);
+    CountryError for a value `canonical_country` refuses."""
+    return HOME_CURRENCY[canonical_country(country)]
 
 
 # Canadian registered plans that a country's return taxes like an

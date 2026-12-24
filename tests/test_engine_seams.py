@@ -4,9 +4,9 @@ The helper reaches every module of the engine, each module below
 taxjson/engine/ (lib/core.py, the shim the batches left, went after
 v1.0.0). The module list is checked against the package's files,
 `source()` against their texts and definitions, `patch_engine` against
-every module that defines or imports a name
-(scripts/move_defs.py's exact seam count, `B0B_HELPER`, cannot tell what the
-helper reaches: TJ-3928, TJ-3944)."""
+every module that defines or imports a name (a count of its seams, as the
+step 10 mover kept, could not tell what the helper reaches: TJ-3928,
+TJ-3944)."""
 import ast
 import importlib.util
 import re
@@ -42,7 +42,9 @@ def _defined(text):
         elif isinstance(n, (ast.Assign, ast.AnnAssign)):
             for t in (n.targets if isinstance(n, ast.Assign) else [n.target]):
                 out |= {x.id for x in ast.walk(t) if isinstance(x, ast.Name)}
-    return out - {"__all__"}
+    # (`__getattr__`: a reader surface's own, one per surface module by the
+    # language's rule (engine/readers.py `surface`); no name of the engine's)
+    return out - {"__all__", "__getattr__"}
 
 
 def _imported(text):
@@ -112,6 +114,102 @@ class TestPatchEngine(unittest.TestCase):
                         self.assertIs(vars(r)[name], orig, r.__name__)
                 checked += 1
         self.assertGreater(checked, 250)
+
+    def test_a_patch_reaches_the_reader_surfaces_public_name(self):
+        # engine/readers.py gives `_pair_assign_legs` the name a reader
+        # outside the engine imports (backlog TJ-5622), and reads the
+        # engine's binding when the name is asked for: a patch of the private
+        # name, through the helper or by hand, is that reader's too.
+        from taxjson.engine import assign, readers
+        from taxjson.engine.us import readers as us_readers, terms
+        orig = assign._pair_assign_legs
+        self.assertEqual(_engine.aliases("_pair_assign_legs"), [(readers, "pair_assign_legs")])
+        self.assertEqual(_engine.aliases("_us_stock_dividend_book"),
+                         [(us_readers, "us_stock_dividend_book")])
+        new = object()
+        with _engine.patch_engine("_pair_assign_legs", new):
+            self.assertIs(assign._pair_assign_legs, new)
+            self.assertIs(readers.pair_assign_legs, new)
+            from taxjson.engine.readers import pair_assign_legs as got   # (as lib imports it)
+            self.assertIs(got, new)
+        self.assertIs(readers.pair_assign_legs, orig)
+        self.assertIs(assign._pair_assign_legs, orig)
+        with mock.patch.object(assign, "_pair_assign_legs", new):       # (by hand)
+            self.assertIs(readers.pair_assign_legs, new)
+        self.assertIs(readers.pair_assign_legs, orig)
+        self.assertIs(terms._us_stock_dividend_book, us_readers.us_stock_dividend_book)
+
+    def test_a_patched_constant_is_the_reader_surfaces_too(self):
+        # A window the engine and a report both use: one patched for the
+        # engine alone would run them on two windows with no error.
+        from taxjson.engine import assign, readers
+        self.assertEqual(_engine.aliases("_ASSIGN_LEG_LEAD_DAYS"),
+                         [(readers, "ASSIGN_LEG_LEAD_DAYS")])
+        self.assertEqual(_engine.aliases("_MARKED_LEG_MAX_LAG_DAYS"),
+                         [(readers, "MARKED_LEG_MAX_LAG_DAYS")])
+        was = assign._MARKED_LEG_MAX_LAG_DAYS
+        with _engine.patch_engine("_MARKED_LEG_MAX_LAG_DAYS", 999):
+            self.assertEqual(assign._MARKED_LEG_MAX_LAG_DAYS, 999)
+            self.assertEqual(readers.MARKED_LEG_MAX_LAG_DAYS, 999)
+        self.assertEqual(readers.MARKED_LEG_MAX_LAG_DAYS, was)
+        with mock.patch.object(assign, "_ASSIGN_LEG_LEAD_DAYS", 998):   # (by hand)
+            self.assertEqual(readers.ASSIGN_LEG_LEAD_DAYS, 998)
+
+    def test_a_surface_binds_no_copy_of_an_engine_name(self):
+        # What makes the two tests above hold for every name: a surface's
+        # module holds none of its public names, so each read goes to the
+        # engine's module (`surface`), and the name it reads there is one
+        # the engine binds.
+        for module, public in self._surface_names():
+            with self.subTest(module=module.__name__, name=public):
+                self.assertNotIn(public, vars(module))
+                holder, private = self._table(module)[public]
+                self.assertIs(getattr(module, public), vars(holder)[private])
+                self.assertIn((module, public), _engine.aliases(private))
+                self.assertIn(holder, _engine.binders(private))
+
+    def test_a_name_no_surface_gives_is_refused(self):
+        from taxjson.engine import readers
+        with self.assertRaisesRegex(AttributeError, "no attribute '_pair_assign_legs'"):
+            readers._pair_assign_legs
+        with self.assertRaises(ImportError):
+            exec("from taxjson.engine.readers import zz_nothing", {})
+        self.assertEqual(_engine.aliases("_shown_if_float"), [])
+
+    @staticmethod
+    def _table(module):
+        from taxjson.engine import readers
+        return dict(readers.SURFACES)[module.__name__]
+
+    def _surface_names(self):
+        from taxjson.engine import readers
+        from taxjson.engine.ca import readers as ca_readers
+        from taxjson.engine.us import readers as us_readers
+        mods = (readers, ca_readers, us_readers)
+        self.assertEqual([m for m, _t in readers.SURFACES], [m.__name__ for m in mods])
+        return [(m, k) for m in mods for k in m.__all__]
+
+    def test_every_public_name_of_a_reader_surface_is_listed_three_ways(self):
+        # `__all__`, the table the name is read through and the import the
+        # type checker reads (under TYPE_CHECKING: a rename inside the
+        # engine fails the engine's type check) name the same names, each
+        # public name for the same private one.
+        names = self._surface_names()
+        self.assertEqual(len(names), 18)
+        for module in {m for m, _k in names}:
+            table = self._table(module)
+            self.assertEqual(sorted(module.__all__), list(module.__all__), module.__name__)
+            self.assertEqual(sorted(table), list(module.__all__), module.__name__)
+            self.assertFalse([k for k in table if k.startswith("_")])
+            tree = ast.parse(_text(module))
+            typed = {}
+            for n in tree.body:
+                if isinstance(n, ast.If) and getattr(n.test, "id", "") == "TYPE_CHECKING":
+                    for imp in n.body:
+                        self.assertIsInstance(imp, ast.ImportFrom)
+                        typed.update({a.asname: a.name for a in imp.names})
+            self.assertEqual(typed, {k: private for k, (_h, private) in table.items()},
+                             module.__name__)
 
     def test_an_imported_name_is_patched_where_the_engine_binds_it(self):
         # `datetime` (tests/test_fix_1029_perf.py): bound by import in each

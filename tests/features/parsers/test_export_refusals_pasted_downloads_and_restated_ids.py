@@ -82,9 +82,11 @@ class TestKrakenUnknownTypeWarning(unittest.TestCase):
         txs, err = _kraken({"kr_trades.csv": _KT_H + rows}, "kr_trades.csv")
         self.assertEqual(len(txs), 1)          # the buy row is booked
         self.assertIn("UNBOOKED", err)
-        self.assertIn("settle x1", err)
+        # One line a row, named by its key (TJ-5652): booked by hand with
+        # it, the row stays in the export.
+        self.assertIn("a Kraken trades row whose type (settle) is neither buy nor sell", err)
         self.assertNotIn("refused", err)
-        self.assertIn("remove the row from the export", err)
+        self.assertIn("book the fill in a .tt file", err)
 
 
 class TestKrakenWhitespaceLine(unittest.TestCase):

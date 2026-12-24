@@ -24,11 +24,11 @@ import contextlib
 import io
 import json
 import os
-import sys
 import unittest
 from unittest import mock
 
 import _golden
+from _support.cli_inproc import tool_inproc
 from _support.view_lock import RawRow
 from taxjson.bin import _option_gains_report as OR
 from taxjson.bin import taxjson_ccd_gains as CCD
@@ -100,20 +100,24 @@ def _both(run):
 def _call(main, argv, tty=False):
     # Each call as a process of its own (lib/once): a tool's once-only
     # note (a contract size ASSUMED) is said by both sides, not the first.
-    out, err = (_Tty() if tty else io.StringIO()), io.StringIO()
-    code = 0
-    with mock.patch.object(sys, "argv", argv), once.own_process(), \
-            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        try:
-            main()
-        except SystemExit as e:
-            code = e.code
-    return code, out.getvalue(), err.getvalue()
+    with once.own_process():
+        return tool_inproc(main, argv[1:], prog=argv[0], stdout=_Tty() if tty else None)
 
 
 def _bases(root):
     return [p for p in sorted((root / "work").glob("*_base.json"))
             if not p.name.startswith(".") and not p.name.endswith("_raw_base.json")]
+
+
+def _as_registered(accounts, base):
+    """The flag that gives the trace a registered account's book as one
+    (its own, or work/sheltered_base.json, the registered accounts'
+    together), as the run walks it: a TRANSFER row left in it is rewritten
+    there. Given as a taxable account's, such a book is refused as the run
+    refuses one (backlog TJ-5690)."""
+    name = base.name[:-len("_base.json")]
+    registered = name == "sheltered" or account_of(accounts, name).sheltered
+    return ["--registered-book"] if registered else []
 
 
 class TestTheReaders(unittest.TestCase):
@@ -154,12 +158,16 @@ class TestTheReaders(unittest.TestCase):
     def test_the_explain_tool(self):
         for book, root in self._each():
             os.environ.pop("NO_COLOR", None)
-            country = _country(settings_of(load_config(root)))
+            cfg = load_config(root)
+            country = _country(settings_of(cfg))
+            accounts = accounts_of(cfg)
             read = 0
             for base in _bases(root):
+                registered = _as_registered(accounts, base)
                 for mode in MODES:
                     with self.subTest(book=book, base=base.name, mode=mode):
-                        argv = ["taxjson-explain", "--country", country, *mode, str(base)]
+                        argv = ["taxjson-explain", "--country", country, *registered, *mode,
+                                str(base)]
                         new, old, n = _both(lambda: _call(EXP.main, argv, tty="--color" in mode))
                         read += n
                         self.assertEqual(new, old)
@@ -183,7 +191,10 @@ class TestTheReaders(unittest.TestCase):
                     with self.subTest(book=book, account=acct, kw=kw):
                         new, old, n = _both(lambda: FI.aggregates_from_gains(doc, **kw))
                         read += n
-                        self.assertEqual(json.dumps(new, sort_keys=True), json.dumps(old, sort_keys=True))
+                        # The unrounded figures are Decimals (TJ-5056): as
+                        # their exact text.
+                        self.assertEqual(json.dumps(new, sort_keys=True, default=str),
+                                         json.dumps(old, sort_keys=True, default=str))
             with self.subTest(book=book, reader="compare"):
                 new, old, n = _both(lambda: CMP.aggregates(root, cfg, warn_stale=False))
                 read += n

@@ -110,7 +110,7 @@ class TestValidateConfigOptionKeys(unittest.TestCase):
                 validate_config(self._cfg(**kw))
 
     def test_estimate_inputs_refuse_one_non_finite_value(self):
-        from taxjson.cli import summaries as cli_summaries
+        from taxjson.cli import estimate_inputs as cli_estimate_inputs
         for oi, ol in ((120000.0, float("nan")), (float("inf"), 0.0),
                        (float("nan"), 0.0), (0.0, float("inf"))):
             with self.subTest(oi=oi, ol=ol), \
@@ -119,7 +119,7 @@ class TestValidateConfigOptionKeys(unittest.TestCase):
                 args = argparse.Namespace(other_income=oi, other_losses=ol)
                 with self.assertRaises(SystemExit), \
                         redirect_stderr(io.StringIO()):
-                    cli_summaries._estimate_inputs(root, args)
+                    cli_estimate_inputs._estimate_inputs(root, args)
 
 
 class TestConfigFileShapes(unittest.TestCase):
@@ -459,8 +459,16 @@ class TestViewsSayWhatTheySkip(unittest.TestCase):
             self.assertEqual(_run_cli(root, "run", "--no-input")
                              .returncode, 0)
             r = _run_cli(root, "carryover")
-            self.assertEqual(r.returncode, 0, r.stderr)
             self.assertNotIn("no base file", r.stderr)
+            # A taxable account with nothing in inputs/ is refused, its
+            # table named, while the switch says so (TJ-6002).
+            from taxjson.lib.checklist import EMPTY_TAXABLE_FOLDER_REFUSED
+            if EMPTY_TAXABLE_FOLDER_REFUSED:
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn("or remove [accounts.crypto] from taxjson.toml",
+                              r.stderr)
+            else:
+                self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_gains_names_the_crypto_account_it_leaves_out(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -794,18 +802,14 @@ class TestReportLabelsAndTotals(unittest.TestCase):
                       format_report(res, no_color=True))
         with tempfile.TemporaryDirectory() as tmp:
             root = _project(tmp, _MIXED_CFG)
-            self.assertEqual(_run_cli(root, "run", "--no-input")
-                             .returncode, 0)
-            gains = root / "work" / "kr_gains.json"
-            # A book faked after the run gets the run's time (margin's wash's):
-            # a second later, `tjs sum` refuses it as newer (TJ-4388).
-            made = (root / "work" / "margin_gains_wash.json").stat()
-            _write(gains, {
-                "transactions": [{"symbol": "ETH", "action": "DIVIDEND",
-                                  "dividend": 7.0, "date": "2025-05-03",
-                                  "currency": "CAD"}],
-                "summary": {"year": 2025}})
-            os.utime(gains, ns=(made.st_atime_ns, made.st_mtime_ns))
+            # The crypto account's staking reward, from its own input: a book
+            # faked in work/ after the run is one no run listed, which
+            # `tjs sum` refuses (TJ-6185; one newer than the run: TJ-4388).
+            (root / "inputs" / "kr").mkdir()
+            (root / "inputs" / "kr" / "staking.tt").write_text(
+                "DIVIDEND 2025-05-03 10:00:00 ETH 0 CAD 0 7.00\n")
+            r = _run_cli(root, "run", "--no-input")
+            self.assertEqual(r.returncode, 0, r.stderr)
             r = _run_cli(root, "sum", "--details")
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("is STAKING rewards", r.stdout)
@@ -900,9 +904,11 @@ class TestMoreViews(unittest.TestCase):
             self.assertIn("COVERED by missing_history.tt", r.stdout)
             self.assertNotIn("AFFECTS 2025", r.stdout)
             self.assertNotIn("--suggest-missing-history", r.stdout)
-            from taxjson.lib import checklist
-            self.assertIn("COVERED", checklist.d_missing_history.__code__
-                          .co_consts.__repr__())
+            # The checklist reads the --json, whose AFFECTS rows leave the
+            # covered pair out (TJ-5694).
+            j = _run_cli(root, "find-missing-history", "--json")
+            self.assertEqual(j.returncode, 0, j.stderr)
+            self.assertEqual(json.loads(j.stdout)["affects"], [])
 
     def test_fees_json_without_conversion_has_no_mixed_total(self):
         from taxjson.bin.taxjson_fees import aggregate, render_json

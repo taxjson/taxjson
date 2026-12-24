@@ -34,6 +34,7 @@ from taxjson.lib.crypto_prices import (
 )
 from taxjson.lib import crypto_prices as _CP
 from taxjson.lib.read_through import refuse_copies
+from taxjson.lib.exit_codes import EXIT_FAILURE
 
 # Read through _CP, never copied here: a test fakes them there (TJ-3529).
 refuse_copies(__name__, "taxjson.lib.crypto_prices", (
@@ -297,7 +298,7 @@ def _fill(args):
             loaded = load_stdin_transactions()
     except ValueError as e:
         cli_diag.error(PROG, str(e))
-        sys.exit(1)
+        sys.exit(EXIT_FAILURE)
 
     transactions = []
     unpriced = []

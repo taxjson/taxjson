@@ -14,8 +14,10 @@ from taxjson.parsers.toolbox.money import money_close
 # the toolbox).
 from taxjson.parsers.toolbox.staking import reward_value, valued_reward_legs
 from taxjson.model import money as M
-from taxjson.lib.brokerages.base import (BaseBrokerage, read_broker_text,
-                                         shown_name, zero_units_refusal)
+from taxjson.lib.brokerages.base import (BaseBrokerage, carried_text,
+                                         read_broker_text,
+                                         shown_name, unbooked_text,
+                                         zero_units_refusal)
 from taxjson.lib.brokerages._crypto_common import (FIAT_CURRENCIES,
                                                    USD_STABLECOINS, RowIds,
                                                    same_coin_hint,
@@ -127,6 +129,16 @@ _COIN_NONEVENT_TYPES = frozenset({
 # subscription is a disposition.
 _FIAT_NONEVENT_TYPES = frozenset({'deposit', 'withdrawal', 'subscription'})
 _KNOWN_NONEVENT_TYPES = _COIN_NONEVENT_TYPES | _FIAT_NONEVENT_TYPES
+# Why a non-event of this parser may carry coins or cash (parsers.protocol
+# `Outcome.money_ok`, the template's money rule: backlog TJ-5668).
+_COIN_MOVE_OK = ("a move between the account's own Coinbase wallets: the coins "
+                 "stay the holder's")
+_FIAT_MOVE_OK = ("fiat (or cash-coin) funding, a withdrawal or a subscription "
+                 "paid in cash: a cash move the file's cash events hold, no "
+                 "income and no disposition")
+_RELABEL_OK = "a relabel of one property: the quantities agree, nothing is disposed of"
+_CASH_CONVERSION_OK = ("cash to cash (a stablecoin booked as US-dollar cash): "
+                       "a currency conversion the file's cash events hold")
 
 # Money identity (S023-19's crypto twin, re-audit A2-0022 / A2-0080 /
 # A2-0250): a row's value must fit |Quantity| x Price within Coinbase's
@@ -321,8 +333,9 @@ class CoinbaseBrokerage(BaseBrokerage):
         misaligned), its id checked for a duplicate, its type read: a
         Convert, a Send or Receive and a Buy / Sell / reward row build;
         a type the parser knows as a non-event (a coin's, or fiat's on a
-        fiat or cash coin) a non-event; another type a skip, noted as
-        unbooked when it moves coins. A row the file's cash events are
+        fiat or cash coin) a non-event; another type noted as unbooked (a
+        reported skip) when it moves coins or cash, else a skip. A row the
+        file's cash events are
         read from (a Convert, a row of a fiat currency or a cash coin) is
         noted for the finish first (`note_cash`, `_cash_events_of_rows`)."""
         st = self._cb
@@ -385,20 +398,57 @@ class CoinbaseBrokerage(BaseBrokerage):
             if _tl in _COIN_NONEVENT_TYPES or (
                     _tl in _FIAT_NONEVENT_TYPES
                     and _asset_u in st.cash_or_fiat):
-                return Outcome.nonevent(f"type {type_raw.strip()}")
-            try:
-                _uq = self._num(row, header_map, 'quantity transacted')
-            except ValueError:
-                _uq = 1.0           # unparseable: treat as live
+                return Outcome.nonevent(
+                    f"type {type_raw.strip()}",
+                    money_ok=(_COIN_MOVE_OK if _tl in _COIN_NONEVENT_TYPES
+                              else _FIAT_MOVE_OK))
+            # Coins or cash (a Subtotal, a Total, a fee with no quantity) make
+            # it UNBOOKED, a reported skip its warning names; a row of none
+            # stays a skip (TJ-5614).
+            _uq = 0.0
+            for _key in ('quantity transacted', 'subtotal', 'total', 'fees'):
+                try:
+                    _uq = self._num(row, header_map, _key)
+                except ValueError:
+                    _uq = 1.0       # unparseable: treat as live
+                if _uq:
+                    break
             if _uq:
                 _ud = self._col(row, header_map, 'timestamp')[:10]
-                st.unbooked.append((type_raw.strip() or '?', _ud, _asset_u, _uq))
+                st.unbooked.append((type_raw.strip() or '?', _ud, _asset_u, _uq,
+                                    r.line, self.unbooked_key(st.path, r.line, row)))
+                return Outcome.reported(f"type {type_raw.strip() or '?'!s}")
             return Outcome.skip(f"type {type_raw.strip() or '?'!s}")
         return r.build(self._build_row)
 
     def build(self, r) -> "List[Dict[str, Any]] | Outcome":
         """The builder classify chose, run."""
         return r.builder(r)
+
+    def money_of(self, r) -> str:
+        """What the row carries (the template's money rule, TJ-5668): the
+        cells classify tests for a type it does not know (the quantity,
+        the Subtotal, the Total, the fees), after its day, type and
+        asset."""
+        st = self._cb
+        row, header_map = r.cells, st.header_map
+        read = []
+        for key in ('quantity transacted', 'subtotal', 'total', 'fees'):
+            # The parser's own reader (`CA$0.00` is 0 to it, not text).
+            try:
+                read.append((key, self._num(row, header_map, key),
+                             key == 'quantity transacted'))
+            except ValueError:
+                return (f"{str(self._col(row, header_map, 'timestamp'))[:10]} has "
+                        f"{key} {self._col(row, header_map, key)!r} (not a number)")
+        carried = carried_text(read)
+        if not carried:
+            return ""
+        facts = " ".join(x for x in (
+            str(self._col(row, header_map, 'timestamp'))[:10],
+            str(self._col(row, header_map, 'transaction type')).strip(),
+            str(self._col(row, header_map, 'asset')).strip()) if x)
+        return f"{facts or '?'} {carried}"
 
     @builds("trade")
     def _build_convert_row(self, r) -> "List[Dict[str, Any]] | Outcome":
@@ -539,7 +589,7 @@ class CoinbaseBrokerage(BaseBrokerage):
             return Outcome.nonevent(
                 f"stablecoin conversion {type_raw.strip()} "
                 f"{symbol} (USDC treated as USD cash, as "
-                f"on Kraken)")
+                f"on Kraken)", money_ok=_CASH_CONVERSION_OK)
         currency = self._currency(row, header_map)
         qty = self._num(row, header_map, 'quantity transacted')
         price = self._num(row, header_map, 'price at transaction')
@@ -787,20 +837,31 @@ class CoinbaseBrokerage(BaseBrokerage):
                   f"Coinbase statement.")
         if unbooked:
             kinds: Dict[str, int] = {}
-            for k, _d, _a, _q in unbooked:
+            for k, _d, _a, _q, _ln, _key in unbooked:
                 kinds[k] = kinds.get(k, 0) + 1
-            dates = sorted(d for _k, d, _a, _q in unbooked)
-            assets = sorted({a for _k, _d, a, _q in unbooked})
-            msg = (f"Coinbase {st.shown}: {len(unbooked)} row(s) of "
-                   f"type(s) the parser does not book "
-                   f"({', '.join(f'{k} x{n}' for k, n in sorted(kinds.items()))}"
-                   f"; {dates[0]}..{dates[-1]}; assets "
-                   f"{', '.join(assets[:8])}) move coins — an airdrop or "
-                   f"reward is income and an acquisition, a payment a "
-                   f"disposition. They are NOT in the books: enter each "
-                   f"via a .tt file.")
-            emit_line(f"warning: UNBOOKED: {msg}")
-            self.lint_findings.append(msg)
+            dates = sorted(d for _k, d, _a, _q, _ln, _key in unbooked)
+            assets = sorted({a for _k, _d, a, _q, _ln, _key in unbooked})
+            # One UNBOOKED line per row, named by its key (a .tt line that
+            # books the row carries it, TJ-5652); the lint finding counts
+            # them.
+            for k, d, a, q, _ln, key in unbooked:
+                # The row's date, type and amount first, what to do once
+                # per file (TJ-5663).
+                emit_line(unbooked_text(key, (
+                    f"{d} {k} {q:g} {a or '?'}: a Coinbase row of type {k!r} "
+                    f"the parser does not book — NOT in the books.")))
+            self.say_unbooked_advice(
+                st.path, "an airdrop or reward is income and an "
+                         "acquisition, a payment a disposition: book each "
+                         "row of a type the parser does not book in a .tt "
+                         "file.")
+            self.lint_findings.append(
+                f"Coinbase {st.shown}: {len(unbooked)} row(s) of "
+                f"type(s) the parser does not book "
+                f"({', '.join(f'{k} x{n}' for k, n in sorted(kinds.items()))}"
+                f"; {dates[0]}..{dates[-1]}; assets "
+                f"{', '.join(assets[:8])}) move coins or cash: NOT in the "
+                f"books (each its UNBOOKED line).")
         # The rows' instants are the build's: `_ts` records none for the
         # cash rows read again here.
         st.row_start = None
@@ -993,7 +1054,7 @@ class CoinbaseBrokerage(BaseBrokerage):
                     f"not modeled; enter the difference via a .tt file "
                     f"and remove the row.")
             return Outcome.nonevent(f"{from_raw}->{to_raw} convert (same "
-                                f"property {from_asset})")
+                                f"property {from_asset})", money_ok=_RELABEL_OK)
         if not subtotal and not _tot and fee:
             # Only the fee is given: the value fill-crypto finds is in US
             # dollars and the fee in the row's currency, so the fee was
@@ -1071,7 +1132,7 @@ class CoinbaseBrokerage(BaseBrokerage):
         cash = self._cash_coins
         if from_asset in cash and to_asset in cash:
             return Outcome.nonevent("stablecoin <-> stablecoin convert "
-                                "(USD cash)")
+                                "(USD cash)", money_ok=_CASH_CONVERSION_OK)
         if from_asset in cash:
             return [buy]
         if to_asset in cash:

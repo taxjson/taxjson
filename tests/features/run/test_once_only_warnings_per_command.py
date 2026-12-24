@@ -21,6 +21,7 @@ import _paths
 
 SRC = _paths.REPO / "src" / "taxjson"
 STALE = "was built before"
+_NOT_THE_RUNS = "are not the last full run's"
 _LATER_LOSS = ("BUYSELL 2024-02-01 09:30:00 ZZQC.TO 10 CAD 10.00 -100.00 0.00\n"
                "BUYSELL 2024-03-01 09:30:00 ZZQC.TO -10 CAD 8.00 80.00 0.00\n"
                "BUYSELL 2024-03-11 09:30:00 ZZQC.TO 10 CAD 8.00 -80.00 0.00\n"
@@ -36,7 +37,9 @@ class TestANestedCommandsWarningIsNotTheCallers(unittest.TestCase):
     """The ledger's `tjs carryover --json` read the stale books first and its
     stderr is dropped: `handoff` then said nothing about them."""
 
-    def test_handoff_still_warns_about_stale_books(self):
+    def test_handoff_refuses_stale_books_once(self):
+        # handoff refuses them before it reads anything, as sum and carryover
+        # do (TJ-5617): said once, nothing on stdout.
         with tempfile.TemporaryDirectory() as t:
             year = _Year(Path(t), -100.0)
             year.close()
@@ -46,16 +49,25 @@ class TestANestedCommandsWarningIsNotTheCallers(unittest.TestCase):
             _stale(later)
             r = _cli(later, "handoff", "--prior",
                      year.y / "filed" / "2023.json")
-            self.assertEqual(r.returncode, 0, r.stdout[-400:] + r.stderr[-400:])
-            self.assertEqual((r.stdout + r.stderr).count(STALE), 1)
+            self.assertEqual((r.returncode, r.stdout), (1, ""), r.stderr[-400:])
+            self.assertEqual(r.stderr.count(_NOT_THE_RUNS), 1, r.stderr)
 
     def test_a_relayed_child_does_not_say_it_twice(self):
         with tempfile.TemporaryDirectory() as t:
             year = _Year(Path(t), -100.0)
             _stale(year.y)
-            for cmd in ("estimate", "amt", "carryover"):
+            # Each refuses them in the run-state check's words alone: the
+            # resolver's line no longer comes first (TJ-6003).
+            for cmd in ("estimate", "amt"):
                 r = _cli(year.y, cmd)
-                self.assertEqual((r.stdout + r.stderr).count(STALE), 1, cmd)
+                said = r.stdout + r.stderr
+                self.assertEqual((r.returncode, said.count(STALE), said.count(_NOT_THE_RUNS)),
+                                 (1, 0, 1), cmd)
+            # carryover refuses them before any reader warns (TJ-5617).
+            r = _cli(year.y, "carryover")
+            self.assertEqual((r.returncode, r.stdout), (1, ""), r.stderr)
+            self.assertEqual((r.stderr.count(STALE), r.stderr.count(_NOT_THE_RUNS)),
+                             (0, 1), r.stderr)
 
 
 class TestAChainSaysAWarningOnce(unittest.TestCase):
@@ -108,7 +120,9 @@ class TestAChainOfProjects(unittest.TestCase):
             r = _cli(a, "winners", "--", "-C", str(b), "winners")
             self.assertEqual(r.returncode, 0, r.stderr[-400:])
             said = r.stdout + r.stderr
-            self.assertEqual(said.count(STALE), 2)
+            # Each project's stale wash file, by its books' state check (the
+            # resolver's own line is not added beside it: TJ-6003).
+            self.assertEqual((said.count(_NOT_THE_RUNS), said.count(STALE)), (2, 0), said)
             self.assertEqual(said.count("zzq_typo"), 2)
 
 
@@ -200,24 +214,30 @@ class TestTheScopes(unittest.TestCase):
         self.assertEqual(report_model._STALE_SAID, set())
 
     def test_what_a_caller_showed_counts_and_what_it_dropped_does_not(self):
-        with run_state.nested_command():
-            run_state.current.shown.add("dropped")
-            report_model._STALE_SAID.add("dropped")
-        with run_state.nested_command():
-            run_state.current.shown.add("shown")
-            report_model._STALE_SAID.add("shown")
-        run_state.relayed_nested()
-        self.assertEqual(run_state.current.shown, {"shown"})
-        self.assertEqual(report_model._STALE_SAID, {"shown"})
+        # In either order: the marks are each command's, kept with it, not
+        # the last one's (TJ-5950: close-year relayed its estimate after the
+        # ledger ran, and adopted the ledger's).
+        for order in (("dropped", "shown"), ("shown", "dropped")):
+            with self.subTest(order=order):
+                run_state.current.shown.clear()
+                report_model._STALE_SAID.clear()
+                marks = {}
+                for name in order:
+                    with run_state.nested_command() as marks[name]:
+                        run_state.current.shown.add(name)
+                        report_model._STALE_SAID.add(name)
+                self.assertEqual(run_state.current.shown, set())
+                run_state.relayed(marks["shown"])
+                self.assertEqual(run_state.current.shown, {"shown"})
+                self.assertEqual(report_model._STALE_SAID, {"shown"})
 
-    def test_a_relay_with_no_nested_command_adopts_nothing(self):
+    def test_a_relay_with_no_marks_adopts_nothing(self):
         with run_state.nested_command():
             run_state.current.shown.add("x")
-        run_state.relayed_nested()
-        run_state.current.shown.clear()
-        report_model._STALE_SAID.clear()
-        run_state.relayed_nested()
+            report_model._STALE_SAID.add("x")
+        run_state.relayed(None)
         self.assertEqual(run_state.current.shown, set())
+        self.assertEqual(report_model._STALE_SAID, set())
 
     def test_config_warnings_start_over_for_another_project(self):
         run_state.config_warnings_for(Path("/a"))

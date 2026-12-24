@@ -2,7 +2,8 @@
 OUTLAYS and GAIN, COST(ACB) + OUTLAYS added from the cells as shown, so
 every Schedule 3 line and the RETURN row foot, PROCEEDS − TOTAL COST =
 GAIN; `--json`'s `total_cost` on each line, account and the totals (src/
-taxjson/cli/estimate.py `_return_figures`, `_sum_return_ca`). A US
+taxjson/lib/filing_figures.py `return_figures`, src/taxjson/cli/estimate.py
+`_sum_return_ca`). A US
 project's Form 8949 block has no such column: its (e) cost already
 holds the costs of the sale. No money column but DENIED (INFO) is
 dropped for width: too wide, the SCHEDULE 3 LINE labels shorten (their

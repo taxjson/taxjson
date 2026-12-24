@@ -11,7 +11,8 @@ superficial losses (deferred and for good) and an in-kind contribution's
 CSV is unchanged. src/taxjson/lib/gain_columns.py `KEYS`;
 src/taxjson/lib/gains_cra.py `_table_lines`, `report`, `csv_rows`;
 src/taxjson/lib/gains_base.py `row_ca`, `_cells`, `_legend`;
-src/taxjson/cli/estimate.py `_return_figures`, `_sum_return_ca`.
+src/taxjson/lib/filing_figures.py `return_figures`;
+src/taxjson/cli/estimate.py `_sum_return_ca`.
 
 The project: an IB account (taxable) whose 100 QZK.TO, bought at 10.00,
 move out in kind to a TFSA outside the project, valued 600 (400.00

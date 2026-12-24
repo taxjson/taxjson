@@ -86,7 +86,7 @@ class TestRunHelpers(unittest.TestCase):
                         continue
                     run = [k.value for k in n.keywords if k.arg == "run"]
                     if ((not run or (isinstance(run[0], ast.Constant) and run[0].value is None))
-                            and (p.name, fn.name) != ("common.py", "_run_state_problems")):
+                            and (p.name, fn.name) != ("books_checks.py", "_run_state_problems")):
                         missing.append(f"cli/{p.name}:{n.lineno} ({fn.name})")
         self.assertEqual(sorted(set(missing)), [])
 

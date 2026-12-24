@@ -14,6 +14,7 @@ from taxjson.bin.taxjson_carryover import build_canada_ledger, main
 from tax_rules import rule
 from taxjson.rules import ids as R
 from _style import CapturedWidth
+from _support.filing_run_record import record_full_run
 
 
 # Captured output (TAXJSON_WIDTH=0, as scripts/ci.sh runs the suite):
@@ -193,6 +194,7 @@ class TestWrapperPassesProjectYear(unittest.TestCase):
             (root / "work").mkdir()
             (root / "work" / "margin_base.json").write_text(
                 json.dumps({"transactions": HISTORY}))
+            record_full_run(root)   # carryover refuses books no full run recorded (TJ-5617)
             out = io.StringIO()
             with redirect_stdout(out), redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit):

@@ -1,10 +1,12 @@
-"""The installer starts the way its one line starts it, reads `main` by
-its full name, and keeps a versions folder to one repository.
+"""The installer starts the way its install line starts it, reads `main`
+by its full name, and keeps a versions folder to one repository.
 
-The install line is `bash -c "$(curl -fsSL .../install.sh)"`: the whole
-script is ONE argument, and Linux allows one argument 131,072 bytes; so
-the file has a size limit, held here well below that. A tag named `main`
-or `origin/main` on the remote must never stand in for the branch. A
+The install line, `bash -c "$(curl -fsSL https://taxjson.com/install.sh)"`,
+runs the website's wrapper, which writes the release's installer to a
+private temporary folder and runs it there as a file (`bash
+"$TMP/install.sh" "$@"`), as `tjs upgrade` does: the installer is never
+one argument of bash, so its size has no limit. A tag named `main` or
+`origin/main` on the remote must never stand in for the branch. A
 versions folder's copies come from one repository: another one is
 another install. Local made-up repositories and python stand-ins only.
 """
@@ -18,29 +20,19 @@ from _support.release_upgrades import _Upgrades, snapshot
 from taxjson.lib import channels as ch
 
 INSTALLER = REPO / "install.sh"
-# Linux: MAX_ARG_STRLEN, 32 pages of 4096 bytes. The file stays well under.
-ONE_ARGUMENT = 131072
-LIMIT = 110000
 
 
 class TestTheInstallLine(_Upgrades):
 
-    def test_the_script_fits_in_one_argument_with_room(self):
-        size = INSTALLER.stat().st_size
-        self.assertLess(LIMIT, ONE_ARGUMENT - 20000)
-        self.assertLess(
-            size, LIMIT,
-            f"install.sh is {size} bytes: the install line hands it to bash "
-            f"as one argument, and nothing runs above {ONE_ARGUMENT}. Move "
-            f"code to Python (lib/) or comments to the docs.")
-        self.assertIn("MUST STAY UNDER 110,000 BYTES",
-                      INSTALLER.read_text(encoding="utf-8"))
-
     def line(self, *args, **env):
-        """The installer started as the line starts it: its text as the
-        one argument of `bash -c`, the options after `_`."""
+        """The installer started as the website's wrapper starts it: a
+        copy in a private folder of its own, run there as a file, the
+        options after it; typed in a folder of the user's."""
+        tmp = self.d / "from-the-wrapper"
+        tmp.mkdir(mode=0o700, exist_ok=True)
+        shutil.copyfile(INSTALLER, tmp / "install.sh")
         return subprocess.run(
-            ["bash", "-c", INSTALLER.read_text(encoding="utf-8"), "_", *args],
+            ["bash", str(tmp / "install.sh"), *args],
             capture_output=True, text=True, env=self.env(**env),
             stdin=subprocess.DEVNULL, cwd=self.d)
 

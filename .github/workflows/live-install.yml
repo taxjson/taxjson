@@ -1,14 +1,29 @@
 name: live install
 
-# The installer, run for real (scripts/live_install_check.sh): the
-# documented line in an empty home on a hosted Linux and a hosted macOS
-# machine, with the real git, pip and network; then the version commands,
-# and the conversion of an install of the layout before the copies. The
-# suite's installer tests use a made-up repository and a stand-in for pip,
-# so they cannot see what only a real machine shows.
+# The installer, run for real (scripts/live_install_check.sh): a release's
+# own install.sh, in an empty home on a hosted Linux and a hosted macOS
+# machine, with the real git, pip and network; then the version commands;
+# the upgrades from earlier releases (each one's own `tjs upgrade` to this
+# one: the newest earlier release, and the release stable names); the
+# line with no option; a release without the version commands; and the
+# conversion of an install of the layout before the copies. The suite's
+# installer tests use a made-up repository and a stand-in for pip, so
+# they cannot see what only a real machine shows.
+#
+# The installer is the checkout's install.sh, the tag's own on a release
+# tag: this run is the release's, and scripts/promote.sh's `live_gate`
+# moves no channel forward to a release until this run, for the
+# publisher's push of its tag, has passed on both machines (backlog
+# TJ-5831, TJ-5860). The website's line, whose wrapper runs the installer
+# of the release stable names, is live-install-site.yml's run: a defect in
+# stable's installer would otherwise hold every release, and stable moves
+# only through this gate. No --repo: the check's repository and every
+# installer's default are the public repo, and no TAXJSON_REPO is set, as no
+# user sets one, so the release's own tjs finds its repository as a user's
+# does (the review of 2026-12-09; the cut passes --repo, its bare clone).
 #
 # It runs only on the public repo, never in the private dev repo the same
-# file lives in: the documented line installs from the public repo. When:
+# file lives in: the releases are installed from the public repo. When:
 # the publisher's push of a release tag (that release is installed), once
 # a week (the latest channel), and by hand. Not on every commit: it needs
 # the network and several minutes of pip builds.
@@ -24,14 +39,19 @@ permissions:
 
 jobs:
   live-install:
-    name: ${{ matrix.os }} / the installer for real
+    # (the name begins with the machine: promote.sh LIVE_JOBS reads it)
+    name: ${{ matrix.os }} / the release's own installer
     if: github.repository == 'taxjson/taxjson'
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, macos-15]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    # About eleven copies built with pip (six homes, one pip cache) and
+    # five demo runs. 45 minutes was set for four builds (about eleven
+    # minutes each): eleven take about 124. promote.sh's live_gate
+    # waits ten minutes longer than this for a run still going.
+    timeout-minutes: 125
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -41,15 +61,15 @@ jobs:
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
         with:
           python-version: "3.12"
-      - name: The installer for real
+      - name: The release's own installer for real
         env:
           TAXJSON_PYTHON: ${{ steps.py.outputs.python-path }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
         run: |
           if [ "$REF_TYPE" = tag ]; then
-            [[ "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "not a release tag: $REF_NAME"; exit 1; }
-            bash scripts/live_install_check.sh --release "$REF_NAME"
+            [[ "$REF_NAME" =~ ^v[0123456789]+\.[0123456789]+\.[0123456789]+$ ]] || { echo "not a release tag: $REF_NAME"; exit 1; }
+            bash scripts/live_install_check.sh --installer install.sh --release "$REF_NAME"
           else
-            bash scripts/live_install_check.sh
+            bash scripts/live_install_check.sh --installer install.sh
           fi

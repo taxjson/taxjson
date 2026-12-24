@@ -97,7 +97,8 @@ class TestKrakenIdsMasked(unittest.TestCase):
         led = _KL_H + (f"L1,{_REF},2025-03-01 12:00:00,spend,,currency,"
                        "ADA,spot,-10,0,0\n")
         out, err, k = _kraken({"kr_ledgers.csv": led}, "kr_ledgers.csv")
-        self.assertIn("orphan spend (refid TS***)", k._skip_counts)
+        # A reported skip (its UNBOOKED line names it, TJ-5614).
+        self.assertIn("orphan spend (refid TS***)", k.skip_classes()[1])
         self._assert_masked(self._everything(out, err, k))
 
     def test_ledger_parse_error_masks_the_txid(self):

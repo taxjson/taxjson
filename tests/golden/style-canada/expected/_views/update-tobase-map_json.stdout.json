@@ -1,9 +1,16 @@
 {
+  "books_built": true,
+  "books_not_built": [],
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
+  "books_unread": [],
   "changes_books": [],
   "exists": false,
   "lines": 1917,
   "master_generated": "2026-10-09.3",
-  "schema_version": 1,
+  "schema_version": 2,
   "ticker_map_decides": [],
   "written": false
 }

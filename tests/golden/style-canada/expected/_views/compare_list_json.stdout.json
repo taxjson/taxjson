@@ -1,13 +1,19 @@
 {
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "schema_version": 1,
   "snapshots": [
     {
+      "books_clean": true,
       "kind": "saved",
       "name": "base",
       "reports": 26,
       "taken": "<stamp>"
     },
     {
+      "books_clean": null,
       "kind": "filed",
       "name": "filed",
       "reports": 26,

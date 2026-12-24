@@ -2,24 +2,15 @@
 
 Shared from: test_fix_l_filing_b
 """
-import contextlib
-import io
 import json
 from pathlib import Path
+
+from _support.cli_inproc import tool_inproc
 
 
 def _run(main, argv):
     """(rc, stdout, stderr) of a bin tool's main(argv)."""
-    out, err = io.StringIO(), io.StringIO()
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        try:
-            rc = main(argv)
-        except SystemExit as e:
-            rc = e.code if isinstance(e.code, int) else (
-                0 if e.code is None else 1)
-            if not isinstance(e.code, int) and e.code is not None:
-                err.write(str(e.code))
-    return rc, out.getvalue(), err.getvalue()
+    return tool_inproc(main, argv)
 
 
 def _sell(symbol="AAPL.US", date="2025-05-02", qty=-100, proceeds=11990.0,

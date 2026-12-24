@@ -56,6 +56,9 @@ class _SLIndexes:
     exchange_opening: Dict[RowId, float] = _dc_field(default_factory=dict)
     exchange_sources: Dict[RowId, TaxTransaction] = _dc_field(default_factory=dict)
     exchange_identity: Optional[SplitTimeline] = None
+    # A registered or affiliated account's own view of the events, where
+    # its own row gave another ratio or election (backlog TJ-6030).
+    holder_identity: Dict[str, SplitTimeline] = _dc_field(default_factory=dict)
     # A pool's rows in one loss's window with the walk's units after each
     # (`_sl_pool_rows`), by (window, pool, tolerance); whether a trigger's
     # position is sold out before day 30 (`_sl_sold_out`), by (window,
@@ -69,10 +72,13 @@ class _SLIndexes:
     def build(self, *, all_txs: List[TaxTransaction], rows_of_cls: Dict[str, List[TaxTransaction]],
               get_sort_date: Callable[[TaxTransaction], str],
               row_cls: Callable[[TaxTransaction], str],
-              short_routed: AbstractSet[RowId] = frozenset()) -> None:
+              short_routed: AbstractSet[RowId] = frozenset(),
+              holders: AbstractSet[str] = frozenset()) -> None:
         """`trg`, `sym` and `book_pos` from the book (the first pass).
         `short_routed`: the rows the walk routed to a short pool (the
-        run's `_short_routed`, complete once the first walk is done)."""
+        run's `_short_routed`, complete once the first walk is done);
+        `holders`: the registered and affiliated accounts, whose views of
+        a merger `holder_identity` keeps."""
         self.pool_rows, self.sold_out, self.ordered = {}, {}, {}
         # Each class's candidate replacements (purchases), dated
         # by the sort date the trigger scan tests. A purchase of an
@@ -107,6 +113,8 @@ class _SLIndexes:
             # acquirer's NEW shares. Only actual renames bridge this test.
             self.exchange_identity = SplitTimeline.from_transactions(
                 [t for t in all_txs if not is_share_exchange(t)], date_of=get_sort_date)
+        from taxjson.engine.ca.share_exchange import holder_timelines
+        self.holder_identity = holder_timelines(all_txs, get_sort_date, holders)
 
     def build_calls(self, *, all_txs: List[TaxTransaction],
                     get_sort_date: Callable[[TaxTransaction], str],
@@ -176,6 +184,11 @@ class _CanadaRun:
     option_buyback_loss_superficial: bool
     option_grant_since: Optional[int]
     permanent_by_loss: Dict[RowId, Decimal]
+    # Whether this walk is the one that books its pool, and so says what that pool alone
+    # shows (a SPLIT that scales no units, TJ-5945): not an account's own pass of several
+    # the blend pools (`pooled_elsewhere`; compute_gains, TJ-5973). A registered account's
+    # own book is the one walk of its pool.
+    pool_words: bool
     row_cls: Callable[[TaxTransaction], str]
     # The rule of each decision record (engine/rows `RuleTable`): the pass
     # notes its denials' as it makes them, the finish keeps the live ones.
@@ -293,7 +306,7 @@ class _SLLoss:
     # class is the coarser grouping, and a rename target's own rows
     # before the split window of the rename are not the source's
     # (CA-ACB-RENAME, backlog TJ-2699).
-    same: Callable[[str, Any], bool]
+    same: Callable[[str, Any, Optional[str]], bool]
     end_window_date: str
     loss_sort: str          # the sort date as the unit conversions' reference
     # The loss row pre-exists its sort date when it settles later than it

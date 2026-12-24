@@ -178,6 +178,25 @@ class AuditOnACancelledFuturesFill(unittest.TestCase):
                       "re-derived: the broker cancellation (type=trade_cancel) of "
                       "-1 F:QWM26.US @ 50 on 2025-04-08", out)
 
+    def test_json_gives_the_figure_it_cannot_derive_as_null(self):
+        # --json of a book whose settled P/L the audit cannot re-derive: the
+        # document is written, exit 1 for the failed check, its net figures
+        # null (no figure), never the NaN the audit holds for them, which
+        # the one writer refuses, exit 2 (the review of 2026-12-10, backlog
+        # TJ-5889: taxjson-audit's `json_event`).
+        raw = [_fut(*BUY2), _fut(*CANCEL1, type="trade_cancel"), _fut(*SELL1)]
+        rc, out, err = _Audit(self.tmp, raw, _books(raw, net=False)).run("--json")
+        self.assertEqual(rc, 1, err)
+
+        def no_token(token):
+            raise AssertionError(f"{token} is no JSON value")
+        doc = json.loads(out, parse_constant=no_token)
+        self.assertTrue(doc["failed"])
+        settled = [e["fx"] for e in doc["events"] if e["fx"].get("futures_settlement")]
+        unknown = [fx for fx in settled if fx["nominal_net"] is None]
+        self.assertEqual(len(unknown), 1, settled)
+        self.assertEqual((unknown[0]["computed_net"], unknown[0]["ties"]), (None, False))
+
     def test_a_round_trip_with_no_cancellation_ties_as_before(self):
         # Control.
         raw = [_fut("2025-04-08", 1.0, 50.0, 5000.0), _fut(*SELL1)]

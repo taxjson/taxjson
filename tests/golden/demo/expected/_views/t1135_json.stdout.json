@@ -9,6 +9,10 @@
     "SHOP.TO"
   ],
   "base_currency": "CAD",
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "by_country": {
     "CRYPTO": {
       "gain": 670.53,
@@ -142,6 +146,7 @@
   "over_threshold_as_counted": true,
   "properties": [
     {
+      "assumed_withholding": false,
       "category": 2,
       "category_from": "listing",
       "country": "USA",
@@ -155,6 +160,7 @@
       "year_end_cost": 18228.34
     },
     {
+      "assumed_withholding": false,
       "category": 6,
       "category_from": "derivative",
       "country": "USA",
@@ -168,6 +174,7 @@
       "year_end_cost": 0.0
     },
     {
+      "assumed_withholding": false,
       "category": 6,
       "category_from": "crypto",
       "country": "CRYPTO",
@@ -181,6 +188,7 @@
       "year_end_cost": 3250.83
     },
     {
+      "assumed_withholding": false,
       "category": 6,
       "category_from": "crypto",
       "country": "CRYPTO",
@@ -194,6 +202,7 @@
       "year_end_cost": 3685.87
     },
     {
+      "assumed_withholding": false,
       "category": 2,
       "category_from": "listing",
       "country": "USA",
@@ -207,6 +216,7 @@
       "year_end_cost": 0.0
     },
     {
+      "assumed_withholding": false,
       "category": 2,
       "category_from": "listing",
       "country": "USA",
@@ -222,6 +232,7 @@
       "year_end_cost": 0.0
     },
     {
+      "assumed_withholding": false,
       "category": 2,
       "category_from": "listing",
       "country": "USA",
@@ -235,6 +246,7 @@
       "year_end_cost": 1941.3
     },
     {
+      "assumed_withholding": false,
       "category": 2,
       "category_from": "listing",
       "country": "USA",
@@ -250,6 +262,7 @@
       "year_end_cost": 5401.35
     },
     {
+      "assumed_withholding": false,
       "category": 2,
       "category_from": "listing",
       "country": "USA",
@@ -265,6 +278,7 @@
       "year_end_cost": 0.0
     },
     {
+      "assumed_withholding": false,
       "category": 2,
       "category_from": "listing",
       "country": "USA",
@@ -280,6 +294,7 @@
       "year_end_cost": 0.0
     },
     {
+      "assumed_withholding": false,
       "cash": true,
       "cash_account": "crypto",
       "cash_why": "webull/webull: taxjson does not read webull's conversions, deposits or withdrawals from its export, and this account moves USD in 2024 \u2014 write each as a .tt line (FXCONV, CASHMOVE) in webull, then `CASHBOOK webull complete` to say they are all there",

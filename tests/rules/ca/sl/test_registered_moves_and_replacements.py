@@ -309,7 +309,7 @@ class TestRegisteredReplacementMoved(unittest.TestCase):
                     contextlib.redirect_stdout(io.StringIO()):
                 g = run_gains(copy.deepcopy(book), copy.deepcopy(ctx), [],
                               GainsRequest(country="canada", year=2025,
-                                           taxable=True, phantom_hint=False))
+                                           taxable=True, phantom_hint=False), unconverged='caller')
             self.assertEqual(
                 [(t["id"], round(t["disallowed_amount"], 2),
                   round(t["permanently_disallowed"], 2))

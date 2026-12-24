@@ -1,5 +1,9 @@
 {
   "basis": "wash-adjusted",
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "currency": "USD",
   "rows": [
     {

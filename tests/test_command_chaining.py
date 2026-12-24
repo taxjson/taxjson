@@ -149,13 +149,43 @@ class TestChainPreValidation(unittest.TestCase):
     before anything executes."""
 
     def test_bad_tail_segment_runs_nothing(self):
+        # A usage error, exit 2: standalone, chained and with --json
+        # alike (docs/commands.md's exit codes; backlog TJ-6005). `run`
+        # first: had it run, work/ and logs/ would be there.
         with tempfile.TemporaryDirectory() as tmp:
             root = _project(tmp)
-            r = _cli(root, "events", "--", "30d")
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("nothing was executed", " ".join(r.stderr.split()))
-        self.assertFalse((Path(tmp) / "work").exists(),
-                         "the first command must not have run")
+            self.assertEqual(_cli(root, "30d").returncode, 2)
+            for argv in (("events", "--", "30d"), ("events", "--json", "--", "30d"),
+                         ("run", "--", "30d")):
+                with self.subTest(argv=argv):
+                    r = _cli(root, *argv)
+                    self.assertEqual(r.returncode, 2, r.stderr)
+                    self.assertIn("nothing was executed", " ".join(r.stderr.split()))
+                    self.assertEqual(r.stdout, "")
+                    for made in ("work", "logs"):
+                        self.assertFalse((root / made).exists(),
+                                         "the first command must not have run")
+
+    def test_a_later_command_its_options_refuse_is_named_so(self):
+        # A later part that is a command with an option it does not take,
+        # a missing value or -h is refused as well, exit 2; the message
+        # says what a part may hold (backlog TJ-6005).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _project(tmp)
+            for argv in (("events", "--", "sum", "--bogus"),
+                         ("events", "--", "sum", "--province"),
+                         ("events", "--", "sum", "-h")):
+                with self.subTest(argv=argv):
+                    r = _cli(root, *argv)
+                    self.assertEqual(r.returncode, 2, r.stderr)
+                    err = " ".join(r.stderr.split())
+                    self.assertIn(f"{' '.join(argv[2:])!r} is not a valid command in "
+                                  "this chain — nothing was executed", err)
+                    self.assertIn("followed by only the options that command takes, "
+                                  "each with its value; a command's help, -h, is shown "
+                                  "on its own", err)
+                    self.assertEqual(r.stdout, "")
+                    self.assertFalse((root / "logs").exists())
 
     def test_command_name_no_account_takes_chains_quietly(self):
         # #52: `events trades` is `events` then `trades` when the project

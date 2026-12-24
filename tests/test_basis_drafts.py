@@ -26,6 +26,7 @@ from tax_rules.dual import cli, projects_both
 from taxjson.rules import ids as R
 from _support.ib_statement_rows import HEAD, TRADES_H
 from _support.ib_basis_drafts import _row, _sell, _lot, _parsed, _book, SINGLE
+from _support.filing_run_record import record_full_run
 import _paths
 
 # Captured output, unwrapped (TAXJSON_WIDTH=0): a message naming a long
@@ -414,6 +415,8 @@ def _project_files(rows, account='margin'):
 
 
 class TestWritePurchasesCommand(unittest.TestCase):
+    """The books built by hand are recorded as a full run's: the write flags
+    refuse books no full `tjs run` recorded (backlog TJ-5617)."""
 
     @rule(R.CA_ACB_15)
     @rule_absent(R.CA_ACB_15, country="usa")
@@ -423,6 +426,8 @@ class TestWritePurchasesCommand(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             projects = projects_both(
                 td, files=_project_files(_parsed(MULTI_LOT + SINGLE)))
+            for root in projects.values():
+                record_full_run(root)
             out = {}
             for c, root in projects.items():
                 r = cli(root, 'find-missing-history', '--write-purchases')
@@ -461,6 +466,7 @@ class TestWritePurchasesCommand(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = projects_both(td, files=_project_files(
                 _parsed(SINGLE)))['usa']
+            record_full_run(root)
             draft = root / 'inputs' / 'margin' / DRAFT_NAME
             r = cli(root, 'find-missing-history', '--write-purchases')
             self.assertEqual(r.returncode, 0, r.stderr)
@@ -493,6 +499,7 @@ class TestWritePurchasesCommand(unittest.TestCase):
                 td, files=files,
                 accounts='[accounts.margin]\ntype = "taxable"\n'
                          '[accounts.cash]\ntype = "taxable"\n')['usa']
+            record_full_run(root)
             # Two accounts' drafts cannot share one .tt file.
             r = cli(root, 'find-missing-history', '--write-purchases',
                     str(root / 'x.txt'))
@@ -515,6 +522,7 @@ class TestWritePurchasesCommand(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = projects_both(td, files=_project_files(_parsed(
                 _sell('QZN', '2025-05-02, 10:00:00', -5, 20, 0))))['usa']
+            record_full_run(root)
             r = cli(root, 'find-missing-history', '--write-purchases')
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn('No purchase to draft', r.stdout)

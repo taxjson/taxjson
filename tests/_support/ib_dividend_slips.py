@@ -4,9 +4,9 @@ Shared from: test_fix_1029_r7b_slipaudit
 """
 import csv
 import io
-import json
 from pathlib import Path
 
+from _support.ca_slip_rows import write_cad_books
 from _tmpfiles import private_dir
 from taxjson.lib import slip_audit as SA
 from taxjson.lib.ib_dividends import Component, Payment
@@ -61,8 +61,10 @@ def _report(rows):
 
 
 def _project(book_rows, report=None, slips_toml="year = 2025\n"):
-    """A project folder with work/margin_base.json holding `book_rows`
-    (transaction dicts) and inputs/slips/: an audit() without a run."""
+    """A project folder with margin's books holding `book_rows` (transaction
+    dicts; its base and native books, as a run leaves them:
+    ca_slip_rows `write_cad_books`) and inputs/slips/: an audit() without a
+    run."""
     root = Path(private_dir("r7b-slip-"))
     (root / "inputs" / "margin").mkdir(parents=True)
     sd = root / "inputs" / "slips"
@@ -74,8 +76,7 @@ def _project(book_rows, report=None, slips_toml="year = 2025\n"):
              "source": "trades.tt", "description": ""}
         t.update(r)
         tx.append(t)
-    (root / "work" / "margin_base.json").write_text(
-        json.dumps({"transactions": tx, "metadata": {}}), encoding="utf-8")
+    write_cad_books(root / "work", "margin", tx)
     if report is not None:
         (sd / "U1234567.2025.dividends.csv").write_text(report,
                                                          encoding="utf-8")

@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Set, Tuple
 from datetime import datetime, timedelta
 
 from taxjson.lib.corporate_timeline import event_sort_key
+from taxjson.lib.fingerprint_record import SOLVER_NOT_CONVERGED_ENGINE_LINE
 
 from taxjson.model import money as M
 from taxjson.lib.option_symbols import exercise_target, is_option_symbol
@@ -42,6 +43,12 @@ if TYPE_CHECKING:
 
 # An s.86.1 reallocation's two rows' join: (account, corp_event_id).
 _CevKey: TypeAlias = Tuple[str, str]
+
+# The cap on `_ca_solve`'s passes: a pathological book (dense same-symbol activity,
+# daisy-chained losses across accounts) could exhaust it; non-convergence is detected,
+# recorded in the summary (`wash_solver_converged`) and stops `tjs run` (TJ-5615).
+# Private: a test forces it lower; no setting reaches it.
+_MAX_PASSES = 1000
 
 
 def _assign_moved_legs(stream: List[TaxTransaction], pairs: Optional[_AssignPairs]
@@ -133,17 +140,17 @@ def _ca_solve(*, run: _CanadaRun) -> _CanadaBooks:
     """The Canadian engine's fixed-point loop: each iteration places the denials found so
     far among the rows, walks them (`_walk_rows`) and runs the denial pass
     (`_superficial_loss_pass`) over the iteration's losses; the first iteration that finds
-    no new denial is the converged pass, whose results fill the books; after 1,000 passes
-    the last iteration's stand in with a warning. Since recommendation 10 the walk is a
+    no new denial is the converged pass, whose results fill the books; after
+    `_MAX_PASSES` (1,000) the last iteration's stand in with a warning and the books'
+    summary says so (`tjs run` stops on it: TJ-5615). Since recommendation 10 the walk is a
     re-fold (`_WalkFold`): an iteration restores the walk's state checkpointed before the
     first row the last pass changed and walks on from there, the same state a whole-book
     walk ends in. Returns the books (`_CanadaBooks`), the last iteration's row list and
     assignment-premium ledger on them for the finish."""
     books = _CanadaBooks()
     fold = _WalkFold(run=run) if run.detect_wash_sales else None   # one pass: no checkpoints
-    # The cap on passes: a pathological book (dense same-symbol activity, daisy-chained
-    # losses across accounts) could exhaust it; non-convergence is detected and warned.
-    for iteration in range(1000):
+    # At most _MAX_PASSES passes; past them, the fallback after the loop.
+    for iteration in range(_MAX_PASSES):
         books.solver_iterations_used = iteration + 1
         current_tx_list = run.all_txs + run.final_virtual_txs
         current_tx_list.sort(
@@ -438,13 +445,13 @@ def _ca_solve(*, run: _CanadaRun) -> _CanadaBooks:
         # final_virtual_txs inline, so the next pass recomputes against
         # them until the amounts stop changing.
 
-    # If the solver ran out without converging, the last iteration's
-    # state never got promoted to the `final_*` vars. Use it as a
-    # best-effort fallback and emit a stderr warning so the caller
-    # knows the result may be inconsistent.
+    # If the solver ran out without converging, the last iteration's state
+    # never got promoted to the `final_*` vars. It is kept so the result has
+    # a shape; the result is not a usable one and says so, and every walk
+    # checks it (lib/pipeline `walk_engine`'s `unconverged`; TJ-5615, TJ-5656).
     if not books.solver_converged:
-        emit_line(f"warning: the superficial-loss solver did not converge "
-            f"within {books.solver_iterations_used} iterations — the "
+        emit_line(f"{SOLVER_NOT_CONVERGED_ENGINE_LINE} "
+            f"{books.solver_iterations_used} iterations — the "
             f"superficial-loss list "
             f"may be incomplete and ACB pools may be inconsistent. "
             f"Check for unusual same-symbol activity in your input.")

@@ -41,7 +41,7 @@ import math
 import re
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 from taxjson.lib.futures_prefixes import canonical_futures_symbol
 from taxjson.lib.loss_override_note import KEYWORD, _money, parse_line
 from taxjson.lib.sale_groups import disposition_groups
@@ -152,18 +152,15 @@ def write_state(cache: Path, items: Sequence[Dict[str, Any]]) -> None:
     Written through safe_write: a symlink at the name (to a file outside
     the project, or dangling) is replaced by the state file, never
     written through (GitHub issue #19)."""
-    from taxjson.lib.safe_write import write_atomic
+    from taxjson.lib.safe_write import note_unchanged, write_atomic
     p = state_path(cache)
     if not items and not p.exists():
         return
     text = json.dumps({"schema_version": SCHEMA,
                        "overrides": list(items)}, indent=2) + "\n"
-    if not p.is_symlink():
-        try:
-            if p.read_text(encoding="utf-8") == text:
-                return
-        except OSError:
-            pass
+    # (unchanged: noted as written, TJ-6186)
+    if note_unchanged(p, text):
+        return
     p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     write_atomic(p, text)
 
@@ -263,12 +260,53 @@ class Plan:
         # {index: [the account's sales of the line's root, on any
         # listing, a few days off (NEAR_DAYS)]} (the message's hint).
         self.near_rows: Dict[int, List[Any]] = {}
-        # {index: [(trade date, units) of each sale only some of whose
-        # fills the line's date matches]} (the message's hint).
-        self.split_settle: Dict[int, List[Tuple[str, float]]] = {}
+        # {index: [(settlement date, units, row ids) of each sale of the
+        # symbol traded on the line's date, when they settle on
+        # different days and their units add to the declared quantity]}
+        # (the message's hint: such fills are separate sales since
+        # TJ-5995; summarize and stamp_entries add each one's denied
+        # amount).
+        self.settle_apart: Dict[int, List[Tuple[str, float, List[str]]]] = {}
+        # {index: {a sale's first row id: [(date, [row ids of each other
+        # sale a line of that date and the sale's units names]) for its
+        # trade date, then its settlement date]}} for the sales a line
+        # names (several) or `settle_apart`'s: summarize keeps the first
+        # date whose other sales are not denied, the line that names it
+        # alone (the settlement date first for `settle_apart`; backlog
+        # TJ-6046).
+        self.alone: Dict[int, Dict[str, List[Tuple[str, List[List[str]]]]]] = {}
 
     def __bool__(self) -> bool:
         return bool(self.overrides)
+
+
+def _same_units(a: float, q: float) -> bool:
+    """Units `a` are the line's `q` (the plan's tolerance)."""
+    return abs(abs(a) - q) <= _QTY_TOL * max(abs(a), q)
+
+
+def _sales_on(trades: Sequence[Any], grp: Dict[int, int], day: str,
+              symbol: str) -> List[List[Any]]:
+    """The sales (each its rows) of `symbol` among `trades` traded or
+    settled on `day`: what a line of that date names before its units."""
+    by_g: Dict[int, List[Any]] = {}
+    for t in trades:
+        if t.symbol == symbol and day in (t.date, t.date_settle or t.date):
+            by_g.setdefault(grp.get(id(t), id(t)), []).append(t)
+    return list(by_g.values())
+
+
+def _alone_dates(trades: Sequence[Any], grp: Dict[int, int], s: List[Any],
+                 symbol: str, total: Callable[[List[Any]], float]
+                 ) -> List[Tuple[str, List[List[str]]]]:
+    """Sale `s`'s dates (trade, then settlement), each with the other
+    sales of `symbol` (their row ids) a line of that date and the sale's
+    units names too (`total`: a sale's units; backlog TJ-6046)."""
+    g = grp.get(id(s[0]), id(s[0]))
+    return [(dc, [[t.id for t in o] for o in _sales_on(trades, grp, dc, symbol)
+                  if grp.get(id(o[0]), id(o[0])) != g
+                  and _same_units(total(o), abs(total(s)))])
+            for dc in dict.fromkeys((str(s[0].date), str(s[0].date_settle or s[0].date)))]
 
 
 def plan(overrides: Sequence[Dict[str, Any]], rows_in_order: Iterable[Any]) -> Plan:
@@ -276,24 +314,29 @@ def plan(overrides: Sequence[Dict[str, Any]], rows_in_order: Iterable[Any]) -> P
     (the engine's processing order): rows of its account and symbol
     traded or settled on its date, grouped into sales the way Canada's
     formula groups fills (lib/sale_groups.disposition_groups: one account's
-    uninterrupted same-day sell-down is one sale), kept when the sale's
-    total units equal the declared quantity (one fill's units name no
-    sale: a line overrides a whole sale or none)."""
+    uninterrupted same-day sell-down that settles on one day is one sale),
+    kept when the sale's total units equal the declared quantity (one
+    fill's units name no sale: a line overrides a whole sale or none)."""
     pl = Plan(overrides)
     if not pl:
         return pl
     rows = list(rows_in_order)
     grp = disposition_groups(rows)
-    # Each sale's units and rows over ALL its fills, not only the fills
-    # traded or settled on the line's date: fills of one sale settling
-    # on different days let a line dated one fill's settle day name that
-    # fill alone (2026-10 audit #88).
-    sale_units: Dict[int, float] = {}
+    # Each sale's units and rows over ALL its fills (2026-10 audit #88:
+    # fills of one sale settling on different days let a line dated one
+    # fill's settle day name that fill alone). Since TJ-5995 such fills
+    # are separate sales: a sale's fills share their trade date and their
+    # settlement date, so every fill of a sale matches the line's date or
+    # none does (the plan's `split_settle`, a line matching only some,
+    # went with it: backlog TJ-6044).
+    # The units exactly as the rows hold them: a line the messages give
+    # carries the sale's own units (backlog TJ-6108).
+    sale_units: Dict[int, Decimal] = {}
     sale_rows: Dict[int, int] = {}
     for t in rows:
         g = grp.get(id(t))
         if g is not None:
-            sale_units[g] = sale_units.get(g, 0.0) + float(t.quantity or 0)
+            sale_units[g] = sale_units.get(g, M.of(0)) + M.of(t.quantity or 0)
             sale_rows[g] = sale_rows.get(g, 0) + 1
     for i, ov in enumerate(pl.overrides):
         d = ov["date"]
@@ -310,46 +353,47 @@ def plan(overrides: Sequence[Dict[str, Any]], rows_in_order: Iterable[Any]) -> P
             if root and id(t) not in today and float(t.quantity) < 0
             and _near(d, t.date, t.date_settle or t.date)
             and listing_root(t.symbol) == root]
-        by_g: Dict[int, List[Any]] = {}
-        for t in mine:
-            if t.symbol != ov["symbol"]:
-                continue
-            by_g.setdefault(grp.get(id(t), id(t)), []).append(t)
-        sales = list(by_g.values())
+        sales = _sales_on(mine, grp, d, ov["symbol"])
 
         def _total(s: List[Any]) -> float:
             g = grp.get(id(s[0]))
-            return (sale_units[g] if g is not None
-                    else sum(float(t.quantity) for t in s))
+            return float(sale_units[g] if g is not None
+                         else M.exact_sum(t.quantity for t in s))
 
         def _fills(s: List[Any]) -> int:
             g = grp.get(id(s[0]))
             return sale_rows[g] if g is not None else len(s)
-        # The sale is all of its fills, whatever day each settles: a line
-        # whose date matches only some of them (fills of one same-day
-        # sale settling on different days) names none, with or without
-        # units; the message gives the sale's trade date (audit #88).
-        pl.split_settle[i] = [(str(s[0].date), abs(_total(s)))
-                              for s in sales if len(s) != _fills(s)]
-        complete = [s for s in sales if len(s) == _fills(s)]
         q = ov.get("qty")
+        apart: List[List[Any]] = []
         if q:
             def _eq(a: float) -> bool:
-                return abs(abs(a) - q) <= _QTY_TOL * max(abs(a), q)
+                return _same_units(a, q)
             # The units name a WHOLE sale: its total. A quantity equal
             # to one fill of a several-fill sale used to name the whole
             # sale (pre-release review) — a line written for one fill
             # overrode the denial on all of them. Such a line names no
             # sale; the message says which sale the fill belongs to.
-            whole = [s for s in complete if _eq(_total(s))]
+            whole = [s for s in sales if _eq(_total(s))]
+            sold = [s for s in sales
+                    if _total(s) < 0 and str(s[0].date) == d]
+            if (not whole and len(sold) > 1
+                    and len({s[0].date_settle or s[0].date for s in sold}) > 1
+                    and _eq(sum(_total(s) for s in sold))):
+                apart = sold
+                pl.settle_apart[i] = [(str(s[0].date_settle or s[0].date),
+                                       abs(_total(s)), [t.id for t in s])
+                                      for s in sold]
             pl.fill_of[i] = [
                 abs(_total(s)) for s in sales
                 if not _eq(_total(s)) and _fills(s) > 1
                 and any(_eq(float(t.quantity)) for t in s)]
             sales = whole
-        else:
-            sales = complete
         pl.groups[i] = sales
+        # The sales a line names (two or more), or those of its trade
+        # date settling apart (TJ-5995): each one's line (TJ-6046).
+        for s in (sales if len(sales) > 1 else apart):
+            pl.alone.setdefault(i, {})[str(s[0].id)] = _alone_dates(
+                trades, grp, s, ov["symbol"], _total)
         for s in sales:
             for t in s:
                 # A row two overrides name: the first keeps it (the run
@@ -446,13 +490,38 @@ def _days(a: str, b: str) -> Optional[int]:
         return None
 
 
+def _denied(would: Dict[Optional[str], Dict[str, Any]],
+            entries: Iterable[Dict[str, Any]]) -> Callable[[List[str]], bool]:
+    """Whether a sale (its row ids) is denied: a row a line names by what
+    the rule would deny (`would`), any other by the `disallowed_amount`
+    its gain rows booked (`entries`)."""
+    booked: Dict[Any, Any] = {}
+    for e in entries:
+        if e.get("id") is not None and e.get("disallowed_amount"):
+            booked[e["id"]] = booked.get(e["id"], M.of(0.0)) + M.of(e["disallowed_amount"])
+
+    def denied(ids: List[str]) -> bool:
+        return any((would[r]["disallowed"] if r in would else booked.get(r, M.of(0.0)))
+                   > M.of(0.005) for r in ids)
+    return denied
+
+
 def summarize(pl: Plan, would: Dict[Optional[str], Dict[str, Any]], *,
-              country: str) -> List[Dict[str, Any]]:
+              country: str, entries: Iterable[Dict[str, Any]] = ()
+              ) -> List[Dict[str, Any]]:
     """The gains file's `loss_overrides`: per override its status
     (applied | unmatched | ambiguous) and the sale(s) its line names
     with the denial the rule would have made (`would` {row id: record}
-    from the engine's last pass)."""
+    from the engine's last pass); each sale of `settle_apart` as
+    [settlement date, units, denied, row ids, the date of the line that
+    names it alone or None], its denied amount the `would` of a row a
+    line names (stamp_entries adds the gain rows').
+    Each sale of an ambiguous line gets `alone`: the date of the line,
+    with its units, that names it and no other denied sale (`entries`:
+    the gain rows, whose booked denials say which other sales are
+    denied), or None when none does (backlog TJ-6046)."""
     out = []
+    denied = _denied(would, entries)
     for i, ov in enumerate(pl.overrides):
         sales = []
         for s in pl.groups.get(i, []):
@@ -480,7 +549,10 @@ def summarize(pl: Plan, would: Dict[Optional[str], Dict[str, Any]], *,
                 "account": first.account, "symbol": first.symbol,
                 "date": first.date,
                 "date_settle": first.date_settle or first.date,
-                "qty": M.units(abs(sum(float(t.quantity) for t in s)), 9),
+                # The sale's own units, whole: cut to nine places, a coin
+                # sale of 0.0000123456 was advised as 1.2346e-05, which
+                # names no sale (backlog TJ-6108).
+                "qty": abs(float(M.exact_sum(t.quantity for t in s))),
                 "loss_units": M.units(sum(r["qty"] for _t, r in recs), 9),
                 "loss": M.present(sum(r["loss"] for _t, r in recs), 6),
                 "would_disallow": M.present(dis, 6),
@@ -498,15 +570,26 @@ def summarize(pl: Plan, would: Dict[Optional[str], Dict[str, Any]], *,
             })
         status = (STATUS_APPLIED if len(sales) == 1 else
                   STATUS_UNMATCHED if not sales else STATUS_AMBIGUOUS)
+        cands = pl.alone.get(i, {})
+        if status == STATUS_AMBIGUOUS:
+            for sale in sales:
+                sale["alone"] = next(
+                    (dc for dc, others in cands.get(str(sale["ids"][0]), [])
+                     if not any(denied(o) for o in others)), None)
         out.append({
             "where": ov.get("where") or "", "line": ov.get("line") or "",
             "account": ov["account"], "date": ov["date"],
             "symbol": ov["symbol"], "qty": ov.get("qty"),
             "reason": ov.get("reason") or "", "country": country,
             "status": status, "sales": sales,
-            "fill_of": [M.units(q, 9) for q in pl.fill_of.get(i, [])],
-            "split_settle": [[d, M.units(q, 9)]
-                             for d, q in pl.split_settle.get(i, [])],
+            "fill_of": list(pl.fill_of.get(i, [])),
+            "settle_apart": [
+                [d, q, M.present(sum(
+                    (M.of(would[r]["disallowed"]) for r in ids if r in would),
+                    M.of(0.0)), 2), list(ids),
+                 next((dc for dc, others in reversed(cands.get(str(ids[0]), []))
+                       if not any(denied(o) for o in others)), None)]
+                for d, q, ids in pl.settle_apart.get(i, [])],
             "day_trades": _day_trades(ov["symbol"],
                                       pl.day_rows.get(i, [])),
             "near_trades": [_trade(t, ov["symbol"])
@@ -539,13 +622,34 @@ def entry_note(item: Dict[str, Any], sale: Dict[str, Any],
             "sale_would_permanent": sale["would_permanent"]}
 
 
+def _settle_apart_denied(entries: Iterable[Dict[str, Any]],
+                         items: Sequence[Dict[str, Any]]) -> None:
+    """Add to each `settle_apart` sale's denied amount (its third
+    field) the `disallowed_amount` its gain rows booked (TJ-5995's hint
+    names only the denied sales)."""
+    apart = [x for it in items for x in it.get("settle_apart") or []]
+    if not apart:
+        return
+    booked: Dict[str, Any] = {}
+    for e in entries:
+        if e.get("id") is not None and e.get("disallowed_amount"):
+            booked[e["id"]] = M.of(booked.get(e["id"], 0)) + M.of(e["disallowed_amount"])
+    for x in apart:
+        x[2] = M.present(M.of(x[2]) + sum((M.of(booked[r]) for r in x[3] if r in booked),
+                                          M.of(0.0)), 2)
+
+
 def stamp_entries(entries: Iterable[Dict[str, Any]],
                   items: Sequence[Dict[str, Any]]) -> None:
     """Mark the gain rows of every applied override's sale, each with
     its own share (row_share), and take the walk's share keys off every
-    row (a line that matched no sale, or two, left them too)."""
+    row (a line that matched no sale, or two, left them too). Each
+    `settle_apart` sale's denied amount gains its rows' booked
+    `disallowed_amount` (a row no line names: summarize had none)."""
     if not items:
         return      # no line: the walk left no share on any row
+    entries = list(entries)
+    _settle_apart_denied(entries, items)
     by_id: Dict[str, Tuple[Dict[str, Any], Dict[str, Any]]] = {}
     for it in items:
         if it["status"] != STATUS_APPLIED:
@@ -593,6 +697,67 @@ def _units(x) -> str:
     return f"{float(x or 0):,.8g}"
 
 
+# A gains file an older taxjson wrote has no `alone`: the message
+# claims no line for its sales and names the run that works them out.
+_RERUN_FOR_LINES = "re-run `tjs run` for the line that names each alone"
+
+
+def _line_for(it: Dict[str, Any], alone: Optional[str], qty: Any,
+              one_day: bool) -> str:
+    """The line that names a sale alone (`alone`, its date), or why none
+    does: another denied sale of the same units shares each date a line
+    can give it (backlog TJ-6046)."""
+    if alone:
+        return f"`{KEYWORD} {alone} {it.get('symbol')} {_units(qty)} ...`"
+    return ("none, a denied sale of the same units shares "
+            + ("its date" if one_day else "each of its dates"))
+
+
+def _name_each(it: Dict[str, Any]) -> str:
+    """After "names N denied sales of ...": each sale with its trade and
+    settlement dates and the line that names it alone (`alone`, worked
+    out against every denied sale of the account and symbol, the sales
+    the line names set aside), or that none does (backlog TJ-6046)."""
+    out = []
+    sales = it.get("sales") or []
+    for s in sales:
+        day, settle = str(s["date"]), str(s.get("date_settle") or s["date"])
+        out.append((f"{day} settling {settle} ({_units(s['qty'])} units, "
+                    f"{_money(s['would_disallow'])} denied)",
+                    s.get("alone"), s["qty"], day == settle))
+    if any("alone" not in s for s in sales):
+        return f": {'; '.join(h for h, *_ in out)}; {_RERUN_FOR_LINES}"
+    return ("; the line that names each alone: "
+            + "; ".join(f"{h}: {_line_for(it, *x)}" for h, *x in out))
+
+
+def _settle_apart_message(it: Dict[str, Any]) -> Optional[str]:
+    """A line with a trade date and the total units of sales that settle
+    apart (TJ-5995), one of them denied: it names none; each denied one
+    takes a line of its own, dated its settlement date unless another
+    denied sale of the same units shares that date (then the line that
+    names it alone, or that none does: backlog TJ-6046). None when none
+    is denied."""
+    apart = it.get("settle_apart") or []
+    den = [float(x[2]) if len(x) > 2 else 0.0 for x in apart]
+    if not any(d > 0.005 for d in den):
+        return None
+    heads = [f"{x[0]}: {_units(x[1])} units, "
+             + (f"{d:,.2f} denied" if d > 0.005 else "no denied loss")
+             for x, d in zip(apart, den)]
+    lead = (f"{it.get('where')}: {it.get('line')!r} — the "
+            f"{_units(it.get('qty'))} units of {it.get('symbol')} sold "
+            f"{it.get('date')} in account {it.get('account')} are "
+            f"{len(apart)} sales that settle on different days: ")
+    if any(len(x) < 5 for x in apart):
+        return lead + f"one line per denied sale ({'; '.join(heads)}); {_RERUN_FOR_LINES}"
+    if all(x[4] == x[0] for x, d in zip(apart, den) if d > 0.005):
+        return lead + f"one line per denied sale, dated its settlement date ({'; '.join(heads)})"
+    return lead + "one line per denied sale (" + "; ".join(
+        h + (f": {_line_for(it, x[4], x[1], x[0] == it.get('date'))}" if d > 0.005 else "")
+        for h, x, d in zip(heads, apart, den)) + ")"
+
+
 def problems(items: Sequence[Dict[str, Any]],
              expected: Sequence[Dict[str, Any]] = (),
              spellings: Optional[Tuple[Dict[str, str], Iterable]] = None
@@ -636,14 +801,19 @@ def problems(items: Sequence[Dict[str, Any]],
                 + (f" ({_units(it.get('qty'))} units)" if it.get("qty")
                    else ""))
         if st == STATUS_AMBIGUOUS:
-            sales = "; ".join(
-                f"{s['date']} {_units(s['qty'])} units, "
-                f"{_money(s['would_disallow'])} denied"
-                for s in it.get("sales") or [])
+            # Sales of one trade day settling apart (TJ-5995) can sell
+            # the same units: each sale's line, from every denied sale
+            # of the account and symbol (backlog TJ-6046).
             out.append(f"{it.get('where')}: {it.get('line')!r} — names "
                        f"{len(it.get('sales') or [])} denied sales of "
-                       f"{what} ({sales}): add the units sold to the line "
-                       f"to name one")
+                       f"{what}{_name_each(it)}")
+            continue
+        # Sales of the line's trade day that settle apart (TJ-5995), at
+        # least one of them denied: the line names none; each denied one
+        # takes a line of its own. None denied: no denied loss matches.
+        apart_msg = _settle_apart_message(it)
+        if apart_msg:
+            out.append(apart_msg)
             continue
         fills = it.get("fill_of") or []
         if fills:
@@ -651,20 +821,10 @@ def problems(items: Sequence[Dict[str, Any]],
                        f"{_units(it.get('qty'))} units is one fill of "
                        f"the {' / '.join(_units(q) for q in fills)}-unit "
                        f"sale of {it.get('symbol')} that day in account "
-                       f"{it.get('account')} (one same-day sell-down is "
-                       f"one sale): a line names a whole sale — write "
-                       f"its units, {_units(fills[0])}, or none")
-            continue
-        split = it.get("split_settle") or []
-        if split:
-            d0, q0 = split[0]
-            out.append(f"{it.get('where')}: {it.get('line')!r} — "
-                       f"{it.get('date')} is the settlement date of only "
-                       f"some fills of the {_units(q0)}-unit sale of "
-                       f"{it.get('symbol')} traded {d0} in account "
-                       f"{it.get('account')} (its fills settle on "
-                       f"different days; a line names a whole sale): "
-                       f"date the line {d0}")
+                       f"{it.get('account')} (one same-day sell-down that "
+                       f"settles on one day is one sale): a line names a "
+                       f"whole sale — write its units, {_units(fills[0])}, "
+                       f"or none")
             continue
         days = it.get("day_trades") or []
         seen_txt = ("; that day's trades in account "
@@ -720,18 +880,58 @@ def spelling_hint(it: Dict[str, Any],
     near = [d for d in it.get("near_trades") or [] if d.get("same_root")]
     if other:
         o = str(other[0]["symbol"]).upper()
+        if qty:
+            qty = f" {_units(_listing_sale_units(sales, o, float(it['qty'])))}"
         return (f"the books spell this sale {o} — write `{KEYWORD} {day} "
                 f"{o}{qty} ...`" + _join_hint(o, sym, it, renames,
                                                distinct))
     if near:
         n = near[0]
         o = str(n["symbol"]).upper()
+        # A fill of the line's own trade day that settles on another day
+        # is a sale of its own (TJ-5995): its line takes its settlement
+        # date, as the trade date names the day's other sales too.
+        own = {str(d.get("date")) for d in sales if d.get("same_root")}
+        when = (n["date_settle"] if str(n["date"]) in own - {day}
+                else n["date"])
+        # The line's units go into the proposed line only when they are
+        # that sale's; else the sale's own (its fills of that trade and
+        # settlement day): two lines dated the two fills' settlement days
+        # with the day's total units pointed at each other.
+        units = abs(sum(float(d.get("qty") or 0)
+                        for d in it.get("near_trades") or []
+                        if (d.get("symbol"), str(d.get("date")),
+                            str(d.get("date_settle")))
+                        == (n["symbol"], str(n["date"]),
+                            str(n["date_settle"]))))
+        line_q = float(it.get("qty") or 0)
+        if qty and abs(line_q - units) > _QTY_TOL * max(line_q, units):
+            qty = f" {_units(units)}"
         return (f"the books have a sale of {o} traded {n['date']}, "
                 f"settled {n['date_settle']} — write `{KEYWORD} "
-                f"{n['date']} {o}{qty} ...`"
+                f"{when} {o}{qty} ...`"
                 + (_join_hint(o, sym, it, renames, distinct)
                    if o != sym else ""))
     return ""
+
+
+def _listing_sale_units(sales: Sequence[Dict[str, Any]], symbol: str,
+                        q: float) -> float:
+    """The units for the line that names the day's sale of `symbol` on the
+    line's units `q`: `q` where they are a sale's (its fills of one
+    settlement day), else the sale's whose fill they are. The line written
+    with one fill's units named one fill of the sale and stopped once more
+    (backlog TJ-6108)."""
+    by_settle: Dict[str, List[float]] = {}
+    for d in sales:
+        if str(d.get("symbol")).upper() == symbol:
+            by_settle.setdefault(str(d.get("date_settle")), []).append(
+                float(d.get("qty") or 0))
+    totals = [(abs(float(M.exact_sum(f))), f) for f in by_settle.values()]
+    if any(_same_units(tot, q) for tot, _f in totals):
+        return q
+    return next((tot for tot, f in totals
+                 if any(_same_units(x, q) for x in f)), q)
 
 
 def _join_hint(books: str, line: str, it: Dict[str, Any],

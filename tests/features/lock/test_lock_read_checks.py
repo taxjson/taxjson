@@ -119,6 +119,7 @@ class TestOtherCountryPriorLock(unittest.TestCase):
             # The carryover ledger: refused, no 0.00 carryforward.
             with self.assertRaises(TC.LockUnreadable):
                 TC.lock_figure(us_lock, "canada")
+            record_full_run(ca)     # books a full run built (TJ-5617)
             r = _cli(ca, "carryover")
             self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
             self.assertIn('closed under country = "usa"', r.stderr)
@@ -174,6 +175,7 @@ class TestDamagedPriorLockInCarryover(unittest.TestCase):
                         "prior_year_record": "../2024/filed/2024.json"}
             whole = _lock(2024, "canada", -900.0, _NCL)
             lock.write_text(json.dumps(whole))
+            record_full_run(p)      # books a full run built (TJ-5617)
             r = _cli(p, "carryover")
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("carryforward after 2025: 900.00", r.stdout)

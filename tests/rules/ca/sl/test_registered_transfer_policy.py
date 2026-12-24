@@ -89,7 +89,7 @@ class TestDefaultPolicyEngine(unittest.TestCase):
                           account="rrsp")]
         with redirect_stderr(io.StringIO()):
             r = run_gains(main, shel, (), GainsRequest(
-                country="canada", year=2025, taxable=True))
+                country="canada", year=2025, taxable=True), unconverged='caller')
         # 10 bought in the window, held at day 30: 10 of the 100 units
         # sold are denied (permanently: the replacement is in the RRSP).
         self.assertAlmostEqual(_disallowed(r), 100.0, places=2)
@@ -146,7 +146,7 @@ class TestStrictPolicyEngine(unittest.TestCase):
                                    transfers_as_acquisitions=True)
                 with redirect_stderr(io.StringIO()), \
                         self.assertRaises(AmbiguousTransferDateError) as cm:
-                    run_gains(list(main), list(shel), (), req)
+                    run_gains(list(main), list(shel), (), req, unconverged='caller')
                 self.assertIn("ARRIVAL", str(cm.exception))
 
 

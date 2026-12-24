@@ -6,6 +6,10 @@
     "qt"
   ],
   "basis": "economic P/L before any superficial-loss denial",
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "by": "symbol",
   "currency": "CAD",
   "denied_count": 3,

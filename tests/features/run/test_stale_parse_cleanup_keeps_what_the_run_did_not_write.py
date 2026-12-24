@@ -26,7 +26,8 @@ group removed still has its parse files removed, with records and
 without, and a run that stopped after rewriting a parse leaves the
 reports as they are when the parse goes: the parse is removed as one
 taxjson wrote (TJ-5273: its bytes are noted as the run's as the parse is
-written, the run completed or not)."""
+written, the run completed or not). An older taxjson's work/ keeps its rates
+file: no record holds it, so the run moves it to work/kept/ (TJ-6212)."""
 import json
 import os
 import shutil
@@ -247,15 +248,16 @@ class TheStaleParseCleanup(unittest.TestCase):
     def test_a_parse_edited_since_the_run_wrote_it_is_moved_aside(self):
         root, out = self.roots["edited"], self.out["edited"]
         self.assertEqual(self.rc["edited"], 0, out[-2000:])
-        self.assertIn(_MOVED.format(n="2 files", files=(
-            f"work/margin_ib.json -> work/kept/margin_ib.json ({OTHER_BYTES}), "
-            f"work/margin_ib_transfers.json -> work/kept/margin_ib_transfers.json "
-            f"({NO_RECORD})")), out)
-        for n in ("margin_ib.json", "margin_ib.json.diag", "margin_ib_transfers.json"):
+        self.assertIn(_MOVED.format(n="1 file", files=(
+            f"work/margin_ib.json -> work/kept/margin_ib.json ({OTHER_BYTES})")), out)
+        for n in ("margin_ib.json", "margin_ib.json.diag"):
             self.assertTrue((root / "work/kept" / n).is_file(), n)
-        self.assertFalse((root / "work/margin_ib_corp.json").exists())
-        self.assertIn("note: removed stale work/margin_ib_corp.json (its input "
-                      "files are gone)", out)
+        # The transfer evidence beside it goes by its own record, as taxjson
+        # wrote it, never by the parse's (TJ-6194).
+        for n in ("margin_ib_corp.json", "margin_ib_transfers.json"):
+            self.assertFalse((root / "work" / n).exists(), n)
+            self.assertFalse((root / "work/kept" / n).exists(), n)
+            self.assertIn(f"note: removed stale work/{n} (its input files are gone)", out)
 
     def test_a_parse_a_stopped_run_rewrote_is_removed_as_taxjsons(self):
         # The stopped run rewrote margin_ib.json and stopped before its
@@ -284,6 +286,9 @@ class TheStaleParseCleanup(unittest.TestCase):
 
     def test_a_removed_export_groups_parse_goes_as_before(self):
         # Control: the IB exports removed, the books' own record or none.
+        # With none (an older taxjson's work/), its rates file, which no
+        # record holds either, is moved aside and the rates written anew,
+        # with the one line that says so (TJ-6212).
         for case in ("records", "no records"):
             with self.subTest(case=case):
                 root, out = self.roots[case], self.out[case]
@@ -292,8 +297,16 @@ class TheStaleParseCleanup(unittest.TestCase):
                     self.assertFalse((root / "work" / n).exists(), n)
                     self.assertIn(f"note: removed stale work/{n} (its input files "
                                   f"are gone)", out)
-                self.assertNotIn("note: moved", out)
-                self.assertFalse((root / "work/kept").exists())
+                self.assertNotIn("named like a parse", out)
+                # (with no records at all, nothing says an older taxjson wrote
+                # the run summary, which no record vouches for, nor its rates
+                # file: both are moved aside and said, never removed, and the
+                # run writes its own: TJ-6194, TJ-6212)
+                kept = ["run_summary.json", "to_base.csv"] if case == "no records" else []
+                self.assertEqual(sorted(p.name for p in (root / "work/kept").glob("*")), kept)
+                if kept:
+                    self.assertIn("note: moved work/to_base.csv (no record shows taxjson wrote "
+                                  "it) to work/kept/to_base.csv; this run writes its own", out)
 
     def test_a_linked_work_folder_is_swept_as_work(self):
         # The review's m4: work/ a link to .w, the Kraken export removed.

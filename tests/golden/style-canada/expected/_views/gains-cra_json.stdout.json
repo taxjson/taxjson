@@ -1,4 +1,8 @@
 {
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "currency": "CAD",
   "date_basis": "date_settle",
   "form": "schedule3",

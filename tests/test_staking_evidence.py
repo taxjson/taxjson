@@ -120,6 +120,20 @@ class TestKrakenRewardEvidence(unittest.TestCase):
         self.assertEqual([r['quantity'] for r in rows], [.15, .15])
         self.assertEqual([r['net_amount'] for r in rows], [22.5, 22.5])
 
+    def test_same_coin_fee_without_feeusd_is_valued_at_the_rewards_rate(self):
+        # TJ-5625 (the mutation run of kraken, #523; TJ-4526 named it): a
+        # fee in the reward's own coin whose feeusd cell is blank is
+        # valued at the reward's own rate, gross value x fee / gross
+        # (0.05 of 0.2 at 30 is 7.50), and the net value is the rest. The
+        # staking report reads both (`staking_report`: the commission, the
+        # FX it infers from the net); a wrong one moved no booked row and
+        # said nothing.
+        ev = income(kraken(feeusd=''))['staking_reward']
+        self.assertTrue(ev['commission_known'])
+        self.assertAlmostEqual(ev['fee_value'], 7.5, places=9)
+        self.assertAlmostEqual(ev['net_value'], 22.5, places=9)
+        self.assertEqual(ev['gross_value'], 30)
+
     def test_old_unpriced_export_keeps_unknown_money(self):
         rows = kraken(gross='', feeusd='')
         ev = income(rows)['staking_reward']

@@ -1,5 +1,9 @@
 {
   "basis": "settle",
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "boundary": [],
   "carry": [],
   "double": [],

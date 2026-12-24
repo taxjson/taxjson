@@ -11,6 +11,10 @@
     "SPNC.US"
   ],
   "base_currency": "CAD",
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "by_country": {
     "CRYPTO": {
       "gain": 519.96,
@@ -151,6 +155,7 @@
   "over_threshold_as_counted": false,
   "properties": [
     {
+      "assumed_withholding": false,
       "category": 2,
       "category_from": "listing",
       "country": "USA",
@@ -164,6 +169,7 @@
       "year_end_cost": 0.0
     },
     {
+      "assumed_withholding": false,
       "category": 6,
       "category_from": "crypto",
       "country": "CRYPTO",
@@ -177,6 +183,7 @@
       "year_end_cost": 3250.83
     },
     {
+      "assumed_withholding": false,
       "category": 6,
       "category_from": "crypto",
       "country": "CRYPTO",
@@ -190,6 +197,7 @@
       "year_end_cost": 3197.81
     },
     {
+      "assumed_withholding": false,
       "category": 2,
       "category_from": "listing",
       "country": "USA",
@@ -205,6 +213,7 @@
       "year_end_cost": 0.0
     },
     {
+      "assumed_withholding": false,
       "category": 2,
       "category_from": "listing",
       "country": "USA",
@@ -218,6 +227,7 @@
       "year_end_cost": 1941.3
     },
     {
+      "assumed_withholding": false,
       "category": 2,
       "category_from": "listing",
       "country": "USA",
@@ -231,6 +241,7 @@
       "year_end_cost": 0.0
     },
     {
+      "assumed_withholding": false,
       "category": 2,
       "category_from": "listing",
       "country": "USA",
@@ -246,6 +257,7 @@
       "year_end_cost": 6751.35
     },
     {
+      "assumed_withholding": false,
       "category": 2,
       "category_from": "listing",
       "country": "USA",
@@ -261,6 +273,7 @@
       "year_end_cost": 3445.2
     },
     {
+      "assumed_withholding": false,
       "category": 6,
       "category_from": "derivative",
       "country": "USA",
@@ -274,6 +287,7 @@
       "year_end_cost": 0.0
     },
     {
+      "assumed_withholding": false,
       "category": 2,
       "category_from": "listing",
       "country": "USA",
@@ -287,6 +301,7 @@
       "year_end_cost": 337.5
     },
     {
+      "assumed_withholding": false,
       "cash": true,
       "cash_account": "crypto",
       "cash_why": "no opening pool for crypto/coinbase USD \u2014 add `CASHOPEN 2024-01-01 USD <settled units> <cost in CAD> at=coinbase` (0 0 when it held none) to a .tt of crypto, or close 2023 with this ledger",

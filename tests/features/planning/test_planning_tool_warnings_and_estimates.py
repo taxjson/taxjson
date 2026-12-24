@@ -12,7 +12,7 @@ import sys
 import tempfile
 import types
 import unittest
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -134,11 +134,24 @@ class TestHarvest(unittest.TestCase):
         engine's inventory now carries as holding_start_date."""
         from taxjson.engine.us.taxrules import USATaxRules
         from taxjson.model.transaction import TaxTransaction
-        rows = [dict(_tx("2026-03-02", 100, sym="ZZW.US"), price=20,
+        # The trades are moved from 2026 by whole weeks (each keeps its
+        # weekday and the days between them) to end 12 or more weeks
+        # before today: the replacement and its tacked start are both
+        # within a year of today, so neither is long-term yet. Fixed in
+        # 2026, both were 0 days from long-term from 16 September 2027
+        # and the comparison below failed (backlog TJ-5712). Today is read
+        # once: the harvest below reads it too, and a run crossing midnight
+        # would count a day fewer than `want`.
+        today = date.today()
+        weeks = ((today - timedelta(days=84)) - date(2026, 9, 15)).days // 7
+
+        def d(iso):
+            return (date.fromisoformat(iso) + timedelta(weeks=weeks)).isoformat()
+        rows = [dict(_tx(d("2026-03-02"), 100, sym="ZZW.US"), price=20,
                      net_amount=-2000),
-                dict(_tx("2026-09-01", -100, sym="ZZW.US"), price=10,
+                dict(_tx(d("2026-09-01"), -100, sym="ZZW.US"), price=10,
                      net_amount=1000),
-                dict(_tx("2026-09-15", 60, sym="ZZW.US"), price=11,
+                dict(_tx(d("2026-09-15"), 60, sym="ZZW.US"), price=11,
                      net_amount=-660)]
         with contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()):
@@ -147,12 +160,19 @@ class TestHarvest(unittest.TestCase):
         inv = [i for i in res["inventory"] if i["symbol"] == "ZZW.US"]
         self.assertEqual(len(inv), 1)
         # 183 days held (03-02 .. 09-01), tacked onto the 09-15 buy.
-        self.assertEqual(inv[0]["position_start_date"], "2026-09-15")
-        self.assertEqual(inv[0]["holding_start_date"], "2026-03-16")
-        from taxjson.bin.taxjson_harvest import _days_to_long_term
-        want = _days_to_long_term("2026-03-16")
-        self.assertLess(want, _days_to_long_term("2026-09-15"))
-        with tempfile.TemporaryDirectory() as td:
+        self.assertEqual(inv[0]["position_start_date"], d("2026-09-15"))
+        self.assertEqual(inv[0]["holding_start_date"], d("2026-03-16"))
+        from taxjson.bin import taxjson_harvest
+        want = taxjson_harvest._days_to_long_term(d("2026-03-16"), today)
+        self.assertGreater(want, 0)
+        self.assertLess(want, taxjson_harvest._days_to_long_term(d("2026-09-15"), today))
+
+        class _Today(date):
+            @classmethod
+            def today(cls):
+                return today
+        with tempfile.TemporaryDirectory() as td, \
+                patch.object(taxjson_harvest, "date", _Today):
             rc, out, _err = _harvest(
                 Path(td), [dict(inv[0], account="margin")], country="usa",
                 fetcher=lambda rem: {s: (11.94, "fake", "USD")

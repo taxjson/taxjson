@@ -14,6 +14,9 @@ overrides them one symbol at a time (lib/ticker_map side rules):
     EVENING     ROOT [YES|NO]     an option root with a Cboe evening session
     MULT        SYMBOL N          an option's contract size
     VENUE       IBCODE SUFFIX|NO  an IB listing exchange and its suffix
+    WITHHOLD    SYMBOL PERCENT [since=YYYY-MM-DD]
+                                  a payer's withholding rate on a dividend
+                                  an export gives net only (TJ-6176)
     GLOBAL      CODE SYMBOL       (a bare crypto code) folded before parsing
 
 Which ticker.map: the one `use_ticker_map(path)` named (a tool's
@@ -42,7 +45,7 @@ import re
 import sys
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, FrozenSet, Optional, Tuple
+from typing import Any, Dict, FrozenSet, List, NamedTuple, Optional, Tuple
 
 ENV_TICKER_MAP = "TAXJSON_TICKER_MAP"
 
@@ -71,6 +74,9 @@ class Overrides:
         self.mult: Dict[str, float] = {}
         self.venue: Dict[str, Optional[str]] = {}
         self.alias: Dict[str, str] = {}
+        # {SYMBOL: [WithholdLine]}, each symbol's in the order of their
+        # `since` (TJ-6176).
+        self.withhold: Dict[str, List["WithholdLine"]] = {}
         self.path: Optional[str] = None
 
 
@@ -121,6 +127,8 @@ def overrides() -> Overrides:
         o.evening = dict(r.evening)
         o.mult = dict(r.mult)
         o.venue = dict(r.venue)
+        o.withhold = {k: [WithholdLine(*ln) for ln in v]
+                      for k, v in r.withhold.items()}
         o.alias = _bare_globals(p)
     _OVR_CACHE.clear()
     _OVR_CACHE[key] = o
@@ -466,6 +474,29 @@ def option_contract_size(symbol: str, underlying: str) -> Optional[float]:
     return (contract_size(symbol, strip_listing_suffix(und))
             or contract_size("", und.split(".", 1)[0])
             or contract_size("", und))
+
+
+# ------------------------------------------------------------ withholding
+
+class WithholdLine(NamedTuple):
+    """A ticker.map `WITHHOLD SYMBOL PERCENT [since=YYYY-MM-DD]` line: the
+    date it is in force from ("" from the start), its rate (0.2 for 20),
+    where it is (`ticker.map:3`) and its text (TJ-6176)."""
+    since: str
+    rate: float
+    where: str
+    line: str
+
+
+def in_force(lines: Any, day: str) -> Optional[WithholdLine]:
+    """Of one symbol's WITHHOLD lines (in the order of their `since`),
+    the one in force on `day` (YYYY-MM-DD): the latest `since` on or
+    before it; None when none is."""
+    best = None
+    for ln in lines or ():
+        if ln.since <= str(day or "")[:10]:
+            best = ln
+    return best
 
 
 # ------------------------------------------------------------ crypto codes

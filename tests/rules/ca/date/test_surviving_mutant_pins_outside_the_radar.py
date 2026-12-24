@@ -32,6 +32,7 @@ import unittest
 from datetime import date, timedelta
 from pathlib import Path
 
+from _support.cli_inproc import tool_inproc
 from tax_rules import rule
 from tax_rules.dual import tx as dtx
 from taxjson.rules import ids as R
@@ -43,22 +44,7 @@ REPO_ROOT = _paths.REPO
 
 def _call(main, argv, *, use_sys_argv=False):
     """(rc, stdout, stderr) of an in-process console-script main()."""
-    out, err = io.StringIO(), io.StringIO()
-    old = sys.argv
-    rc = 0
-    try:
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            if use_sys_argv:
-                sys.argv = ["prog", *argv]
-                r = main()
-            else:
-                r = main(argv)
-            rc = r or 0
-    except SystemExit as e:
-        rc = e.code if isinstance(e.code, int) else (1 if e.code else 0)
-    finally:
-        sys.argv = old
-    return rc, out.getvalue(), err.getvalue()
+    return tool_inproc(main, argv, prog="prog" if use_sys_argv else None)
 
 
 # ------------------------------------------- tax_date variant per consumer
@@ -338,36 +324,38 @@ class TestExpiryCutoffs(unittest.TestCase):
             book, 2025, today=date(2026, 9, 30))], [opt])
 
     def test_run_warning_skips_a_future_expiry_of_this_year(self):
+        """On a day the test names (it skipped in the last three days of
+        December, when three days on was the next year: backlog TJ-5629),
+        and on 30 December, whose future expiry is the next year's."""
         from taxjson.pipeline import inputs as pipeline_inputs
-        today = date.today()
-        future = today + timedelta(days=3)
-        if future.year != today.year:
-            self.skipTest("too close to the year end")
-        past = today - timedelta(days=3)
-        fut_opt = f"ABC{future:%y%m%d}C00010000.US"
-        past_opt = f"ABC{past:%y%m%d}P00010000.US"
-        inv = [{"symbol": fut_opt, "qty": 1, "total_cost": 100.0},
-               {"symbol": past_opt, "qty": 1, "total_cost": 100.0}]
-        for with_base in (True, False):
-            with self.subTest(with_base=with_base), \
-                    tempfile.TemporaryDirectory() as td:
-                cache = Path(td)
-                if with_base:
-                    rows = [dict(action="BUYSELL", date=f"{today.year}-01-05",
-                                 date_settle=f"{today.year}-01-05",
-                                 time="10:00:00", symbol=s, quantity=1,
-                                 net_amount=-100.0, price=1.0,
-                                 currency="USD", account="m")
-                            for s in (fut_opt, past_opt)]
-                    (cache / "m_base.json").write_text(
-                        json.dumps({"transactions": rows}))
-                g = cache / "m_gains.json"
-                g.write_text(json.dumps({"inventory": inv}))
-                err = io.StringIO()
-                with contextlib.redirect_stderr(err):
-                    pipeline_inputs._warn_expired_open_options("m", g, cache, today.year)
-                self.assertIn(past_opt, err.getvalue())
-                self.assertNotIn(fut_opt, err.getvalue())
+        for today in (date(2026, 6, 15), date(2026, 12, 30)):
+            future = today + timedelta(days=3)
+            past = today - timedelta(days=3)
+            fut_opt = f"ABC{future:%y%m%d}C00010000.US"
+            past_opt = f"ABC{past:%y%m%d}P00010000.US"
+            inv = [{"symbol": fut_opt, "qty": 1, "total_cost": 100.0},
+                   {"symbol": past_opt, "qty": 1, "total_cost": 100.0}]
+            for with_base in (True, False):
+                with self.subTest(today=today, with_base=with_base), \
+                        tempfile.TemporaryDirectory() as td:
+                    cache = Path(td)
+                    if with_base:
+                        rows = [dict(action="BUYSELL", date=f"{today.year}-01-05",
+                                     date_settle=f"{today.year}-01-05",
+                                     time="10:00:00", symbol=s, quantity=1,
+                                     net_amount=-100.0, price=1.0,
+                                     currency="USD", account="m")
+                                for s in (fut_opt, past_opt)]
+                        (cache / "m_base.json").write_text(
+                            json.dumps({"transactions": rows}))
+                    g = cache / "m_gains.json"
+                    g.write_text(json.dumps({"inventory": inv}))
+                    err = io.StringIO()
+                    with contextlib.redirect_stderr(err):
+                        pipeline_inputs._warn_expired_open_options(
+                            "m", g, cache, today.year, today=today)
+                    self.assertIn(past_opt, err.getvalue())
+                    self.assertNotIn(fut_opt, err.getvalue())
 
     @rule(R.CA_RPT_01)
     def test_t1135_expired_option_note_waits_for_the_expiry(self):

@@ -5,14 +5,16 @@ batch by batch, lib/core.py left re-exporting every name until the shim
 was removed after v1.0.0. A name is bound in its own module and in each
 module importing it: a test that patches one, reads the engine's text or
 names one of its files goes through here, never through a single module,
-which would reach that module alone, often silently (scripts/move_defs.py
-`B0B_HELPER` counts this file's seams). The engine is every module below
-taxjson/engine/.
+which would reach that module alone, often silently. The engine is every
+module below taxjson/engine/.
 
   modules()           each engine module, by name
   files()             their files, in that order
   binding(name)       the engine's object for `name`
   binders(name)       the modules whose `name` is that object
+  aliases(name)       (surface module, public name) for each name a reader
+                      surface gives it (engine/readers.py); a surface reads
+                      the engine's binding, so a patch reaches it
   patch_engine(n, v)  a context manager: `n` is `v` in each of binders(n)
   store_engine(n, v)  the same for good (a child's planted sitecustomize)
   source()            the engine's text: each of files(), joined
@@ -82,10 +84,29 @@ def binders(name: str) -> list:
     return [m for m, _v in _bound(name)]
 
 
+def aliases(name: str) -> list:
+    """(surface module, public name) for each public name the engine's
+    reader surfaces give the private `name` (engine/readers.py and each
+    country's readers.py), read from how each surface is written: its table
+    of public name -> (engine module, private name), as
+    taxjson.engine.readers `SURFACES` holds them. A function, a class or a
+    constant alike. A surface reads the engine's binding when the name is
+    asked for, so a patch of `name` where the engine binds it (here, or by
+    hand) is what a reader outside the engine gets: nothing is patched on
+    the surface itself."""
+    modules()                       # (each surface registers its table when imported)
+    from taxjson.engine import readers
+    by_name = {m.__name__: m for m in modules()}
+    return [(by_name[module], public) for module, table in readers.SURFACES
+            for public, (_holder, private) in sorted(table.items()) if private == name]
+
+
 @contextlib.contextmanager
 def patch_engine(name: str, new):
     """`name` is `new` in every module of binders(name) inside the block,
-    each restored after it (unittest.mock's patch.object, one per module)."""
+    each restored after it (unittest.mock's patch.object, one per module).
+    The reader surfaces' public names for it (aliases(name)) are `new` too:
+    they read the engine's binding."""
     from unittest import mock
     with contextlib.ExitStack() as stack:
         for m in binders(name):
@@ -94,7 +115,8 @@ def patch_engine(name: str, new):
 
 
 def store_engine(name: str, new) -> None:
-    """`name` is `new` in every module of binders(name), for good."""
+    """`name` is `new` in every module of binders(name), for good (and so
+    under each of aliases(name))."""
     for m in binders(name):
         setattr(m, name, new)
 

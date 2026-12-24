@@ -24,9 +24,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from pathlib import Path
 from _style import CapturedWidth
 import _paths
+from _support.tt_projects import typed_tt_project as _project
 
 
 # Captured output (TAXJSON_WIDTH=0, as scripts/ci.sh runs the suite):
@@ -52,24 +52,6 @@ def _cli(root, *args):
         [sys.executable, "-m", "taxjson.bin.taxjson_run", "-C", str(root),
          *args], cwd=REPO_ROOT, capture_output=True, text=True, env=e,
         stdin=subprocess.DEVNULL)
-
-
-def _config(year, accounts, extra=""):
-    t = (f'[settings]\nyear = {year}\ncountry = "canada"\n'
-         f'base_currency = "CAD"\nsource_currencies = []\n{extra}')
-    for n, ty in accounts:
-        t += f'[accounts.{n}]\ntype = "{ty}"\n'
-    return t
-
-
-def _project(tmp, accounts, tts, year=2024, extra=""):
-    root = Path(tmp)
-    (root / "taxjson.toml").write_text(_config(year, accounts, extra))
-    for acct, text in tts.items():
-        d = root / "inputs" / acct
-        d.mkdir(parents=True, exist_ok=True)
-        (d / f"{acct}.tt").write_text(text)
-    return root
 
 
 # ------------------------------------------------------- A2-0684 / A2-1167

@@ -1,15 +1,34 @@
 """The aggregates of a gains document (summarize_gains: a model/result
-Result or its JSON). bin/taxjson_sum_gains.py prints them; the report model
+Result or its JSON), and each dividend's T5 box 18 part beside them
+(add_box18). bin/taxjson_sum_gains.py prints them; the report model
 reads them from here.
 """
-from typing import Any, Dict, Mapping, Union
+from decimal import Decimal
+from typing import Any, Dict, Mapping, Optional, Union
 
 from taxjson.lib.ticker_map import get_underlying as get_base_ticker, is_option_ticker
-from taxjson.model.result import Result
+from taxjson.model import money as M
+from taxjson.model.result import SOLVER_CONVERGED_KEY, Result
+
+def _add(stats: Dict[str, Any], key: str, value: Any) -> None:
+    """`stats[key]` plus `value`, exactly: the money summarize_gains adds
+    per ticker and currency (cap, opt, div, pil, pil_paid, cost, proceeds,
+    st_gain, lt_gain) is a Decimal until _as_floats makes each the float
+    whose repr is the exact sum (0.1 + 0.7 + 0.005 is 0.805, whose cent is
+    0.81; floats made 0.8049999999999999: TJ-5056)."""
+    stats[key] = M.of(stats.get(key) or 0) + M.of(value or 0)
+
+
+def _as_floats(ticker_stats: Dict[str, Dict[str, Dict[str, Any]]]) -> None:
+    """Each ticker's exact sums (_add) as the floats the readers take."""
+    for by_cur in ticker_stats.values():
+        for st in by_cur.values():
+            st.update({k: float(v) for k, v in st.items() if isinstance(v, Decimal)})
 
 
 def summarize_gains(data: Union[Result, Mapping[str, Any]]) -> Dict[str, Any]:
-    """The aggregates of a gains document: a model/result Result or its JSON."""
+    """The aggregates of a gains document (a model/result Result or its
+    JSON), a ticker's money added exactly (_add, TJ-5056)."""
     result = data if isinstance(data, Result) else Result.from_json(data)
     ticker_stats: Dict[str, Dict] = {}
     returns_by_asset: Dict[str, Dict] = {} # asset_type -> currency -> {dollars: [], days: [], fees: [], fee_shares: []}
@@ -64,34 +83,28 @@ def summarize_gains(data: Union[Result, Mapping[str, Any]]) -> Dict[str, Any]:
         tick_stats = ticker_stats[base_ticker][currency]
         
         if tx.action == 'DIVIDEND':
-            div = float(tx.dividend or 0)
-            tick_stats['div'] += div
+            _add(tick_stats, 'div', _dividend(tx))
         elif tx.action == 'DIVIDEND_IN_LIEU':
             # PIL: ticker-associated but tax-bucketed as ordinary income, not
             # eligible dividend. Separate column so it contributes to total
             # profit without inflating the T5/Schedule B dividend total.
             pil = float(tx.pil or 0)
-            tick_stats['pil'] = tick_stats.get('pil', 0.0) + pil
+            _add(tick_stats, 'pil', pil)
             # Compensation paid on a short (US-INC-04), whatever the
             # security also received: no income reduction (TJ-1060).
             if tx.paid_on_short and pil < 0:
-                tick_stats['pil_paid'] = tick_stats.get('pil_paid', 0.0) - pil
+                _add(tick_stats, 'pil_paid', -pil)
             # A Canadian s.260 payment in lieu (a Canadian dealer, a
             # Canadian issuer) is a taxable dividend: the gains run
             # carries its amount as 'dividend' (characterize/income_dating).
-            tick_stats['div'] += float(tx.dividend or 0)
+            _add(tick_stats, 'div', _dividend(tx))
         else:
-            cost = float(tx.cost or 0)
-            proceeds = float(tx.proceeds or 0)
             gain = float(tx.gain or 0)
             days = int(tx.days_held or 0)
 
-            tick_stats['cost'] += cost
-            tick_stats['proceeds'] += proceeds
-            if is_opt:
-                tick_stats['opt'] += gain
-            else:
-                tick_stats['cap'] += gain
+            _add(tick_stats, 'cost', tx.cost)
+            _add(tick_stats, 'proceeds', tx.proceeds)
+            _add(tick_stats, 'opt' if is_opt else 'cap', tx.gain)
 
             # Aggregate for statistics
             if asset_type not in returns_by_asset: returns_by_asset[asset_type] = {}
@@ -154,9 +167,9 @@ def summarize_gains(data: Union[Result, Mapping[str, Any]]) -> Dict[str, Any]:
 
             term = tx.term
             if term == 'SHORT_TERM':
-                tick_stats['st_gain'] = tick_stats.get('st_gain', 0.0) + gain
+                _add(tick_stats, 'st_gain', tx.gain)
             elif term == 'LONG_TERM':
-                tick_stats['lt_gain'] = tick_stats.get('lt_gain', 0.0) + gain
+                _add(tick_stats, 'lt_gain', tx.gain)
 
         # Track fees if present in the gain entry
         fee = float(tx.fee or 0) + float(tx.commission or 0)
@@ -178,6 +191,7 @@ def summarize_gains(data: Union[Result, Mapping[str, Any]]) -> Dict[str, Any]:
     # list (both buy and sell sides), prefer that — gain entries only carry
     # sell-side fees because buy fees are baked into cost basis. The summary
     # total is the right number for trading-efficiency analysis.
+    _as_floats(ticker_stats)
     summary_fees = result.summary.get('total_fees_by_currency') or {}
     if summary_fees:
         total_fees = {curr: bucket.get('total', 0.0) for curr, bucket in summary_fees.items()}
@@ -220,6 +234,42 @@ def summarize_gains(data: Union[Result, Mapping[str, Any]]) -> Dict[str, Any]:
         # Carry the wash-sale solver's convergence flag through so the
         # report can warn when the numbers may be unreliable. Default True
         # so engines/old files that don't emit it never spuriously warn.
-        'wash_solver_converged': result.summary.get('wash_solver_converged', True),
+        SOLVER_CONVERGED_KEY: result.solver_converged,
         'wash_solver_iterations': result.summary.get('wash_solver_iterations'),
     }
+
+
+def _dividend(tx) -> float:
+    """A row's dividend as the summary adds it to its ticker's 'div': a
+    dividend's gross, or a payment in lieu's part that is a taxable
+    dividend; 0 for none."""
+    return float(tx.dividend or 0)
+
+
+def add_box18(summary: Dict[str, Any], data: Union[Result, Mapping[str, Any]],
+              box18: Optional[Mapping[str, float]]) -> Dict[str, Any]:
+    """`summary` (summarize_gains of `data`) with the T5 box 18
+    capital-gains dividend part of each dividend row `box18` names ({row
+    id: its part}, lib/cg_dividends Box18Split `of_account`) added to its
+    ticker's 'box18': its 'div' stays the broker's gross, and says how
+    much of it is box 18, line 17400 (tax-logic CA-INC-06, TJ-5651). A row
+    its entry names whole counts in 'div' at its part (cg_dividends
+    `counted_dividend`, TJ-6106). Unchanged without `box18`."""
+    if not box18:
+        return summary
+    from taxjson.lib.cg_dividends import counted_dividend
+    result = data if isinstance(data, Result) else Result.from_json(data)
+    for tx in result.transactions:
+        part = box18.get(str(tx.id)) if tx.action == 'DIVIDEND' else None
+        if part is None or not tx.symbol:
+            continue
+        sym = tx.symbol
+        key = (get_base_ticker(sym) or sym) if is_option_ticker(sym) else sym
+        stats = summary['ticker_stats'].setdefault(key, {}).setdefault(
+            tx.currency or '?', {'cap': 0.0, 'opt': 0.0, 'div': 0.0, 'pil': 0.0,
+                                 'cost': 0.0, 'proceeds': 0.0, 'hold_days': [],
+                                 'trade_count': 0})
+        stats['box18'] = stats.get('box18', 0.0) + part
+        gross = _dividend(tx)
+        stats['div'] += counted_dividend(box18, tx.id, gross) - gross
+    return summary

@@ -58,7 +58,7 @@ def _one(country, book, *, sheltered=(), **req):
         return run_gains(copy.deepcopy(list(book)),
                          copy.deepcopy(list(sheltered)), (),
                          req=GainsRequest(country=country, taxable=True,
-                                          **req))
+                                          **req), unconverged='caller')
 
 
 def _gains(res):
@@ -368,7 +368,11 @@ class TestEngines(unittest.TestCase):
         probs = LO.problems(res["loss_overrides"])
         self.assertEqual(len(probs), 3)
         self.assertIn("names 2 denied sales", probs[0])
-        self.assertIn("add the units sold", probs[0])
+        # Each with the line that names it alone: its units (TJ-6046).
+        self.assertIn("(100 units, 1,000.00 denied): `ALLOWLOSS 2025-12-01 "
+                      "QZA.TO 100 ...`", probs[0])
+        self.assertIn("(60 units, 571.43 denied): `ALLOWLOSS 2025-12-01 "
+                      "QZA.TO 60 ...`", probs[0])
         self.assertIn("no trade traded or settled that day", probs[1])
         self.assertIn("that day's trades in account margin: QZA.TO -100",
                       probs[2])

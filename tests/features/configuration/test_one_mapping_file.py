@@ -140,14 +140,14 @@ class TestTickerMapLookups(unittest.TestCase):
 
     def test_parse_and_readers(self):
         from taxjson.lib.ticker_map_rules import merge_renames
-        from taxjson.lib.map_file import _parse_map_file
+        from taxjson.lib.map_file import parse_map_file
         from taxjson.lib.price_chain import load_crypto_overrides, load_yf_map
         from taxjson.lib.crypto_prices import load_symbol_overrides
         from taxjson.bin.taxjson_brokerage import load_security_overrides
         from taxjson.lib.ticker_map import read_side_rules
         with tempfile.TemporaryDirectory() as td:
             p = self._map(td, _NEW_MAP + "GLOBAL FB.US META.US\n")
-            tmap, problems, _n = _parse_map_file(p)
+            tmap, problems, _n = parse_map_file(p)
             self.assertEqual(problems, [])
             # The renames are unchanged by the lookup lines.
             self.assertEqual(merge_renames(tmap, True),

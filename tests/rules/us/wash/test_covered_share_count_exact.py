@@ -55,7 +55,7 @@ def _us_gains(book):
     from taxjson.lib.pipeline import GainsRequest, run_gains
     with contextlib.redirect_stderr(io.StringIO()):
         return run_gains(list(book), [], [], req=GainsRequest(
-            country="usa", taxable=True, year=2025))
+            country="usa", taxable=True, year=2025), unconverged='caller')
 
 
 class TestCoveredSharesHaveNoFloatNoise(unittest.TestCase):

@@ -1,5 +1,9 @@
 {
   "base_currency": "CAD",
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "country": "canada",
   "coverage_failures": [],
   "events": [

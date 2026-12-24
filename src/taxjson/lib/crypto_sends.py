@@ -52,6 +52,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from taxjson.lib import project_layout as _PL
 from taxjson.lib.privacy import mask_id
 from taxjson.lib.base_rates import Rates, load_rates
+from taxjson.lib.brokerages.base import ROW_KEY_FIELD
 from taxjson.model import money as M
 
 MANIFEST_NAME = "sends.json"
@@ -255,6 +256,11 @@ def load_transfer_rows(cache: Path, accounts: Iterable[str],
                     # whole): what orders two sends alike to the second
                     # (assign_send_ids, backlog TJ-0663).
                     "id_key": _id_key(t.get("id")),
+                    # The key of the export row (lib/brokerages/base
+                    # ROW_KEY_FIELD): a send the run cannot book names
+                    # its row by it ('' from a sidecar without one;
+                    # `build_report`'s row_keys, backlog TJ-5663).
+                    "row_key": str(t.get(ROW_KEY_FIELD) or ""),
                 })
     return rows
 
@@ -876,13 +882,18 @@ def load_decisions(path: Path) -> Dict[str, Any]:
 
 def save_decisions(path: Path, doc: Dict[str, Any]) -> None:
     from taxjson.lib.cli_diag import write_text_atomic
+    from taxjson.lib.fingerprint_record import note_run_write
+    from taxjson.lib.records import sha256_file
     # Strict JSON: an Infinity/NaN never reaches the manifest. A failed
     # write is one line and leaves no .part behind (re-audit A2-1404).
-    text = json.dumps(doc, indent=2, sort_keys=True,
-                      allow_nan=False) + "\n"
+    data = (json.dumps(doc, indent=2, sort_keys=True,
+                       allow_nan=False) + "\n").encode("utf-8")
+    before = sha256_file(path)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        write_text_atomic(path, text)
+        write_text_atomic(path, data)
+        # Saved by a run's crypto-sends stage, the run's own write (TJ-6035).
+        note_run_write(path, before, data)
     except OSError as e:
         # An OSError (OutputWriteError): the commands report an
         # unwritable output as one line with exit 2 (re-audit A2-1416).
@@ -1963,19 +1974,19 @@ def build_report(root: Path, cfg: Dict[str, Any],
                  broker_files: Optional[Dict[str, List[Tuple[str, Path]]]]
                  = None,
                  usd_price=None, want: Any = None,
-                 with_pool: bool = True,
+                 with_pool: bool = True, row_keys: Optional[Dict[str, str]] = None,
                  exports_only: bool = False, review_unresolved: bool = False) -> Dict[str, Any]:
     """Everything `crypto-sends` shows, per crypto account.
     `broker_files` ({acct: [(broker, csv)]}) feeds the stablecoin pool;
     None skips it (the checklist needs only the decisions).
     `want`: the accounts shown: None (every one), a name or names.
     `exports_only`: `broker_files` lists EVERY export in inputs/, and a
-    sidecar left by a removed export is ignored (re-audit A2-1026)."""
+    sidecar left by a removed export is ignored (re-audit A2-1026).
+    `row_keys`: filled as `_note_row_keys` says (not in the report)."""
     settings = settings_of(cfg)
     from taxjson.lib.country import home_currency, settings_country
     country = settings_country(settings)
-    base = str(settings.base_currency
-               or home_currency(country)).upper()
+    base = str(settings.base_currency or home_currency(country)).upper()
     cache = root / "work"
     accts = crypto_accounts(cfg)
     wanted = wanted_accounts(want)
@@ -1988,8 +1999,7 @@ def build_report(root: Path, cfg: Dict[str, Any],
     assign_arrival_ids(rows)
     migrate_saved_ids(_PL.inputs_dir(root), accts, rows)
     man_paths = {a: _PL.inputs_dir(root) / a / MANIFEST_NAME for a in accts}
-    all_decisions = {a: load_decisions(p)["sends"]
-                     for a, p in man_paths.items()}
+    all_decisions = {a: load_decisions(p)["sends"] for a, p in man_paths.items()}
     all_arrivals = {a: load_decisions(p).get("arrivals") or {}
                     for a, p in man_paths.items()}
     unpaired = {(a, sid) for a, d in all_decisions.items()
@@ -2062,6 +2072,7 @@ def build_report(root: Path, cfg: Dict[str, Any],
             sends.append(entry)
         fees = network_fees(pairs, acct, rates, usd_price, country,
                             decisions)
+        _note_row_keys(row_keys, acct, unmatched, ids, pairs, fees)
         live = {e["id"] for e in sends} | {e["id"] for e in fees}
         mine = [(o, i) for o, i in pairs if o["account"] == acct]
         matched_ids = {o["sid"]: (o, i) for o, i in mine}
@@ -2264,8 +2275,7 @@ def network_fees(pairs, acct: str, rates: "Rates", usd_price,
         if gap <= 1e-12:
             continue
         fee_send = dict(o, quantity=-gap)
-        fid = (o.get("sid") or send_id(o["exchange"], o["date"], o["time"],
-                                       o["symbol"], o["quantity"])) + "-fee"
+        fid = _fee_id(o)
         manual = (decisions.get(fid) or {}).get("price")
         fv = fair_value(fee_send, rates, usd_price, manual,
                         stable_cash=country != "usa",
@@ -2283,6 +2293,35 @@ def network_fees(pairs, acct: str, rates: "Rates", usd_price,
             "tt": tt_line(fee_send, fv, rates.base) if fv else None,
         })
     return out
+
+
+def _note_row_keys(row_keys: Optional[Dict[str, str]], acct: str,
+                   unmatched: List[Dict[str, Any]], ids: Dict[int, str],
+                   pairs, fees: List[Dict[str, Any]]) -> None:
+    """`build_report`'s `row_keys` (None: not asked), filled for `acct`
+    with {send or network-fee id: the key of its export row}: the run's
+    UNBOOKED line of a send it cannot price names its row by it (backlog
+    TJ-5663). Not in the report: `tjs crypto-sends --json` is as it was."""
+    if row_keys is None:
+        return
+    row_keys.update({ids[id(s)]: s["row_key"] for s in unmatched
+                     if s["account"] == acct and s.get("row_key")})
+    row_keys.update({fid: o["row_key"] for fid, o in
+                     network_fee_sends(pairs, acct, fees) if o.get("row_key")})
+
+
+def network_fee_sends(pairs, acct: str, fees: List[Dict[str, Any]]
+                      ) -> List[Tuple[str, Dict[str, Any]]]:
+    """(fee id, the send row it was hidden in) of each of `fees`
+    (`network_fees` of `acct`): the send's export row is the fee's."""
+    by_id = {_fee_id(o): o for o, _i in pairs if o["account"] == acct}
+    return [(f["id"], by_id[f["id"]]) for f in fees if f["id"] in by_id]
+
+
+def _fee_id(o: Dict[str, Any]) -> str:
+    """The id of the network fee hidden in the send row `o`."""
+    return (o.get("sid") or send_id(o["exchange"], o["date"], o["time"],
+                                    o["symbol"], o["quantity"])) + "-fee"
 
 
 # ------------------------------------------------------------- .tt file
@@ -2405,7 +2444,11 @@ def tt_path(root, acct: str) -> Path:
 def write_tt(path: Path, text: Optional[str]) -> str:
     """'written' | 'unchanged' | 'removed' | 'absent'. Refuses to touch
     a crypto_sends.tt it did not generate."""
+    from taxjson.lib.fingerprint_record import note_run_write
+    from taxjson.lib.records import sha256_file
     exists = path.is_file()
+    # (what a run's crypto-sends stage writes is its own write: TJ-6035)
+    before = sha256_file(path) if exists else None
     if exists:
         cur = read_tt(path)
         if not cur.startswith(GENERATED_MARK):
@@ -2417,16 +2460,19 @@ def write_tt(path: Path, text: Optional[str]) -> str:
             return "unchanged"
         if text is None:
             path.unlink()
+            note_run_write(path, before, None)
             return "removed"
     elif text is None:
         return "absent"
     from taxjson.lib.cli_diag import write_text_atomic
+    data = text.encode("utf-8")
     try:
         # (work/crypto_sends/<acct>/ with shared exports: tt_path)
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        write_text_atomic(path, text)
+        write_text_atomic(path, data)
     except OSError as e:
         raise ValueError(str(e)) from None
+    note_run_write(path, before, data)
     return "written"
 
 

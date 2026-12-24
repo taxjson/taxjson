@@ -1,5 +1,5 @@
 {
- "_": "Written by scripts/check_architecture.py; see its docstring. Do not edit by hand.",
+ "_": "Written by scripts/check_architecture.py; see its docstring. Do not edit by hand, but for pipefail_grep_q's and parser_edges' exceptions (and each one's reason).",
  "max_function_lines": 150,
  "ruff_version": "0.17.4",
  "ruff_config": {
@@ -34,12 +34,15 @@
    "src/taxjson/bin/taxjson_wash_radar.py": 2,
    "src/taxjson/bin/to_base_curr.py": 5,
    "src/taxjson/bin/xlsx_to_csv.py": 1,
-   "src/taxjson/cli/books.py": 5,
-   "src/taxjson/cli/common.py": 5,
+   "src/taxjson/cli/books.py": 4,
+   "src/taxjson/cli/books_checks.py": 1,
+   "src/taxjson/cli/command_checks.py": 2,
+   "src/taxjson/cli/common.py": 4,
    "src/taxjson/cli/elections.py": 1,
    "src/taxjson/cli/estimate.py": 1,
+   "src/taxjson/cli/file.py": 1,
    "src/taxjson/cli/listings.py": 1,
-   "src/taxjson/cli/main.py": 5,
+   "src/taxjson/cli/main.py": 3,
    "src/taxjson/cli/parser.py": 1,
    "src/taxjson/cli/plan.py": 1,
    "src/taxjson/cli/positions.py": 1,
@@ -96,7 +99,6 @@
    "src/taxjson/pipeline/sanity.py": 2,
    "src/taxjson/pipeline/stages.py": 21,
    "tests/_money_oracle.py": 2,
-   "tests/rules/ca/xlist/test_shared_tobase_retracted_and_receipts_apart.py": 1,
    "tests/test_crypto_parse_hardening.py": 1,
    "tests/test_model_evidence_corp_settle.py": 1,
    "tests/test_settle_straddle_fuzz.py": 5,
@@ -339,7 +341,6 @@
    "packages/taxjson-fetch/tests/test_fetch_fix_runcore.py": 1,
    "packages/taxjson-fetch/tests/test_fetch_security_audit_2026_09.py": 1,
    "packages/taxjson-fetch/tests/test_fetch_security_hardening.py": 1,
-   "packages/taxjson-fetch/tests/test_fetch_shared_inputs.py": 1,
    "packages/taxjson-fetch/tests/test_fetch_wash_checks.py": 1,
    "packages/taxjson-fetch/tests/test_fix_1029_r7_fetch.py": 1,
    "packages/taxjson-fetch/tests/test_fix_1029_r7d_fetch.py": 1,
@@ -399,7 +400,7 @@
    "src/taxjson/engine/us/walk.py": 4,
    "src/taxjson/lib/amt_report.py": 1,
    "src/taxjson/lib/brokerages/webull.py": 2,
-   "src/taxjson/lib/checklist.py": 4,
+   "src/taxjson/lib/checklist.py": 3,
    "src/taxjson/lib/cra_slips.py": 3,
    "src/taxjson/lib/edge_cases.py": 1,
    "src/taxjson/lib/handoff.py": 1,
@@ -444,11 +445,13 @@
    "src/taxjson/bin/taxjson_redact.py": 8,
    "src/taxjson/bin/taxjson_t1135.py": 1,
    "src/taxjson/bin/taxjson_wash_radar.py": 3,
-   "src/taxjson/cli/books.py": 5,
-   "src/taxjson/cli/common.py": 5,
+   "src/taxjson/cli/books.py": 4,
+   "src/taxjson/cli/books_checks.py": 1,
+   "src/taxjson/cli/command_checks.py": 2,
+   "src/taxjson/cli/common.py": 4,
    "src/taxjson/cli/estimate.py": 1,
    "src/taxjson/cli/listings.py": 1,
-   "src/taxjson/cli/main.py": 5,
+   "src/taxjson/cli/main.py": 3,
    "src/taxjson/cli/plan.py": 1,
    "src/taxjson/cli/positions.py": 1,
    "src/taxjson/cli/setup.py": 1,
@@ -493,7 +496,6 @@
    "src/taxjson/pipeline/run.py": 8,
    "src/taxjson/pipeline/stages.py": 19,
    "tests/_money_oracle.py": 3,
-   "tests/rules/ca/xlist/test_shared_tobase_retracted_and_receipts_apart.py": 1,
    "tests/test_settle_straddle_fuzz.py": 5,
    "tests/test_transfer_fuzz.py": 4
   },
@@ -596,7 +598,6 @@
    "packages/taxjson-fetch/tests/test_fetch_fix_runcore.py": 1,
    "packages/taxjson-fetch/tests/test_fetch_security_audit_2026_09.py": 1,
    "packages/taxjson-fetch/tests/test_fetch_security_hardening.py": 1,
-   "packages/taxjson-fetch/tests/test_fetch_shared_inputs.py": 1,
    "packages/taxjson-fetch/tests/test_fetch_wash_checks.py": 1,
    "packages/taxjson-fetch/tests/test_fix_1029_r7_fetch.py": 1,
    "packages/taxjson-fetch/tests/test_fix_1029_r7d_fetch.py": 1,
@@ -659,7 +660,7 @@
    190
   ],
   "packages/taxjson-fetch/src/taxjson_fetch/command.py::_run_locked": [
-   360
+   359
   ],
   "scripts/build_interlisted.py::build": [
    324
@@ -689,7 +690,7 @@
    199
   ],
   "src/taxjson/bin/taxjson_missing_history.py::_write_purchases": [
-   230
+   226
   ],
   "src/taxjson/bin/taxjson_reconcile_slips.py::load_slip": [
    157
@@ -701,10 +702,10 @@
    287
   ],
   "src/taxjson/bin/taxjson_sort.py::plan_dedup": [
-   237
+   233
   ],
   "src/taxjson/bin/taxjson_split_gains.py::split_for_account": [
-   167
+   152
   ],
   "src/taxjson/bin/taxjson_t1135.py::build_report": [
    359
@@ -718,10 +719,7 @@
   "src/taxjson/cli/common.py::_leaps_contracts": [
    164
   ],
-  "src/taxjson/cli/explain.py::_explain_wash_sales": [
-   168
-  ],
-  "src/taxjson/cli/file.py::_freeze_inputs": [
+  "src/taxjson/cli/freeze.py::_freeze_inputs": [
    167
   ],
   "src/taxjson/cli/migrate.py::_migrate_to_years": [
@@ -730,11 +728,8 @@
   "src/taxjson/cli/plan.py::_wash_class_context": [
    260
   ],
-  "src/taxjson/cli/slips.py::_slip_audit_import_cra": [
-   215
-  ],
   "src/taxjson/engine/ca/denial.py::_sl_allocate": [
-   261
+   248
   ],
   "src/taxjson/engine/ca/solve.py::_ca_solve": [
    325
@@ -743,7 +738,7 @@
    405
   ],
   "src/taxjson/engine/ca/taxrules.py::CanadaTaxRules._prepare": [
-   346
+   320
   ],
   "src/taxjson/engine/ca/walk.py::_walk_adjust": [
    240
@@ -764,7 +759,7 @@
    193
   ],
   "src/taxjson/engine/us/taxrules.py::USATaxRules._prepare": [
-   372
+   348
   ],
   "src/taxjson/engine/us/trades.py::_us_walk_buy": [
    488
@@ -788,13 +783,13 @@
    167
   ],
   "src/taxjson/lib/brokerages/ib_extractor.py::_ib_prescan": [
-   223
+   198
   ],
   "src/taxjson/lib/brokerages/ib_extractor.py::_warn_stock_aliases": [
    225
   ],
   "src/taxjson/lib/brokerages/kraken.py::KrakenBrokerage._build_instant_trade": [
-   205
+   194
   ],
   "src/taxjson/lib/brokerages/rbc_direct.py::RbcBrokerage._build_trade": [
    152
@@ -806,7 +801,7 @@
    210
   ],
   "src/taxjson/lib/brokerages/schema.py::validate_transactions": [
-   212
+   205
   ],
   "src/taxjson/lib/brokerages/webull.py::WebullBrokerage._mark_assignments": [
    165
@@ -816,9 +811,6 @@
   ],
   "src/taxjson/lib/checklist.py::_spec": [
    430
-  ],
-  "src/taxjson/lib/checklist.py::d_run_clean": [
-   185
   ],
   "src/taxjson/lib/config_template.py::_associate": [
    274
@@ -830,7 +822,7 @@
    337
   ],
   "src/taxjson/lib/corp_actions.py::parse_questrade_corporate_actions": [
-   427
+   330
   ],
   "src/taxjson/lib/corp_views.py::spinoffs": [
    201
@@ -869,7 +861,7 @@
    1337
   ],
   "src/taxjson/lib/gain_summary.py::summarize_gains": [
-   215
+   211
   ],
   "src/taxjson/lib/handoff.py::check": [
    503
@@ -923,7 +915,7 @@
    190
   ],
   "src/taxjson/lib/pipeline.py::run_gains": [
-   449
+   411
   ],
   "src/taxjson/lib/positions_reports.py::_read_ib": [
    190
@@ -971,7 +963,7 @@
    279
   ],
   "src/taxjson/lib/slip_audit.py::audit": [
-   190
+   185
   ],
   "src/taxjson/lib/slip_symbols.py::load_computed": [
    228
@@ -992,13 +984,13 @@
    393
   ],
   "src/taxjson/lib/tax_logic.py::_canada": [
-   2780
+   2781
   ],
   "src/taxjson/lib/tax_logic.py::_usa": [
    2078
   ],
   "src/taxjson/lib/ticker_map_rules.py::_parse_map_text": [
-   255
+   243
   ],
   "src/taxjson/lib/tobase_map.py::plan_update": [
    172
@@ -1031,19 +1023,16 @@
    211
   ],
   "src/taxjson/pipeline/run.py::_check_filed_years": [
-   445
+   420
   ],
   "src/taxjson/pipeline/run.py::_shared_inputs_moved": [
    153
   ],
-  "src/taxjson/pipeline/stages.py::_stage_crypto_sends": [
-   151
-  ],
   "src/taxjson/pipeline/stages.py::stage_account": [
-   477
+   362
   ],
   "src/taxjson/pipeline/stages.py::stage_cross_listings": [
-   166
+   164
   ]
  },
  "print_calls": {
@@ -1057,9 +1046,8 @@
    "src/taxjson/bin/taxjson_reconcile_slips.py": 1,
    "src/taxjson/bin/taxjson_redact.py": 1,
    "src/taxjson/bin/taxjson_t1135.py": 1,
-   "src/taxjson/bin/taxjson_wash_radar.py": 2,
-   "src/taxjson/cli/elections.py": 1,
-   "src/taxjson/cli/estimate.py": 10,
+   "src/taxjson/bin/taxjson_wash_radar.py": 1,
+   "src/taxjson/cli/estimate.py": 9,
    "src/taxjson/cli/maps.py": 1,
    "src/taxjson/cli/migrate.py": 1,
    "src/taxjson/cli/slips.py": 1,
@@ -1088,7 +1076,7 @@
    "src/taxjson/bin/taxjson_harvest.py": 2,
    "src/taxjson/bin/taxjson_merge2.py": 1,
    "src/taxjson/bin/taxjson_reconcile_slips.py": 1,
-   "src/taxjson/bin/taxjson_split_gains.py": 7,
+   "src/taxjson/bin/taxjson_split_gains.py": 5,
    "src/taxjson/bin/taxjson_sum_gains.py": 5,
    "src/taxjson/bin/taxjson_t1135.py": 6,
    "src/taxjson/bin/taxjson_wash_radar.py": 18,
@@ -1097,13 +1085,15 @@
    "src/taxjson/cli/books.py": 1,
    "src/taxjson/cli/common.py": 7,
    "src/taxjson/cli/elections.py": 1,
-   "src/taxjson/cli/estimate.py": 15,
+   "src/taxjson/cli/estimate.py": 10,
+   "src/taxjson/cli/estimate_amt.py": 2,
+   "src/taxjson/cli/estimate_inputs.py": 4,
    "src/taxjson/cli/explain.py": 2,
-   "src/taxjson/cli/file.py": 13,
+   "src/taxjson/cli/file.py": 9,
    "src/taxjson/cli/listings.py": 21,
    "src/taxjson/cli/plan.py": 3,
    "src/taxjson/cli/positions.py": 2,
-   "src/taxjson/cli/summaries.py": 18,
+   "src/taxjson/cli/summaries.py": 14,
    "src/taxjson/cli/tips.py": 2,
    "src/taxjson/cli/totals.py": 13,
    "src/taxjson/engine/ca/taxrules.py": 2,
@@ -1128,11 +1118,11 @@
    "src/taxjson/lib/crypto_sends.py": 5,
    "src/taxjson/lib/div_estimate.py": 3,
    "src/taxjson/lib/edge_cases.py": 10,
-   "src/taxjson/lib/filed_locks.py": 5,
+   "src/taxjson/lib/filed_locks.py": 2,
    "src/taxjson/lib/first_run.py": 2,
    "src/taxjson/lib/futures.py": 1,
    "src/taxjson/lib/fx_cash_v2.py": 40,
-   "src/taxjson/lib/gain_summary.py": 7,
+   "src/taxjson/lib/gain_summary.py": 4,
    "src/taxjson/lib/handoff.py": 26,
    "src/taxjson/lib/in_kind.py": 8,
    "src/taxjson/lib/income_summary.py": 1,
@@ -1153,7 +1143,7 @@
    "src/taxjson/lib/staking_report.py": 3,
    "src/taxjson/lib/t1135_cash.py": 1,
    "src/taxjson/lib/tax_estimate.py": 22,
-   "src/taxjson/lib/tax_forms.py": 12,
+   "src/taxjson/lib/tax_forms.py": 8,
    "src/taxjson/lib/tax_plot.py": 5,
    "src/taxjson/lib/trace_format.py": 13,
    "src/taxjson/lib/trade_cancel.py": 2,
@@ -1179,6 +1169,550 @@
    "src/taxjson/lib/report_fmt.py": 2,
    "src/taxjson/model/money.py": 1,
    "src/taxjson/parsers/toolbox/descriptions.py": 1
+  }
+ },
+ "engine": {
+  "country_literals": {
+   "src/taxjson/bin/taxjson_apply_distributions.py": 1,
+   "src/taxjson/bin/taxjson_audit.py": 1,
+   "src/taxjson/bin/taxjson_brokerage.py": 1,
+   "src/taxjson/bin/taxjson_carryover.py": 30,
+   "src/taxjson/bin/taxjson_explain.py": 1,
+   "src/taxjson/bin/taxjson_export.py": 1,
+   "src/taxjson/bin/taxjson_filed.py": 2,
+   "src/taxjson/bin/taxjson_gains.py": 2,
+   "src/taxjson/bin/taxjson_reconcile_slips.py": 4,
+   "src/taxjson/bin/taxjson_safe_to_sell.py": 1,
+   "src/taxjson/bin/taxjson_wash_radar.py": 4,
+   "src/taxjson/cli/books.py": 2,
+   "src/taxjson/cli/carry_ledger.py": 3,
+   "src/taxjson/cli/common.py": 4,
+   "src/taxjson/cli/elections.py": 1,
+   "src/taxjson/cli/estimate.py": 2,
+   "src/taxjson/cli/estimate_inputs.py": 3,
+   "src/taxjson/cli/explain.py": 1,
+   "src/taxjson/cli/file.py": 4,
+   "src/taxjson/cli/maps.py": 1,
+   "src/taxjson/cli/plan.py": 2,
+   "src/taxjson/cli/positions.py": 2,
+   "src/taxjson/cli/setup.py": 6,
+   "src/taxjson/cli/summaries.py": 7,
+   "src/taxjson/cli/tips.py": 2,
+   "src/taxjson/cli/totals.py": 5,
+   "src/taxjson/engine/replacement.py": 1,
+   "src/taxjson/lib/brokerages/base.py": 2,
+   "src/taxjson/lib/carryforward.py": 5,
+   "src/taxjson/lib/checklist.py": 2,
+   "src/taxjson/lib/crypto_sends.py": 7,
+   "src/taxjson/lib/edge_cases.py": 2,
+   "src/taxjson/lib/filed_locks.py": 1,
+   "src/taxjson/lib/handoff.py": 2,
+   "src/taxjson/lib/loss_overrides.py": 3,
+   "src/taxjson/lib/map_hygiene.py": 1,
+   "src/taxjson/lib/opening.py": 1,
+   "src/taxjson/lib/pipeline.py": 13,
+   "src/taxjson/lib/positions_check.py": 1,
+   "src/taxjson/lib/rebuy.py": 2,
+   "src/taxjson/lib/requires.py": 1,
+   "src/taxjson/lib/staking_report.py": 1,
+   "src/taxjson/lib/tax_estimate.py": 1,
+   "src/taxjson/lib/tobase_map.py": 3,
+   "src/taxjson/pipeline/config.py": 2,
+   "src/taxjson/pipeline/run.py": 3,
+   "src/taxjson/pipeline/stages.py": 4
+  },
+  "gains_requests": {
+   "src/taxjson": 1
+  },
+  "tolerances": {
+   "src/taxjson/engine": 110
+  },
+  "us_lot_writes": {
+   "src/taxjson/engine/us": 74
+  }
+ },
+ "live_docs": {
+  "exact": {
+   "src/taxjson/pipeline/sanity.py": 1
+  },
+  "live": {
+   "src/taxjson/bin/_option_gains_report.py": 1,
+   "src/taxjson/bin/taxjson_audit.py": 1,
+   "src/taxjson/bin/taxjson_brokerage.py": 1,
+   "src/taxjson/bin/taxjson_carryover.py": 1,
+   "src/taxjson/bin/taxjson_convert_currency.py": 1,
+   "src/taxjson/bin/taxjson_corp_actions.py": 1,
+   "src/taxjson/bin/taxjson_detect_brokerage.py": 1,
+   "src/taxjson/bin/taxjson_diff.py": 3,
+   "src/taxjson/bin/taxjson_explain.py": 3,
+   "src/taxjson/bin/taxjson_export.py": 1,
+   "src/taxjson/bin/taxjson_extractors.py": 1,
+   "src/taxjson/bin/taxjson_fees.py": 1,
+   "src/taxjson/bin/taxjson_form_export.py": 2,
+   "src/taxjson/bin/taxjson_harvest.py": 1,
+   "src/taxjson/bin/taxjson_lint_crosslistings.py": 1,
+   "src/taxjson/bin/taxjson_merge2.py": 1,
+   "src/taxjson/bin/taxjson_missing_history.py": 1,
+   "src/taxjson/bin/taxjson_reconcile_slips.py": 1,
+   "src/taxjson/bin/taxjson_redact.py": 1,
+   "src/taxjson/bin/taxjson_safe_to_sell.py": 1,
+   "src/taxjson/bin/taxjson_sum_gains.py": 1,
+   "src/taxjson/bin/taxjson_sum_income.py": 1,
+   "src/taxjson/bin/taxjson_t1135.py": 1,
+   "src/taxjson/bin/taxjson_ticker_map.py": 2,
+   "src/taxjson/bin/taxjson_validate.py": 1,
+   "src/taxjson/bin/to_base_curr.py": 1,
+   "src/taxjson/cli/amt_instalments.py": 4,
+   "src/taxjson/cli/books.py": 4,
+   "src/taxjson/cli/checklist_run.py": 1,
+   "src/taxjson/cli/common.py": 3,
+   "src/taxjson/cli/elections.py": 3,
+   "src/taxjson/cli/estimate.py": 1,
+   "src/taxjson/cli/explain.py": 10,
+   "src/taxjson/cli/fetch.py": 1,
+   "src/taxjson/cli/file.py": 6,
+   "src/taxjson/cli/listings.py": 4,
+   "src/taxjson/cli/maintainer.py": 1,
+   "src/taxjson/cli/maps.py": 5,
+   "src/taxjson/cli/migrate.py": 6,
+   "src/taxjson/cli/plan.py": 3,
+   "src/taxjson/cli/positions.py": 3,
+   "src/taxjson/cli/setup.py": 12,
+   "src/taxjson/cli/summaries.py": 2,
+   "src/taxjson/cli/totals.py": 6,
+   "src/taxjson/cli/unclose.py": 1,
+   "src/taxjson/cli/versions.py": 1,
+   "src/taxjson/pipeline/diagnostics.py": 2,
+   "src/taxjson/pipeline/sanity.py": 4,
+   "src/taxjson/pipeline/stages.py": 1
+  }
+ },
+ "tests": {
+  "cli_runners": {
+   "tests/_golden.py": 1,
+   "tests/features/checks/test_checklist_marks_and_wording.py": 1,
+   "tests/features/checks/test_holdings_readers_and_input_discovery.py": 1,
+   "tests/features/checks/test_sanity_cost_and_income_checks.py": 1,
+   "tests/features/checks/test_sanity_difference_hints.py": 1,
+   "tests/features/checks/test_sanity_refuses_incomplete_snapshots.py": 1,
+   "tests/features/checks/test_sanity_unchecked_accounts_and_step.py": 1,
+   "tests/features/cli/test_input_encoding_and_toml_syntax_errors.py": 1,
+   "tests/features/corporate_actions/test_elect_redo_and_splits_view.py": 1,
+   "tests/features/corporate_actions/test_elect_saved_choices_and_their_readers.py": 1,
+   "tests/features/corporate_actions/test_manifest_named_from_the_project.py": 1,
+   "tests/features/explain/test_an_ib_fill_cancelled_in_part_in_a_later_statement_is_traced.py": 1,
+   "tests/features/explain/test_fills_netted_from_a_broker_cancellation_traced.py": 1,
+   "tests/features/explain/test_foreign_lock_and_unknown_cost_wash_notes.py": 1,
+   "tests/features/explain/test_tax_logic_outside_a_project.py": 1,
+   "tests/features/fetch/test_fetch_list_outside_a_project.py": 1,
+   "tests/features/forms/test_filing_commands_refuse_missing_books.py": 1,
+   "tests/features/forms/test_form_export_mixed_years_and_claimed_year_checks.py": 1,
+   "tests/features/forms/test_slip_line_suggested_file.py": 1,
+   "tests/features/gains_run/test_split_gains_start_after_a_lagged_sale.py": 1,
+   "tests/features/generic_import/test_allowloss_lines_checked_like_the_run.py": 1,
+   "tests/features/lock/test_close_year_all_or_nothing.py": 1,
+   "tests/features/lock/test_deleted_lock_dividend_on_a_short_and_blend_messages.py": 1,
+   "tests/features/lock/test_unclose_year_takes_the_close_back.py": 1,
+   "tests/features/missing_history/test_opening_and_purchase_writers.py": 1,
+   "tests/features/output/test_command_logs_keep_what_each_command_showed.py": 1,
+   "tests/features/output/test_permission_and_read_only_messages.py": 1,
+   "tests/features/parsers/test_unbooked_row_keys_booked_by_hand.py": 1,
+   "tests/features/planning/test_dividend_estimate_withholding_rate.py": 1,
+   "tests/features/redact/test_redact_quoted_line_breaks.py": 1,
+   "tests/features/reports/test_leaps_report_counts_an_unknown_cost_sale.py": 1,
+   "tests/features/reports/test_report_tools_unusual_inputs.py": 1,
+   "tests/features/run/test_stale_books_banner_and_duplicated_exports.py": 1,
+   "tests/features/run/test_stale_parse_cleanup_keeps_what_the_run_did_not_write.py": 1,
+   "tests/features/run/test_sweeps_remove_a_stopped_runs_files_and_move_the_rest_aside.py": 1,
+   "tests/features/summaries/test_estimate_capital_gains_dividend_reversal.py": 1,
+   "tests/features/summaries/test_full_history_sees_registered_purchases.py": 1,
+   "tests/features/totals/test_sum_gains_file_keeps_the_inventory.py": 1,
+   "tests/features/year_folders/test_build_commands_migrate_history_opening_and_align.py": 1,
+   "tests/features/year_folders/test_command_findings_years_corp_and_output.py": 1,
+   "tests/features/year_folders/test_undetected_shared_export_path.py": 1,
+   "tests/rules/ca/acb/test_standalone_purchase_draft_dates.py": 1,
+   "tests/rules/ca/plan/test_dividend_projection_history.py": 1,
+   "tests/rules/ca/plan/test_radar_account_scope.py": 1,
+   "tests/rules/ca/rpt/test_t1135_cash_in_transit_arrivals_and_income_lines.py": 1,
+   "tests/rules/ca/scan/test_tips_canadian_issuer_listed_only_in_the_us.py": 1,
+   "tests/rules/ca/slip/test_typed_t3_return_of_capital_spread.py": 1,
+   "tests/rules/us/date/test_us_engine_dates_sends_and_futures.py": 1,
+   "tests/test_concise_setup.py": 1,
+   "tests/test_model_result_audit.py": 1,
+   "tests/test_model_result_cli.py": 1,
+   "tests/test_model_result_cli_b.py": 1,
+   "tests/test_model_result_rest.py": 1,
+   "tests/test_parser_check.py": 1,
+   "tests/test_record_edges.py": 1
+  },
+  "project_builders": {
+   "tests/features/checks/test_book_explaining_views_and_check_steps.py": 5,
+   "tests/features/checks/test_check_dates_tt_readiness_and_views_exit_codes.py": 2,
+   "tests/features/checks/test_checklist_detectors_read_whole_books.py": 1,
+   "tests/features/checks/test_checklist_hint_after_a_blocked_step.py": 1,
+   "tests/features/checks/test_checklist_marks_and_project_scope.py": 1,
+   "tests/features/checks/test_checklist_next_lines_and_sanity_snapshots.py": 3,
+   "tests/features/checks/test_checklist_run_state_and_gates.py": 4,
+   "tests/features/checks/test_checklist_state_and_tolerances.py": 1,
+   "tests/features/checks/test_coverage_group_checks_land_waits_and_reports.py": 1,
+   "tests/features/checks/test_damaged_checklist_state_file.py": 1,
+   "tests/features/checks/test_end_of_run_list_parser_warnings.py": 1,
+   "tests/features/checks/test_holdings_readers_and_input_discovery.py": 1,
+   "tests/features/checks/test_holdings_snapshots_empty_ids_and_count.py": 1,
+   "tests/features/checks/test_positions_report_dates_and_coverage_after_a_split.py": 1,
+   "tests/features/checks/test_quiet_january_rbc_coverage.py": 2,
+   "tests/features/checks/test_sanity_cost_and_income_checks.py": 1,
+   "tests/features/checks/test_sanity_missing_inputs.py": 1,
+   "tests/features/checks/test_sanity_refuses_incomplete_snapshots.py": 1,
+   "tests/features/checks/test_sanity_stablecoin_rows_are_cash.py": 2,
+   "tests/features/checks/test_sanity_unchecked_accounts_and_step.py": 1,
+   "tests/features/cli/test_account_lists_in_views_planning_and_tools.py": 3,
+   "tests/features/cli/test_input_encoding_and_toml_syntax_errors.py": 1,
+   "tests/features/cli/test_report_tools_refuse_bad_inputs.py": 1,
+   "tests/features/cli/test_ui_findings_minimal_repros.py": 5,
+   "tests/features/cli/test_views_before_a_run_exit_2.py": 1,
+   "tests/features/configuration/test_local_timezone_typo.py": 1,
+   "tests/features/configuration/test_migrate_to_years_with_frozen_years.py": 1,
+   "tests/features/configuration/test_new_user_walkthrough_recipes_and_hints.py": 5,
+   "tests/features/configuration/test_one_mapping_file.py": 3,
+   "tests/features/configuration/test_requires_taxjson.py": 2,
+   "tests/features/configuration/test_reserved_suffixes_and_base_currency_checks.py": 1,
+   "tests/features/configuration/test_run_core_readers_totals_and_listings.py": 3,
+   "tests/features/configuration/test_run_core_settings_sidecars_and_rates.py": 3,
+   "tests/features/configuration/test_safe_write_temp_names_and_migrate_parts.py": 1,
+   "tests/features/configuration/test_typed_settings_object.py": 1,
+   "tests/features/corporate_actions/test_corp_events_across_accounts_and_codes.py": 4,
+   "tests/features/corporate_actions/test_corp_rows_elections_and_manifest.py": 2,
+   "tests/features/corporate_actions/test_corporate_action_extraction_and_election_records.py": 1,
+   "tests/features/corporate_actions/test_declared_zero_value_spinoff.py": 1,
+   "tests/features/corporate_actions/test_elect_redo_and_splits_view.py": 1,
+   "tests/features/corporate_actions/test_election_migration_and_corp_view_pins.py": 2,
+   "tests/features/corporate_actions/test_elections_command_and_file_renamed.py": 2,
+   "tests/features/corporate_actions/test_elections_manifest_lineage_and_split_copies.py": 1,
+   "tests/features/corporate_actions/test_elections_rename_edges.py": 3,
+   "tests/features/corporate_actions/test_merger_cash_and_shared_parent_distributions.py": 1,
+   "tests/features/corporate_actions/test_spinoff_views_and_fractions.py": 1,
+   "tests/features/discovery/test_detection_precedence.py": 1,
+   "tests/features/discovery/test_pipeline_discovery_estimates_and_account_checks.py": 2,
+   "tests/features/engines/test_marked_close_never_opens_a_position.py": 1,
+   "tests/features/engines/test_one_short_convention_and_input_refusals.py": 1,
+   "tests/features/engines/test_stock_dividend_no_share_rows_are_one_decision_for_every_reader.py": 4,
+   "tests/features/explain/test_account_lists_in_wash_sales_and_gain_traces.py": 1,
+   "tests/features/explain/test_an_ib_fill_cancelled_in_part_in_a_later_statement_is_traced.py": 1,
+   "tests/features/explain/test_disposition_trace_by_account.py": 1,
+   "tests/features/explain/test_explain_window_and_triggers.py": 1,
+   "tests/features/explain/test_fills_netted_from_a_broker_cancellation_traced.py": 1,
+   "tests/features/explain/test_registered_account_explain.py": 1,
+   "tests/features/explain/test_traced_dispositions_tie_out.py": 1,
+   "tests/features/fetch/test_fetch_plugin_of_another_version.py": 1,
+   "tests/features/forms/test_filing_commands_refuse_missing_books.py": 2,
+   "tests/features/forms/test_gains_cra_rate_dates_and_account_scope.py": 1,
+   "tests/features/forms/test_reconcile_slips_nil_closes_and_futures_closes.py": 1,
+   "tests/features/fx/test_opening_and_adjust_rows_in_the_pools_currency.py": 1,
+   "tests/features/fx/test_rates_staleness_safe_writes_and_corp_guards.py": 1,
+   "tests/features/gains_run/test_rbc_covered_call_account_figures.py": 1,
+   "tests/features/gains_run/test_symbol_in_two_taxable_accounts_warning.py": 1,
+   "tests/features/generic_import/test_check_tt_lines_and_file_mode.py": 3,
+   "tests/features/generic_import/test_generic_sidecar_values_and_tt_bare_symbols.py": 1,
+   "tests/features/generic_import/test_tt_rewards_generic_rows_and_stage_metadata.py": 1,
+   "tests/features/install/test_older_install_conversion.py": 3,
+   "tests/features/listings/test_income_views_dating_roc_rows_and_kraken_fee.py": 1,
+   "tests/features/listings/test_listing_windows_stats_lots_and_withholding_figures.py": 2,
+   "tests/features/lock/test_check_filed_damaged_locks_and_settings.py": 2,
+   "tests/features/lock/test_close_year_all_or_nothing.py": 1,
+   "tests/features/lock/test_close_year_gate_and_check_filed.py": 2,
+   "tests/features/lock/test_closed_year_reports_say_lock_missing.py": 1,
+   "tests/features/lock/test_command_exit_codes_and_messages.py": 3,
+   "tests/features/lock/test_deleted_lock_dividend_on_a_short_and_blend_messages.py": 2,
+   "tests/features/lock/test_filed_dispositions_year_and_return_row_shape.py": 1,
+   "tests/features/lock/test_filed_year_locks_and_the_years_around_them.py": 3,
+   "tests/features/lock/test_lock_read_checks.py": 1,
+   "tests/features/lock/test_migrated_year_deleted_lock_is_missing.py": 1,
+   "tests/features/lock/test_unclose_year_later_year_unreadable_config.py": 2,
+   "tests/features/lock/test_unclose_year_takes_the_close_back.py": 2,
+   "tests/features/merge/test_cross_file_dedup.py": 2,
+   "tests/features/merge/test_dedup_per_broker_account_and_parser_checks.py": 1,
+   "tests/features/missing_history/test_detector_account_and_sheltered_rows.py": 1,
+   "tests/features/missing_history/test_missing_history_as_dated_lines.py": 2,
+   "tests/features/missing_history/test_missing_history_readiness_and_opening_imports.py": 5,
+   "tests/features/missing_history/test_missing_history_shorts_and_covers.py": 1,
+   "tests/features/missing_history/test_old_missing_history_files_and_flags.py": 1,
+   "tests/features/missing_history/test_opening_and_purchase_writers.py": 1,
+   "tests/features/missing_history/test_split_reported_by_another_book.py": 1,
+   "tests/features/missing_history/test_staleness_diagnostics_and_artifact_findings.py": 2,
+   "tests/features/output/test_closed_or_full_streams_at_the_entry_points.py": 1,
+   "tests/features/output/test_command_logs_keep_what_each_command_showed.py": 1,
+   "tests/features/parsers/test_ib_cancelled_and_undone_rows_across_statements.py": 1,
+   "tests/features/parsers/test_ib_overlapping_statements.py": 1,
+   "tests/features/parsers/test_kraken_balance_row_of_one_second.py": 1,
+   "tests/features/parsers/test_kraken_hybrid_earn_moves.py": 1,
+   "tests/features/parsers/test_money_rows_never_plain_skips.py": 1,
+   "tests/features/parsers/test_questrade_rows_no_branch_books.py": 1,
+   "tests/features/parsers/test_rbc_day_order_follows_open_close_codes.py": 1,
+   "tests/features/parsers/test_unbooked_row_keys_booked_by_hand.py": 2,
+   "tests/features/partition/test_country_gates_and_wording.py": 3,
+   "tests/features/partition/test_country_gates_in_radar_and_recomputes.py": 1,
+   "tests/features/partition/test_country_wording_in_filing_views.py": 2,
+   "tests/features/partition/test_partition_rbc_notes_phantoms_and_brokerage.py": 1,
+   "tests/features/planning/test_buy_check_and_sell_check_of_an_option_level_alias.py": 1,
+   "tests/features/planning/test_cross_tool_flow_consistency.py": 4,
+   "tests/features/planning/test_demo_project_view_wording_and_usage_lines.py": 1,
+   "tests/features/planning/test_div_estimate_dates_not_held_and_broker_account_holdings.py": 1,
+   "tests/features/planning/test_missing_book_and_malformed_map_refusals.py": 3,
+   "tests/features/planning/test_planning_checks_without_full_context.py": 3,
+   "tests/features/planning/test_quote_and_rate_caches.py": 2,
+   "tests/features/planning/test_radar_rebuy_buy_check_sell_check_and_watch.py": 1,
+   "tests/features/planning/test_run_core_planning_totals_and_locks.py": 2,
+   "tests/features/redact/test_redact_check_and_copy_paths.py": 2,
+   "tests/features/redact/test_redact_close_year_record_paths.py": 1,
+   "tests/features/redact/test_redact_headers_and_copies.py": 1,
+   "tests/features/redact/test_redaction_links_and_child_command_safety.py": 1,
+   "tests/features/reports/test_holdings_export_stats_premium_and_edge_case_views.py": 3,
+   "tests/features/reports/test_holdings_toml_trades_and_arrivals.py": 1,
+   "tests/features/reports/test_report_tools_unusual_inputs.py": 1,
+   "tests/features/run/test_crypto_only_and_empty_shared_exports_runs.py": 2,
+   "tests/features/run/test_every_run_rebuilds_everything.py": 1,
+   "tests/features/run/test_filing_commands_refuse_books_older_than_the_inputs.py": 1,
+   "tests/features/run/test_once_only_warnings_per_command.py": 1,
+   "tests/features/run/test_parser_messages_shown_once.py": 1,
+   "tests/features/run/test_reports_outside_the_table_are_this_runs.py": 2,
+   "tests/features/run/test_run_drops_deleted_inputs_and_strict_flag.py": 1,
+   "tests/features/run/test_stale_books_one_table.py": 3,
+   "tests/features/run/test_stale_parse_cleanup_keeps_what_the_run_did_not_write.py": 1,
+   "tests/features/run/test_sweeps_remove_a_stopped_runs_files_and_move_the_rest_aside.py": 1,
+   "tests/features/run/test_views_warn_on_books_another_taxjson_built.py": 1,
+   "tests/features/run/test_written_folder_linked_out_of_the_project.py": 1,
+   "tests/features/suite/test_planted_rates_and_editable_installs.py": 1,
+   "tests/features/summaries/test_cash_commands_refuse_old_or_missing_events.py": 2,
+   "tests/features/summaries/test_contribution_denied_loss_one_figure_everywhere.py": 1,
+   "tests/features/summaries/test_estimate_capital_gains_dividend_reversal.py": 1,
+   "tests/features/summaries/test_full_history_sees_registered_purchases.py": 4,
+   "tests/features/summaries/test_fx_cash_ledger_takes_send_decisions.py": 1,
+   "tests/features/summaries/test_fx_cash_one_line_refusals.py": 1,
+   "tests/features/summaries/test_gain_columns_one_meaning_and_layout.py": 1,
+   "tests/features/summaries/test_in_kind_move_not_booked_readiness.py": 1,
+   "tests/features/summaries/test_incomplete_summary_cache.py": 1,
+   "tests/features/summaries/test_opening_long_option_in_trade_views.py": 1,
+   "tests/features/summaries/test_sum_unreadable_account_and_estimate_flag_guards.py": 2,
+   "tests/features/summaries/test_withdrawal_in_kind_is_no_trade.py": 1,
+   "tests/features/ticker_map/test_close_year_project_files_and_filed_years.py": 2,
+   "tests/features/ticker_map/test_conditional_map_suggestions.py": 1,
+   "tests/features/ticker_map/test_damaged_journal_state_and_shared_map_encoding.py": 1,
+   "tests/features/ticker_map/test_dated_rename_and_a_later_warrant_exercise.py": 1,
+   "tests/features/ticker_map/test_map_tokens_quotes_and_linked_writes.py": 1,
+   "tests/features/ticker_map/test_renames_view_unadjusted_cost.py": 1,
+   "tests/features/ticker_map/test_scan_stops_asking_about_unrelated_pairs.py": 2,
+   "tests/features/ticker_map/test_ticker_map_chains_and_unused_rules.py": 1,
+   "tests/features/totals/test_leaps_sum_skips_buy_to_close.py": 1,
+   "tests/features/totals/test_printed_totals_and_unreadable_books.py": 2,
+   "tests/features/totals/test_technicals_command.py": 2,
+   "tests/features/totals/test_view_windows_signs_and_scopes.py": 1,
+   "tests/features/transfers/test_crypto_send_gates_arrival_band_and_pool_fee.py": 3,
+   "tests/features/transfers/test_crypto_sends_files_and_transfer_sidecar_shapes.py": 1,
+   "tests/features/transfers/test_opening_writer_safety.py": 1,
+   "tests/features/year_folders/test_build_commands_migrate_history_opening_and_align.py": 5,
+   "tests/features/year_folders/test_canadian_year_end_after_close_year.py": 7,
+   "tests/features/year_folders/test_command_findings_years_corp_and_output.py": 3,
+   "tests/features/year_folders/test_exports_folder_and_holdings_claims.py": 2,
+   "tests/features/year_folders/test_filed_year_shared_exports.py": 2,
+   "tests/features/year_folders/test_shared_exports_layout.py": 1,
+   "tests/features/year_folders/test_shared_holdings_folder.py": 1,
+   "tests/features/year_folders/test_year_folder_links.py": 1,
+   "tests/features/year_folders/test_year_folder_settings.py": 1,
+   "tests/features/year_folders/test_year_folder_toml_edits.py": 1,
+   "tests/features/year_folders/test_years_view.py": 1,
+   "tests/rules/ca/acb/test_blended_wash_sum_notes.py": 1,
+   "tests/rules/ca/acb/test_books_cost_locks_and_unbacked_covers.py": 9,
+   "tests/rules/ca/acb/test_contract_id_ticker_changes_in_a_year_folder.py": 1,
+   "tests/rules/ca/acb/test_cost_unknown_line_after_its_purchase_is_found.py": 1,
+   "tests/rules/ca/acb/test_dated_rename_moves_an_unknown_cost_opening.py": 1,
+   "tests/rules/ca/acb/test_ib_temporary_symbol_map_line.py": 1,
+   "tests/rules/ca/acb/test_ib_temporary_symbols_and_dated_renames.py": 1,
+   "tests/rules/ca/acb/test_missing_history_openings_symbols_and_migration.py": 2,
+   "tests/rules/ca/acb/test_one_pairing_for_arrivals_coin_moves_and_inkind_legs.py": 1,
+   "tests/rules/ca/acb/test_renames_as_dated_events.py": 1,
+   "tests/rules/ca/acb/test_symbol_code_class_designators_and_map_rules.py": 1,
+   "tests/rules/ca/acb/test_symbol_code_kind_read_over_all_descriptions.py": 1,
+   "tests/rules/ca/acb/test_symbol_code_resolution_across_exports.py": 1,
+   "tests/rules/ca/acb/test_unknown_cost_openings_taint_their_pool.py": 1,
+   "tests/rules/ca/amt/test_carryforward_chain.py": 1,
+   "tests/rules/ca/amt/test_carryover_recovery_limit.py": 1,
+   "tests/rules/ca/carry/test_carry_back_after_a_forced_lock.py": 1,
+   "tests/rules/ca/carry/test_carry_back_claim_pending_past_a_lock.py": 1,
+   "tests/rules/ca/carry/test_carry_back_gain_year_can_turn_a_loss.py": 1,
+   "tests/rules/ca/carry/test_carry_back_ledger.py": 2,
+   "tests/rules/ca/carry/test_carry_back_left_out_marks_only_a_move.py": 2,
+   "tests/rules/ca/carry/test_carryover_rebuilt_rows.py": 3,
+   "tests/rules/ca/carry/test_lock_carry_forward_and_back.py": 1,
+   "tests/rules/ca/carry/test_locked_year_applied_losses_and_carry_back_readers.py": 1,
+   "tests/rules/ca/corp/test_spinoff_fraction_sale.py": 1,
+   "tests/rules/ca/crypto/test_crypto_sends_pairing_order_and_hand_prices.py": 1,
+   "tests/rules/ca/crypto/test_send_price_currency_and_coinbase_kraken_fees.py": 1,
+   "tests/rules/ca/date/test_account_name_order_in_recomputes.py": 1,
+   "tests/rules/ca/date/test_missing_history_walks_a_day_as_its_engine_books_it.py": 1,
+   "tests/rules/ca/date/test_no_owner_defaults_zone_leaps_and_province.py": 3,
+   "tests/rules/ca/date/test_run_wrapper_wiring_and_account_order.py": 2,
+   "tests/rules/ca/date/test_surviving_mutant_pins_outside_the_radar.py": 2,
+   "tests/rules/ca/date/test_trade_basis_year_end_sale_in_filing_tools.py": 1,
+   "tests/rules/ca/disp/test_form_export_footing.py": 1,
+   "tests/rules/ca/disp/test_marked_shorts.py": 1,
+   "tests/rules/ca/est/test_minimum_tax_year_t2036.py": 1,
+   "tests/rules/ca/est/test_withholding_per_security.py": 1,
+   "tests/rules/ca/fx/test_foreign_cash_carried_cost_and_same_day_funding.py": 2,
+   "tests/rules/ca/fx/test_foreign_cash_carry_and_damaged_inputs.py": 1,
+   "tests/rules/ca/fx/test_foreign_cash_inputs_read_or_refused.py": 1,
+   "tests/rules/ca/fx/test_foreign_cash_ledger_v2.py": 2,
+   "tests/rules/ca/fx/test_foreign_cash_one_broker_id_two_contents.py": 1,
+   "tests/rules/ca/fx/test_foreign_cash_wallets_rewards_and_move_order.py": 1,
+   "tests/rules/ca/fx/test_futures_buy_total_written_as_cash_out.py": 1,
+   "tests/rules/ca/fx/test_futures_pooled_across_accounts.py": 1,
+   "tests/rules/ca/fx/test_fx_cash_ledger_v2_and_crypto_sends.py": 2,
+   "tests/rules/ca/fx/test_no_hard_coded_rates_spellings_twins_or_dealer_names.py": 1,
+   "tests/rules/ca/inc/test_box18_one_split.py": 4,
+   "tests/rules/ca/inc/test_capital_gains_dividends_box18.py": 2,
+   "tests/rules/ca/inc/test_corporate_distributions_and_settings_forwarded.py": 2,
+   "tests/rules/ca/inc/test_estimate_payment_in_lieu.py": 1,
+   "tests/rules/ca/inkind/test_moves_between_accounts.py": 2,
+   "tests/rules/ca/inst/test_december_instalment_prepayment.py": 1,
+   "tests/rules/ca/open/test_opening_snapshots.py": 3,
+   "tests/rules/ca/open/test_openings_premiums_close_timing_and_roc_cuts.py": 4,
+   "tests/rules/ca/open/test_snapshot_replaces_an_unknown_cost_opening.py": 2,
+   "tests/rules/ca/open/test_written_opening_is_dated_after_the_snapshot.py": 1,
+   "tests/rules/ca/opt/test_close_timing_after_a_grant_timed_lock.py": 1,
+   "tests/rules/ca/opt/test_close_timing_views_keep_each_accounts_premium.py": 1,
+   "tests/rules/ca/opt/test_timing_flags_boundary_amounts_and_expired_longs.py": 1,
+   "tests/rules/ca/plan/test_harvest_reads_the_window_as_of_today.py": 1,
+   "tests/rules/ca/plan/test_planning_views_and_checks_reading_the_books.py": 1,
+   "tests/rules/ca/plan/test_radar_account_scope.py": 1,
+   "tests/rules/ca/plan/test_radar_capacity_calls_and_deadlines.py": 1,
+   "tests/rules/ca/plan/test_radar_per_holder_rule.py": 1,
+   "tests/rules/ca/plan/test_two_listing_calendars_and_full_exit.py": 1,
+   "tests/rules/ca/rpt/test_demo_return_gain_and_wash_explain_note.py": 1,
+   "tests/rules/ca/rpt/test_edge_cases_short_opened_after_day_30.py": 1,
+   "tests/rules/ca/rpt/test_filing_lock_close_year_gates_and_handoff_record.py": 1,
+   "tests/rules/ca/rpt/test_fx_on_cash_ledgers_t1135_cash_and_coinbase_hours.py": 1,
+   "tests/rules/ca/rpt/test_handoff_boundary_amounts_and_other_accounts_sales.py": 1,
+   "tests/rules/ca/rpt/test_planning_checks_harvest_radar_and_option_boundary.py": 3,
+   "tests/rules/ca/rpt/test_premium_cut_reversals_spinoffs_and_expiry_legs.py": 1,
+   "tests/rules/ca/rpt/test_stats_assigned_premium_legs_fees_and_custody_moves.py": 1,
+   "tests/rules/ca/rpt/test_stats_premium_and_denied_loss_after_return_of_capital.py": 1,
+   "tests/rules/ca/rpt/test_stats_put_premium_over_deliveries_and_splits.py": 1,
+   "tests/rules/ca/rpt/test_t1135_cash_in_transit_arrivals_and_income_lines.py": 5,
+   "tests/rules/ca/rpt/test_t1135_cash_on_trade_dates_and_cash_interest.py": 1,
+   "tests/rules/ca/rpt/test_t1135_cash_rows_of_crypto_and_custodian_accounts.py": 1,
+   "tests/rules/ca/rpt/test_t1135_cost_walk_and_report_columns.py": 1,
+   "tests/rules/ca/scan/test_tips_canadian_issuer_listed_only_in_the_us.py": 1,
+   "tests/rules/ca/sl/test_engine_area_denials_locks_and_forms.py": 1,
+   "tests/rules/ca/sl/test_lower_case_map_symbol_is_the_brokers_security.py": 4,
+   "tests/rules/ca/sl/test_share_exchange_in_a_loss_window.py": 1,
+   "tests/rules/ca/sl/test_similar_caveat_and_spinoff_fraction_booked_by_hand.py": 2,
+   "tests/rules/ca/sl/test_split_balance_walk_and_crypto_loss_coverage.py": 1,
+   "tests/rules/ca/slip/test_slip_import_reconcile.py": 1,
+   "tests/rules/ca/slip/test_what_counts_as_return_of_capital.py": 1,
+   "tests/rules/ca/stkdiv/test_stock_dividend_after_the_short_was_covered.py": 1,
+   "tests/rules/ca/stkdiv/test_stock_dividend_on_a_short_in_the_views.py": 1,
+   "tests/rules/ca/xlist/test_broker_journal_needs_no_map_line.py": 2,
+   "tests/rules/ca/xlist/test_listing_read_from_evidence.py": 1,
+   "tests/rules/us/carry/test_claimed_deduction_and_carryover_source.py": 1,
+   "tests/rules/us/corp/test_us_year_end_options_spinoff_lots_futures_and_warrants.py": 2,
+   "tests/rules/us/crypto/test_conversion_fees_and_external_wallet.py": 1,
+   "tests/rules/us/crypto/test_distinct_custodian_accounts.py": 1,
+   "tests/rules/us/date/test_us_engine_dates_sends_and_futures.py": 1,
+   "tests/rules/us/fut/test_futures_carryover_term_split.py": 1,
+   "tests/rules/us/fut/test_section_1256_sixty_forty.py": 2,
+   "tests/rules/us/fut/test_us_futures_buy_total_written_as_cash_out.py": 1,
+   "tests/rules/us/inc/test_dividend_compensation_on_a_short_within_45_days.py": 1,
+   "tests/rules/us/inc/test_short_compensation_capitalized.py": 1,
+   "tests/rules/us/rpt/test_handoff_lots_of_renamed_accounts_and_redescribed_options.py": 1,
+   "tests/rules/us/rpt/test_trading_statistics_and_option_reports.py": 1,
+   "tests/test_account_list.py": 1,
+   "tests/test_arg_conventions.py": 1,
+   "tests/test_blended_taxable.py": 1,
+   "tests/test_cash_cmd.py": 1,
+   "tests/test_ccd_sum.py": 1,
+   "tests/test_check_pii.py": 2,
+   "tests/test_check_tt.py": 1,
+   "tests/test_checklist_items.py": 1,
+   "tests/test_cli_polish.py": 1,
+   "tests/test_command_chaining.py": 1,
+   "tests/test_compare.py": 2,
+   "tests/test_compare_versions.py": 1,
+   "tests/test_config_template.py": 1,
+   "tests/test_crypto_blend.py": 1,
+   "tests/test_deferred_wash.py": 1,
+   "tests/test_elect.py": 2,
+   "tests/test_elections_ux.py": 1,
+   "tests/test_fetch_dispatch.py": 1,
+   "tests/test_filed_year_lock.py": 1,
+   "tests/test_freshness_edges.py": 1,
+   "tests/test_fx_cash.py": 1,
+   "tests/test_gains_all_window.py": 2,
+   "tests/test_generic_layouts.py": 1,
+   "tests/test_golden_views.py": 1,
+   "tests/test_handoff.py": 1,
+   "tests/test_harvest.py": 1,
+   "tests/test_instalments.py": 3,
+   "tests/test_journals_cmd.py": 1,
+   "tests/test_json_outputs.py": 1,
+   "tests/test_list_asof.py": 1,
+   "tests/test_model_result_cli_b.py": 1,
+   "tests/test_model_result_edge.py": 1,
+   "tests/test_opening_cli.py": 3,
+   "tests/test_option_timing_filing.py": 1,
+   "tests/test_output_style.py": 2,
+   "tests/test_pending_elections.py": 1,
+   "tests/test_permutation.py": 1,
+   "tests/test_radar_sidecar.py": 1,
+   "tests/test_record_edges.py": 4,
+   "tests/test_redact_project.py": 2,
+   "tests/test_resolve_gains_files.py": 3,
+   "tests/test_run_end_to_end.py": 1,
+   "tests/test_sanity.py": 2,
+   "tests/test_schedule3_lines.py": 1,
+   "tests/test_security_hardening.py": 1,
+   "tests/test_shares.py": 1,
+   "tests/test_similar.py": 1,
+   "tests/test_slip_audit.py": 1,
+   "tests/test_snapshot.py": 2,
+   "tests/test_staking_cli.py": 1,
+   "tests/test_tax_estimate.py": 2,
+   "tests/test_ticker_map_format.py": 1,
+   "tests/test_transactions_cmd.py": 7,
+   "tests/test_transfer_sidecar.py": 1,
+   "tests/test_wash_checks.py": 1,
+   "tests/test_watch.py": 1,
+   "tests/test_winners.py": 1
+  },
+  "top_level": {
+   "tests": 302
+  }
+ },
+ "max_shell_function_lines": 60,
+ "shell_function_length": {
+  "install.sh::add_copy": [
+   99
+  ],
+  "install.sh::build_env": [
+   107
+  ],
+  "install.sh::switch_default": [
+   126
+  ],
+  "install.sh::upgrade": [
+   89
+  ],
+  "install.sh::upgrade_said": [
+   85
+  ]
+ },
+ "pipefail_grep_q": {},
+ "pipefail_head": {},
+ "parser_edges": {
+  "taxjson.lib.brokerages.generic -> taxjson.engine.readers": {
+   "why": "_check_assign_legs pairs an option ASSIGN leg with its share leg as the engines pair them (pair_assign_legs, assign_direction and the lead and lag days), so the parse refuses a leg the books would read the other way and dates a paired leg as the books will: one pairing, read through the engine's reader surface (TJ-5622). Goes when the pairing moves below both layers, or the engines report the leg they cannot pair."
+  },
+  "taxjson.lib.brokerages.generic -> taxjson.project.toml_io": {
+   "why": "the generic importer reads its mapping file (.toml) with the package's one TOML reader (project/toml_io, step 2e: nowhere else calls the parser), which imports nothing from taxjson. Goes when that reader is a leaf below the layers."
   }
  }
 }

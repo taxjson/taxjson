@@ -11,12 +11,9 @@ same; the raw side must have read rows in every project. The saved
 files go through read_work_doc's row checks first (TestTheFunnel).
 TestTheKeys pins which key each figure reads, which the comparison
 cannot see (both sides read the same key)."""
-import contextlib
-import io
 import json
 import os
 import re
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -24,8 +21,9 @@ from unittest import mock
 
 import _golden
 from _support.view_lock import RawRow
+from _support.cli_inproc import inproc
+from _support.engine_wash_records import rerecord_wash_files
 from taxjson.bin import taxjson_audit as AU
-from taxjson.cli.main import main as tjs_main
 from taxjson.model import money as M
 
 BOOKS = ("demo", "style-canada", "style-usa", "options", "crypto")
@@ -43,15 +41,8 @@ class _Counted(RawRow):
 
 
 def _tjs(root, argv):
-    out, err = io.StringIO(), io.StringIO()
-    code = 0
-    with mock.patch.object(sys, "argv", ["tjs", "-C", str(root), *argv]), \
-            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        try:
-            tjs_main()
-        except SystemExit as e:
-            code = e.code
-    return code, out.getvalue(), err.getvalue()
+    """`tjs -C ROOT ARGV` in this process (_support/cli_inproc)."""
+    return inproc(root, *argv)
 
 
 class TestTheAudit(unittest.TestCase):
@@ -92,6 +83,7 @@ class TestTheFunnel(unittest.TestCase):
             sale = next(t for t in doc["transactions"] if "gain" in t and not t.get("action"))
             sale["gain"] = "abc"
             p.write_text(json.dumps(doc), encoding="utf-8")
+            rerecord_wash_files(work)           # (else a replaced file: TJ-6000)
             seen = []
 
             class _Seen(RawRow):
@@ -131,6 +123,7 @@ class TestTheFunnel(unittest.TestCase):
             doc = json.loads(p.read_text(encoding="utf-8"))
             next(t for t in doc["transactions"] if "gain" in t)["gain"] = "abc"
             p.write_text(json.dumps(doc), encoding="utf-8")
+            rerecord_wash_files(p.parent)       # (else a replaced file: TJ-6000)
             code, out, err = _tjs(root, ["audit"])
             self.assertEqual(code, 2, err)
             self.assertEqual(err.count(p.name), 1, err)
@@ -170,10 +163,107 @@ class TestTheFunnel(unittest.TestCase):
             self.assertEqual({e["account"] for e in j["events"]} & {"crypto"}, set())
             self.assertTrue(j["failed"])
 
+    def test_an_input_read_after_the_walk_stops_the_audit(self):
+        """An input the audit reads after its walk (the crypto book's
+        work/crypto_filled.json, read once the --matched-accounts file is
+        written) that cannot be read stops the audit as any other: exit 2,
+        `--json` keeps its document, the book's accounts `stopped`. It was
+        read as a failed check: `--json` exited 1 with no document (the
+        second review of TJ-5645)."""
+        m = _golden.meta("style-canada")
+        with _golden.project_run("style-canada", m) as (root, env, _r, _b), \
+                mock.patch.dict(os.environ, env, clear=True):
+            root = root / m.get("run_dir", ".")
+            p = root / "work" / "crypto_filled.json"
+            self.assertTrue(p.is_file())
+            p.write_text(p.read_text(encoding="utf-8")[:40], encoding="utf-8")
+            code, out, err = _tjs(root, ["audit", "--json"])
+            self.assertEqual(code, 2, err)
+            j = json.loads(out)
+            self.assertEqual(j["not_audited"], [{"account": "crypto", "reason": "stopped"}])
+            self.assertTrue(j["failed"])
+            code, out, err = _tjs(root, ["audit"])
+            self.assertEqual(code, 2, err)
+            self.assertIn("not audited — crypto: the audit stopped at the error above", err)
+
+    def test_a_failed_check_goes_on_to_the_next_book(self):
+        """A book whose tie-out fails (exit 1, its --matched-accounts file
+        written) is a finding, not a stop: the next book is audited, and
+        none is `stopped` (a stop told by the exit code alone left the
+        crypto book unaudited; the second review of TJ-5645)."""
+        m = _golden.meta("style-canada")
+        with _golden.project_run("style-canada", m) as (root, env, _r, _b), \
+                mock.patch.dict(os.environ, env, clear=True):
+            root = root / m.get("run_dir", ".")
+            p = root / "work" / "margin_gains_wash.json"
+            doc = json.loads(p.read_text(encoding="utf-8"))
+            row = next(t for t in doc["transactions"] if "gain" in t)
+            row["gain"] = float(row["gain"]) + 1000.0
+            p.write_text(json.dumps(doc), encoding="utf-8")
+            code, out, err = _tjs(root, ["audit", "--json"])
+            self.assertEqual(code, 1, err)
+            j = json.loads(out)
+            self.assertTrue(j["failed"])
+            self.assertNotIn("stopped", [n["reason"] for n in j["not_audited"]])
+            self.assertIn("crypto", {e["account"] for e in j["events"]})
+
+    def test_a_crash_after_the_walk_stops_the_audit(self):
+        """taxjson-audit says how it ended in its --matched-accounts file
+        (backlog TJ-5878): a crash after its walk (exit 1, the file written
+        by the walk) is a stop, never a failed check. It was read as one by
+        the file's being there: `--json` exited 1 with no document."""
+        from taxjson.bin import taxjson_audit as TA
+        real = TA.pool_trade_check
+
+        def crash_on_the_crypto_book(events, *a, **k):
+            if any(e.get("account") == "crypto" for e in events):
+                raise RuntimeError("a made-up crash after the walk")
+            return real(events, *a, **k)
+        m = _golden.meta("style-canada")
+        with _golden.project_run("style-canada", m) as (root, env, _r, _b), \
+                mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(TA, "pool_trade_check", crash_on_the_crypto_book):
+            root = root / m.get("run_dir", ".")
+            code, out, err = _tjs(root, ["audit", "--json"])
+            self.assertEqual(code, 1, err)
+            j = json.loads(out)
+            self.assertEqual(j["not_audited"], [{"account": "crypto", "reason": "stopped"}])
+        self.assertEqual(TA.read_matched(Path(root) / "no-such-file"), (None, []))
+
+    def test_a_filter_that_matches_nothing_is_said_in_the_file(self):
+        """No book has a disposition the filter matches: each taxjson-audit
+        says so in its --matched-accounts file (AUDIT_NO_MATCH), quietly, at
+        its own exit 1, and `tjs audit` says it once, exit 1. A private exit
+        code, 3 (the table's "elections required"), said it (backlog
+        TJ-5892): read as "no match" whatever exited 3."""
+        from taxjson.bin import taxjson_audit as TA
+        statuses = []
+        real = TA.write_matched
+
+        def record(path, status, accounts=()):
+            statuses.append(status)
+            real(path, status, accounts)
+        m = _golden.meta("style-canada")
+        with _golden.project_run("style-canada", m) as (root, env, _r, _b), \
+                mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(TA, "write_matched", record):
+            root = root / m.get("run_dir", ".")
+            for argv in (["audit", "ZZQNOMATCH"], ["audit", "ZZQNOMATCH", "--json"]):
+                with self.subTest(argv=argv):
+                    statuses.clear()
+                    code, out, err = _tjs(root, argv)
+                    self.assertEqual(code, 1, err)
+                    self.assertEqual(out.strip(), "")       # (the blank between books)
+                    self.assertEqual(err.count("no disposition matches symbol ZZQNOMATCH"), 1, err)
+                    self.assertGreater(statuses.count(TA.AUDIT_NO_MATCH), 1, statuses)
+                    self.assertNotIn(TA.AUDIT_CHECKED, statuses)
+
     def test_an_ambiguous_transfer(self):
         """The engine's refusal of a transfer in a loss window: one
-        line, exit 2, as main's guard reports every refusal, and the
-        account it left; `--json` adds nothing more (TJ-3008, TJ-3014)."""
+        line, exit 1 (VIEW_REFUSED: the views' one code for a refusal of
+        the walk, as taxjson-explain's; it was main's guard's 2: the second
+        review of TJ-5645), and the account it left; `--json` adds nothing
+        more (TJ-3008, TJ-3014)."""
         from taxjson.engine.rows import AmbiguousTransferDateError
 
         class _Rules:
@@ -187,17 +277,19 @@ class TestTheFunnel(unittest.TestCase):
         with _golden.project_run("options", m) as (root, env, _r, _b), \
                 mock.patch.dict(os.environ, env, clear=True):
             root = root / m.get("run_dir", ".")
-            real = AU.get_tax_rules
+            # (the audit's engine is the run's walk's: lib/pipeline `walk_engine`)
+            from taxjson.lib import pipeline as PL
+            real = PL.get_tax_rules
 
             def rules(country):
                 r = _Rules()
                 r.real = real(country)
                 return r
-            with mock.patch.object(AU, "get_tax_rules", rules):
+            with mock.patch.object(PL, "get_tax_rules", rules):
                 for argv in (["audit"], ["audit", "--json"]):
                     with self.subTest(argv=argv):
                         code, _out, err = _tjs(root, argv)
-                        self.assertEqual(code, 2, err)
+                        self.assertEqual(code, 1, err)
                         self.assertEqual(err, "taxjson-audit: error: a TRANSFER's ARRIVAL date sits in a "
                                               "loss window\ntjs audit: warning: not audited — margin, qt, "
                                               "rbc: the audit stopped at the error above. Fix it, then `tjs "

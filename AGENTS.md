@@ -16,11 +16,11 @@ user's own machine. Python 3.12+, `src/taxjson/`; the CLI is `tjs`.
    look at. Most problems are an input (a missing older export, a transfer
    in, an election not made), not a bug. Say which it is. A command's
    default output is the essentials; `--details` shows the rest.
-2. **`docs/troubleshooting.md`: known problems.** Search it for the exact
-   message text. Each entry says how to **check** it, the cause, the fix,
-   the release that **fixed** it (newer than `tjs --version`: upgrade) and
-   the code; bugs an upgrade fixes stay listed. What an upgrade asks of
-   the user (figures a re-run changes, breaking changes): `docs/upgrading.md`.
+2. **`docs/troubleshooting.md`: known problems.** Search both pages for the exact text, `grep -n 'text'
+   docs/troubleshooting*.md`: an entry fixed by stable or older whose Fix starts with "upgrade" ("upgrade, then" a
+   step too) is one line there (its title), whole in `docs/troubleshooting-history.md`; any other stays whole. Each
+   entry says how to **check** it, the cause, the fix, the release that **fixed** it (newer than `tjs --version`:
+   upgrade) and the code; what an upgrade asks (figures a re-run changes, breaking changes): `docs/upgrading.md`.
 3. **Settings:** `docs/settings.md` (every taxjson.toml key). **Tax
    rules:** `docs/tax-rules.md`; the spec is `tjs tax-logic` (`--ids`).
    Commands: `docs/commands.md`; downloads: `docs/brokers.md`; out of
@@ -55,8 +55,8 @@ IRS guidance and a tax professional.
 ## Changing the code
 
 - **Set up:** `scripts/dev-setup.sh` (venv, editable install, ruff, mypy, the
-  pre-push hook), then `source setup.sh`.
-- **The gate:** `scripts/ci.sh` (lint, types, consistency, tax-rules, PII, architecture,
+  pre-push hook), then `source setup.sh`; the shell stage needs `sudo apt install shellcheck`.
+- **The gate:** `scripts/ci.sh` (lint, types, shell, consistency, tax-rules, PII, architecture,
   suite in parallel, no-extras, fuzzers; `--quick` skips the fuzzers). Read its last
   line for PASS: a pipe hides the exit status. One module: `cd tests && TAXJSON_WIDTH=0
   python -m unittest _hermetic test_x` (the runner's synthetic HOME first). Before pushing, in a fresh `git clone`
@@ -64,7 +64,7 @@ IRS guidance and a tax professional.
   then `python3 -I scripts/kit_checks.py` (CI's `kit-checks` job; a hit is fixed, or
   excepted in `kit-checks.toml` with a reason and an expiry).
 - **Landing and releasing** (`docs/releasing.md`): `origin` is the private dev
-  repo; only the publisher changes the public one, a day after a release tag.
+  repo; only the publisher changes the public one, two to three hours after a release tag (hourly runs, `wait_hours` 1).
   Commit, then `scripts/land.sh` (PII gate, PR, merged on green CI; never
   `--no-verify`). Release: `scripts/release.sh vX.Y.Z --prepare`, then, once
   CI passed, `scripts/release.sh vX.Y.Z`; once published, `scripts/promote.sh`.
@@ -97,14 +97,14 @@ IRS guidance and a tax professional.
 
 ## The knowledge pack
 
-`docs/troubleshooting.md`, `docs/architecture-map.md`, `docs/tax-rules.md`,
-`docs/settings.md` and the user pages above. Keep it true: a fix for a problem
-users can hit adds or updates its troubleshooting entry (Fixed in: `unreleased`;
-the release script fills it in); one that moves a figure or asks something of
-users also goes in `docs/upgrading.md`; moved code updates the map. A code
-reference: `` `path` — `sym1`, `sym2` `` (repo-relative path; each symbol an
-identifier or literal fragment in that file). `tests/test_knowledge_pack.py`
-fails on a missing file or symbol, an unknown `tjs` command, a "Fixed in" that
-is not a CHANGELOG release, or anything that looks like personal data.
-`tests/test_settings_doc.py` fails when a taxjson.toml key, a project-file
-keyword or a tax-logic rule is missing from settings.md or tax-rules.md.
+`docs/troubleshooting.md` (the entries fixed by stable or older whose Fix starts with "upgrade", "upgrade, then"
+a step too, are in `docs/troubleshooting-history.md`: `scripts/release.sh --prepare` moves them,
+`scripts/troubleshooting_history.py`; any other stays whole), `docs/architecture-map.md`, `docs/tax-rules.md`,
+`docs/settings.md` and the user pages above. Keep it true: a fix for a problem users can hit adds or updates its
+troubleshooting entry (Fixed in: `unreleased`; the release script fills it in; one fixed again after it moved
+goes back whole to the main file); one that moves a figure or asks something of users also goes in
+`docs/upgrading.md`; moved code updates the map. A code reference: `` `path` — `sym1`, `sym2` `` (repo-relative
+path; each symbol an identifier or literal fragment in that file). `tests/test_knowledge_pack.py` fails on a
+missing file or symbol, an unknown `tjs` command, a "Fixed in" that is not a CHANGELOG release, or anything that
+looks like personal data. `tests/test_settings_doc.py` fails when a taxjson.toml key, a project-file keyword or a
+tax-logic rule is missing from settings.md or tax-rules.md.

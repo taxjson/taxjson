@@ -2,6 +2,7 @@
   "account": "qt",
   "basis": "wash-adjusted",
   "gains": {
+    "assumed_withholding": [],
     "manual_rows": [],
     "option_fees": {
       "CAD": 3.375
@@ -50,6 +51,7 @@
   },
   "generated_at": "<stamp>",
   "income": {
+    "assumed_withholding": [],
     "interest_paid_totals": {},
     "interest_totals": {},
     "missing_amount": [],

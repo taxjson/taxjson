@@ -15,6 +15,8 @@ from pathlib import Path
 from tax_rules import rule
 from taxjson.rules import ids as R
 import _paths
+from _qa_project import console, flat, tj
+from _support.cli_init_projects import init_single_project
 from _support.rbc_pairing import _rbc_row, _rbc_file, _rbc_pairing
 
 REPO_ROOT = _paths.REPO
@@ -654,6 +656,215 @@ class TestQuestradeSpinoffSymbols(unittest.TestCase):
         self.assertEqual([(e.event_id, e.qty_received) for e in split],
                          [(one[0].event_id, 100.0)], err)
         self.assertNotIn('SKIPPED', err)
+
+
+class TestQuestradeLegsTheStageBooks(unittest.TestCase):
+    """One rule says which rows are a spin-off chain's legs for the parser
+    (which leaves them to the corporate-action stage and says so) and for
+    the stage that books them (`qt_ca_leg`: Action DIS as the parser reads
+    it). A leg under Action DIV, or `dis` in lower case, was announced as
+    booked by the stage, which read Action `DIS` as written alone: its
+    shares were booked by no one, behind a note (backlog TJ-5901). Now a
+    `dis` leg is booked, and a DIV row of a chain's words is UNBOOKED. A
+    leg under Activity Type FX conversion is the stage's too; any other row
+    there that moves units is UNBOOKED, never the conversion's quiet
+    non-event (TJ-5902)."""
+
+    _PARENT = _qt('2025-01-10', 'Buy', 'ZQP.TO', 'ZQP CORP', '400', 'CAD',
+                  'Trades', '20', '-8000')
+    _LEG = ('ZQS SPINCO LTD SPINOFF ON 400 SHS FROM SEC# K000001 ZQP CORP '
+            'REC 03/01/25 PAY 03/05/25')
+
+    def _read(self, action, kind='Dividends', sym='ZQS', leg=None, qty='40',
+              net='0'):
+        """(events, the parse's skip classes, the parse's UNBOOKED lines,
+        the s.86.1 rows of each event at an allocated cost of 1300); the
+        stage's messages in `self.stage_err`."""
+        from taxjson.lib.brokerages.questrade import QuestradeBrokerage
+        from taxjson.lib.corp_actions import resolve_event
+        rows = [self._PARENT, _qt('2025-03-05', action, sym, leg or self._LEG,
+                                  qty, 'CAD', kind, net=net)]
+        with tempfile.TemporaryDirectory() as tmp:
+            evs, self.stage_err = _qt_events(tmp, (_QT_H, rows))
+            parser = QuestradeBrokerage()
+            parser.account_context = QuestradeBrokerage.prepare_files(
+                [Path(tmp) / "qt_0.csv"])
+            txs, err = _quiet(parser.parse_file, Path(tmp) / "qt_0.csv")
+        split = [_quiet(resolve_event, e, 'rollover_s_86_1', 'canada',
+                        {'allocated_acb_cad': 1300.0})[0] for e in evs]
+        unbooked = [ln for ln in err.splitlines() if 'UNBOOKED' in ln]
+        return evs, txs, parser.skip_classes(), unbooked, split
+
+    def _booked_by_the_stage(self, action='DIS', kind='Dividends'):
+        evs, txs, (known, reported, rest), unbooked, split = self._read(action, kind)
+        # The parser books the purchase alone, and says the leg is the stage's.
+        self.assertEqual([t['symbol'] for t in txs], ['ZQP.TO'])
+        self.assertEqual(
+            known, {"DIS corporate-action leg (quantity-bearing; "
+                    "booked by taxjson-corp-actions)": 1})
+        self.assertEqual((reported, rest, unbooked), ({}, {}, []))
+        # The stage books its 40 shares from the parent it holds, and the
+        # s.86.1 election moves 1300 of the parent's cost to them.
+        self.assertEqual(
+            [(e.action_type, e.source_symbol, e.target_symbol, e.qty_received)
+             for e in evs], [('spinoff', 'ZQP.TO', 'ZQS.TO', 40.0)])
+        self.assertNotIn("several listings", self.stage_err)
+        [rows] = split
+        self.assertEqual(
+            sorted((r['action'], r['symbol'], r.get('quantity'), r['net_amount'])
+                   for r in rows),
+            [('ADJUST', 'ZQP.TO', None, -1300.0), ('BUYSELL', 'ZQS.TO', 40.0, 1300.0)])
+
+    @rule(R.CA_CORP_06)
+    def test_a_dis_leg_in_either_case_is_the_stages_and_splits_the_cost(self):
+        for action in ('DIS', 'dis'):
+            with self.subTest(action=action):
+                self._booked_by_the_stage(action)
+
+    @rule(R.CA_CORP_06)
+    def test_a_leg_of_shares_under_any_activity_type_is_the_stages(self):
+        # Under Trades or Transfers the leg's row named the child by the
+        # parent's company: the parent "traded under several listings", the
+        # spin-off came from its SEC# code, and the s.86.1 cost stayed in
+        # both pools (the review of TJ-5901, P1-3). Under FX conversion the
+        # parser called it a conversion's leg while the stage booked it.
+        for kind in ('Other', 'Transfers', 'Trades', 'Corporate actions',
+                     'FX conversion'):
+            with self.subTest(kind=kind):
+                self._booked_by_the_stage('DIS', kind)
+
+    def test_a_leg_under_trades_names_no_listing_of_the_child(self):
+        # The child trades in USD alone; read as a trade, the CAD leg under
+        # Trades gave it a CAD listing too, and the parent's (CAD) then
+        # decided the child's: ZQS.TO, where its own trades are ZQS.US.
+        rows = [self._PARENT,
+                _qt('2025-03-05', 'DIS', 'ZQS', self._LEG, '40', 'CAD', 'Trades'),
+                _qt('2025-03-10', 'Sell', 'ZQS', 'ZQS SPINCO LTD', '-10', 'USD',
+                    'Trades', '5', '50')]
+        with tempfile.TemporaryDirectory() as tmp:
+            evs, err = _qt_events(tmp, (_QT_H, rows))
+        self.assertEqual([e.target_symbol for e in evs], ['ZQS.US'], err)
+
+    def test_a_cash_in_lieu_in_lower_case_is_the_spin_offs(self):
+        # The stage reads the fraction's cash by the parser's rule (`qt_cil_row`).
+        for action in ('CIL', 'cil'):
+            rows = [self._PARENT,
+                    _qt('2025-03-05', 'DIS', 'ZQS', self._LEG, '40', 'CAD',
+                        'Dividends'),
+                    _qt('2025-03-06', action, 'ZQS', 'ZQS SPINCO LTD CASH IN LIEU '
+                        'OF 0.5 SHS', '0', 'CAD', 'Other', net='3.00')]
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as tmp:
+                evs, err = _qt_events(tmp, (_QT_H, rows))
+                self.assertEqual([e.cash_in_lieu for e in evs], [3.0], err)
+
+    def test_a_leg_with_no_symbol_is_unbooked_never_skipped(self):
+        # A chain of no Symbol (its placeholder alone): no one books its 100,
+        # and the stage says so UNBOOKED, with its row key, so `run --strict`
+        # stops; a plain warning in work/*.diag was all (P1-4).
+        evs, txs, (known, _rep, _rest), _unb, _split = self._read('DIS', sym='')
+        self.assertEqual(evs, [])
+        [line] = [ln for ln in self.stage_err.splitlines() if 'UNBOOKED' in ln]
+        self.assertIn('[row=', line)
+        self.assertIn('Questrade DIS chain of 40 units has NO resolvable target symbol', line)
+
+    def test_a_split_or_stock_dividend_in_a_chains_words_is_booked_once(self):
+        # The parser books a split's or stock dividend's row itself (its
+        # branches first): the stage reads no leg there (P2-3).
+        for leg, booked in (
+                ('ZQS SPINOFF ETF STK DIV ON 400 SHS REC 03/01/25 PAY 03/05/25',
+                 ('BUYSELL', 40.0)),
+                ('ZQS SPINOFF ETF STK SPLIT ON 400 SHS', ('SPLIT', 1.1)),
+                ('ZQS INC STOCK DIVIDEND SPINOFF ON 400 SHS FROM SEC# K000001 ZQP '
+                 'CORP REC 03/01/25 PAY 03/05/25', ('BUYSELL', 40.0))):
+            with self.subTest(leg=leg):
+                evs, txs, _c, _unb, _split = self._read('DIS', sym='ZQP.TO', leg=leg)
+                self.assertEqual(evs, [])
+                self.assertEqual([(t['action'], t['quantity']) for t in txs][1:],
+                                 [booked])
+
+    def test_a_leg_with_cash_is_refused_and_one_of_no_units_moves_nothing(self):
+        # P2-4, under Activity Type Other: shares and cash on one leg are
+        # refused, naming the row, as under Dividends (it was UNBOOKED); a leg
+        # with a blank Quantity moves nothing (a skip, as before part 2).
+        from taxjson.lib.brokerages.base import BrokerageParseError
+        with self.assertRaises(BrokerageParseError) as cm:
+            self._read('DIS', 'Other', net='5.00')
+        self.assertIn('qt_0.csv line 3: a DIS row carries both a quantity (40) '
+                      'and cash (5.00', str(cm.exception))
+        evs, txs, (known, reported, rest), unbooked, _s = self._read(
+            'DIS', 'Other', qty='')
+        self.assertEqual((evs, [t['symbol'] for t in txs], reported, unbooked),
+                         ([], ['ZQP.TO'], {}, []))
+
+    def test_a_conversion_rows_units_are_unbooked_and_none_is_the_quiet_non_event(self):
+        # TJ-5902: a row under a conversion's code or Activity Type that
+        # moves units, and is no chain's leg, was the conversion's quiet
+        # non-event: its 40 booked by no one, `run --strict` passing. A
+        # Quantity of 0, or a blank one, stays that non-event; one that is
+        # no number is refused, naming the line, as on any other branch.
+        from taxjson.lib.brokerages.base import BrokerageParseError
+        conv = 'CONVERSION - CAD/USD'
+        for action, kind in (('FXT', 'FX conversion'), ('FXT', 'Other'),
+                             ('', 'FX conversion')):
+            with self.subTest(action=action, kind=kind):
+                evs, txs, (known, reported, rest), unbooked, _s = self._read(
+                    action, kind, sym='ZQP.TO', leg=conv, qty='-40')
+                self.assertEqual((evs, [t['symbol'] for t in txs]), ([], ['ZQP.TO']))
+                self.assertEqual((known, reported, rest),
+                                 ({}, {f"FX conversion ({action or kind}) with units": 1}, {}))
+                [line] = unbooked
+                self.assertIn('[row=', line)
+                self.assertIn(f"action {action or '?'!r} moves -40 ZQP.TO", line)
+                # The units are what is not booked: the row's cash is
+                # still the conversion's (the review of TJ-5902).
+                self.assertIn("an FX conversion moves cash, not units — its units NOT "
+                              "booked (its cash is still read as the conversion's, "
+                              "for `tjs fx-cash`).", line)
+        for qty in ('0', ''):
+            with self.subTest(qty=qty):
+                evs, txs, (known, reported, rest), unbooked, _s = self._read(
+                    'FXT', 'FX conversion', sym='ZQP.TO', leg=conv, qty=qty)
+                self.assertEqual((evs, [t['symbol'] for t in txs]), ([], ['ZQP.TO']))
+                self.assertEqual((known, reported, rest, unbooked),
+                                 ({"FX conversion (FXT)": 1}, {}, {}, []))
+        with self.assertRaises(BrokerageParseError) as cm:
+            self._read('FXT', 'FX conversion', sym='ZQP.TO', leg=conv, qty='abc')
+        self.assertIn("qt_0.csv line 3: Quantity 'abc' is not a number", str(cm.exception))
+
+    def test_a_conversion_row_of_units_stops_strict_and_moves_no_holding(self):
+        # TJ-5902 end to end (`tjs init --single`, the shared builder): the
+        # row is UNBOOKED with its key and `run --strict` stops; the books
+        # hold the 400 bought (nothing books the row's 40).
+        with tempfile.TemporaryDirectory() as d:
+            root = init_single_project(d, keep=("margin",))
+            (root / "inputs" / "margin" / "questrade_2025.csv").write_text(
+                _QT_H + self._PARENT + _qt('2025-03-05', 'FXT', 'ZQP.TO',
+                                           'CONVERSION - CAD/USD', '-40', 'CAD',
+                                           'FX conversion'))
+            strict = tj(root, "run", "--no-input", "--strict", check=False)
+            r = tj(root, "run", "--no-input", check=False)
+            doc = json.loads(tj(root, "list", "margin", "--json", check=False).stdout)
+        self.assertNotEqual(strict.returncode, 0, console(strict))
+        self.assertIn("Warning: UNBOOKED: [row=questrade_2025.csv:3:", console(strict))
+        self.assertIn("--strict: margin: questrade input has event(s) the parser "
+                      "could not book", flat(console(strict)))
+        self.assertEqual(r.returncode, 0, console(r))
+        self.assertEqual({row["symbol"]: row["qty"] for row in doc["rows"]},
+                         {"ZQP.TO": 400})
+
+    @rule(R.CA_CORP_06)
+    def test_a_div_row_of_a_chains_words_is_unbooked_not_dropped(self):
+        evs, txs, (known, reported, rest), unbooked, split = self._read('DIV')
+        # Neither the parser nor the stage books its shares or moves the
+        # parent's cost, and the run says the row is not booked.
+        self.assertEqual([t['symbol'] for t in txs], ['ZQP.TO'])
+        self.assertEqual((evs, split), ([], []))
+        self.assertEqual(
+            (known, reported, rest),
+            ({}, {"spin-off or rights leg under Action DIV — not booked": 1}, {}))
+        [line] = unbooked
+        self.assertIn("DIV moves 40 ZQS with no cash", line)
+        self.assertIn("a spin-off or rights leg under Action DIV, not DIS", line)
 
 
 # ==================================================================== IB

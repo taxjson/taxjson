@@ -3,17 +3,19 @@
 reads (with a note), `--positions` to the year's holdings folder.
 Offline: the downloads are faked."""
 # First: puts the plugin, the core and its test helpers on sys.path.
-import _bootstrap  # noqa: F401
+import _bootstrap
 import io
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 from taxjson_fetch import api as F
 from taxjson_fetch import command as C
+from _questrade_fetch import NUMBER, SESSION, _act
 
 # A synthetic IB statement (section,Header/Data shape) covering 2025.
 _FLEX_2025 = (
@@ -47,15 +49,21 @@ def _request(top: Path, year=2025, shared=True, **kw):
         args=_args(**kw), root=root, work=root / "work", config=_cfg(year),
         accounts=["ib"], say=said.append, json=False, dry_run=False,
         inputs=(top / "inputs") if shared else root / "inputs",
-        holdings=root / "holdings", shared_inputs=shared)
+        holdings=root / "holdings", shared_inputs=shared, shared_write=[].append)
     return req, said
 
 
 class TestSharedInputs(unittest.TestCase):
     def test_download_goes_to_the_shared_inputs_with_a_note(self):
+        """The download is handed back to the core (the request's
+        `shared_write`), which says the one note of a file every year reads,
+        naming the filed years it does not reach; the plugin says none of
+        its own (TJ-5914)."""
         with tempfile.TemporaryDirectory() as td:
             top = Path(td)
             req, said = _request(top)
+            wrote = []
+            req.shared_write = wrote.append
             with mock.patch.object(F, "flex_fetch",
                                    lambda *a, **k: _FLEX_2025.encode()), \
                     redirect_stdout(io.StringIO()), \
@@ -65,8 +73,36 @@ class TestSharedInputs(unittest.TestCase):
                 (top / "inputs" / "ib" / "ib_flex.csv").read_text(),
                 _FLEX_2025)
             self.assertFalse((top / "2025" / "inputs").exists())
-            self.assertTrue(any("apply to every year" in m for m in said),
-                            said)
+            self.assertEqual(wrote, [top / "inputs" / "ib" / "ib_flex.csv"])
+            self.assertFalse(any("every year" in m for m in said), said)
+
+    def test_a_dry_run_writes_nothing_and_names_the_folder(self):
+        """A dry run writes nothing, so it hands nothing back; its own line
+        says the statement would go to the folder every year reads
+        (TJ-5914)."""
+        with tempfile.TemporaryDirectory() as td:
+            top = Path(td)
+            req, said = _request(top, dry_run=True)
+            wrote = []
+            req.shared_write = wrote.append
+            with mock.patch.object(F, "flex_fetch",
+                                   lambda *a, **k: _FLEX_2025.encode()), \
+                    redirect_stdout(io.StringIO()), \
+                    redirect_stderr(io.StringIO()):
+                C.run(req)
+            self.assertFalse((top / "inputs" / "ib" / "ib_flex.csv").exists())
+            self.assertEqual(wrote, [])
+            self.assertIn("in the exports folder every year's project shares: "
+                          "../inputs/ib/ib_flex.csv",
+                          next(m for m in said if "would write" in m))
+            # (a single-folder project's dry run: the file alone, as before)
+            req, said = _request(top / "own", shared=False, dry_run=True)
+            with mock.patch.object(F, "flex_fetch",
+                                   lambda *a, **k: _FLEX_2025.encode()), \
+                    redirect_stdout(io.StringIO()), \
+                    redirect_stderr(io.StringIO()):
+                C.run(req)
+            self.assertFalse(any("every year" in m for m in said), said)
 
     def test_an_older_core_without_the_fields_writes_root_inputs(self):
         with tempfile.TemporaryDirectory() as td:
@@ -110,6 +146,158 @@ class TestSharedInputs(unittest.TestCase):
         self.assertEqual(C._flex_lost_dates(dated, _FLEX_2025, 2025,
                                             every_year=True),
                          ["2024-06-03"])
+
+
+class TestQuestradeHandBack(unittest.TestCase):
+    """The Questrade download (`command.py` `_run_locked`, its merged CSV)
+    goes to the shared inputs and is handed back to the core (`_wrote`: the
+    request's `shared_write`), which says the one note; a dry run writes
+    nothing and hands nothing back, its own line naming the folder
+    (TJ-5914)."""
+
+    def setUp(self):
+        # The plugin under test is this tree's (packages/taxjson-fetch/src
+        # first on PYTHONPATH, as scripts/ci.sh's fetch-plugin stage runs
+        # it): a developer's installed copy lacks the hand-back.
+        self.assertTrue(Path(C.__file__).resolve().is_relative_to(_bootstrap.PLUGIN_SRC),
+                        f"the plugin imported is {C.__file__}, not this tree's "
+                        f"{_bootstrap.PLUGIN_SRC}: put its src first on PYTHONPATH")
+
+    def _fetch(self, top: Path, **kw):
+        root = top / "2025"
+        root.mkdir(parents=True, exist_ok=True)
+        said, wrote = [], []
+        args = dict(refresh_token="", dry_run=False, days=None, year=None,
+                    from_date="2025-06-01", positions=False, trim_overlap=False)
+        args.update(kw)
+        req = SimpleNamespace(
+            args=SimpleNamespace(**args), root=root, work=root / "work",
+            config={"settings": {"year": 2025, "country": "canada"},
+                    "accounts": {"margin": {"type": "taxable",
+                                            "brokerage": "questrade",
+                                            "account": NUMBER}}},
+            accounts=["margin"], say=said.append, json=False,
+            dry_run=args["dry_run"], inputs=top / "inputs",
+            holdings=root / "holdings", shared_inputs=True,
+            shared_write=wrote.append)
+        acts = [_act("2025-06-02", "2025-06-03", 10, 10)]
+        with mock.patch.object(C, "_qt_open_session",
+                               return_value=(dict(SESSION), "x")), \
+                mock.patch.object(F, "qt_activities", return_value=acts), \
+                mock.patch.object(F, "qt_window",
+                                  return_value=(date(2025, 6, 1),
+                                                date(2025, 6, 30))), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            C.run(req)
+        return said, wrote
+
+    def test_the_merged_csv_is_handed_back(self):
+        with tempfile.TemporaryDirectory() as td:
+            top = Path(td)
+            said, wrote = self._fetch(top)
+            out = top / "inputs" / "margin" / "questrade_2025.csv"
+            self.assertTrue(out.is_file())
+            self.assertFalse((top / "2025" / "inputs").exists())
+            self.assertEqual(wrote, [out])
+            self.assertFalse(any("every year" in m for m in said), said)
+
+    def test_a_dry_run_hands_nothing_back(self):
+        with tempfile.TemporaryDirectory() as td:
+            top = Path(td)
+            said, wrote = self._fetch(top, dry_run=True)
+            self.assertFalse((top / "inputs" / "margin" / "questrade_2025.csv").exists())
+            self.assertEqual(wrote, [])
+            self.assertIn("  would add 1 row(s) to questrade_2025.csv (1 activities "
+                          "downloaded), in the exports folder every year's project "
+                          "shares: ../inputs/margin/questrade_2025.csv", said)
+
+    # `--trim-overlap` rewrites a manual Questrade export beside the
+    # download, in the shared folder a file every open year reads: it is
+    # handed back to the core as the download is (`_wrote`), which says the
+    # one note; nothing trimmed, nothing handed back. A dry run writes
+    # nothing: its line says the trim it would make, naming the folder as
+    # the other dry runs do, or why it would make none (TJ-5933).
+    WOULD = ("  would trim 1 row(s) of manual.csv inside the fetched window (the "
+             "original kept as a .bak), in the exports folder every year's project "
+             "shares: ../inputs/margin/manual.csv")
+
+    def _manual(self, top: Path, description: str = "SYNTHETIC CORP") -> Path:
+        """A manual export of the download's purchase (inside the window),
+        its Description cell `description` (written as it is)."""
+        folder = top / "inputs" / "margin"
+        folder.mkdir(parents=True, exist_ok=True)
+        text = F.qt_to_csv([_act("2025-06-02", "2025-06-03", 10, 10)],
+                           NUMBER).replace(",API\n", ",Margin\n")
+        (folder / "manual.csv").write_text(text.replace("SYNTHETIC CORP", description))
+        return folder / "manual.csv"
+
+    def test_the_trimmed_export_is_handed_back(self):
+        with tempfile.TemporaryDirectory() as td:
+            top = Path(td)
+            manual = self._manual(top)
+            said, wrote = self._fetch(top, trim_overlap=True)
+            out = top / "inputs" / "margin" / "questrade_2025.csv"
+            self.assertIn("  manual.csv: trimmed 1 row(s) inside the fetched window "
+                          "(original kept as manual.csv.bak)", said)
+            self.assertEqual(wrote, [out, manual])
+            self.assertTrue((manual.parent / "manual.csv.bak").is_file())
+            # Fetched again: nothing left to trim, only the download handed back.
+            said, wrote = self._fetch(top, trim_overlap=True)
+            self.assertEqual(wrote, [out])
+
+    def test_an_export_the_trim_leaves_as_it_was_is_not_handed_back(self):
+        # (counted as overlapping, but no row of it removed: not rewritten,
+        # no backup made)
+        with tempfile.TemporaryDirectory() as td:
+            top = Path(td)
+            manual = self._manual(top)
+            text = manual.read_text().replace("2025-06-02", "2024-06-02")
+            manual.write_text(text)
+            with mock.patch.object(C, "_qt_window_overlap", return_value=[(manual, 1)]):
+                said, wrote = self._fetch(top, trim_overlap=True)
+            self.assertTrue(any(m.startswith("  manual.csv: trimmed 0 row(s) inside the "
+                                             "fetched window") for m in said), said)
+            self.assertEqual(wrote, [top / "inputs" / "margin" / "questrade_2025.csv"])
+            self.assertEqual(manual.read_text(), text)
+            self.assertEqual(sorted(p.name for p in manual.parent.iterdir()),
+                             ["manual.csv", "questrade_2025.csv"])
+
+    def test_a_dry_run_names_the_folder_of_the_file_it_would_trim(self):
+        with tempfile.TemporaryDirectory() as td:
+            top = Path(td)
+            manual = self._manual(top)
+            before = manual.read_bytes()
+            said, wrote = self._fetch(top, trim_overlap=True, dry_run=True)
+            self.assertEqual(wrote, [])
+            self.assertIn(self.WOULD, said)
+            self.assertEqual(manual.read_bytes(), before)
+            self.assertFalse((manual.parent / "manual.csv.bak").exists())
+            # Without --trim-overlap: the note naming the flag, as before.
+            said, _wrote = self._fetch(top, dry_run=True)
+            self.assertIn("  note: manual.csv has 1 row(s) inside the window "
+                          "(see --trim-overlap)", said)
+            self.assertNotIn(self.WOULD, said)
+
+    def test_a_dry_run_says_why_it_would_trim_nothing(self):
+        # (the refusals of the real trim: a record over several lines, a
+        # download holding an activity the parser cannot read)
+        with tempfile.TemporaryDirectory() as td:
+            top = Path(td)
+            manual = self._manual(top, description='"SYNTHETIC\nCORP"')
+            said, wrote = self._fetch(top, trim_overlap=True, dry_run=True)
+            self.assertEqual(wrote, [])
+            self.assertIn("  manual.csv: record 2 spans several lines (an unbalanced "
+                          "quote?) — not trimmed; fix the file by hand", said)
+            self.assertFalse(any("would trim" in m for m in said), said)
+            self.assertFalse((manual.parent / "manual.csv.bak").exists())
+        with tempfile.TemporaryDirectory() as td:
+            top = Path(td)
+            self._manual(top)
+            with mock.patch.object(F, "qt_unusable_activities",
+                                   return_value=["a synthetic activity"]):
+                said, _wrote = self._fetch(top, trim_overlap=True, dry_run=True)
+            self.assertIn("  manual.csv: would not be trimmed — 1 downloaded activity "
+                          "cannot be read: a synthetic activity", said)
 
 
 class TestPositionsIntoHoldings(unittest.TestCase):

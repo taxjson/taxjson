@@ -13,10 +13,10 @@ from datetime import date, timedelta
 from pathlib import Path
 
 from _qa_project import tj
-from _support.planning_toml import _toml
+from _support.planning_toml import _toml, _year_of
 from _support.ca_edge_analysis import _edge, _t
 from _support.planning_harvest_quotes import _quotes
-from _support.planning_harvest_today import _harvest_project, _harvestable, _sales_today
+from _support.planning_harvest_today import _harvest_project, _harvestable, _sales_on
 from _support.planning_radar import _radar, _row
 
 from taxjson.bin.taxjson_harvest import (_registered_age_out,
@@ -311,11 +311,12 @@ class TestHarvestRegisteredCall(unittest.TestCase):
         yy = (date.today().year + 1) % 100
         return f"ZZSYN{yy}1218C00010000.TO"
 
-    def _books(self, sold_today=False, call_days=5, reg_shares=""):
+    def _books(self, sold=None, call_days=5, reg_shares=""):
+        """`sold`: the date of a second sale in margin (none when None)."""
         margin = (f"BUYSELL {_d(150)} 10:00:00 ZZSYN.TO 200 CAD 20 4000 0\n"
                   f"BUYSELL {_d(10)} 10:00:00 ZZSYN.TO -100 CAD 10 1000 0\n")
-        if sold_today:
-            margin += f"BUYSELL {_d(0)} 10:00:00 ZZSYN.TO -100 CAD 10 1000 0\n"
+        if sold:
+            margin += f"BUYSELL {sold} 10:00:00 ZZSYN.TO -100 CAD 10 1000 0\n"
         return {"margin": margin,
                 "registered": (f"BUYSELL {_d(call_days)} 10:00:00 "
                                f"{self._call()} 1 CAD 2 200 0\n" + reg_shares)}
@@ -332,9 +333,9 @@ class TestHarvestRegisteredCall(unittest.TestCase):
 
     def test_tj1177_the_engine_agrees_on_the_actual_sale(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = _harvest_project(tmp, self._ACC,
-                                    self._books(sold_today=True))
-            (sale,) = _sales_today(root, "margin")
+            sold = _d(0)
+            root = _harvest_project(tmp, self._ACC, self._books(sold=sold))
+            (sale,) = _sales_on(root, "margin", sold)
         self.assertAlmostEqual(sale["permanently_disallowed"], 1000.0)
 
     def test_tj1177_a_later_share_buy_decides_when_both(self):
@@ -383,13 +384,17 @@ class TestHarvestRegisteredPerAccount(unittest.TestCase):
     _ACC = {"margin": "taxable", "margin2": "taxable",
             "registered": "sheltered"}
 
-    def _books(self, reg=5, m2_today=False, m1_today=False):
+    def _books(self, reg=5, m2_sold=None, m1_sold=None):
+        """`m1_sold` / `m2_sold`: the date of a sale in margin / margin2
+        (none when None)."""
         m1 = (f"BUYSELL {_d(150)} 10:00:00 ZZSYN.TO 20 CAD 20 400 0\n"
               f"BUYSELL {_d(10)} 10:00:00 ZZSYN.TO -10 CAD 10 100 0\n")
         m2 = f"BUYSELL {_d(150)} 10:00:00 ZZSYN.TO 10 CAD 20 200 0\n"
-        today = f"BUYSELL {_d(0)} 10:00:00 ZZSYN.TO -10 CAD 10 100 0\n"
-        return {"margin": m1 + (today if m1_today else ""),
-                "margin2": m2 + (today if m2_today else ""),
+
+        def sale(day):
+            return f"BUYSELL {day} 10:00:00 ZZSYN.TO -10 CAD 10 100 0\n" if day else ""
+        return {"margin": m1 + sale(m1_sold),
+                "margin2": m2 + sale(m2_sold),
                 "registered": f"BUYSELL {_d(5)} 10:00:00 ZZSYN.TO {reg} CAD "
                               f"10 {10 * reg} 0\n"}
 
@@ -409,11 +414,11 @@ class TestHarvestRegisteredPerAccount(unittest.TestCase):
         self.assertAlmostEqual(h["30d"], 200.0)
 
     def test_tj1242_the_engine_agrees_on_each_sale(self):
-        for kw, acct in (({"m1_today": True}, "margin"),
-                         ({"m2_today": True}, "margin2")):
+        for key, acct in (("m1_sold", "margin"), ("m2_sold", "margin2")):
             with self.subTest(acct=acct), tempfile.TemporaryDirectory() as tmp:
-                root = _harvest_project(tmp, self._ACC, self._books(5, **kw))
-                (sale,) = _sales_today(root, acct)
+                sold = _d(0)
+                root = _harvest_project(tmp, self._ACC, self._books(5, **{key: sold}))
+                (sale,) = _sales_on(root, acct, sold)
                 self.assertAlmostEqual(sale["permanently_disallowed"], 50.0)
                 self.assertAlmostEqual(sale["gain"], -50.0)
 
@@ -495,7 +500,11 @@ class TestOptionShareLevelAlias(unittest.TestCase):
         syn = f"SYN{ex}P00001000{suffix}"
         alt = f"ALT{ex}P00001000{suffix}"
         root = Path(tmp)
-        (root / "taxjson.toml").write_text(_toml(country))
+        # The year the loss sale nine days back counts in: its last loss
+        # is "this tax year's" (on 1 January it was the year before's:
+        # backlog TJ-5629).
+        (root / "taxjson.toml").write_text(_toml(
+            country, year=_year_of(_d(9), country, cur, is_option=True)))
         (root / "ticker.map").write_text(
             map_line if map_line is not None
             else f"GLOBAL SYN{suffix} ALT{suffix}\n")

@@ -40,7 +40,7 @@ def compute(rows, country="canada", **kwargs):
     err = io.StringIO()
     with contextlib.redirect_stderr(err):
         result = run_gains(rows, req=GainsRequest(country=country, year=2025,
-                          taxable=True, phantom_hint=False, **kwargs))
+                          taxable=True, phantom_hint=False, **kwargs), unconverged='caller')
     return result, err.getvalue()
 
 

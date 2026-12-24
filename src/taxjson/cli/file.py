@@ -1,14 +1,11 @@
 """The Before you file commands: form-export, t1135, carryover, option-boundary, close-year, check-filed, handoff (the slip ones: cli/slips.py; gains-cra: cli/gains_filing.py)."""
 import argparse
 import contextlib
-import hashlib
 import re
-import secrets
-import shutil
 import sys
 from datetime import date as date_cls
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from taxjson.project.accounts import AccountSettings, account_of, accounts_of, estimate_of
 from taxjson.project.settings import Settings, settings_of
@@ -16,8 +13,10 @@ from taxjson.lib import holdings_freeze as _HF
 from taxjson.lib import project_layout as _PL
 from taxjson.lib.command_log import ask as _ask
 from taxjson.lib.cli_diag import note, tax_year as _tax_year_arg
-from taxjson.lib.pipeline import income_dating_flags, option_timing_flags
+from taxjson.lib.engine_flags import engine_flags
+from taxjson.lib.pipeline import SolverNotConverged
 from taxjson.lib.carry_back import SPLIT_ATTENTION
+from taxjson.lib.fingerprint_record import SOLVER_NOT_CONVERGED_FIX, solver_not_converged
 from taxjson.lib.in_kind import in_kind_unbooked
 from taxjson.lib.report_fmt import fmt_money
 from taxjson.lib.out import Doc
@@ -26,26 +25,33 @@ from taxjson.lib.write_step import WriteStep
 from taxjson.model import money as M
 
 from taxjson.cli.checklist_run import checklist_run_helpers, default_run_sub
-from taxjson.cli.common import (
-    _accounts_skipped_for_no_inputs, _artifact_year_mismatch,
-    _box18_split, _carried_back_to, _carry_back, _child_error, _claims_back,
+from taxjson.cli.books_checks import (
+    _artifact_year_mismatch, _books_older_than_inputs, _refusal_lines,
+    _refuse_books_older_than_inputs,
+    _refuse_cash_older_than_inputs, _refuse_other_country_books,
+    _run_state_problems, STALE_HEADLINE, _warn_artifact_year, _warn_run_state,
+    note_books,
+)
+from taxjson.lib.run_problems import has_kind, kinds
+from taxjson.cli.carry_ledger import (
+    _carried_back_to, _carry_back, _carryover_main, _claims_back,
     _gain_left_out, _stop_on_incomplete_split,
-    _carried_in, _stale_opening, _typed_opening,
-    _FROZEN_NOTE_PREFIX, _ledger_amount, _ledger_doc, LedgerUnavailable,
-    _relay_child_stderr,
-    _load_json_or_die, _books_older_than_inputs, _refuse_books_older_than_inputs,
-    _refuse_cash_older_than_inputs,
-    _run_state_problems, _RUN_UNFINISHED, _self_cmd, _unanswered_covers,
-    _uncovered_sales, _warn_artifact_year,
-    _warn_run_state, _year_dir_arg,
+    _return_row_totals, _stale_opening, _typed_opening,
+    _ledger_amount, _ledger_doc, LedgerUnavailable,
+)
+from taxjson.cli.common import (
+    _accounts_skipped_for_no_inputs, _load_json_or_die, _unanswered_covers,
+    _uncovered_sales, _year_dir_arg, relay_messages,
+)
+from taxjson.cli.freeze import (
+    _frozen_summary, _frozen_with_books, _gitignore_hides_filed_reports,
+    _keep_filed_reports, _thaw_partial_freeze,
 )
 from taxjson.pipeline import run_state
-from taxjson.pipeline.config import (
-    _config_shown, _country, _read_config_text, load_config,
-)
+from taxjson.pipeline.config import _country, load_config
 from taxjson.pipeline.diagnostics import _count_noun
 from taxjson.pipeline.inputs import (
-    _base, _loss_override_flags, _normalize_country, _tax_date,
+    _base, _normalize_country, _tax_date,
 )
 from taxjson.pipeline.messages import (
     _cmd_prog, _details, _die, _die_input, _PROG, _say, _step,
@@ -55,10 +61,13 @@ from taxjson.pipeline.run import (
     _check_filed_years, _filed_run_gains, _fx_cash_ledger_choice,
     _fx_cash_v2_doc, _grant_since_warning, _lock_missing_year,
 )
-from taxjson.pipeline.sanity import _has_inputs, _json_out, _print_report_table
+from taxjson.pipeline.sanity import _has_inputs, _print_report_table
+from taxjson.lib.json_contract import said_by
+from taxjson.lib.json_out import json_out
 from taxjson.pipeline.stages import (
     _missing_history_arg, _read_work_doc, _tax_date_basis,
 )
+from taxjson.lib.exit_codes import EXIT_FAILURE, EXIT_INPUT
 
 # The reports' print() calls (PLAN step 15), close-year's too: the ops of a
 # live exact Doc, `Doc(exact=True, width_=0, live=True)`, each printed when
@@ -336,7 +345,7 @@ def cmd_option_boundary(args: argparse.Namespace) -> None:
     amend = [r for r in rows if r["action"].startswith("T1-ADJ")]
     attention = [r for r in rows if r.get("attention")]
     if getattr(args, "json", False):
-        _json_out({"year": year, "timing": timing, "since": since,
+        json_out({"year": year, "timing": timing, "since": since,
                    "since_explicit": settings.option_grant_timing_since not in (None, ""),
                    # The grant-timing warning above was given (the run's
                    # gate: a written option in the books) — what the
@@ -347,7 +356,7 @@ def cmd_option_boundary(args: argparse.Namespace) -> None:
                                      sorted(partial_locks.items())},
                    "rows": rows,
                    "amend": len(amend), "attention": len(attention),
-                   "missing_books": missing}, schema="option-boundary")
+                   "missing_books": missing}, schema="option-boundary", said=said_by(args))
         return
     _option_boundary_text(_out, year, args, timing, since, partial_locks, filed_years, rows,
                           attention, amend)
@@ -434,7 +443,7 @@ def cmd_t1135(args: argparse.Namespace) -> None:
     _warn_artifact_year(
         {Path(g).name.rsplit("_gains", 1)[0]: Path(g)
          for g in gains_argv[1::2]}, year)
-    _warn_run_state(root, cfg)
+    note_books(args, _warn_run_state(root, cfg))
 
     argv += ["--year", str(year), "--base-currency", base_currency,
              # S052-10: the gain join and the cost walk follow the
@@ -454,29 +463,29 @@ def cmd_t1135(args: argparse.Namespace) -> None:
     if t1135_map.is_file():
         argv += ["--map", str(t1135_map)]
     elif t1135_map.is_symlink() or t1135_map.exists():
-        _die(f"cannot read {t1135_map.name} (a broken link or not a "
-             f"file)",
-             "Fix or remove it; its T1135 country overrides change the "
-             "verdict.")
-    # The same missing-history openings the gains stage applies (R1-321):
-    # without them a position bought before the data read as a short that
-    # later real buys covered at zero cost.
-    mh_file = _missing_history_arg(root)
-    if mh_file is not None:
-        argv += ["--incomplete-history", str(mh_file)]
+        # An input that cannot be read, exit 2 (backlog TJ-6005): the
+        # project check refuses a dangling link and a folder before it,
+        # so a named pipe or a device node comes here.
+        _die_input(f"cannot read {t1135_map.name} (a broken link or not a "
+                   f"file)",
+                   "Fix or remove it; its T1135 country overrides change the "
+                   "verdict.")
     # The full-history superficial-loss pass (S008-07) sees what the
-    # pipeline's wash pass sees: the registered accounts as context and
-    # the project's written-option timing.
+    # pipeline's wash pass sees: the registered accounts as context...
     sheltered_base = cache / "sheltered_base.json"
     if sheltered_base.exists():
         argv += ["--sheltered", str(sheltered_base)]
-    argv += option_timing_flags(settings)
-    # ...and its income dating: a listed corporation's ROC on its pay
-    # date in that pass (audit A2-0339).
-    argv += income_dating_flags(settings)
-    # ...and the filing positions the books took (.tt ALLOWLOSS): no ACB
-    # addition for them.
-    argv += _loss_override_flags(cache)
+    # ...and the run's flags (lib/engine_flags `engine_flags`, the one builder):
+    # the project's written-option timing; its income dating (a listed
+    # corporation's ROC on its pay date in that pass, audit A2-0339); the
+    # filing positions the books took (.tt ALLOWLOSS: no ACB addition for
+    # them); and the missing-history openings the gains stage applies
+    # (R1-321: without them a position bought before the data read as a
+    # short that later real buys covered at zero cost). `account=None`: the
+    # taxable books together, the form's own walk; nothing else left out (a
+    # Canadian project has no filed-year flags).
+    argv += engine_flags(settings, None, root=root, cache=cache,
+                         mh=_missing_history_arg(root))
     if args.json:
         argv.append("--json")
     if not _details(args) and not getattr(args, "json", False):
@@ -489,20 +498,20 @@ def cmd_t1135(args: argparse.Namespace) -> None:
     # backlog TJ-0454, TJ-0609).
     cash_doc = _t1135_cash_doc(root, cache, cfg, settings)
     if cash_doc is None:
-        raise SystemExit(taxjson_t1135.main(argv))
+        raise SystemExit(taxjson_t1135.main(argv, said=said_by(args)))
     import json as _json
     import tempfile
     with tempfile.TemporaryDirectory(prefix="taxjson-t1135-") as td:
         cash_file = Path(td) / "cash.json"
         _write_atomic(cash_file, _json.dumps(cash_doc), encoding="utf-8")
-        rc = taxjson_t1135.main(argv + ["--cash", str(cash_file)])
+        rc = taxjson_t1135.main(argv + ["--cash", str(cash_file)], said=said_by(args))
     raise SystemExit(rc)
 
 
 def _refuse_t1135_books(root: Path, cfg: Dict[str, Any], year: int) -> None:
     """Exit 1 before `tjs t1135` prints anything from books a full `tjs run`
     did not build from the inputs as they are now, as close-year refuses
-    them (cli/common `_refuse_books_older_than_inputs`), or, where it counts
+    them (cli/books_checks `_refuse_books_older_than_inputs`), or, where it counts
     cash held outside Canada, from cash events missing or not the run's
     (`_refuse_cash_older_than_inputs`). The T1135 test is a filing figure.
     Owner decision 2026-11-18: refuse, as the filing commands do (backlog
@@ -564,162 +573,14 @@ def _t1135_cash_doc(root: Path, cache: Path, cfg: Dict[str, Any],
                        stablecoins=stable, basis=basis)
 
 
-def _box18_by_year(root: Path, accounts) -> Dict[int, float]:
-    """{tax year: T5 box 18 capital-gains dividends} named in
-    [[capital_gains_dividends]], in the base currency, from the split the
-    estimate takes (lib/cg_dividends.box18_split): a base book that is
-    missing or cannot be read stops carryover and close-year, exit 2, as
-    it stops the estimate — a missing one was skipped without a word
-    (backlog TJ-0641, TJ-0645, TJ-5621). {} without the map."""
-    split = _box18_split(root, accounts=accounts, base=True)
-    return split.by_year() if split else {}
-
-
 def cmd_carryover(args: argparse.Namespace) -> None:
     """`tjs carryover`: multi-year capital-loss carryforward/carryback
-    ledger over all taxable accounts' full-history books. Passes the
-    combined sheltered book for wash-window context and the project's
-    .tt OPENING cost=unknown lines when present. taxjson.toml's [carryover] claimed
-    (`claimed = { 2023 = 4000.00 }`) folds in what was actually claimed
-    on filed returns."""
-    from taxjson.bin import taxjson_carryover
-
-    root = Path(args.dir).resolve()
-    cache = root / "work"
-    cfg = load_config(root)
-    settings = settings_of(cfg)
-
-    taxable = [n for n, c in accounts_of(cfg).items()
-               if c.taxable]
-    if not taxable:
-        _die("no taxable accounts in taxjson.toml")
-    _acct_cfg = accounts_of(cfg)
-    base_argv: List[str] = []
-    crypto_argv: List[str] = []
-    missing: List[str] = []
-    for name in taxable:          # taxjson.toml order (CA-DATE-14)
-        base = cache / f"{name}_base.json"
-        if not base.exists():
-            missing.append(name)
-        elif account_of(_acct_cfg, name).crypto:
-            crypto_argv += ["--crypto", str(base)]
-        else:
-            base_argv.append(str(base))
-    # An account the last run skipped for having no inputs has no books
-    # to miss — the warning fired for the scaffold's empty `crypto`
-    # account on every carryover (R1-264), unlike t1135 and the rest.
-    missing = [n for n in missing
-               if n not in _accounts_skipped_for_no_inputs(root)]
-    if missing:
-        from taxjson.lib.out import warn as _warn
-        _warn(f"no base file for taxable account(s) {', '.join(missing)}",
-              prog="tjs carryover",
-              details=["Run `tjs run` first; those years' nets will "
-                       "be incomplete."], whole=True)
-    if not base_argv and not crypto_argv:
-        _die("no taxable base files in work/", "Run `tjs run` first.")
-    # A crypto-only project passes its books as --crypto only: fed as
-    # positional FILEs they lost the US no-wash pass (US-WASH-13; audit
-    # A2-0146, A2-0411, A2-0412).
-
-    argv = base_argv + crypto_argv + [
-        a for n in missing for a in ("--missing-book", n)] + [
-        "--country", _country(settings),
-        "--base-currency", str(_base(settings)),
-        # The same year attribution as run / close-year (R1-192).
-        "--tax-date", _tax_date_basis(settings),
-    ] + option_timing_flags(settings)       # same timing as the returns
-    # ...and the same income dating: a listed corporation's ROC on its
-    # pay date (audit A2-0123, A2-0339, A2-0341, A2-1141).
-    argv += income_dating_flags(settings)
-    argv += _loss_override_flags(cache)     # .tt ALLOWLOSS positions
-    if settings.year is not None:
-        # Rows before the project year are flagged as possibly partial.
-        argv += ["--project-year", str(int(settings.year))]
-    sheltered_base = cache / "sheltered_base.json"
-    if sheltered_base.exists():
-        argv += ["--sheltered", str(sheltered_base)]
-    mh_file = _missing_history_arg(root)
-    if mh_file is not None:
-        argv += ["--incomplete-history", str(mh_file)]
-    # [carryover] claimed (taxjson.toml): the losses actually applied
-    # on filed returns (checked with the rest of the config).
-    from taxjson.lib.project_tables import claimed_losses
-    for _y, _amt in sorted(claimed_losses(cfg)[0].items()):
-        argv += ["--claimed-year", f"{_y}={_amt!r}"]
-    if _country(settings) == "canada":
-        # A total, or by the year it went to (YEAR:TARGET=AMOUNT; TJ-4882).
-        from taxjson.lib.project_tables import carried_back_entries
-        _backs, _to, _ = carried_back_entries(cfg)
-        for _y, _amt in sorted(_backs.items()):
-            argv += [a for _t, _a in sorted(_to.get(_y, {}).items())
-                     for a in ("--carried-back-year", f"{_y}:{_t}={_a!r}")] or [
-                "--carried-back-year", f"{_y}={_amt!r}"]
-    argv.append("--claims-in-project")      # the notes name the toml
-    # Each filed-year lock — this project's filed/<year>.json and the
-    # prior_year_record lock of the per-year layout (A2-0338, A2-0121):
-    # a year before the project year takes what the lock says was
-    # filed; a later one is compared (S047-21, S048-20). An unreadable
-    # lock is named, never skipped (A2-0336).
-    from taxjson.lib import filed_locks
-    try:
-        _locks = filed_locks.project_locks(root, settings)
-    except filed_locks.PriorRecordError as e:
-        _die(str(e))
-    if _country(settings) == "canada" and settings.year is not None:
-        # ...and the records those locks opened from: what a rebuilt year's
-        # return carried back is in its own lock (backlog TJ-1574).
-        def _usable(p: Path, y: int) -> bool:
-            try:
-                return taxjson_carryover.lock_figure(p, "canada").get("year") == y
-            except taxjson_carryover.LockUnreadable:
-                return False
-        _locks = filed_locks.records_behind(_locks, int(settings.year), _usable)
-    for _yr, _lp, _where in _locks:
-        argv += ["--filed-lock", f"{_yr}={_lp}"]
-    # The prior_year_record lock deleted after its year was closed: named
-    # as a lock that cannot be read (backlog TJ-0272).
-    _mp = filed_locks.missing_prior_lock(root, settings)
-    if _mp is not None and _mp[0] not in {y for y, _p, _w in _locks}:
-        import os as _os
-        argv += ["--filed-lock", f"{_mp[0]}={_os.path.normpath(_mp[1])}"]
-    # T5 box 18 capital-gains dividends named in
-    # [[capital_gains_dividends]] are capital gains of their year: the
-    # estimate nets them, so the ledger does too (A2-0678).
-    for _y, _amt in sorted(_box18_by_year(root, taxable).items()):
-        argv += ["--slip-gains", f"{_y}={_amt!r}"]
-    _ret = _project_return_row(root, cfg, taxable)
-    if _ret is not None:
-        # The project year's net as the return files it (backlog
-        # TJ-0208): what close-year records and the estimate taxes.
-        argv += ["--return-row",
-                 f"{int(settings.year)}={_ret['realized']!r}"]
-    # close-year's and the estimate's: the net the fold takes. Either flag and
-    # the engine doesn't read the year's own lock at all; with neither it reads
-    # it, for that net too (backlog TJ-1493, TJ-1573).
-    if getattr(args, "filed_net", None) is not None:
-        argv += [f"--filed-net={args.filed_net!r}"]
-    _in = _carried_in(root, cfg)
-    if _in is not None:
-        # The balance a plain estimate takes in: the ledger asks what the
-        # estimate would (backlog TJ-4885).
-        argv += [f"--carried-in={_in[0]!r}"] + (["--carried-in-typed"] if _in[1] else [])
-    if getattr(args, "on_books", False):
-        argv.append("--on-books")
-    _w = _grant_since_warning(settings, root, accounts_of(cfg))
-    if _w:
-        from taxjson.lib.out import warn as _warn
-        _warn(_w, prog="tjs carryover")
-    # Deferred / failed / validation-ERROR books drive the carryforward
-    # balance too (S048-21).
-    _warn_run_state(root, cfg)
-    if args.json:
-        argv.append("--json")
-    if not _details(args) and not getattr(args, "json", False):
-        # Essentials first (docs/output-style.md): the stage's default
-        # view; --details prints its whole report.
-        argv.append("--brief")
-    raise SystemExit(taxjson_carryover.main(argv))
+    ledger over all taxable accounts' full-history books (cli/carry_ledger
+    `_carryover_main`). Passes the combined sheltered book for wash-window
+    context and the project's .tt OPENING cost=unknown lines when present.
+    taxjson.toml's [carryover] claimed (`claimed = { 2023 = 4000.00 }`)
+    folds in what was actually claimed on filed returns."""
+    raise SystemExit(_carryover_main(args))
 
 
 def _taxable_gains_argv(root: Path, cache: Path, *,
@@ -775,6 +636,11 @@ def _taxable_gains_argv(root: Path, cache: Path, *,
             root, {"accounts": {n: accounts_cfg[n] for n in taxable}},
             have, "gains file")
     if not argv:
+        if required:
+            # The books' refusal first: a taxable account with no input is
+            # said in `tjs sum`'s one sentence, never a run that cannot
+            # build its books (TJ-6002).
+            _refuse_books_older_than_inputs(root, cfg, read_upto=settings_of(cfg).year)
         _die("no taxable gains files in work/", "Run `tjs run` first.")
     return argv
 
@@ -809,7 +675,8 @@ def cmd_form_export(args: argparse.Namespace) -> None:
     files = [gains_argv[i + 1] for i in range(0, len(gains_argv), 2)]
     _warn_artifact_year({Path(f).name.rsplit("_gains", 1)[0]: Path(f)
                          for f in files}, year)
-    _state_probs = _warn_run_state(root, _cfg)
+    # (kept on `args` for the document: `said`, its books_state and readiness)
+    note_books(args, _warn_run_state(root, _cfg))
     # Crypto books go on Schedule 3's crypto-assets line: name them.
     from taxjson.lib.report_model import resolve_gains_files
     _crypto_files = []
@@ -829,9 +696,9 @@ def cmd_form_export(args: argparse.Namespace) -> None:
     if args.csv:
         argv += ["--csv", args.csv]
     if args.json:
+        # (the run state reaches the document by `said` alone, its readiness
+        # record too: no flag of its own, backlog TJ-5895)
         argv.append("--json")
-        for _p in _state_probs or ():
-            argv += ["--run-state-problem", str(_p)]
     # What `tjs sum` counts as missing from the totals that the gains
     # files cannot tell: an in-kind move with a registered account the
     # run could not value, a sale with no purchase in the files — the
@@ -857,7 +724,7 @@ def cmd_form_export(args: argparse.Namespace) -> None:
         argv += ["--box", args.box or "A"]
         if args.out:
             argv += ["--out", args.out]
-    raise SystemExit(taxjson_form_export.main(argv))
+    raise SystemExit(taxjson_form_export.main(argv, said=said_by(args)))
 
 
 def _require_taxable_books(root: Path, cfg: Dict[str, Any],
@@ -905,68 +772,6 @@ def _close_year_attention(root: Path, cfg: Dict[str, Any],
 _CLOSE_YEAR_TODO = frozenset({"inputs-committed"})
 
 
-def _return_row_totals(cfg: Dict[str, Any], files: Dict[str, Path],
-                       year: int) -> Optional[Dict[str, float]]:
-    """`realized` and `disallowed` as `tjs sum`'s FOR THE RETURN row
-    files them, for the taxable gains `files`: each disposition's cents
-    summed per return line (Canada: Schedule 3's gain and denied; USA:
-    Form 8949's (h) and (g), the §1256 net of Form 6781 added to the
-    gain). The lock's `totals` round the engine's unrounded sum once,
-    a cent or two apart on a large year: close-year and `tjs years`
-    show these, check-filed compares the totals (backlog TJ-0192). None
-    when the dispositions cannot be read."""
-    _accts = accounts_of(cfg)
-    import io
-    from taxjson.lib.tax_forms import mark_crypto
-    from taxjson.bin.taxjson_form_export import (filing_6781, filing_lines, filing_parts_8949,
-                                                 load_dispositions)
-    settings = settings_of(cfg)
-    date_key = ("date" if _tax_date_basis(settings) == "trade"
-                else "date_settle")
-    ents: List[Dict[str, Any]] = []
-    try:
-        with contextlib.redirect_stderr(io.StringIO()):
-            for acct, p in sorted(files.items()):
-                got, _ = load_dispositions([Path(p)], year, date_key)
-                if account_of(_accts, acct).crypto:
-                    got = mark_crypto(got)
-                ents += got
-            if _country(settings) in ("us", "usa"):
-                rows = filing_parts_8949(ents, year)
-                gain = (sum(float(r["gain"]) for r in rows)
-                        + float(filing_6781(ents).get("gain") or 0.0))
-                denied = sum(float(r["adjustment"]) for r in rows)
-            else:
-                rows = filing_lines(ents, year, date_key)
-                gain = sum(float(r["gain"]) for r in rows)
-                denied = sum(float(r["denied"]) for r in rows)
-    except (OSError, ValueError, KeyError, TypeError, SystemExit):
-        return None
-    return {"realized": M.shown(gain, 2) + 0.0,
-            "disallowed": M.shown(denied, 2) + 0.0}
-
-
-def _project_return_row(root: Path, cfg: Dict[str, Any],
-                        taxable: List[str]) -> Optional[Dict[str, float]]:
-    """The project year's RETURN row (`_return_row_totals`) over the
-    taxable accounts' gains files in work/, for `tjs carryover`'s
-    ledger (Canada: its net is one figure; backlog TJ-0208). None in a
-    US project, with no year, or when a taxable account with books has
-    no gains file of the year (a partial RETURN row is no figure)."""
-    from taxjson.lib.report_model import resolve_gains_files
-    settings = settings_of(cfg)
-    if _country(settings) in ("us", "usa") or settings.year is None:
-        return None
-    cache = Path(root) / "work"
-    files = {a: p for a, p in resolve_gains_files(cache).items()
-             if a in taxable}
-    books = {a for a in taxable if (cache / f"{a}_base.json").exists()}
-    if not files or not books <= set(files) \
-            or _artifact_year_mismatch(files, settings.year):
-        return None
-    return _return_row_totals(cfg, files, int(settings.year))
-
-
 def _replaced_totals_moved(old: Dict[str, Any], new: Dict[str, Any]
                            ) -> List[str]:
     """What moved from a replaced lock's totals to the new lock's, each as
@@ -994,7 +799,8 @@ def _close_year_refusals(root: Path, cfg: Dict[str, Any], files: Dict[str, Path]
                          args: argparse.Namespace, _nothing: str, _out: Any, _prog: str) -> None:
     """`tjs close-year`: the books are refused unless they are the clean
     result of the current inputs (--force locks open problems, never a run
-    that did not finish), the cross-account pass built them (a deferred
+    that did not finish nor books the superficial-loss solver built without
+    converging), the cross-account pass built them (a deferred
     election named), their wash files are current and they are not older
     than the inputs; with --force, the open problems said
     (cmd_close_year)."""
@@ -1005,11 +811,13 @@ def _close_year_refusals(root: Path, cfg: Dict[str, Any], files: Dict[str, Path]
     # in a full run; a plain <acct>_gains.json means only `run --account`
     # ran (or an account is deferred) — per-account, unblended numbers
     # that check-filed's blended recompute then reports as DRIFT
-    # (S046-01).
+    # (S046-01). So does a crypto account whose wash file the last run
+    # wrote (report_model `wash_due`, TJ-6089).
+    from taxjson.lib.report_model import wash_due
     _unblended = sorted(
         a for a, pth in files.items()
-        if not account_of(_accts, a).crypto
-        and not Path(pth).name.endswith("_gains_wash.json"))
+        if not Path(pth).name.endswith("_gains_wash.json")
+        and wash_due(cache, a, bool(account_of(_accts, a).crypto)))
     # Staleness guard: after `run --account X` the wash file predates the
     # rebuilt plain gains (the blend pass skipped): `tjs sum` notes this;
     # close-year WRITES the lock, so stale numbers are a hard stop.
@@ -1034,11 +842,25 @@ def _close_year_refusals(root: Path, cfg: Dict[str, Any], files: Dict[str, Path]
     # --force locks books with open problems, but never books it cannot:
     # a run that did not finish (empty reports as filed, TJ-0015), books
     # the cross-account pass did not build or older than the inputs
-    # (refused below, TJ-4305). The refusal offers --force when it helps.
-    _unfinished, _changed = _RUN_UNFINISHED in _state, _books_older_than_inputs(
+    # (refused below, TJ-4305), books the superficial-loss solver built
+    # without converging (TJ-5615). The refusal offers --force when it helps.
+    # (each read by its kind, lib/run_problems: never by its words, TJ-5853)
+    _unfinished, _changed = has_kind(_state, "run-stopped"), _books_older_than_inputs(
         root, cfg, read_upto=year)
-    if _state and (not args.force or _unfinished):
-        _forceable = not (_unfinished or _unblended or stale or _changed)
+    _unconverged = solver_not_converged(root)
+    if _unconverged and kinds(_state) == ["solver-not-converged"]:
+        _state = []         # (its own refusal below: a re-run is not its fix)
+    # Gains files that are not the last full run's (TJ-6038), missing, or that
+    # nothing in an account's folder builds (TJ-6002), books no run lists
+    # (TJ-6185), a rates file that is not the run's, or an earlier run's
+    # kept when its refresh failed (TJ-6184), and rows converted at a rate
+    # before their day's was published (TJ-6213): never locked.
+    _stale_gains = any(has_kind(_state, k) for k in (
+        "stale-gains", "no-gains-file", "no-activity-input", "unlisted-books",
+        "rates-changed", "rates-not-refreshed", "rates-not-published"))
+    if _state and (not args.force or _unfinished or _stale_gains):
+        _forceable = not (_unfinished or _unblended or stale or _changed or _unconverged
+                          or _stale_gains)
         _die("the books are not the clean result of the current inputs",
              *[f"- {_p}" for _p in _state],
              f"Fix and re-run `tjs run`, then close"
@@ -1057,8 +879,11 @@ def _close_year_refusals(root: Path, cfg: Dict[str, Any], files: Dict[str, Path]
               "A --account rerun skipped the cross-account wash pass — "
               "run a full `tjs run` first.") + f" {_nothing}")
     if _changed:
-        _die(_changed,
+        _die(*_refusal_lines(_changed),
              f"Run `tjs run` first: --force never locks them. {_nothing}")
+    if _unconverged:
+        _die(_unconverged,
+             f"{SOLVER_NOT_CONVERGED_FIX} --force never locks them. {_nothing}")
     if _state:
         _out.warn("locking books with open problems (--force)", prog=_prog,
                   details=[f"- {_p}" for _p in _state])
@@ -1241,14 +1066,17 @@ def _close_year_extra(args: argparse.Namespace, root: Path, cfg: Dict[str, Any],
             _accepted = _accepted or "answered yes"
     _step(f"Recording year-end positions and the {year} dispositions "
           f"for the {int(year) + 1} hand-off")
+    from taxjson.lib.assumed_withholding import WithholdingBasisError
     try:
         extra = _handoff.record_fields(
             root, cfg, int(year), files, _filed_run_gains,
             _handoff_gains_flags(settings, root / "work"), filed_csv)
     except _handoff.BooksError as e:
         _die(f"{e}", _nothing)
-    except ValueError as e:
-        _die(str(e))
+    except WithholdingBasisError:
+        raise           # another mark: exit 2, as at every reader (TJ-5548)
+    except ValueError as e:             # (the hand-off's own walk's verdict too: TJ-5656)
+        _die(str(e), *([f"{SOLVER_NOT_CONVERGED_FIX} {_nothing}"] * isinstance(e, SolverNotConverged)))
     page = Doc(exact=True, width_=0, live=True)
     if (filed_csv is None and _old_lock is not None
             and _old_lock.get("filed_dispositions") is not None):
@@ -1271,6 +1099,7 @@ def _close_year_extra(args: argparse.Namespace, root: Path, cfg: Dict[str, Any],
     if _cf is not None:
         extra["carryforwards"] = _cf
     if _fx_cash_ledger_choice(settings) == "v2":
+        from taxjson.lib.assumed_withholding import close_words
         # The FX-on-cash ledger v2's close (each account's foreign cash
         # and its cost, each debt): the next year's opening pool
         # (CA-FX-07). Only a COMPUTED ledger is carried.
@@ -1281,8 +1110,12 @@ def _close_year_extra(args: argparse.Namespace, root: Path, cfg: Dict[str, Any],
                       "problems": [{"text": str(e.code or "")}]}
         if _v2doc.get("status") == "computed":
             extra["fx_cash_v2"] = _v2doc["close"]
+            # The payments at an assumed withholding rate its cost rests
+            # on: recorded with it, said here (a preview past two; TJ-6178).
+            _aw = _v2doc["close"].get("assumed_withholding")
             page.line(_out.fill(f"Recorded the FX-on-cash ledger v2's close "
-                                f"for the {int(year) + 1} opening pool."))
+                                f"for the {int(year) + 1} opening pool"
+                                + (f"; {close_words(_aw)}" if _aw else "") + "."))
         else:
             _out.warn("the FX-on-cash ledger v2 did not compute — its "
                       "close is not recorded (the next year needs "
@@ -1290,6 +1123,15 @@ def _close_year_extra(args: argparse.Namespace, root: Path, cfg: Dict[str, Any],
                       details=[str((_v2doc.get("problems") or [{}])[0]
                                    .get("text", ""))])
     return extra, _cf
+
+
+def _assumed_note(extra: Dict[str, Any]) -> str:
+    """The CLOSED block's word after Income on the dividends whose gross
+    and tax were inferred at an assumed withholding rate, the lock's
+    `assumed_withholding` (lib/assumed_withholding; TJ-5548)."""
+    from taxjson.lib.assumed_withholding import fact, noun
+    es = extra.get("assumed_withholding") or ()
+    return f"  of it, {fact(len(es), noun(es))}" if es else ""
 
 
 def _close_year_report(root: Path, year: Any, _prog: str, _json: Any, path: Path,
@@ -1351,13 +1193,18 @@ def _close_year_report(root: Path, year: Any, _prog: str, _json: Any, path: Path
     _inc = filed_locks.income_as_summed({"accounts": accounts})
     if _inc is not None:
         _shown["income"] = _inc
+    # Essentials first (docs/output-style.md): --details adds the why and the lock's box 18.
+    _det = _details(args)
+    _b18 = filed_locks.box18_locked({"accounts": accounts}) if _det else 0.0
     _rows = [("Realized", f"{M.shown(_shown['realized'], 2):,.2f}"),
              (lock_denied_label(_lock), f"{M.shown(_shown['disallowed'], 2):,.2f}"),
-             ("Income", f"{M.shown(_shown['income'], 2):,.2f}")]
+             ("Income", f"{M.shown(_shown['income'], 2):,.2f}")] + (
+                 [("Box 18", f"{_b18:,.2f}")] if _b18 else [])
     _mw = max(len(v) for _, v in _rows)
-    _kv = [(k, _out.Verbatim(f"{v:>{_mw}}")) for k, v in _rows]
-    # Essentials first (docs/output-style.md): --details adds the why.
-    _det = _details(args)
+    _kv = [(k, _out.Verbatim(f"{v:>{_mw}}" + ("  T5 capital-gains dividends, out of Income as "
+                                               "in `tjs sum`" if k == "Box 18" else
+                                               _assumed_note(extra) if k == "Income" else "")))
+           for k, v in _rows]
     _rnd = []
     if _det and _ret is not None and any(
             abs(float(tot[k]) - _ret[k]) > 0.005
@@ -1367,10 +1214,9 @@ def _close_year_report(root: Path, year: Any, _prog: str, _json: Any, path: Path
                     f"the engine totals the lock's drift check "
                     f"compares are {M.shown(tot['realized'], 2):,.2f} and "
                     f"{M.shown(tot['disallowed'], 2):,.2f}")
-    if _det and abs(float(tot["income"]) - float(_shown["income"])) > 0.005:
-        _rnd.append(f"income is the taxable SUBTOTAL of `tjs sum` "
-                    f"(each account's cents); the lock's total the drift "
-                    f"check compares is {M.shown(tot['income'], 2):,.2f}")
+    if _det and abs(float(tot["income"]) - _b18 - float(_shown["income"])) > 0.005:
+        _rnd.append(f"income is the taxable SUBTOTAL of `tjs sum` (each account's cents); the "
+                    f"lock's total the drift check compares is {M.shown(tot['income'], 2):,.2f}")
     if _rnd:
         _kv.append(("Rounding", "; ".join(_rnd)))
     _kv.append(("Lock", f"{_out.relpath(path, root)} — commit it with "
@@ -1483,9 +1329,12 @@ def _close_year(args: argparse.Namespace, state: WriteStep) -> None:
              "`tjs run`, then close.")
     taxable = {n for n, c in _accts.items()
                if c.taxable}
-    files = {a: p for a, p in resolve_gains_files(cache).items()
+    # (a stale wash file is among its refusals, said once there: TJ-6003)
+    files = {a: p for a, p in resolve_gains_files(cache, warn_stale=False).items()
              if a in taxable}
     if not files:
+        # A taxable account with no input: `tjs sum`'s one sentence (TJ-6002).
+        _refuse_books_older_than_inputs(root, cfg, read_upto=year)
         _die("no taxable gains files in work/", "Run `tjs run` first.")
     # The books, inputs and reports stay as they are until the lock is
     # written: no `tjs run` meanwhile (backlog TJ-0924).
@@ -1505,15 +1354,19 @@ def _close_year(args: argparse.Namespace, state: WriteStep) -> None:
     raw_aggs = {}
     _ot_docs: Dict[str, Dict[str, Any]] = {}
     import json as _json
+    # A row [[capital_gains_dividends]] names whole counts in the gross at
+    # its part, as `tjs sum` counts it (TJ-6106).
+    _parts = filed_locks.run_parts(cfg, cache)
     for acct, pth in sorted(files.items()):
         _crypto = bool(account_of(_accts, acct).crypto)
+        _b18 = None if _parts is None else _parts.of_account(acct)
         try:
             doc = _read_work_doc(Path(pth))
             _ot_docs[acct] = doc
             accounts[acct] = filed_locks.aggregates_from_gains(
-                doc, crypto=_crypto, year=int(year))
+                doc, crypto=_crypto, year=int(year), box18=_b18)
             raw_aggs[acct] = filed_locks.aggregates_from_gains(
-                doc, rounded=False)
+                doc, rounded=False, box18=_b18)
         except (OSError, ValueError, UnicodeDecodeError) as e:
             # Unreadable, not JSON, or JSON of the wrong shape (a list):
             # one line, never a traceback (S031-19), exit 2 (TJ-4896).
@@ -1553,6 +1406,21 @@ def _close_year(args: argparse.Namespace, state: WriteStep) -> None:
     # before it puts taxjson.toml, the copies and filed/ back, so
     # "Nothing was written" is true and the year goes on reading the
     # shared exports (backlog TJ-0917, TJ-4627).
+    # The year's T5 box 18 capital-gains dividends [[capital_gains_dividends]] names
+    # (Canada; a US project's table is refused with its config): capital gains of the
+    # year beside the RETURN row's, so the next year's carryover counts them in the
+    # carry-back room this year offers (backlog TJ-0898); the next project's inputs no
+    # longer hold them. Each account's too, from the run's split, read first (TJ-5660).
+    _slip_cg = filed_locks.record_box18(cfg, cache, int(year), accounts)
+    if abs(_slip_cg) > 0.005:
+        extra["slip_gains"] = M.shown(_slip_cg, 2)
+    # The income whose gross was inferred at an assumed withholding rate:
+    # the lock records which (lib/assumed_withholding; TJ-5548).
+    from taxjson.lib.assumed_withholding import gains_entries
+    # Always, [] for none: a lock without it is one closed before the
+    # record, which the years view reads as unknown (TJ-6180).
+    extra["assumed_withholding"] = [e for a, d in sorted(_ot_docs.items())
+                                    for e in gains_entries(d, a)]
     state.begin(taxjson_filed.snapshot_path(root, year))
     _frozen = _frozen_with_books(root, cfg, settings, int(year),
                                  nothing=_nothing,
@@ -1564,15 +1432,6 @@ def _close_year(args: argparse.Namespace, state: WriteStep) -> None:
     _ret = _return_row_totals(cfg, files, int(year))
     if _ret is not None:
         extra["return_row"] = _ret
-    # The year's T5 box 18 capital-gains dividends
-    # [[capital_gains_dividends]] names (Canada; a US project's table is
-    # refused with its config): capital gains of the year beside the
-    # RETURN row's, so the next year's carryover counts them in the
-    # carry-back room this year offers (backlog TJ-0898). The next
-    # project's inputs no longer hold them.
-    _slip_cg = _box18_by_year(root, taxable).get(int(year), 0.0)
-    if abs(_slip_cg) > 0.005:
-        extra["slip_gains"] = M.shown(_slip_cg, 2)
     _kept = _keep_filed_reports(root, int(year), nothing=_nothing, state=state)
     state.raise_held()          # a Ctrl-C the close went on after: not locked
     path = taxjson_filed.write_snapshot(
@@ -1637,568 +1496,6 @@ def _lock_folder_problem(root: Path) -> Optional[str]:
     return None
 
 
-def _config_rewrite_target(root: Path, nothing: str, then: str = "close") -> Path:
-    """The file close-year writes to rewrite taxjson.toml (its freeze
-    and thaw; unclose-year's too, `then` "reopen"), checked before
-    anything is written, as every editor of a
-    user file checks it (lib/safe_write.write_user_file; backlog
-    TJ-0918): a link inside the project is followed (the link stays,
-    its target is written), a link leaving it is refused, and so is a
-    read-only file (made read-only to keep it as it is)."""
-    from taxjson.lib.cli_diag import cannot_write
-    from taxjson.lib.safe_write import (ReadOnlyFileError, link_outside,
-                                        refuse_read_only)
-    cfg_path = root / _PL.CONFIG
-    tgt = link_outside(cfg_path, root)
-    if tgt is not None:
-        _die_input(f"{_config_shown(cfg_path)} is a symlink to {tgt}, "
-                   f"outside the project — never written through: "
-                   f"replace the link with a copy, then {then}", nothing)
-    real = cfg_path.resolve() if cfg_path.is_symlink() else cfg_path
-    try:
-        refuse_read_only(real)
-    except ReadOnlyFileError as e:
-        _h, _fix = cannot_write(_config_shown(cfg_path), e, cfg_path)
-        _die_input(_h, *([_fix] if _fix else []), nothing)
-    return real
-
-
-_FROZEN_NOTE = ("## frozen by `tjs close-year`: this year reads its "
-                "own copy of the exports it was filed from")
-# The note above the second key the freeze comments out (the first
-# carries _FROZEN_NOTE; the keys need not be adjacent).
-_FROZEN_NOTE_2 = "## frozen by `tjs close-year` too"
-
-
-def _one_frozen_note(text: str) -> str:
-    """The second note dropped when its key directly follows the first
-    key: one note reads over both (workflow audit 2026-10)."""
-    lines = text.split("\n")
-    for i, ln in enumerate(lines[:-2]):
-        if ln == _FROZEN_NOTE and lines[i + 2] == _FROZEN_NOTE_2 \
-                and lines[i + 1].startswith("# "):
-            del lines[i + 2]
-            break
-    return "\n".join(lines)
-
-
-def _gitignore_hides_filed_reports(root: Path) -> Optional[str]:
-    """The `.gitignore` line (an unanchored `reports/`, the scaffold
-    before this release) that also ignores filed/<year>/reports/, else
-    None: the reports as filed would never be committed. The project's
-    own file, else the one in the folder holding the year folders."""
-    for d in (root, root.parent):
-        try:
-            lines = (d / ".gitignore").read_text(
-                encoding="utf-8").splitlines()
-        except OSError:
-            continue
-        for ln in lines:
-            if ln.strip() in ("reports/", "reports", "**/reports/"):
-                return ln.strip()
-        return None
-    return None
-
-
-def _user_layout_copies(root: Path, cfg) -> List[Tuple[Path, Path]]:
-    """A generic-importer layout outside the project (the user's folder,
-    or one taxjson ships) that the books are read with
-    (checklist.input_files lists it): copied
-    into the project's layouts/, which shadows the user's, so the frozen
-    year reads its own copy (TJ-2146)."""
-    from taxjson.lib.brokerages.generic import layout_dirs_of
-    from taxjson.lib.checklist import input_files
-    users = [Path(d).resolve() for d in layout_dirs_of(root)[1:]]
-    return [(p, root / "layouts" / p.name) for p in input_files(root, cfg)
-            if p.suffix.lower() == ".toml" and p.parent.resolve() in users]
-
-
-def _refuse(input_error: bool, msg: str, *details: str) -> None:
-    """A refusal of lib code (lib/holdings_freeze) as the command's error:
-    exit 2 for an input, else 1."""
-    (_die_input if input_error else _die)(msg, *details)
-
-
-def _frozen_config_text(root: Path, shared: bool, shared_tob: bool,
-                        shared_hold: bool) -> Tuple[str, List[str]]:
-    """The freeze's taxjson.toml: (its text with the settings of the
-    shared folders it copied commented out under close-year's notes,
-    the problems the result's [settings] has — [] when none)."""
-    text = _read_config_text(root / _PL.CONFIG)
-    try:
-        if shared:
-            text = _PL.set_key_text(
-                text, ("settings", _PL.INPUTS_KEY), None,
-                note=_FROZEN_NOTE)
-        if shared_hold:
-            text = _PL.set_key_text(
-                text, ("settings", _PL.HOLDINGS_KEY), None,
-                note=_HF.FROZEN_NOTE)
-        if shared_tob:
-            text = _PL.set_key_text(
-                text, ("settings", _PL.TOBASE_KEY), None,
-                note=_FROZEN_NOTE_2 if shared else _FROZEN_NOTE)
-        if shared and shared_tob:
-            text = _one_frozen_note(text)
-        return text, _PL.setting_problems(
-            root, _PL.parse_config_text(text).get("settings") or {})
-    except _PL.LayoutError as e:
-        return text, [str(e)]
-
-
-def _frozen_with_books(root: Path, cfg: Dict[str, Any], settings: Settings, year: int,
-                       **freeze: Any) -> Dict[str, Any]:
-    """The lock's `frozen` record: the freeze of the inputs
-    (`_freeze_inputs`, which takes `freeze`) and the hashes of the books
-    the lock is closed from (`books`, lib/checklist `book_hashes`): a lock
-    put in place after a run is no change only when they are the books'
-    then (`_locks_from_these_books`, TJ-4311)."""
-    from taxjson.lib.checklist import book_hashes
-    return dict(_freeze_inputs(root, cfg, settings, year, **freeze),
-                books=book_hashes(root, cfg))
-
-
-def _freeze_inputs(root: Path, cfg: Dict[str, Any],
-                   settings: Settings, year: int, *,
-                   nothing: str,
-                   previous: Optional[Dict[str, Any]] = None,
-                   partial: bool = False,
-                   undo: Optional[List[Callable[[], None]]] = None
-                   ) -> Dict[str, Any]:
-    """close-year's freeze. With exports shared by every year
-    (`inputs_dir`), every file the run read (lib/checklist.input_files)
-    is copied into this project's own inputs/<account>/, the shared
-    tobase.map beside ticker.map, a shared holdings folder's snapshots of
-    the year into holdings/ (lib/holdings_freeze), and taxjson.toml stops
-    naming the shared ones (commented out under _FROZEN_NOTE; lib/project_layout:
-    a project with no `inputs_dir` reads its own inputs/). A project
-    that already reads its own files only records them. Returns the
-    lock's `frozen` record: the settings replaced (None when none),
-    how many files were copied, and the hashes of every input
-    (lib/checklist.input_fingerprint) the frozen books come from.
-    Refuses (nothing written) when inputs/<account>/ already holds
-    files this project does not read, or taxjson.toml cannot be
-    edited safely. `partial` (a year that has not ended, locked with
-    --force): nothing is copied and taxjson.toml is left alone — the
-    year goes on reading the shared exports, so its later trades show
-    as drift against the hashes — and the record says `partial`
-    (workflow audit 2026-10-23). `undo`: given a list, the freeze
-    appends, before its first write, the step that takes it back (the
-    copies removed, taxjson.toml as it was), run when the lock is not
-    written (backlog TJ-0917, TJ-4627)."""
-    from taxjson.lib.checklist import (frozen_files, input_files,
-                                       input_fingerprint)
-    if partial:
-        return {"partial": True, "inputs_dir": None, "tobase_map": None,
-                "copied": 0,
-                "inputs": frozen_files(input_fingerprint(root, cfg))}
-    shared = _PL.shared_inputs(root)
-    shared_tob = _PL.shared_tobase(root)
-    shared_hold = _PL.shared_holdings(root)
-    # taxjson.toml is checked before the first copy (backlog TJ-0918).
-    cfg_real = (_config_rewrite_target(root, nothing)
-                if shared or shared_tob or shared_hold else None)
-    # A year frozen before (re-closed with --force) keeps the record
-    # of the shared folders it stopped naming: new-year reads it.
-    previous = previous if isinstance(previous, dict) else {}
-    rec: Dict[str, Any] = {
-        "inputs_dir": previous.get("inputs_dir") if not shared else None,
-        "tobase_map": previous.get("tobase_map") if not shared_tob
-        else None,
-        "copied": 0}
-    copies: List[Tuple[Path, Path]] = []
-    if shared:
-        src_dir = _PL.inputs_dir(root)
-        own = root / _PL.INPUTS
-        busy = []
-        for a in sorted(cfg.get("accounts") or {}):
-            try:
-                if any(p.is_file() for p in (own / a).iterdir()):
-                    busy.append(a)
-            except OSError:
-                continue
-        if busy:
-            _die(f"inputs/{busy[0]}/ already holds files this project "
-                 f"does not read"
-                 + (f" (and {len(busy) - 1} more account folder(s))"
-                    if len(busy) > 1 else ""),
-                 f"close-year copies each account's exports from "
-                 f"{_PL.shown(src_dir, root)}/ into this project's "
-                 f"inputs/ — move those files away (into the shared "
-                 f"folder if they belong to the books), then close. "
-                 f"{nothing}")
-        from taxjson.lib import crypto_sends as _CS
-
-        def _generated(p: Path) -> bool:
-            try:
-                return (p.name.lower() == _CS.TT_NAME and (
-                    _CS.read_tt(p) or "").startswith(_CS.GENERATED_MARK))
-            except ValueError:
-                return False
-
-        for p in input_files(root, cfg):
-            try:
-                rel = p.relative_to(src_dir)
-            except ValueError:
-                continue            # the project's own files
-            if _generated(p):
-                # An older taxjson's crypto_sends.tt in the shared
-                # folder: the books never read it (_account_tt_files),
-                # the frozen year would.
-                continue
-            copies.append((p, own / rel))
-        rec["inputs_dir"] = settings.inputs_dir
-    copies += _user_layout_copies(root, cfg)
-    rec["copied"] = len(copies)             # the exports; tobase.map apart
-    copies += _HF.freeze(root, cfg, settings.holdings_dir, shared_hold,
-                         previous, rec, nothing, _refuse)
-    if shared:
-        # The crypto_sends.tt this year generated in work/ goes where the
-        # frozen year reads and writes it, inputs/<account>/, so the lock
-        # records it there: else the next run's copy was "a frozen input
-        # changed — restore it" for good (backlog TJ-0089).
-        for a in sorted(cfg.get("accounts") or {}):
-            gen = _CS.tt_path(root, a)
-            if gen.is_file():
-                copies.append((gen, root / _PL.INPUTS / a / _CS.TT_NAME))
-    if shared_tob:
-        copies.append((_PL.tobase_map_path(root), root / _PL.TOBASE_MAP))
-        rec["tobase_map"] = settings.tobase_map
-    done: List[Path] = []
-    made_dirs: List[Path] = []
-    cfg_before: Optional[bytes] = None
-
-    def _undo() -> None:
-        # taxjson.toml as it was, when the freeze rewrote it (a second
-        # call finds it as it was).
-        if cfg_before is not None and cfg_real is not None:
-            try:
-                if cfg_real.read_bytes() != cfg_before:
-                    _write_atomic(cfg_real, cfg_before, keep_mode=True)
-            except OSError as e:
-                _say("warning", f"taxjson.toml could not be put back "
-                     f"as it was before close-year: {e.strerror or e}",
-                     "It no longer names the shared folders: set "
-                     "inputs_dir (tobase_map, holdings_dir) again by hand.",
-                     prog=f"{_PROG} close-year")
-        for d in done:
-            with contextlib.suppress(OSError):
-                d.unlink()
-        # The folders the copies made, deepest first, when empty.
-        for d in reversed(made_dirs):
-            with contextlib.suppress(OSError):
-                d.rmdir()
-
-    if undo is not None:
-        undo.append(_undo)          # before the first write (TJ-4627)
-    src = dst = None
-    try:
-        for src, dst in copies:
-            for _d in reversed([dst.parent, *dst.parent.parents]):
-                if root in _d.parents and not _d.exists() \
-                        and _d not in made_dirs:
-                    made_dirs.append(_d)
-            dst.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            # Recorded first: a halfway copy goes, a file there before stays.
-            if not (dst.exists() or dst.is_symlink()):
-                done.append(dst)
-            shutil.copy2(src, dst)
-    except OSError as e:
-        _undo()
-        _die_input(f"cannot copy {_PL.shown(src, root)} to "
-                   f"{_PL.shown(dst, root)}: {e.strerror or e}", nothing)
-    if shared or shared_tob or shared_hold:
-        text, bad = _frozen_config_text(root, shared, shared_tob,
-                                        shared_hold)
-        if bad:
-            _undo()
-            _die(f"taxjson.toml cannot be pointed at the frozen copy: "
-                 f"{bad[0]}", nothing)
-        try:
-            cfg_before = cfg_real.read_bytes()
-            # A link inside the project stays a link: its target is
-            # written, with its permission bits (backlog TJ-0918).
-            _write_atomic(cfg_real, text, keep_mode=True)
-        except OSError as e:
-            _undo()
-            _die_input(f"cannot rewrite taxjson.toml: {e.strerror or e}",
-                       nothing)
-    rec["inputs"] = frozen_files(input_fingerprint(root, cfg))
-    return rec
-
-
-def _thaw_text(text: str, keys: Sequence[str]) -> str:
-    """taxjson.toml's text with the `keys` (inputs_dir / tobase_map)
-    close-year's freeze commented out under its note set again: the
-    note dropped, the commented line restored as it was."""
-    lines = text.split("\n")
-    out: List[str] = []
-    i = 0
-    while i < len(lines):
-        ln = lines[i]
-        if ln.strip().startswith(_FROZEN_NOTE_PREFIX):
-            j = i + 1
-            thawed: List[str] = []
-            while j < len(lines):
-                m = re.match(r"#\s*(inputs_dir|tobase_map)(\s*=.*)$",
-                             lines[j].strip())
-                if not m or m.group(1) not in keys:
-                    break
-                thawed.append(m.group(1) + m.group(2))
-                j += 1
-            if thawed:
-                out += thawed
-                i = j
-                continue
-        out.append(ln)
-        i += 1
-    return "\n".join(out)
-
-
-def _thaw_partial_freeze(root: Path, cfg: Dict[str, Any], year: int,
-                         old_lock: Any, *, nothing: str) -> None:
-    """A lock taken before its year ended by a taxjson that froze it
-    anyway (v0.31.0 / v0.31.1): the year reads a copy of the exports as
-    they were then, so the rest of the year never reached its books and
-    re-closing locked the partial figures (workflow audit 2026-10-23,
-    item 7). close-year --force first thaws it — taxjson.toml names the
-    shared folders the lock recorded again, the unchanged copies are
-    removed, the lock's `frozen` record becomes a `partial` one (hashed
-    only) — then stops, so the books are rebuilt from the shared
-    exports before the year is closed. Returns when there is nothing to
-    thaw; refuses, changing nothing, when a copy was edited or added
-    since, or is not in the shared folder."""
-    import json as _json
-    from taxjson.bin import taxjson_filed
-    from taxjson.lib import filed_locks
-    fz = old_lock.get("frozen") if isinstance(old_lock, dict) else None
-    if (not isinstance(fz, dict) or fz.get("partial")
-            or not filed_locks.partial_year_note(old_lock, year)):
-        return
-    want: Dict[str, str] = {}
-    for key, rk, shared in (
-            (_PL.INPUTS_KEY, "inputs_dir", _PL.shared_inputs(root)),
-            (_PL.TOBASE_KEY, "tobase_map", _PL.shared_tobase(root))):
-        v = fz.get(rk)
-        if isinstance(v, str) and v.strip() and not shared:
-            want[key] = v
-    if not want:
-        return
-    hashes = fz.get("inputs") if isinstance(fz.get("inputs"), dict) else {}
-
-    def _shared_path(v: str) -> Path:
-        q = Path(v).expanduser()
-        return q if q.is_absolute() else root / q
-
-    removes: List[Path] = []
-    bad: List[str] = []
-    if _PL.INPUTS_KEY in want:
-        src_dir = _shared_path(want[_PL.INPUTS_KEY])
-        own = root / _PL.INPUTS
-        for a in sorted(cfg.get("accounts") or {}):
-            try:
-                files = sorted(p for p in (own / a).iterdir()
-                               if p.is_file())
-            except OSError:
-                continue
-            for p in files:
-                key = f"{_PL.INPUTS}/{a}/{p.name}"
-                try:
-                    digest = hashlib.sha256(p.read_bytes()).hexdigest()
-                except OSError as e:
-                    bad.append(f"{key}: {e.strerror or e}")
-                    continue
-                if hashes.get(key) != digest:
-                    bad.append(f"{key} ("
-                               + ("changed since the freeze"
-                                  if key in hashes
-                                  else "added after the freeze") + ")")
-                elif not (src_dir / a / p.name).is_file():
-                    bad.append(f"{key} (not in "
-                               f"{want[_PL.INPUTS_KEY]}/{a}/)")
-                else:
-                    removes.append(p)
-    if _PL.TOBASE_KEY in want:
-        own_tob = root / _PL.TOBASE_MAP
-        if own_tob.is_file():
-            try:
-                digest = hashlib.sha256(own_tob.read_bytes()).hexdigest()
-            except OSError as e:
-                digest = ""
-                bad.append(f"{_PL.TOBASE_MAP}: {e.strerror or e}")
-            if digest and digest not in {v for k, v in hashes.items()
-                                         if k.endswith(_PL.TOBASE_MAP)}:
-                bad.append(f"{_PL.TOBASE_MAP} (changed since the freeze)")
-            elif digest and not _shared_path(
-                    want[_PL.TOBASE_KEY]).is_file():
-                bad.append(f"{_PL.TOBASE_MAP} (no "
-                           f"{want[_PL.TOBASE_KEY]})")
-            elif digest:
-                removes.append(own_tob)
-    _at = str(old_lock.get("closed_at") or "")[:10]
-    _what = (f"the {year} lock being replaced was taken on {_at}, before "
-             f"the year ended, and froze a copy of the exports as they "
-             f"were then: the books never got the rest of the year")
-    if bad:
-        _die(_what, *[f"- {b}" for b in bad[:6]],
-             f"Move each into the shared folder (if it belongs to the "
-             f"books) or out of the project; close-year then reads the "
-             f"shared exports again. {nothing}")
-    cfg_path = root / _PL.CONFIG
-    text = _thaw_text(_read_config_text(cfg_path), list(want))
-    try:
-        for key, v in want.items():
-            st = _PL.parse_config_text(text).get("settings") or {}
-            if st.get(key) != v:
-                text = _PL.set_key_text(text, ("settings", key), v,
-                                        after=_PL.EXPORTS_KEY)
-        _st = _PL.parse_config_text(text).get("settings") or {}
-        # The frozen tobase.map beside the setting goes with the thaw.
-        _both = (_PL.tobase_both_problem(root, _st)
-                 if root / _PL.TOBASE_MAP in removes else None)
-        bad_set = [b for b in _PL.setting_problems(root, _st)
-                   if b != _both]
-    except _PL.LayoutError as e:
-        bad_set = [str(e)]
-    if bad_set:
-        _die(_what, f"taxjson.toml cannot name the shared folders again: "
-             f"{bad_set[0]}", nothing)
-    # Written through a link inside the project; a read-only one is
-    # refused before anything changes (backlog TJ-0918).
-    cfg_real = _config_rewrite_target(root, nothing)
-    lock_path = taxjson_filed.snapshot_path(root, year)
-    doc = dict(old_lock)
-    doc["frozen"] = {"partial": True, "inputs_dir": None,
-                     "tobase_map": None, "copied": 0, "inputs": hashes}
-    try:
-        _write_atomic(cfg_real, text, keep_mode=True)
-        _write_atomic(lock_path, _json.dumps(doc, indent=2, sort_keys=True)
-                      + "\n")
-        for p in removes:
-            p.unlink()
-        for a in sorted(cfg.get("accounts") or {}):
-            with contextlib.suppress(OSError):
-                (root / _PL.INPUTS / a).rmdir()
-        with contextlib.suppress(OSError):
-            (root / _PL.INPUTS).rmdir()
-    except OSError as e:
-        _die_input(_what, f"the thaw did not finish: {e.strerror or e}",
-                   f"Check that taxjson.toml names "
-                   f"{' and '.join(want.values())} and remove the copies "
-                   f"in {_PL.INPUTS}/ by hand, then `tjs run` and close.")
-    _die(_what,
-         f"Thawed: taxjson.toml reads {' and '.join(want.values())} "
-         f"again, the {len(removes)} unchanged copied file(s) are "
-         f"removed, and the {year} lock is a partial snapshot (its "
-         f"inputs hashed, not frozen).",
-         f"Run `tjs run` (later trades in {year} now show as drift), "
-         f"then close the year after filing. Nothing was locked.")
-
-
-def _keep_filed_reports(root: Path, year: int, *, nothing: str,
-                        state: WriteStep) -> int:
-    """The reports as filed, what `tjs compare filed` diffs against, put
-    in place before the lock is written (close-year's commit point):
-    reports/ copied into a new folder of this call's own in
-    filed/<year>/, which then takes the name filed/<year>/reports/; one
-    there already (--force) is moved into a holding folder of its own
-    first. Each write's undo step (`state`) is added before the write:
-    the new folder removed, the old one returned, the folders made
-    removed; the holding folder goes once the lock is written. Returns
-    the number of files kept. A report that cannot be read, or a folder
-    that cannot be written, is a refusal (exit 2) with nothing written:
-    it was a warning after the lock, the year closed without them
-    (backlog TJ-4627)."""
-    from taxjson.lib import compare as _cmp
-    dest = _cmp.filed_reports_dir(root, year)
-    # This call's own folders: named, and their undo steps added, before
-    # they are made.
-    _tag = secrets.token_hex(8)
-    stage = dest.parent / f".reports.{_tag}.part"
-    hold = dest.parent / f".reports.{_tag}.old"
-    undo = state.undo
-
-    def _new_out() -> None:
-        if not stage.exists():          # renamed: the new reports
-            shutil.rmtree(dest)
-
-    def _old_back() -> None:
-        old = hold / dest.name
-        if old.exists() or old.is_symlink():
-            try:
-                old.rename(dest)
-            except OSError as e:
-                _say("warning", f"the reports as filed before this close "
-                     f"could not be put back: {e.strerror or e}",
-                     f"They are in {_PL.shown(old, root)}/: move them to "
-                     f"{_PL.shown(dest, root)}/.", prog=f"{_PROG} close-year")
-                raise
-
-    try:
-        files = _cmp.report_files(root / "reports")
-        for d in (dest.parent.parent, dest.parent):     # filed/, filed/<year>/
-            if not d.is_dir():
-                undo.append(d.rmdir)
-                d.mkdir()
-        undo.append(lambda: shutil.rmtree(stage))
-        stage.mkdir(mode=0o700)
-        for name, data in files.items():
-            _write_atomic(stage / name, data)
-        if dest.exists() or dest.is_symlink():
-            undo += [hold.rmdir, _old_back]     # hold/ empty once put back
-            state.done.append(lambda: shutil.rmtree(hold))
-            hold.mkdir(mode=0o700)
-            dest.rename(hold / dest.name)
-        undo.append(_new_out)
-        stage.rename(dest)
-    except (OSError, _cmp.CompareError) as e:
-        why = (str(e) if isinstance(e, _cmp.CompareError) else
-               f"{_PL.shown(dest, root)}/: {e.strerror or e}")
-        _die_input(f"the reports as filed cannot be kept: {why}",
-                   f"The lock is written only after them (`tjs compare "
-                   f"filed` diffs against them): fix that, then close "
-                   f"again. {nothing}")
-    return len(files)
-
-
-def _frozen_summary(rec: Dict[str, Any], kept: int, year: int,
-                    details: bool) -> str:
-    """close-year's `Frozen:` line: what was copied and where the
-    reports as filed are; --details adds what reads them."""
-    if rec.get("partial"):
-        what = (f"nothing — {year} has not ended: it keeps reading its "
-                f"exports, so later trades show as drift; the close "
-                f"after filing freezes them")
-        if kept:
-            what += f"; reports so far: filed/{year}/reports/"
-        if details:
-            what += (f"; {len(rec.get('inputs') or {})} input file(s) "
-                     f"hashed in the lock — `tjs check-filed` names "
-                     f"each one that changes")
-        return what
-    if rec.get("copied"):
-        what = (f"inputs/ ({rec['copied']} file(s) copied from "
-                f"{rec.get('inputs_dir') or 'the shared folder'}"
-                + (f", tobase.map from {rec['tobase_map']}"
-                   if rec.get("tobase_map") else "") + ")")
-    elif rec.get("tobase_map") and not rec.get("inputs_dir"):
-        what = (f"the project's own inputs/; tobase.map copied from "
-                f"{rec['tobase_map']}")
-    else:
-        what = "the project's own inputs/" + (
-            f" (frozen earlier from {rec['inputs_dir']})"
-            if rec.get("inputs_dir") else "")
-    what += _HF.summary(rec, year)          # (the snapshots: TJ-5367)
-    if kept:
-        what += f"; reports as filed: filed/{year}/reports/"
-    if details:
-        what += (f"; {len(rec.get('inputs') or {})} input file(s) hashed "
-                 f"in the lock — taxjson.toml reads the copy from now on, "
-                 f"`tjs check-filed` says when a frozen input "
-                 f"changes, `tjs compare filed` diffs the reports")
-    return what
-
-
 def _carryforwards_for_lock(root: Path, cfg: Dict[str, Any],
                             details: bool = True,
                             filed_totals: Optional[Dict[str, Any]] = None,
@@ -2208,28 +1505,25 @@ def _carryforwards_for_lock(root: Path, cfg: Dict[str, Any],
     the year's net capital loss (Canada) or ST/LT capital loss
     carryover (USA), and the Canadian minimum tax carryover — from the
     estimate itself (`tjs estimate --json`, the computation `amt`
-    prints), with the inputs the project gives it. A Canada project
-    with no supported province gets a federal-only estimate (no other
-    province's tables stand in; every figure the block carries forward
-    is federal), with a note. A failing estimate stops the close (its
+    prints: cli/estimate `_estimate_doc`), with the inputs the project
+    gives it. A Canada project with no supported province gets a
+    federal-only estimate (no other province's tables stand in; every
+    figure the block carries forward is federal), with a note. A failing estimate stops the close (its
     inputs are wrong), naming the reason; so does a carryover ledger
     that a recorded claim needs and that cannot be used, and, without
     `force`, one that left sales out of the split. `filed_totals`
     (Canada; the dispositions filed with another tool,
     --filed-dispositions): the net capital loss is the filed return's —
     its gain stands in for the books' dispositions (CA-CARRY-01)."""
-    import json as _json
+    from taxjson.cli.estimate import EstimateFailed, _estimate_doc
     from taxjson.lib import carryforward as CF
-    from taxjson.pipeline.dispatch import run_cmd as _run
     from taxjson.lib.tax_estimate import _VINTAGES
     settings = settings_of(cfg)
     country = _country(settings)
-    argv = _self_cmd(root, "estimate", "--json")
     prov = str(settings.province or "").strip().upper()
     federal_only = False
     if country == "canada" and prov not in {
             k for v in _VINTAGES.values() for k in v["CA_PROVINCES"]}:
-        argv += ["--federal-only"]
         federal_only = True
         from taxjson.lib.out import fill as _fill
         from taxjson.lib.out import label as _label
@@ -2243,12 +1537,16 @@ def _carryforwards_for_lock(root: Path, cfg: Dict[str, Any],
                        " — the carry-forwards are federal-only."),
                     hang="  " if _ow(sys.stdout) <= 0 else "").split("\n"),
               sys.stdout)
-    res = _run(argv, capture_output=True)
-    if res.returncode != 0:
-        _die("could not compute the carry-forwards the lock records (the "
-             "estimate failed)", _child_error(res.stderr),
-             "Fix the input, then close. Nothing was written.")
-    _doc = _json.loads(res.stdout) or {}
+    try:
+        _est = _estimate_doc(root, federal_only=federal_only)
+    except EstimateFailed as e:
+        # The estimate's exit 2 (an input it cannot read: a row's other
+        # withholding mark too, TJ-5548) stays 2, as amt's (TJ-0641).
+        (_die_input if e.code == EXIT_INPUT else _die)(
+            "could not compute the carry-forwards the lock records (the "
+            "estimate failed)", e.why,
+            "Fix the input, then close. Nothing was written.")
+    _doc = _est.doc
     r = _doc.get("estimate") or {}
     _stale = _stale_opening(root, (r.get("carry_sources") or {}).get(
         "other_losses")) if country == "canada" else None
@@ -2270,7 +1568,7 @@ def _carryforwards_for_lock(root: Path, cfg: Dict[str, Any],
     if isinstance(ncl, dict) and float(ncl.get("closing") or 0.0) > 0.005:
         _split_for_lock(root, cfg, settings, r, ncl, accepted, _filed_gain)
     elif isinstance(ncl, dict) and _filed_gain is None:
-        _gain_left_out(root, cfg, settings, ncl, accepted)  # cli/common; TJ-1488
+        _gain_left_out(root, cfg, settings, ncl, accepted)  # cli/carry_ledger; TJ-1488
     mt = block.get("minimum_tax")
     if federal_only and isinstance(mt, dict):
         mt["province"] = None
@@ -2280,11 +1578,17 @@ def _carryforwards_for_lock(root: Path, cfg: Dict[str, Any],
     # The estimate's own warnings are caveats on the figures locked (tainted
     # sales EXCLUDED): relayed as `amt` and `instalments` do (backlog TJ-1434).
     # Not the carry-back's or the run state's: this close has answered them
-    # (TJ-1465).
-    if (res.stderr or "").strip():
-        _relay_child_stderr(res.stderr, handled=(
+    # (TJ-1465). What it said once counts as said with them, its own marks
+    # (`said`), not the ledger's the split ran since (TJ-5950).
+    if _est.messages:
+        # (the run state's warning by its one headline, books_checks
+        # STALE_HEADLINE: a message is its text, with no kind to read;
+        # the income at an assumed withholding rate is said after Income,
+        # beside the amount locked: `_assumed_note`, TJ-5548)
+        from taxjson.lib.assumed_withholding import FACT_WORDS
+        relay_messages(_est.messages, handled=(
             "carry-back of this year's loss", "this year's carry-back may change",
-            "these books are not the clean result of the current inputs"))
+            STALE_HEADLINE, FACT_WORDS), said=_est.said)
     return block
 
 
@@ -2549,14 +1853,16 @@ def _handoff_gains_flags(settings: Settings,
     """The taxjson-gains flags a full-history run of this project uses
     (no --year: the hand-off needs every year's pools); `cache`, the
     project's work/, adds its .tt ALLOWLOSS positions."""
-    from taxjson.lib.pipeline import option_timing_flags
     country = _country(settings)
     flags = ["--country", country, "--tax-date", _tax_date(settings)]
     if country in ("us", "usa"):
         flags.append("--per-account-basis")
-    return (flags + option_timing_flags(settings)
-            + income_dating_flags(settings)
-            + (_loss_override_flags(cache) if cache is not None else []))
+    # The run's flags (lib/engine_flags `engine_flags`, the one builder), less
+    # what the hand-off says itself (lib/handoff `snapshot`):
+    # `account=None`: each group of books (equity, crypto) with its own loss
+    # rule; `mh=None`: the missing history, given per group; `root=None`: no
+    # filed-year comparison, the hand-off reads the pools at the year end.
+    return flags + engine_flags(settings, None, root=None, cache=cache, mh=None)
 
 
 def _prior_record_path(root: Path, settings: Settings,
@@ -2675,11 +1981,21 @@ def cmd_handoff(args: argparse.Namespace) -> None:
         _die("no work/", "Run `tjs run` first.")
     from taxjson.characterize.income_dating import IncomeRulesError
     try:
-        _hflags = _handoff_gains_flags(settings, root / "work")
+        # The config's own check, first: the flags of its settings alone (no
+        # work/: nothing of the books is read before their check, TJ-5858).
+        _handoff_gains_flags(settings)
     except IncomeRulesError as e:
         # A bad [settings] corporate_distributions & co.: one line, as
         # divs-sum gives it (re-audit A2-0802).
         _die(str(e))
+    # A filing-facing report: books older than the inputs refused before it
+    # reads them, as sum and carryover refuse them (TJ-5617); then the banner.
+    _refuse_other_country_books(root, cfg)
+    _refuse_books_older_than_inputs(root, cfg, read_upto=settings.year)
+    note_books(args, _warn_run_state(root, cfg))
+    # The flags with the run's filing positions (work/loss_overrides.json, a
+    # file of the books), read after their check (backlog TJ-5858).
+    _hflags = _handoff_gains_flags(settings, root / "work")
     try:
         # A US project's lots at that Dec 31 too (backlog TJ-0554).
         _open_lots: Dict[str, Any] = {}
@@ -2700,18 +2016,20 @@ def cmd_handoff(args: argparse.Namespace) -> None:
     except _handoff.BooksError as e:
         # Not a fabricated "a lot or a sale is missing" (A2-1137).
         _die(str(e))
+    except SolverNotConverged as e:     # (the year-end walk's own verdict: TJ-5656)
+        _die(str(e), SOLVER_NOT_CONVERGED_FIX)
     _handoff_positions(rep, root / "work", ry, settings)
     page = Doc(exact=True, width_=0, live=True)
     if getattr(args, "json", False):
-        _json_out(dict(rep, record=str(rp)), schema="handoff")
+        json_out(dict(rep, record=str(rp)), schema="handoff", said=said_by(args))
     else:
         for ln in _handoff.render(rep, _rp_label,
                                   int(settings.year or 0) or None):
             page.line(ln)
     if rep["problems"]:
-        raise SystemExit(1)
+        raise SystemExit(EXIT_FAILURE)
     if rep.get("carry_unchecked"):
-        raise SystemExit(2)
+        raise SystemExit(EXIT_INPUT)
 
 
 def _later_locks_on(root: Path, year: int, lock: Any
@@ -2745,12 +2063,92 @@ def _later_locks_on(root: Path, year: int, lock: Any
     return out
 
 
+@contextlib.contextmanager
+def filed_check_stops(root: Path, judged: Optional[Dict[str, int]] = None):
+    """Around `tjs check-filed` (cli/main `_main` holds its project guards
+    in it, `cmd_check_filed` itself): a stop before it judged the locks is
+    kept in its record (lib/project_layout `record_filed_check_end`), as
+    its verdicts are (`_check_filed_years` records them and fills
+    `judged`, which this yields): an exit other than 0 is REFUSED, a
+    failure UNCHECKED, each with its line (`_record_end`). The checklist's
+    filed-lock step reads the record and the exit code, never the text
+    (backlog TJ-5720)."""
+    judged = {} if judged is None else judged
+    try:
+        yield judged
+    except SystemExit as e:
+        if not judged and e.code not in (None, 0):
+            _record_end(root, _PL.FILED_CHECK_REFUSED, _stop_line(e))
+        raise
+    except Exception as e:
+        if not judged:
+            _record_end(root, _PL.FILED_CHECK_UNCHECKED, f"{type(e).__name__}: {e}")
+        raise
+
+
+def _record_end(root: Path, outcome: str, why: str) -> None:
+    """Keep how check-filed ended in `root`'s record, only in a project it
+    may write: `_may_record`. Advisory: whatever goes wrong here is let go,
+    so that a stop's own error is what is shown, never this one's."""
+    try:
+        if _may_record(root):
+            _PL.record_filed_check_end(root, outcome, why)
+    except Exception:       # advisory: never in place of the stop's own error
+        pass
+
+
+def _may_record(root: Path) -> bool:
+    """Whether check-filed may write its record in `root`: a project (its
+    taxjson.toml a file) whose work/ is no link out of it (lib/safe_write
+    `link_outside`: the dispatcher refuses one, "nothing was run") and that
+    does not need a newer taxjson (lib/requires `problem`: refused before
+    anything is read). A taxjson.toml that cannot be read is no newer
+    project (pipeline/config `_refuse_newer_config`): its reader says why."""
+    from taxjson.lib import requires as _REQ
+    from taxjson.lib.safe_write import link_outside
+    from taxjson.project.toml_io import read_toml
+    config = root / _PL.CONFIG
+    if not config.is_file() or link_outside(root / "work", root) is not None:
+        return False
+    try:
+        cfg = read_toml(config)
+    except (OSError, ValueError):
+        return True
+    return _REQ.problem(cfg.get("settings")) is None
+
+
+def _stop_line(stop: SystemExit) -> str:
+    """A stop's line for check-filed's record, the same at every width: the
+    headline lib/out `fail` keeps on its exception; else the text an exit
+    carries up to its details (a blank or an indented line), joined, the
+    program's name and label left out; "" when it carries none (an exit
+    code alone)."""
+    head = getattr(stop, "headline", None)
+    if isinstance(head, str):
+        return " ".join(head.split())
+    lines: List[str] = []
+    for ln in str(stop.code if isinstance(stop.code, str) else "").splitlines():
+        if not ln.strip() or (lines and ln[:1].isspace()):
+            break
+        lines.append(ln.strip())
+    return re.sub(r"^(?:(?:taxjson|tjs)[\w -]*:\s+)?(?:error:\s+)?", "", " ".join(lines),
+                  flags=re.I)
+
+
 def cmd_check_filed(args: argparse.Namespace) -> None:
     """`tjs check-filed`: recompute every filed year from the
     current books and diff against the locks. Exit 1 on drift or a
     damaged lock, 2 when only the recompute failed on an input (nothing
-    was judged)."""
+    was judged). How it ended is kept in work/ (`filed_check_stops`)."""
     root = Path(args.dir).resolve()
+    with filed_check_stops(root) as judged:
+        if not _check_filed(root, judged):
+            _record_end(root, _PL.FILED_CHECK_NO_LOCK, "no filed/<year>.json lock to check")
+
+
+def _check_filed(root: Path, judged: Dict[str, int]) -> bool:
+    """cmd_check_filed's check; False when there was no lock to check.
+    `judged` receives `_check_filed_years`' counts."""
     cache = root / "work"
     settings = load_config(root)["settings"]
     from taxjson.lib import filed_locks
@@ -2780,10 +2178,10 @@ def cmd_check_filed(args: argparse.Namespace) -> None:
                 f"are checked in their own folders: "
                 + ", ".join(f"`tjs -C {_at(p)} check-filed`"
                             for p in _others) + "."))
-            return
+            return False
         page.line(_out.fill("No filed/<year>.json snapshots — `tjs "
                             "close-year` creates one after you file."))
-        return
+        return False
     # "OK" is only as good as the books it recomputes (S048-23): a full
     # run's of the inputs as they are, or nothing is judged (the newest
     # lock closed since is no change: it is compared with its own books).
@@ -2792,19 +2190,24 @@ def cmd_check_filed(args: argparse.Namespace) -> None:
         (y for y, _p in _snaps), default=settings.year))
     page.raw("FILED-YEAR LOCK CHECK", flush=True)
     _state = _warn_run_state(root, _cfg)
-    _counts: Dict[str, int] = {}
     if _check_filed_years(root, cache, settings, strict=False,
-                          counts=_counts):
+                          counts=judged):
         # 1: a year drifted or a lock is damaged / of another country;
         # 2: only the recompute failed on an input (A2-0676) — nothing
         # was judged, so it is not reported as drift.
-        if _counts.get("drifted") or _counts.get("lock"):
-            raise SystemExit(1)
-        raise SystemExit(2)
+        if judged.get("drifted") or judged.get("lock"):
+            raise SystemExit(EXIT_FAILURE)
+        raise SystemExit(EXIT_INPUT)
     if _state:
         page.line(_out.fill("The books above are not clean — see the warning; "
                             "an OK here is not conclusive until `tjs run` "
                             "is clean."))
+        # ...and its record says so: no drift from these books is no OK
+        # (the checklist's filed-lock step reads the record, never this
+        # text; TJ-5720's re-read).
+        _record_end(root, _PL.FILED_CHECK_NOT_CONCLUSIVE,
+                    f"the books are not clean ({'; '.join(_state)})")
+    return True
 
 
 def _filed_year_folders(folder: Path, skip: Optional[Path] = None
@@ -2864,13 +2267,9 @@ def _register_carryover(sub: argparse._SubParsersAction) -> None:
              "taxjson.toml: [carryover] claimed = { 2023 = 4000.00 }.")
     p_carry.add_argument("--json", action="store_true",
                          help="Emit the ledger as JSON instead of text")
-    # close-year's: the gain a return filed with another tool shows, for the
-    # project year's row (backlog TJ-1452). The estimate's: its books', though
-    # the year's own lock records a filed return (backlog TJ-1493).
-    p_carry.add_argument("--filed-net", type=float, default=None,
-                         help=argparse.SUPPRESS)
-    p_carry.add_argument("--on-books", action="store_true",
-                         help=argparse.SUPPRESS)
+    # close-year's and the estimate's net for the fold (a filed return's gain,
+    # or the books' with the year's own lock not read) is an argument of the
+    # ledger they call, not a flag (cli/carry_ledger `_ledger_doc`, TJ-5639).
     p_carry.set_defaults(func=cmd_carryover)
 
 

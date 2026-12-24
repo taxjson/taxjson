@@ -123,11 +123,19 @@ class TestConditionalHint(unittest.TestCase):
             self.assertNotIn("QZLR", r.stdout)
             js = json.loads(cli(root, "ticker-map", "--suggest",
                                 "--json").stdout)
+            # (`books_state`: what the command's check of the books it
+            # reads said, TJ-5722. These hand-made books were recorded by
+            # no full run, so it says what the refusing commands say.)
             self.assertEqual(js, {"schema_version": 1,
                                   "suggestions": [], "verify": [],
                                   "skipped": [],
                               "unused": [], "unused_unread": [],
-                              "covered": [], "map_gap_unread": []})
+                              "covered": [], "map_gap_unread": [],
+                              "books_state": {"clean": False, "problems": [{
+                                  "kind": "no-full-run",
+                                  "text": "no full `tjs run` recorded what the books in "
+                                          "work/ were built from "
+                                          "(work/.inputs_fingerprint.json)"}]}})
 
 
 class TestOtherConditionalSources(unittest.TestCase):

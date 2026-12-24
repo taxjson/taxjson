@@ -1,6 +1,10 @@
 {
   "account": null,
   "account_names": null,
+  "books_state": {
+    "clean": true,
+    "problems": []
+  },
   "counts": {
     "decided": 0,
     "joined": 0,

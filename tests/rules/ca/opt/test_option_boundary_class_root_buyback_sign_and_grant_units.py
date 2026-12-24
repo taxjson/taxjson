@@ -131,7 +131,7 @@ def _gains(book, year, since, timing="grant"):
     req = GainsRequest(country="canada", year=year, taxable=True,
                        option_premium_timing=timing,
                        option_grant_since=since)
-    res, _ = _quiet(run_gains, list(book), (), (), req)
+    res, _ = _quiet(run_gains, list(book), (), (), req, unconverged='caller')
     return res
 
 

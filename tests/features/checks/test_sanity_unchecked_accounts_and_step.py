@@ -410,19 +410,19 @@ class TestChecklistStep(unittest.TestCase):
             self.assertEqual(res.status, "attention")
             self.assertEqual(res.detail,
                              "2 differ: ZZB.TO (margin), ZZB.TO (margin2)")
-        # The parser alone: the legend line is no row; a fourth row is
-        # counted, not named.
-        out = ("ISSUE: MISSING_IN_HOLDINGS = not in the broker's file; "
-               "MISSING_IN_TAXJSON = not in the books.\n"
-               "SYMBOL  ISSUE  TAXJSON  HOLDINGS  DIFF\n"
-               "------\n"
-               + "".join(f"ZZ{c}.TO  QTY_MISMATCH  2  1  +1\n"
-                         for c in "ABCD")
-               + "\n4 discrepancy(ies).\n\nCOST — books vs ...\n")
-        self.assertEqual(cl._sanity_differences(out),
+        # From `sanity --json`, never its text (TJ-5676): a fourth row is
+        # counted, not named; the accounts only where groups are paired or
+        # more than one.
+        doc = {"discrepancies": [{"symbol": f"ZZ{c}.TO", "accounts": ["margin"],
+                                  "issue": "QTY_MISMATCH"} for c in "ABCD"],
+               "groups": [{"accounts": ["margin"], "paired": False}]}
+        self.assertEqual(cl._sanity_differences(doc),
                          "4 differ: ZZA.TO, ZZB.TO, ZZC.TO +1 more")
-        self.assertEqual(cl._sanity_differences("7 discrepancy(ies).\n"),
-                         "7 discrepancy(ies).")
+        doc["groups"][0]["paired"] = True
+        self.assertEqual(cl._sanity_differences(doc), "4 differ: ZZA.TO (margin), "
+                         "ZZB.TO (margin), ZZC.TO (margin) +1 more")
+        self.assertEqual(cl._sanity_differences({"discrepancies": []}), "")
+        self.assertEqual(cl._sanity_differences(None), "")
 
     def test_tj0136_no_holdings_at_all_is_attention_not_confirm(self):
         """TJ-0136: with no holdings file at all the step was `manual`

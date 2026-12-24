@@ -18,6 +18,7 @@ import unittest
 from datetime import date
 from pathlib import Path
 
+from _support.filing_checklist_docs import form_export_doc
 from taxjson.lib import checklist as cl
 from taxjson.model import money as M
 
@@ -57,12 +58,12 @@ class TestChecklistFormExport(unittest.TestCase):
 
     def step(self, gain, sum_gain, form="schedule3"):
         if form == "8949":
-            fe = {"form": "8949", "part_I": [{}], "part_II": [],
-                  "part_I_totals": {"proceeds": 1000.0, "gain": gain},
-                  "part_II_totals": {"proceeds": 0.0, "gain": 0.0}}
+            fe = form_export_doc(form="8949", part_I=[{}], part_II=[],
+                                 part_I_totals={"proceeds": 1000.0, "gain": gain},
+                                 part_II_totals={"proceeds": 0.0, "gain": 0.0})
         else:
-            fe = {"form": "schedule3", "rows": [{}],
-                  "totals": {"proceeds_all": 1000.0, "gain_all": gain}}
+            fe = form_export_doc(form="schedule3", rows=[{}],
+                                 totals={"proceeds_all": 1000.0, "gain_all": gain})
         summ = {"accounts": [{"account": "margin", "realized": gain}],
                 "filing": {"totals": {"proceeds": 1000.0, "gain": sum_gain}}}
         cfg = {"settings": {"year": 2025, "country": "canada"},

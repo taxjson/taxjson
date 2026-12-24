@@ -150,7 +150,8 @@ class TaxTransaction:
     # never booked; NOT part of compute_id, omitted when empty.
     broker_lots: str = ''
     # The commission refunds folded into this trade's cost (IB Commission
-    # Adjustments, tax-logic CA-ACB-COMMREFUND): "<date> <amount>" per
+    # Adjustments, an RBC or Questrade trade rebate that names its trade;
+    # tax-logic CA-ACB-COMMREFUND): "<date> <amount>" per
     # refund, the cash it brought in the trade's own currency, joined by
     # "; " in date order. The cost is net of them, but the cash moved on
     # their own dates: the FX-on-cash ledger v2 reads them to walk the
@@ -169,6 +170,32 @@ class TaxTransaction:
     # The engine says once per option root when it relied on an
     # assumed size (B10). NOT part of compute_id, omitted when empty.
     contract_size_basis: str = ''
+    # How a dividend's gross and its withholding were got, where the
+    # export gives only the net: WITHHOLDING_ASSUMED on the DIVIDEND and
+    # its TAX row when the parser took the gross as the net at an assumed
+    # rate (RBC Direct's NON-RES TAX WITHHELD rows, at
+    # WITHHOLDING_ASSUMED_RATE): right only where the payer withheld that
+    # rate. The run and every report showing the figure say it
+    # (lib/assumed_withholding; TJ-5548). WITHHOLDING_STATED on both rows
+    # when a ticker.map `WITHHOLD SYMBOL PERCENT` line gave the payer's
+    # rate instead (TJ-6176). NOT part of compute_id, omitted when empty.
+    withholding_basis: str = ''
+    # The rate a WITHHOLDING_STATED row's gross and tax were got at (0.2
+    # for a line's 20; 0.0 for its 0), None on every other row. NOT part
+    # of compute_id, omitted when None (TJ-6176).
+    withholding_rate: Optional[float] = None
+    # Recorded by the parse stage on both rows of a payment it grossed
+    # from the net (bin/taxjson_brokerage, parsers/toolbox/withholding;
+    # TJ-6176), each omitted when empty and NOT part of compute_id: the
+    # symbol a ticker.map WITHHOLD line is read under (the one the
+    # warning names, the books' own until a dated rename or a TOBASE line
+    # moves the payment), the line a WITHHOLDING_STATED row was booked at
+    # ("ticker.map:1: WITHHOLD ZZQX.US 20", as it read then), and, on a
+    # reversal that took the rate of the payment it reverses, that
+    # payment's date.
+    withholding_symbol: str = ''
+    withholding_line: str = ''
+    withholding_reverses: str = ''
     # The input file the row was read from ("questrade_2025.csv",
     # "history.tt"), stamped by taxjson-brokerage / convert-tt. Cross-
     # file dedup tells an overlapping re-export (one row, two files)
@@ -370,6 +397,9 @@ class TaxTransaction:
         for k in INCOME_FACT_FIELDS + EVIDENCE_FIELDS:
             if not d.get(k):
                 d.pop(k, None)
+        # A stated rate of 0 is a rate: only None is no rate (TJ-6176).
+        if d.get('withholding_rate') is None:
+            d.pop('withholding_rate', None)
         # A trade read WITHOUT its quantity or net_amount key stays
         # without it when a pass-through tool (sort, merge, convert)
         # writes it out, so the gains computation still refuses it
@@ -386,12 +416,24 @@ class TaxTransaction:
 # from to_dict() when empty so every other row keeps its shape.
 # `no_share_count`: no accrual in the statements pays the row.
 NO_SHARE_COUNT_ACCRUAL = 'no-accrual'
+# `withholding_basis`: the gross and the tax inferred from the net at an
+# assumed rate, or at the payer's rate a ticker.map WITHHOLD line states
+# (`withholding_rate` holds it; TJ-6176). The two values; every reader
+# refuses another (lib/assumed_withholding `is_assumed`).
+WITHHOLDING_ASSUMED = 'assumed'
+WITHHOLDING_STATED = 'stated'
+# The rate such a row's gross and tax were inferred at: the US treaty
+# rate on dividends, gross = net / (1 - rate) (RBC Direct's NON-RES TAX
+# WITHHELD rows). The rule's rate, said as booked (TJ-5548).
+WITHHOLDING_ASSUMED_RATE = 0.15
 INCOME_FACT_FIELDS = ('record_date', 'ex_date', 'income_label',
                       'dealer_country', 'issuer_country')
 # The other optional evidence fields, omitted from to_dict() when empty.
 EVIDENCE_FIELDS = ('broker_time', 'security_name', 'open_close',
                    'broker_basis', 'broker_lots', 'multiplier',
                    'commission_refunds', 'contract_size_basis',
+                   'withholding_basis', 'withholding_symbol', 'withholding_line',
+                   'withholding_reverses',
                    'source', 'source_key', 'short_marks', 'no_clock',
                    'source_account', 'exercise_of', 'corp_cash', 'no_cash',
                    'cash_leg',

@@ -83,6 +83,7 @@ from __future__ import annotations
 
 import collections.abc as _cabc
 
+from taxjson.lib.exit_codes import EXIT_FAILURE, EXIT_INPUT, EXIT_OK
 from taxjson.project.toml_io import parse_toml, read_toml
 from taxjson.lib.out import exit_text
 from taxjson.lib import out as _out
@@ -3919,7 +3920,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     except DenylistError as e:
         _diag("error", f"{e} — fix it (or pass --no-denylist). Nothing "
                        f"written.")
-        return 2
+        return EXIT_INPUT
     bad_deny = [i for i, p in enumerate(deny, 1) if compile_patterns([p])[1]]
     if bad_also or bad_deny:
         for b in bad_also:
@@ -3931,12 +3932,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                            f"~/.config/taxjson/pii-denylist or pass "
                            f"--no-denylist)")
         _diag("note", "nothing written.")
-        return 2
+        return EXIT_INPUT
     extra = list(args.also) + deny
     if not args.files:
         return redact_tree(Path(args.dir), Path(args.out) if args.out else None,
                            extra, args.check, args.force, args.details)
-    rc = 0
+    rc = EXIT_OK
     known_ids: Dict[str, str] = {}
     pseudonyms = Pseudonyms()
     written: set = set()
@@ -3950,7 +3951,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             # A missing input is exit 2, never the `--check` finding
             # code 1 (re-audit A2-0164).
             _diag("error", f"{f}: not a file")
-            rc = 2
+            rc = EXIT_INPUT
             continue
         if src.stem.endswith(".redacted") and not args.check:
             # Never NAME.redacted.redacted.EXT; `--check` reads it
@@ -3964,7 +3965,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                                    args.check and in_redacted_copy(src))
         except InputRefused as e:
             _diag("error", str(e))
-            rc = 2
+            rc = EXIT_INPUT
             continue
         except OSError as e:
             # An unreadable input or an unwritable --out: one line, and
@@ -3972,14 +3973,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             what = e.filename or f
             _diag("error", f"{f}: {e.strerror or e} ({what}) — nothing "
                            f"written for it")
-            rc = 2
+            rc = EXIT_INPUT
             continue
         if reported:
             d.blank()
         reported += 1
         print_report(src, dst, rep)
         if args.check and rep.found_anything():
-            rc = max(rc, 1)
+            rc = max(rc, EXIT_FAILURE)
     return rc
 
 

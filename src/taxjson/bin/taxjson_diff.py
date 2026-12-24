@@ -38,6 +38,7 @@ from taxjson.lib.cli_diag import guard_main
 from taxjson.lib.report_model import load_report_json
 from typing import Any, Dict, List, Tuple
 from taxjson.model import money as M
+from taxjson.lib.exit_codes import EXIT_INPUT
 
 
 COLORS = {
@@ -254,7 +255,7 @@ def main():
         emit_line(f"taxjson-diff: error: --by field(s) {', '.join(unknown)} "
                   f"appear in no record of either file (fields present: "
                   f"{', '.join(sorted(present))})", file=sys.stderr)
-        sys.exit(2)
+        sys.exit(EXIT_INPUT)
 
     added, removed, matched = _diff_pair(old_recs, new_recs, match_fields, ignore_fields)
 
@@ -374,6 +375,7 @@ def _diff_read(args: argparse.Namespace) -> Tuple[List[Dict[str, Any]], List[Dic
     # traceback: name the file and exit 2 (the usage-error code every
     # sibling tool uses).
     from taxjson.lib.json_input import InputFileError, read_json_doc
+    from taxjson.lib.assumed_withholding import is_assumed
     recs: List[List[Dict[str, Any]]] = []
     try:
         for path in (args.old, args.new):
@@ -389,11 +391,15 @@ def _diff_read(args: argparse.Namespace) -> Tuple[List[Dict[str, Any]], List[Dic
             # skipped into a "no change" verdict (audit 2026-10-24 B48).
             try:
                 recs.append(extract_records(doc))
+                # A row's mark is read as every reader reads it: another
+                # value is refused, never shown as a change (TJ-5548).
+                for i, r in enumerate(recs[-1]):
+                    is_assumed(r, f"row {i} ({r.get('symbol') or '?'})")
             except ValueError as e:
                 raise InputFileError(f"{path}: {e}") from None
     except InputFileError as e:
         _out.put(f"taxjson-diff: cannot read input {e}", sys.stderr)
-        sys.exit(2)
+        sys.exit(EXIT_INPUT)
     old_recs, new_recs = recs
     return old_recs, new_recs
 

@@ -23,11 +23,18 @@ LAW = ("ITA s.127.5-127.55 (form T691); carryover s.120.2 (T691 Part 8, "
        "federal Schedule 1 line 40427)")
 
 
-def build(r: Dict[str, Any], year: Any, currency: str) -> Dict[str, Any]:
-    """The `amt --json` document from an estimate result `r`."""
+def build(r: Dict[str, Any], year: Any, currency: str,
+          assumed_withholding: Optional[List[str]] = None) -> Dict[str, Any]:
+    """The `amt --json` document from an estimate result `r`.
+    `assumed_withholding`: the estimate's readiness advisories on the
+    income whose gross and foreign tax the books inferred at an assumed
+    withholding rate (a line per account, lib/assumed_withholding
+    `advisories`): the foreign dividends and tax above rest on it
+    (TJ-6179)."""
     amt = dict(r.get("amt") or {})
     tw = r.get("trace_with") or {}
     return {
+        "assumed_withholding": list(assumed_withholding or []),
         "year": year, "province": r.get("province"),
         "vintage": r.get("vintage"), "currency": currency,
         "law": LAW,
@@ -194,6 +201,15 @@ def render(doc: Dict[str, Any], details: bool = True) -> List[str]:
         "estimated_tax_with_amt"),
         f"[less the other income's own top-up {m(_base_top)}]"
         if _base_top > 0.005 else ""))
+    # The foreign dividends and tax above hold income inferred at an
+    # assumed withholding rate (TJ-6179): said beside the figures.
+    inferred = doc.get("assumed_withholding") or []
+    if inferred:
+        from taxjson.lib.assumed_withholding import RATE_TEXT
+        L.append(_out.act(f"some foreign dividends and tax above inferred at an assumed "
+                          f"{RATE_TEXT} withholding", "tjs run --details"))
+        if details:
+            L += list(inferred)
     notes = doc.get("notes") or []
     if notes and details:
         L += _notes(notes)

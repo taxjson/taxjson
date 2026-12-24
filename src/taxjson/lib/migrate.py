@@ -602,7 +602,7 @@ def plan(root) -> Plan:
     if map_names:
         from taxjson.lib.ticker_map import (SideRules, add_side_rule,
                                             read_side_rules)
-        from taxjson.lib.map_file import _parse_map_file
+        from taxjson.lib.map_file import parse_map_file
         tm = root / "ticker.map"
         existing = SideRules()
         old_problems: List[str] = []
@@ -612,7 +612,7 @@ def plan(root) -> Plan:
                                    "readable file — fix it first")
             try:
                 existing = read_side_rules(tm)
-                old_problems = _parse_map_file(tm)[1]
+                old_problems = parse_map_file(tm)[1]
             except (OSError, ValueError) as e:
                 raise MigrateError(f"cannot read ticker.map: {e}") from None
         else:
@@ -671,7 +671,7 @@ def plan(root) -> Plan:
                 tp = Path(td) / "ticker.map"
                 tp.write_text(_joined(before, pl.map_append),
                               encoding="utf-8")
-                new_problems = [p for p in _parse_map_file(tp)[1]
+                new_problems = [p for p in parse_map_file(tp)[1]
                                 if p not in old_problems]
             if new_problems:
                 raise MigrateError("the converted lines would not read "

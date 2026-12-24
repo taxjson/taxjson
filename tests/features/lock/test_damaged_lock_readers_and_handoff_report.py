@@ -15,8 +15,10 @@ from tax_rules import rule
 from tax_rules.dual import cli
 from taxjson.rules import ids as R
 from _style import CapturedWidth
+from _support.filing_run_record import record_full_run
 
 from taxjson.project.settings import Settings
+from _support.suite_work_projects import base_book_project_ca as _project
 
 _WIDTH = CapturedWidth()
 
@@ -27,14 +29,6 @@ def setUpModule():
 
 def tearDownModule():
     _WIDTH.stop()
-
-
-def _base(td: str, rows) -> Path:
-    work = Path(td) / "work"
-    work.mkdir(parents=True, exist_ok=True)
-    (work / "margin_base.json").write_text(json.dumps(
-        {"transactions": rows}))
-    return work
 
 
 def _row(i, date, sym, qty, net, action="BUYSELL", settle=None):
@@ -55,17 +49,6 @@ def _lock(path, year, realized, ncl, **extra):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(doc))
     return path
-
-
-def _project(root: Path, year: int, rows, extra: str = "") -> Path:
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "inputs" / "margin").mkdir(parents=True, exist_ok=True)
-    (root / "taxjson.toml").write_text(
-        f'[settings]\nyear = {year}\ncountry = "canada"\n'
-        f'base_currency = "CAD"\nsource_currencies = []\n{extra}'
-        f'[accounts.margin]\ntype = "taxable"\n')
-    _base(str(root), rows)
-    return root
 
 
 # ------------------------------------------------------------ TJ-0068
@@ -206,6 +189,7 @@ class TestLockReaders(unittest.TestCase):
                 _row("b1", "2024-02-02", "ZZXA.TO", 10, -500.0),
                 _row("s1", "2024-03-02", "ZZXA.TO", -10, 400.0)])
             _lock(p / "filed" / "2024.json", 2024, -100.0, _BAD_NCL)
+            record_full_run(p)  # books a full run built (TJ-5617)
             r = cli(p, "carryover")
             # A warning, not a refusal: the row is the books' either way.
             self.assertEqual(r.returncode, 0, r.stderr)

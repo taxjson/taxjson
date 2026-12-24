@@ -94,7 +94,7 @@ def _us_close_rows(events: List[TaxTransaction], sheltered_ids: Set[RowId],
         short, held = pos.before(t)
         if is_stock_dividend(t):
             prefix = _us_taxable_events(balance_rows(effective + [t], move_effects), sheltered_ids, affiliated_ids)
-            gone, _ = classify(prefix, entitled_lots=True, pooled=not per_account_basis,
+            gone, _ = classify(prefix, entitled_lots=True, positions=NetPositions, pooled=not per_account_basis,
                 registered=registered_book, split_accounts=covers)
             if t.id in gone:
                 result.append(t)

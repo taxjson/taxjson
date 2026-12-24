@@ -882,6 +882,25 @@ class TestQuestradeDescriptionNumbers(unittest.TestCase):
         self.assertAlmostEqual(cost["DLR.TO"], 1400.0, msg=err)
         self.assertAlmostEqual(cost["XYZ.TO"], 7000.0, msg=err)
 
+    def test_journal_cost_pairs_by_security_when_no_pair_is_planned(self):
+        # TJ-5843: legs the account's plan does not pair (the in-leg's
+        # name is not the out-leg's) are paired by their security's root,
+        # one date and one quantity: two such journals of one day keep
+        # their own costs (A2-1061), each said as having no partner.
+        body = (self._brw("XYZ.TO", "-100", "XYZ CORP JOURNAL POSITION TO "
+                          "USD")
+                + self._brw("DLR.TO", "-100", "DLR JOURNAL POSITION TO USD")
+                + self._brw("DLR.U.TO", "100", "DLR ETF JOURNAL POSITION FROM "
+                            "CAD BOOK VALUE: $1000.00 CNV@ 1.40", cur="USD")
+                + self._brw("XYZ.U.TO", "100", "XYZ CORPORATION JOURNAL POSITION "
+                            "FROM CAD BOOK VALUE: $5000.00 CNV@ 1.40", cur="USD"))
+        txs, err, _ = qt_parse(body)
+        self.assertFalse(any(t.get("journal_pair") for t in txs), txs)
+        cost = {t["symbol"]: t.get("net_amount") for t in txs
+                if t["quantity"] < 0}
+        self.assertAlmostEqual(cost["DLR.TO"], 1400.0, msg=err)
+        self.assertAlmostEqual(cost["XYZ.TO"], 7000.0, msg=err)
+
 
     def test_cad_settled_us_trade_commission_is_cad(self):
         # A2-0615: Buy 10 @100 USD at EXCHANGE RATE 1.38, Net -1393.73 CAD.

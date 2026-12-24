@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from tax_rules import rule
 from taxjson.rules import ids as R
+from taxjson.lib.sum_lines import errors_line
 from _style import CapturedWidth
 from _support.filing_run_cli import _cli
 from _support.tt_cash_project import _tt_project
@@ -116,16 +117,16 @@ class TestRunStateSurfaced(unittest.TestCase):
             (root / "inputs" / "margin" / "m2.tt").write_text(
                 "BUYSELL 2025-04-10 10:00:00 QQQ.TO 10 CAD 1.00 -10.00 "
                 "0.00\n")
-            r = _cli(root, "carryover")
-            self.assertIn("not the clean result", r.stderr)
             # sum and t1135 refuse them, as the filing commands do, before
             # any figure (owner decision 2026-11-18, TJ-4347: before, the
-            # banner over their figures, and `run_state_problems` in --json).
-            for argv in (("sum",), ("sum", "--json"), ("t1135",), ("t1135", "--json")):
+            # banner over their figures, and the problems in --json),
+            # and so does carryover (owner's ruling, TJ-5617: the banner).
+            for argv in (("sum",), ("sum", "--json"), ("t1135",), ("t1135", "--json"),
+                         ("carryover",), ("carryover", "--json")):
                 r = _cli(root, *argv)
                 self.assertEqual(r.returncode, 1, (argv, r.stdout[-500:]))
                 self.assertEqual(r.stdout, "", argv)
-                self.assertIn("older than the inputs", r.stderr, argv)
+                self.assertIn("inputs changed since the last full run", r.stderr, argv)
                 self.assertIn("Run `tjs run` first.", r.stderr, argv)
             r = _cli(root, "close-year", "--yes")
             self.assertEqual(r.returncode, 1)
@@ -136,7 +137,7 @@ class TestRunStateSurfaced(unittest.TestCase):
             for argv in (("close-year", "--yes", "--force"), ("form-export",)):
                 r = _cli(root, *argv)
                 self.assertEqual(r.returncode, 1, (argv, r.stdout[-500:]))
-                self.assertIn("older than the inputs", r.stderr, argv)
+                self.assertIn("inputs changed since the last full run", r.stderr, argv)
             self.assertFalse((root / "filed").exists())
 
     @rule(R.CA_ACB_03)
@@ -167,7 +168,7 @@ class TestRunCleanCount(unittest.TestCase):
             (root / "work").mkdir()
             for n in ("margin.sum", "margin_wash.sum"):
                 (root / "reports" / n).write_text(
-                    "validation: 1 error(s)\nvalidation: 1 error(s)\n")
+                    errors_line(1, 1) + "\n" + errors_line(1, 1) + "\n")
             cfg = {"settings": {"year": 2025}, "accounts": {}}
             r = d_run_clean(Ctx(root, cfg, 2025, date.today(),
                                 lambda *a, **k: (0, "", "")))

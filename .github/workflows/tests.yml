@@ -1,8 +1,8 @@
 name: tests
 
 # NOTE: the authoritative gate is scripts/ci.sh, run locally before every
-# push; this workflow mirrors its stages (lint, consistency, tax-rules,
-# PII, suite, fuzz) for pull requests and pushes to main in the private
+# push; this workflow mirrors its stages (lint, shell, consistency,
+# tax-rules, PII, suite, fuzz) for pull requests and pushes to main in the private
 # dev repo, and for each release the publisher pushes to the public repo. The PII stage
 # here has no private denylist, so it applies the generic patterns
 # (account-id shapes, home paths, e-mails, credentials) — enough to stop
@@ -35,6 +35,49 @@ on:
 # has passed (docs/releasing.md, "main takes pull requests only"): every
 # job that runs on a pull request runs on EVERY pull request (no paths
 # filter, no `if:` that skips one), so none is missing from that wait.
+# Two fast paths lie INSIDE the suite jobs (test, test-extras), in the
+# answer of their first step after the checkout, scripts/ci-scope.sh; the
+# suite's steps run unless it gave one of the two (`!= 'no'` and
+# `!= 'tested'`: no answer, any other answer, or any error runs them).
+# - `code=no`: a change to channels.json alone (a promote). The
+#   channels.json tests run instead. Safe because the base's code passed
+#   the suite, and only channels.json differs from it.
+# - `code=tested`: a push to main whose tree is exactly the tree a merged
+#   pull request's run tested (a landing: scripts/land.sh rebase-merges a
+#   pull request only once every check has passed). Said only when GitHub
+#   names one merged pull request with this commit as its merge commit,
+#   that pull request's head commit has this commit's tree and holds the
+#   push's `before` (so the merge its run tested had that tree too), and
+#   tests.yml passed on that head; a step then names the pull request and
+#   its run, and nothing is tested again. Safe because the pull request's
+#   run tested this exact tree. Any doubt (no such pull request, another
+#   tree, a run that did not pass, GitHub not answering) is the full run.
+# scripts/release.sh and scripts/promote.sh read the push run's
+# conclusion on a version commit: that commit's tree was tested in full
+# on its pull request, and a tree that differs from the pull request's
+# runs in full here. A push to the public repo comes from the publisher,
+# through no pull request: GitHub names none, and it runs in full.
+# `tested` rests on main moving forward alone and taking nothing but
+# landings: scripts/ci-scope.sh's header says what a force-push to main,
+# or a commit pushed straight to it while a pull request is open, would
+# break.
+# The scope step runs the BASE commit's copy of the script when the
+# checkout holds that commit (a change cannot weaken the check it is
+# judged by). On a pull request it runs that copy or none: when the
+# base's copy cannot be read the step gives no answer, and the suite
+# runs. On a push of one commit the base is in the checkout, so a change
+# to these rules takes effect from the push after the one that lands it.
+# A landing of several commits, whose `before` a fresh checkout (two
+# commits deep) lacks, runs the pushed commit's own copy at once —
+# unless the runner kept its workspace between runs (the dev repo's own
+# runner does) and that `before` is still there from an earlier run:
+# then the base's copy runs there too, the safe direction. The step's
+# log says which copy ran. For its two questions to GitHub, and to fetch
+# that pull request's head (the checkout keeps no credential), that step
+# and no other is given the job's token (GH_TOKEN), and on a push alone:
+# a pull request's run asks GitHub nothing. In the suite jobs the token
+# may also read pull requests and Actions runs (their own
+# `permissions:`); nothing may write. Every other job runs in full.
 # Every checkout leaves no token behind (persist-credentials: false) and
 # every job has a timeout, so a hung step cannot hold a runner for hours.
 permissions:
@@ -75,6 +118,12 @@ jobs:
       # The refactor's ratchet (scripts/ci.sh's architecture stage): the same
       # ruff, so the same counts.
       - run: python scripts/check_architecture.py
+      # scripts/ci.sh's shell stage, the same script: shellcheck over every
+      # tracked shell script and the scripts written from heredocs.
+      # The linter is Ubuntu's shellcheck package, 0.9.0 on GitHub's
+      # ubuntu-24.04 image and on the dev repo's own runner; the script
+      # fails without it.
+      - run: bash scripts/check-shell.sh
 
   gates:
     # The ci.sh stages besides lint and the suite: release consistency,
@@ -86,6 +135,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          # Every tag too: check-consistency.sh checks that each release
+          # channels.json names is a tag only in a clone that has tags.
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
         with:
@@ -146,7 +198,7 @@ jobs:
             cp .gitleaks.toml "$RUNNER_TEMP/gitleaks.toml"
           fi
           FROM="${BASE:-$BEFORE}"
-          if [ -n "$FROM" ] && ! echo "$FROM" | grep -qE '^0+$' && git cat-file -e "$FROM^{commit}" 2>/dev/null; then
+          if [ -n "$FROM" ] && ! [[ "$FROM" =~ ^0+$ ]] && git cat-file -e "$FROM^{commit}" 2>/dev/null; then
             RANGE="$FROM..$HEAD_SHA"
           else
             RANGE="-1 $HEAD_SHA"
@@ -196,7 +248,7 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/pii/scripts"
           check="$RUNNER_TEMP/pii/scripts/check-pii.sh"
-          if [ -n "${BASE_SHA:-}" ] && ! echo "$BASE_SHA" | grep -qE '^0+$' \
+          if [ -n "${BASE_SHA:-}" ] && ! [[ "$BASE_SHA" =~ ^0+$ ]] \
              && git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
             range="$BASE_SHA..$HEAD_SHA"
             git show "$BASE_SHA:scripts/check-pii.sh" > "$check" 2>/dev/null \
@@ -220,7 +272,17 @@ jobs:
     if: github.event_name != 'schedule' || github.repository == 'taxjson/taxjson'
     name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
     runs-on: ${{ github.repository == 'taxjson/taxjson' && matrix.os || 'taxjson-dev' }}
-    timeout-minutes: 60
+    # The whole suite takes about an hour on GitHub's 4-core runners, and the
+    # limit was 60: the public repo's suite jobs were cancelled at it on
+    # every push and every night (backlog TJ-5869). 120 there; the dev
+    # repo's own runner stays at 60.
+    timeout-minutes: ${{ github.repository == 'taxjson/taxjson' && 120 || 60 }}
+    # The scope step asks GitHub which pull request landed a push and
+    # whether tests.yml passed on it (scripts/ci-scope.sh): read-only.
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
     strategy:
       fail-fast: false
       matrix:
@@ -230,7 +292,38 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          fetch-depth: 2           # the commit and its parents: the scope's base
           persist-credentials: false
+
+      # The scope: scripts/ci-scope.sh says code=no only when the one
+      # change against the base is channels.json (then the channels.json
+      # tests run instead of the suite), and code=tested only for a push
+      # whose tree a merged pull request's run tested (then nothing runs
+      # again; GH_TOKEN, here alone and on a push alone, is for its
+      # questions to GitHub and its fetch of that pull request's head).
+      # The script is the base commit's copy (as the secrets job takes
+      # its regression script). When that cannot be read, a pull request
+      # gets no answer (its own copy never judges it) and any other event
+      # this commit's copy. No answer, or any error here: the suite runs.
+      - name: Scope (the suite, only channels.json changed, or tested by its pull request)
+        id: scope
+        continue-on-error: true
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          GH_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
+        run: |
+          s="$RUNNER_TEMP/ci-scope.sh"
+          if [ -n "${BASE:-}" ] && git show "$BASE:scripts/ci-scope.sh" > "$s" 2>/dev/null; then
+            echo "scope script: the base commit's"
+          elif [ "$EVENT" = pull_request ]; then
+            echo "scope script: none (the base's cannot be read, and a pull request's own copy never judges it): no answer, the suite runs"
+            exit 0
+          else
+            cp scripts/ci-scope.sh "$s"
+            echo "scope script: this commit's (the base's cannot be read)"
+          fi
+          bash "$s" "$EVENT" "$BASE" >> "$GITHUB_OUTPUT"
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
@@ -242,6 +335,7 @@ jobs:
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
 
       - name: Install package
+        if: steps.scope.outputs.code != 'no' && steps.scope.outputs.code != 'tested'
         run: |
           python -m pip install --upgrade pip
           pip install -e .
@@ -252,13 +346,39 @@ jobs:
       # the serial discovery's count). Measured pinned to 4 and 2 cores
       # before it replaced the serial run here; `--serial` is the fallback.
       - name: Run tests
+        if: steps.scope.outputs.code != 'no' && steps.scope.outputs.code != 'tested'
         run: python scripts/run_tests_parallel.py
 
       # The broker-fetch plugin, installed the way a user installs it.
       - name: Install and test taxjson-fetch
+        if: steps.scope.outputs.code != 'no' && steps.scope.outputs.code != 'tested'
         run: |
           pip install --no-deps -e packages/taxjson-fetch
           python -m unittest discover -s packages/taxjson-fetch/tests -p "test_*.py"
+
+      # Only channels.json changed (the scope above): the tests of
+      # channels.json alone. The core needs only the standard library, so
+      # the checkout's src/ runs without an install.
+      - name: Only channels.json changed — its tests
+        if: steps.scope.outputs.code == 'no'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          echo "only channels.json changed against $BASE: the suite ran on $BASE (its pull request's run or its push run); here only the channels tests run"
+          tests="$(bash scripts/ci-scope.sh --tests)"
+          cd tests
+          # shellcheck disable=SC2086 # (module names, split into words on purpose)
+          PYTHONPATH="$GITHUB_WORKSPACE/src" TAXJSON_WIDTH=0 python -m unittest -v _hermetic $tests
+      # A merged pull request's run tested this exact tree (the scope
+      # above): nothing runs again; the log names the pull request and
+      # its run.
+      - name: Tested by its pull request — nothing runs again
+        if: steps.scope.outputs.code == 'tested'
+        env:
+          PR: ${{ steps.scope.outputs.pr }}
+          RUN: ${{ steps.scope.outputs.run }}
+        run: |
+          echo "this exact tree passed tests.yml in pull request #$PR's run $RUN (https://github.com/$GITHUB_REPOSITORY/actions/runs/$RUN): the suite is not run again"
 
 
   test-extras:
@@ -269,11 +389,47 @@ jobs:
     if: github.event_name != 'schedule' || github.repository == 'taxjson/taxjson'
     name: ubuntu-24.04 / Python 3.12 / all extras
     runs-on: ${{ github.repository == 'taxjson/taxjson' && 'ubuntu-24.04' || 'taxjson-dev' }}
-    timeout-minutes: 60
+    # (as the test job's: about an hour on GitHub's runners, TJ-5869)
+    timeout-minutes: ${{ github.repository == 'taxjson/taxjson' && 120 || 60 }}
+    # As the test job: the scope step's two read-only questions to GitHub.
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          fetch-depth: 2           # the commit and its parents: the scope's base
           persist-credentials: false
+      # The scope: scripts/ci-scope.sh says code=no only when the one
+      # change against the base is channels.json (then the channels.json
+      # tests run instead of the suite), and code=tested only for a push
+      # whose tree a merged pull request's run tested (then nothing runs
+      # again; GH_TOKEN, here alone and on a push alone, is for its
+      # questions to GitHub and its fetch of that pull request's head).
+      # The script is the base commit's copy (as the secrets job takes
+      # its regression script). When that cannot be read, a pull request
+      # gets no answer (its own copy never judges it) and any other event
+      # this commit's copy. No answer, or any error here: the suite runs.
+      - name: Scope (the suite, only channels.json changed, or tested by its pull request)
+        id: scope
+        continue-on-error: true
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          GH_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
+        run: |
+          s="$RUNNER_TEMP/ci-scope.sh"
+          if [ -n "${BASE:-}" ] && git show "$BASE:scripts/ci-scope.sh" > "$s" 2>/dev/null; then
+            echo "scope script: the base commit's"
+          elif [ "$EVENT" = pull_request ]; then
+            echo "scope script: none (the base's cannot be read, and a pull request's own copy never judges it): no answer, the suite runs"
+            exit 0
+          else
+            cp scripts/ci-scope.sh "$s"
+            echo "scope script: this commit's (the base's cannot be read)"
+          fi
+          bash "$s" "$EVENT" "$BASE" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
         with:
           python-version: "3.12"
@@ -282,11 +438,36 @@ jobs:
           python -m venv "$RUNNER_TEMP/venv"
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
       - name: Install package with all extras
+        if: steps.scope.outputs.code != 'no' && steps.scope.outputs.code != 'tested'
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[all,dev]"
       - name: Run tests
+        if: steps.scope.outputs.code != 'no' && steps.scope.outputs.code != 'tested'
         run: python scripts/run_tests_parallel.py
+      # Only channels.json changed (the scope above): the tests of
+      # channels.json alone. The core needs only the standard library, so
+      # the checkout's src/ runs without an install.
+      - name: Only channels.json changed — its tests
+        if: steps.scope.outputs.code == 'no'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          echo "only channels.json changed against $BASE: the suite ran on $BASE (its pull request's run or its push run); here only the channels tests run"
+          tests="$(bash scripts/ci-scope.sh --tests)"
+          cd tests
+          # shellcheck disable=SC2086 # (module names, split into words on purpose)
+          PYTHONPATH="$GITHUB_WORKSPACE/src" TAXJSON_WIDTH=0 python -m unittest -v _hermetic $tests
+      # A merged pull request's run tested this exact tree (the scope
+      # above): nothing runs again; the log names the pull request and
+      # its run.
+      - name: Tested by its pull request — nothing runs again
+        if: steps.scope.outputs.code == 'tested'
+        env:
+          PR: ${{ steps.scope.outputs.pr }}
+          RUN: ${{ steps.scope.outputs.run }}
+        run: |
+          echo "this exact tree passed tests.yml in pull request #$PR's run $RUN (https://github.com/$GITHUB_REPOSITORY/actions/runs/$RUN): the suite is not run again"
 
   fuzz-nightly:
     # The three property fuzzers at nightly depth (the suite runs them

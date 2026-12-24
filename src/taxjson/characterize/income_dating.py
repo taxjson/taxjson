@@ -71,6 +71,10 @@ from taxjson.model import money as M
 # it (TJ-0729).
 from taxjson.parsers.toolbox.descriptions import (
     PIL_LABEL_RETURN_OF_CAPITAL as PIL_LABEL_RETURN_OF_CAPITAL)
+# A payment in lieu's words (the toolbox's): lib/assumed_withholding
+# `tax_action` tells by them what an inferred TAX row was withheld on
+# (backlog TJ-6178).
+from taxjson.parsers.toolbox.descriptions import PIL_DESC_RE as PIL_DESC_RE
 
 # Listing suffixes of Canadian exchanges (TSX, TSXV, CSE, Cboe Canada):
 # the market data's one venue table (lib/markets).

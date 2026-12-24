@@ -13,9 +13,10 @@ from taxjson.model.result import GainRow
 from taxjson.model import money as M
 from taxjson.lib.report_fmt import fmt_money
 from taxjson.lib import out as _out
+from taxjson.lib.assumed_withholding import json_entries
 
 from taxjson.cli.common import (
-    _account_group_of, _accounts, _base_currency, _basis_label, _box18_split,
+    _account_group_of, _accounts, _base_currency, _basis_label, _box18_view,
     _CAPITALIZED_LBL,
     _capitalized_pil_shares, _collect_period_txs, _discover_tx_accounts,
     _dist_adjust_rows, _exec_tool, _foot, _gains_all_file, _gains_row_date,
@@ -33,11 +34,14 @@ from taxjson.pipeline.config import _country, load_config, load_settings
 from taxjson.pipeline.inputs import _base
 from taxjson.pipeline.messages import _details, _die, _die_input
 from taxjson.pipeline.run import _native_tx_file
-from taxjson.pipeline.sanity import _json_out, _print_report_table
+from taxjson.pipeline.sanity import _print_report_table
+from taxjson.lib.json_contract import said_by
+from taxjson.lib.json_out import json_out
 from taxjson.pipeline.stages import (
     _read_work_doc,
 )
 from taxjson.pipeline.tools import _cmd
+from taxjson.lib.exit_codes import EXIT_FAILURE
 
 # The views' print() calls (PLAN step 15): a one-line message is `out.put`;
 # the rest are the ops of a live exact Doc, `out.Doc(exact=True, width_=0,
@@ -62,7 +66,7 @@ def cmd_leaps_sum(args: argparse.Namespace) -> None:
     leaps = _leaps_contracts(root, account, "leaps-sum")
     if not leaps:
         if getattr(args, "json", False):
-            _json_out(_leaps_empty_doc(root, account, files=_files), schema="leaps-sum")
+            json_out(_leaps_empty_doc(root, account, files=_files), schema="leaps-sum", said=said_by(args))
             return
         _out.put(f"No LEAPS contracts found ({_leaps_rule(root)}).")
         return
@@ -73,7 +77,7 @@ def cmd_leaps_sum(args: argparse.Namespace) -> None:
                    "Gains come from the engine.")
     if not entries:
         if getattr(args, "json", False):
-            _json_out(_leaps_empty_doc(root, account, basis), schema="leaps-sum")
+            json_out(_leaps_empty_doc(root, account, basis), schema="leaps-sum", said=said_by(args))
             return
         _out.put(f"No closed LEAPS positions in {scope}.")
         return
@@ -100,7 +104,7 @@ def cmd_leaps_sum(args: argparse.Namespace) -> None:
                 parse_option_expiry(sym) or "", sym)
 
     if getattr(args, "json", False):
-        _json_out({"rows": [dict(rec, contract=sym,
+        json_out({"rows": [dict(rec, contract=sym,
                                  expiry=parse_option_expiry(sym))
                             for sym, rec in sorted(agg.items(),
                                                    key=sort_key)],
@@ -108,7 +112,7 @@ def cmd_leaps_sum(args: argparse.Namespace) -> None:
                                        for r2 in agg.values()),
                    "taxable_gain": _split["taxable"],
                    "sheltered_gain": _split["sheltered"],
-                   "currency": base_cur, "basis": basis}, schema="leaps-sum")
+                   "currency": base_cur, "basis": basis}, schema="leaps-sum", said=said_by(args))
         return
     for sym, rec in sorted(agg.items(), key=sort_key):
         total += M.shown(rec["gain"], 2)
@@ -392,7 +396,7 @@ def cmd_ccd_sum(args: argparse.Namespace) -> None:
                   "No purchase in your files; form-export, carryover and "
                   "leaps leave them out too.")
     if getattr(args, "json", False):
-        _json_out({"rows": [dict(_gains_figures(rec), underlying=und,
+        json_out({"rows": [dict(_gains_figures(rec), underlying=und,
                                  contracts=int(rec["contracts"]))
                             for und, rec in sorted(agg.items())],
                    "total_gain": _foot(r["gain"] for r in agg.values()),
@@ -402,7 +406,7 @@ def cmd_ccd_sum(args: argparse.Namespace) -> None:
                        "sheltered"],
                    "tainted_skipped": tainted_skipped,
                    "currency": base_cur, "scope": scope,
-                   "basis": basis}, schema="ccd-sum")
+                   "basis": basis}, schema="ccd-sum", said=said_by(args))
         return
     if not agg:
         _out.put(f"No covered-call (short call) closes in {scope}.")
@@ -433,7 +437,7 @@ def cmd_winners(args: argparse.Namespace) -> None:
     gains only, best first (`losers` is the other side)."""
     doc = _ranked_view(args, "winners")
     if doc is not None:
-        _json_out(doc, schema="winners")
+        json_out(doc, schema="winners", said=said_by(args))
 
 
 def cmd_losers(args: argparse.Namespace) -> None:
@@ -442,7 +446,7 @@ def cmd_losers(args: argparse.Namespace) -> None:
     gains only, worst first (`winners` is the other side)."""
     doc = _ranked_view(args, "losers")
     if doc is not None:
-        _json_out(doc, schema="losers")
+        json_out(doc, schema="losers", said=said_by(args))
 
 
 def _ranked_gains(root: Path, resolved: Dict[str, Path], cache: Path,
@@ -749,7 +753,7 @@ def cmd_staking_sum(args: argparse.Namespace) -> None:
     """Reward totals by exchange and asset, with evidence coverage."""
     report = _staking_view(args, summary=True)
     if report is not None:
-        _json_out(report, schema="staking-sum")
+        json_out(report, schema="staking-sum", said=said_by(args))
 
 
 def _total_scope(args: argparse.Namespace, every: str) -> str:
@@ -833,6 +837,65 @@ def _divs_text(agg: Dict[Tuple[str, str], float], money: Callable[[Any], str], s
                 hang="  ")
 
 
+def _assumed_payments(root: Path, rows: List[Tuple[str, Dict[str, Any]]],
+                      groups: Dict[str, str], rules: Any,
+                      group: str = "taxable") -> List[Dict[str, Any]]:
+    """The view's payments of `group`'s accounts (taxable; "sheltered":
+    those the all-account total adds, said apart: TJ-6181) whose gross
+    and foreign tax were
+    inferred at an assumed rate, each with its own net, gross and tax as
+    the parser booked them (lib/assumed_withholding `payments` over each
+    account's whole native book, both legs of a payment joined: merge's
+    sharing of a day's TAX rows out never moves them; each leg dated as
+    the books date it, a TAX leg by IncomeRules `withholding_dates` as
+    slip-audit does), those whose income leg the view shows, less a
+    reversal and the payment it reverses where it shows both
+    (`unreversed`: TJ-6176). `payments` checks every row's mark: another
+    value stops the view, exit 2 (TJ-5548)."""
+    from taxjson.lib import assumed_withholding as _AW
+    shown: Dict[str, set] = {}
+    for a, t in rows:
+        if groups.get(a) == group:
+            shown.setdefault(a, set()).add(str(t.get("id") or ""))
+    out: List[Dict[str, Any]] = []
+    for a in sorted(shown):
+        native = _native_tx_file(root / "work", a)
+        book = [dict(t, account=a) for t in (_load_json_or_die(native).get("transactions")
+                                             or []) if isinstance(t, dict)] if native else []
+        try:
+            wh = rules.withholding_dates(book) if rules else {}
+            found = _AW.payments(book, income_date=rules.income_date if rules else None,
+                                 tax_date=lambda r: wh.get(id(r)), ctx=f"{a}'s books:")
+        except _AW.WithholdingBasisError as e:
+            _die_input(str(e))
+        out += _AW.unreversed([e for e in found if e["id"] in shown[a]])
+    return out
+
+
+def _say_assumed(assumed: List[Dict[str, Any]], what: str = "dividend",
+                 sheltered: Optional[List[Dict[str, Any]]] = None) -> None:
+    """divs-sum's and dil-sum's word under the totals on the payments
+    `_assumed_payments` found: one warning naming the first five; and one
+    on the `sheltered` accounts' (TJ-6181), which only the all-account
+    total holds (the run's message names none of them)."""
+    from taxjson.lib.assumed_withholding import fact
+
+    def _first(es: List[Dict[str, Any]], account: bool = False) -> str:
+        return (", ".join(f"{e['symbol']} {e['date']}" + (f" ({e['account']})" if account else "")
+                          for e in es[:5])
+                + (f", +{len(es) - 5} more" if len(es) > 5 else ""))
+    if assumed:
+        _view_msg("warning", fact(len(assumed), what),
+                  _first(assumed)
+                  + ": in the totals; `tjs run --details` gives each one's figures.")
+    if sheltered:
+        _view_msg("warning", fact(len(sheltered), what,
+                                  sheltered=len({e["account"] for e in sheltered})),
+                  _first(sheltered, account=True)
+                  + ": in the total of all accounts, not the taxable one; `tjs sum "
+                    "--details` lists each account's.")
+
+
 def cmd_divs_sum(args: argparse.Namespace) -> None:
     """Dividend summary over a window (default: the tax year): total received
     per ticker, plus a per-currency grand total. `PERIOD` is 30d/6w/3m/1y/all;
@@ -875,8 +938,11 @@ def cmd_divs_sum(args: argparse.Namespace) -> None:
     staking_accts = set()
     # T5 box 18 capital-gains dividends named in [[capital_gains_dividends]]
     # (Canada, tax-logic CA-INC-06): a capital gain, not a dividend —
-    # shown apart and left out of the dividend totals (lib/cg_dividends).
-    _box18 = _box18_split(Path(args.dir).resolve(), _rules)
+    # shown apart and left out of the dividend totals, in each row's own
+    # currency, as the run split them (lib/cg_dividends, TJ-5674).
+    # (divs-sum warns on stale books, its BOOKS_STATE entry: a stale split
+    # is no box 18 part, under the banner, and its --json says so: TJ-5722)
+    _box18, _box18_said = _box18_view(Path(args.dir).resolve(), refuse=False)
     cg_agg: Dict[Tuple[str, str], float] = {}
     cg_by_group: Dict[str, Dict[str, float]] = {"taxable": {},
                                                 "sheltered": {}}
@@ -885,7 +951,7 @@ def cmd_divs_sum(args: argparse.Namespace) -> None:
         # Signed: reversal rows (negative) net against the original posting.
         amt = (float(tx.get("gross_amount") or 0.0)
                or float(tx.get("net_amount") or 0.0))
-        _b = _box18.rows.get((acct, str(tx.get("id")))) \
+        _b = _box18.native.get((acct, str(tx.get("id")))) \
             if _box18 is not None and tx.get("action") == "DIVIDEND" else None
         if _b is not None:
             _cg = _b.box18
@@ -909,6 +975,10 @@ def cmd_divs_sum(args: argparse.Namespace) -> None:
             if g == "sheltered":
                 shel_accts.add(acct)
     _warn_bad_dates(bad)
+    # The taxable dividends whose gross and foreign tax were inferred at an
+    # assumed rate (lib/assumed_withholding; TJ-5548).
+    _assumed = _assumed_payments(Path(args.dir).resolve(), rows, groups, _rules)
+    _sheltered = _assumed_payments(Path(args.dir).resolve(), rows, groups, _rules, "sheltered")
     totals = _foot_by_currency((cur, amt) for (_s, cur), amt in agg.items())
     # The figure the T5/T3 slips add up to: taxable accounts' dividends
     # WITHOUT crypto staking (other income, never on a slip) — the
@@ -929,7 +999,7 @@ def cmd_divs_sum(args: argparse.Namespace) -> None:
                                        in cg_by_group["sheltered"].items()},
                   "line": "17400"}
     if getattr(args, "json", False):
-        _json_out({"rows": [{"symbol": sym, "currency": cur,
+        json_out({"rows": [{"symbol": sym, "currency": cur,
                              "dividend": M.shown(amt, 2)}
                             for (sym, cur), amt in sorted(agg.items())],
                    "capital_gains_dividends": cg_doc,
@@ -944,13 +1014,20 @@ def cmd_divs_sum(args: argparse.Namespace) -> None:
                    "crypto_staking": {c: M.shown(v, 2) for c, v
                                       in staking.items()},
                    "payments_in_lieu_as_dividends": n_pil_div,
-                   "scope": scope}, schema="divs-sum")
+                   # The taxable payments whose gross and foreign tax
+                   # were inferred at an assumed rate (TJ-5548); the
+                   # sheltered accounts' apart (TJ-6181).
+                   "assumed_withholding": json_entries(_assumed),
+                   "assumed_withholding_sheltered": json_entries(_sheltered),
+                   **_box18_said,
+                   "scope": scope}, schema="divs-sum", said=said_by(args))
         return
     if not agg and not cg_agg:
         _out.put(f"No dividends in {scope}.")
         return
     _divs_text(agg, money, scope, n_pil_div, args, shel_accts, staking_taxable, slips, by_group,
                totals, staking_accts, staking, cg_agg, cg_by_group, cg_totals)
+    _say_assumed(_assumed, sheltered=_sheltered)
 
 
 def _option_split_rows(root: Path, cache: Path,
@@ -1046,8 +1123,12 @@ def cmd_dil_sum(args: argparse.Namespace) -> None:
             continue
         by_treat[treat][cur] = by_treat[treat].get(cur, 0.0) + amt
     _warn_bad_dates(bad)
+    # Those whose gross and foreign tax were inferred at an assumed rate (TJ-5548).
+    _groups = _account_group_of(Path(args.dir).resolve())
+    _assumed = _assumed_payments(Path(args.dir).resolve(), rows, _groups, _rules)
+    _sheltered = _assumed_payments(Path(args.dir).resolve(), rows, _groups, _rules, "sheltered")
     if getattr(args, "json", False):
-        _json_out({"rows": [{"symbol": sym, "currency": cur,
+        json_out({"rows": [{"symbol": sym, "currency": cur,
                              "in_lieu": M.shown(rec["amount"], 2),
                              "rows": int(rec["rows"]),
                              "treatment": treat}
@@ -1063,7 +1144,9 @@ def cmd_dil_sum(args: argparse.Namespace) -> None:
                    "totals_capitalized": {c: M.shown(v, 2) for c, v
                                           in capitalized.items()},
                    "sheltered_included": sorted(shel_accts),
-                   "scope": scope}, schema="dil-sum")
+                   "assumed_withholding": json_entries(_assumed),
+                   "assumed_withholding_sheltered": json_entries(_sheltered),
+                   "scope": scope}, schema="dil-sum", said=said_by(args))
         return
     if not agg:
         _out.put(f"No dividends in lieu in {scope}.")
@@ -1111,6 +1194,7 @@ def cmd_dil_sum(args: argparse.Namespace) -> None:
     _vprint(f"TOTAL DIVIDEND IN LIEU"
             + (f" ({_total_scope(args, 'all accounts')})" if shel_accts else "")
             + f": {_tot(totals) or '0.00'}", hang="  ")
+    _say_assumed(_assumed, "payment in lieu", _sheltered)
 
 
 def cmd_roc_sum(args: argparse.Namespace) -> None:
@@ -1196,7 +1280,7 @@ def cmd_roc_sum(args: argparse.Namespace) -> None:
         totals[cur] = totals.get(cur, 0.0) + returned
     _warn_bad_dates(bad)
     if getattr(args, "json", False):
-        _json_out({"rows": [{"symbol": sym, "currency": cur,
+        json_out({"rows": [{"symbol": sym, "currency": cur,
                              "capital_returned": M.shown(rec["returned"], 2),
                              "roc_rows": int(rec["roc_rows"]),
                              "manual_rows": int(rec["manual_rows"]),
@@ -1211,7 +1295,7 @@ def cmd_roc_sum(args: argparse.Namespace) -> None:
                    "other_adjustments": [
                        dict(o, acb_change=M.shown(o["acb_change"], 2))
                        for o in other],
-                   "scope": scope}, schema="roc-sum")
+                   "scope": scope}, schema="roc-sum", said=said_by(args))
         return
     # Each country's own slip and cost word (A2-0735): a US fund's
     # nondividend distribution is 1099-DIV box 3 and reduces basis.
@@ -1359,7 +1443,7 @@ def cmd_trades_sum(args: argparse.Namespace) -> None:
         _tot_d.update(_foot_by_currency((cur, d[_k]) for (_s, cur), d
                                         in agg.items()))
     if getattr(args, "json", False):
-        _json_out({"rows": [dict(d, symbol=sym, currency=cur,
+        json_out({"rows": [dict(d, symbol=sym, currency=cur,
                                  buys=int(d["buys"]), sells=int(d["sells"]),
                                  **{k: M.json_money(v, M.DERIVED_PLACES)
                                     for k, v in exact[(sym, cur)].items()})
@@ -1372,7 +1456,7 @@ def cmd_trades_sum(args: argparse.Namespace) -> None:
                    "sold_taxable": {c: M.shown(v, 2)
                                     for c, v in tax_sold.items()},
                    "sheltered_included": sorted(shel_accts),
-                   "scope": scope}, schema="trades-sum")
+                   "scope": scope}, schema="trades-sum", said=said_by(args))
         return
     if not agg:
         _out.put(f"No trades in {scope}.")
@@ -1434,7 +1518,7 @@ def _fees_sum_files(root: Path, cache: Path,
     if len(named) == 1 and not files:
         _die_input(f"no files for account {named[0]!r} in work/ — run "
                    f"`tjs run` first, or check the name")
-    _require_listed(named, have, "files", code=1,
+    _require_listed(named, have, "files", code=EXIT_FAILURE,
                     fix="Run `tjs run` first, or check the names.")
     return sorted(files)
 
@@ -1497,7 +1581,7 @@ def cmd_fees_sum(args: argparse.Namespace) -> None:
     elif not _details(args):
         # Essentials first (docs/output-style.md).
         cmd += ["--brief"]
-    _exec_tool(cmd)
+    _exec_tool(cmd, said=said_by(args))
 
 
 def _register_divs_sum(sub: argparse._SubParsersAction) -> None:

@@ -12,8 +12,6 @@ All data is synthetic (invented tickers, fake account names).
 
 Formerly: test_fix_a2_spec_forms
 """
-import contextlib
-import io
 import json
 import tempfile
 import unittest
@@ -25,7 +23,10 @@ from taxjson.rules import ids as R
 from taxjson.bin import taxjson_filed
 from taxjson.lib import filed_locks
 from taxjson.bin import taxjson_form_export as FE
+from taxjson.lib import filing_figures as FF
 from taxjson.lib import tax_forms
+
+from _support.cli_inproc import tool_inproc
 
 
 def ca(symbol, proceeds, cost, date_, settle=None, gain=None, **extra):
@@ -51,14 +52,7 @@ def us(symbol, proceeds, cost, date_="2025-05-02", term="SHORT_TERM",
 
 
 def _main(argv):
-    out, err = io.StringIO(), io.StringIO()
-    rc = 0
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        try:
-            rc = FE.main(argv)
-        except SystemExit as e:
-            rc = e.code if isinstance(e.code, int) else 1
-    return rc, out.getvalue(), err.getvalue()
+    return tool_inproc(FE.main, argv)
 
 
 # A 2024 book: one symbol sold in each period, a call written in period 1
@@ -135,7 +129,7 @@ class TestSchedule3Periods2024(unittest.TestCase):
 
     @rule(R.CA_DISP_03)
     def test_filing_lines_and_lock_carry_the_periods(self):
-        lines = FE.filing_lines([XYZ_P1, XYZ_P2], 2024)
+        lines = FF.filing_lines([XYZ_P1, XYZ_P2], 2024)
         self.assertEqual([ln["gain_code"] for ln in lines],
                          ["10690", "13200"])
         doc = {"summary": {"tax_date_basis": "settle"},
@@ -237,7 +231,7 @@ class TestForm8949DigitalAssets(unittest.TestCase):
         self.assertIn("Form 1099-DA", text)
         self.assertNotIn("Check the correct 8949 box (A/B/C, D/E/F) "
                          "against", text)
-        parts = FE.filing_parts_8949(
+        parts = FF.filing_parts_8949(
             [STOCK_ST, STOCK_LT] + tax_forms.mark_crypto([COIN_ST, COIN_LT]), 2025)
         self.assertEqual([(p["part"], p["boxes"], p["gain"]) for p in parts],
                          [("I", "A/B/C", 200.0), ("I", "G/H/I", 1000.0),

@@ -77,6 +77,81 @@ class TestContextSplitScope(unittest.TestCase):
         self.assertEqual(sum(t['gain'] for t in result['transactions']), 0)
         self.assertNotIn('conservation', err)
 
+    @rule(R.US_CORP_13)
+    def test_context_copy_dated_first_applies_on_its_date(self):
+        # Backlog TJ-5991: the taxable copy (03-12) was kept on its own
+        # date, after a post-split purchase on 03-11, which it doubled
+        # (gain 150, 20 shares left).
+        rows = [_trade('b1', '2024-10-01', 40, -400), _trade('b2', '2025-03-11', 20, -100),
+                replace(_split(account='margin'), date='2025-03-12', date_settle='2025-03-12'),
+                _trade('s1', '2025-05-01', -100, 600)]
+        context = [_trade('c1', '2024-10-01', 12, -120, account='sheltered'), _split()]
+        for scope in ('sheltered', 'affiliated'):
+            for pooled in (False, True):
+                with self.subTest(scope=scope, pooled=pooled):
+                    result, err = _run(rows, context, scope, pooled)
+                    self.assertEqual(result['inventory'], [])
+                    self.assertEqual(sum(t['gain'] for t in result['transactions']), 100)
+                    self.assertNotIn('conservation', err)
+
+    @rule(R.US_CORP_13)
+    def test_a_chain_of_copies_is_one_event(self):
+        # The context copy (03-03) is within the week of the taxable one
+        # (03-07), the second account's (03-11) too, not of each other:
+        # one split, as the books were always grouped (it was applied
+        # twice: gain 350, 100 shares left).
+        rows = [_trade('b1', '2024-10-01', 40, -400),
+                replace(_split(account='margin'), id='sm', date='2025-03-07', date_settle='2025-03-07'),
+                _trade('b2', '2024-10-01', 10, -100, account='cash'),
+                replace(_split(account='cash'), id='sc', date='2025-03-11', date_settle='2025-03-11'),
+                _trade('s1', '2025-05-01', -80, 480), _trade('s2', '2025-05-01', -20, 120, account='cash')]
+        context = [_trade('c1', '2024-10-01', 12, -120, account='sheltered'),
+                   replace(_split(), date='2025-03-03', date_settle='2025-03-03')]
+        for pooled in (False, True):
+            with self.subTest(pooled=pooled):
+                result, err = _run(rows, context, 'sheltered', pooled)
+                self.assertEqual(result['inventory'], [])
+                self.assertEqual(sum(t['gain'] for t in result['transactions']), 100)
+                self.assertNotIn('conservation', err)
+
+    @rule(R.US_CORP_13)
+    def test_old_ticker_bought_between_keeps_the_taxable_rename_date(self):
+        # A rename at one ratio, the context copy first: the taxable
+        # account buys the old ticker between the dates, so its own row
+        # says when it was renamed there (on the context date: 10 SYN
+        # stranded, the sale of 50 SYM 10 short, gain 80).
+        rows = [_trade('b1', '2024-10-01', 40, -400), _trade('b2', '2025-03-11', 10, -100),
+                replace(_split(1, account='margin', new='SYM'), date='2025-03-12',
+                        date_settle='2025-03-12'),
+                _trade('s1', '2025-05-01', -50, 600, symbol='SYM')]
+        context = [_trade('c1', '2024-10-01', 12, -120, account='sheltered'), _split(1, new='SYM')]
+        for pooled in (False, True):
+            with self.subTest(pooled=pooled):
+                result, err = _run(rows, context, 'sheltered', pooled)
+                self.assertEqual(result['inventory'], [])
+                self.assertEqual(sum(t['gain'] for t in result['transactions']), 100)
+                self.assertNotIn('conservation', err)
+
+    @rule(R.US_CORP_13)
+    def test_old_ticker_bought_between_two_taxable_rename_rows(self):
+        # The rename booked by two taxable accounts: cash on 03-10,
+        # margin on 03-12; margin buys the old ticker on 03-11, so its
+        # row says when it was renamed (on cash's date: 10 SYN stranded,
+        # the sale of all 55 SYM 10 short, gain 90).
+        rows = [_trade('b1', '2024-10-01', 40, -400), _trade('b2', '2025-03-11', 10, -100),
+                replace(_split(1, account='margin', new='SYM'), date='2025-03-12',
+                        date_settle='2025-03-12'),
+                _trade('c1', '2024-10-01', 5, -50, account='cash'),
+                _split(1, account='cash', new='SYM'),
+                _trade('s1', '2025-05-01', -50, 600, symbol='SYM'),
+                _trade('s2', '2025-05-01', -5, 60, account='cash', symbol='SYM')]
+        for pooled in (False, True):
+            with self.subTest(pooled=pooled):
+                result, err = _run(rows, pooled=pooled)
+                self.assertEqual(result['inventory'], [])
+                self.assertEqual(sum(t['gain'] for t in result['transactions']), 110)
+                self.assertNotIn('conservation', err)
+
     @rule(R.US_CORP_14)
     def test_taxable_ratio_wins_for_its_account_when_context_ratio_differs(self):
         rows = [_trade('s', '2025-03-03', -100, 500),

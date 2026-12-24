@@ -1,0 +1,64 @@
+name: live install, the site's line
+
+# The documented line itself (scripts/live_install_check.sh with no
+# --installer): `bash -c "$(curl -fsSL https://taxjson.com/install.sh)"`,
+# the website's wrapper, which runs the installer of the release stable
+# names (backlog TJ-5610), on a hosted Linux and a hosted macOS machine,
+# with the real git, pip and network. On a release tag it installs that
+# release through the line; otherwise the latest channel.
+#
+# No gate reads this run (backlog TJ-5860): the release's own installer is
+# live-install.yml's run, which scripts/promote.sh's `live_gate` needs
+# passed. A defect in stable's installer would fail this run for every
+# release until stable moved, and stable moves only through that gate.
+# promote.sh says this run's verdict on a line of its own (passed, failed,
+# still running, or no run), so a failure here is never silent; it is
+# mended by moving stable to a release whose installer is sound, or by the
+# website.
+#
+# It runs only on the public repo, never in the private dev repo the same
+# file lives in. When: the publisher's push of a release tag, once a week,
+# and by hand.
+on:
+  push:
+    tags: ["v*.*.*"]
+  schedule:
+    - cron: "11 8 * * 1"     # Mondays (UTC)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  live-install-site:
+    # (the name begins with the machine: promote.sh LIVE_JOBS reads it)
+    name: ${{ matrix.os }} / the site's line
+    if: github.repository == 'taxjson/taxjson'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    # (the same steps as live-install.yml's: about eleven pip builds)
+    timeout-minutes: 125
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python 3.12
+        id: py
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: "3.12"
+      - name: The site's line for real
+        env:
+          TAXJSON_PYTHON: ${{ steps.py.outputs.python-path }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$REF_TYPE" = tag ]; then
+            [[ "$REF_NAME" =~ ^v[0123456789]+\.[0123456789]+\.[0123456789]+$ ]] || { echo "not a release tag: $REF_NAME"; exit 1; }
+            bash scripts/live_install_check.sh --release "$REF_NAME"
+          else
+            bash scripts/live_install_check.sh
+          fi
