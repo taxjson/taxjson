@@ -140,16 +140,15 @@ class TestAppliedSplitDatesAreTheEngines(unittest.TestCase):
                                  {"m1": {"date": "2025-02-05", "time": "00:00:00"}})
         self.assertEqual(_applied("canada", books(), {}), {})
 
-    def test_canada_times_a_copy_where_a_trade_settling_later_reads_it(self):
-        # margin's 20 bought at 09:30 settle 2025-02-07: re-denominated
-        # through a split stamped after them (margin's own copy, 20:25) and
-        # not through one stamped before (cash's, 00:00, the copy the engine
-        # keeps). Canada takes the split at the open (CA-DATE-14), but the
-        # settle-lag test reads the time: margin's copy is placed at cash's
-        # (backlog TJ-6061).
+    def test_canada_reads_a_trade_at_its_own_accounts_copy(self):
+        # margin's 20 bought at 09:30 settle 2025-02-07, between cash's copy
+        # (00:00, the copy the engine keeps) and margin's own (20:25). Canada
+        # takes the split at the open (CA-DATE-14), and the settle-lag test
+        # reads each trade at its own account's copy's time: margin's walk of
+        # its own rows reads it as the engine does, so no copy is placed (it
+        # placed margin's copy at cash's 00:00: backlog TJ-6061, TJ-6082).
         books = BATTERIES["two copies stamped apart, a purchase between settling later"]
-        self.assertEqual(_applied("canada", books(), {}),
-                         {"m1": {"date": "2025-02-05", "time": "00:00:00"}})
+        self.assertEqual(_applied("canada", books(), {}), {})
 
     def test_it_says_nothing_and_marks_nothing_said(self):
         # The preamble's notes are the gains run's to say: the reader before

@@ -52,7 +52,8 @@ from taxjson.engine.us.lots import _us_row_after, _us_tl_state
 
 from taxjson.engine.us.prepare import (
     _us_open_qty, _us_lot_rows, _us_inventory_rows, _us_scan_events, _us_symbol_currencies,
-    _us_disposition_groups, _us_paid_in_lieu, _us_plan_payments, _us_dividend_entries,
+    _us_disposition_groups, _us_override_sales, _us_paid_in_lieu, _us_plan_payments,
+    _us_dividend_entries,
 )
 from taxjson.engine.us.walk import _us_walk_rows
 from taxjson.engine.us.close import _us_close_rows
@@ -510,12 +511,12 @@ class USATaxRules(TaxRules):
                                 if len(accts) > 1 and per_account_basis}
         _untimed_losses: List[Tuple[_GainRow, TaxTransaction, _USLot]] = []
         # The user's filing positions against §1091 (.tt ALLOWLOSS,
-        # lib/loss_overrides; US-WASH-25): the named sale's loss is
-        # matched as usual — so the replacement shares it would take are
-        # still taken and every other loss's verdict is unchanged — but
-        # nothing is disallowed, no basis is added and no holding period
-        # is tacked; what §1091 would have disallowed is recorded.
-        _ov_plan = _LO.plan(loss_overrides, taxable_sorted)
+        # lib/loss_overrides; US-WASH-25), each a trade day's sell-down
+        # (TJ-6045): the named sale's loss is matched as usual — every
+        # other loss's verdict unchanged — but nothing is disallowed, no
+        # basis is added and no holding period is tacked; what §1091
+        # would have disallowed is recorded.
+        _ov_plan = _LO.plan(loss_overrides, taxable_sorted, _us_override_sales)
         _ov_would: Dict[RowId, Dict[str, Any]] = {}
 
         pending_option_adjustments = _AssignPremiumLedger(

@@ -51,6 +51,7 @@ from taxjson.lib.futures_prefixes import FUTURES_PREFIXES
 from taxjson.model import money as M
 from taxjson.lib import out as _out
 from taxjson.lib.exit_codes import EXIT_FAILURE, EXIT_INPUT
+from taxjson.lib.listing_evidence import EVIDENCE_KEY
 
 
 # Parser fields that are evidence only (not TaxTransaction fields): kept
@@ -438,6 +439,12 @@ def _sidecar_options(parser: argparse.ArgumentParser) -> None:
                             "`tjs cash`, `tjs fx-cash --ledger v2`, `tjs "
                             "t1135`) to this sidecar JSON; needs --country "
                             "(the stablecoin basis)")
+    parser.add_argument("--split-evidence-out", metavar="PATH", default=None,
+                        help="Questrade: write what each split row states "
+                             "to this sidecar, where the exports hold one "
+                             "(the merge's second reading of the split, "
+                             "`taxjson-merge2 --split-readings`); the books "
+                             "are as without it")
 
 
 def _write_cash_out(args: argparse.Namespace, broker: str, input_paths: list[Path],
@@ -457,9 +464,36 @@ def _write_cash_out(args: argparse.Namespace, broker: str, input_paths: list[Pat
     built = {str(p): ex.cash_events for p, ex, _t in parsed_files
              if ex.cash_events is not None}
     problems = {str(p): ex.cash_problem for p, ex, _t in parsed_files if ex.cash_problem}
+    # (the time each export's rows cover, where its parser reads it: TJ-5226)
+    spans = {str(p): ex.cash_span for p, ex, _t in parsed_files if ex.cash_span}
     cash = _CE.cash_sidecar(broker, args.account_name or "", input_paths, args.country,
-                            built=built, problems=problems)
+                            built=built, problems=problems, spans=spans)
     write_text_atomic(Path(args.cash_out), json.dumps(cash, indent=1) + "\n")
+
+
+def _write_split_evidence(args: argparse.Namespace, rows: Sequence[tuple]) -> None:
+    """The --split-evidence-out sidecar, when asked and the account's
+    exports hold a split row: each split row's evidence as the parse
+    recorded it (`rows`: (the row as booked, its text), in the files' row
+    order), joined to the merge's rows by source and id
+    (lib/questrade_split_readings; backlog TJ-5947), so the merge reads
+    every split row a second time, one that names a listing of its own
+    currency too (TJ-6344). Else none (the stage removes an earlier parse's
+    first): an account with no split row has none of the check's files.
+    The books are written without it."""
+    if not args.split_evidence_out or not rows:
+        return
+    from taxjson.lib.cli_diag import write_text_atomic
+    from taxjson.lib.listing_evidence import sidecar_text
+    path = Path(args.split_evidence_out)
+    try:
+        write_text_atomic(path, sidecar_text(
+            {"source": str(t.source or ""), "source_key": str(t.source_key or ""),
+             "id": str(t.id or ""), "evidence": text} for t, text in rows))
+    except OSError:
+        # The books do not wait on it: with no file the merge does not
+        # read the rows again, and nothing says so (TJ-6341).
+        path.unlink(missing_ok=True)
 
 
 @guard_main("taxjson-brokerage")
@@ -562,6 +596,10 @@ def main():
 
     _bare_warned: set = set()
     row_instants: list = []
+    # A split row's evidence by its dict's id(), then (row, evidence) in
+    # the files' row order: the --split-evidence-out sidecar.
+    split_evidence: dict = {}
+    evidence_rows: list = []
     # A ticker.map WITHHOLD line's rate on the net-only dividends, across
     # the account's exports, before their rows are hashed (TJ-6176).
     from taxjson.parsers.toolbox.withholding import restate_withholding
@@ -570,15 +608,18 @@ def main():
         _kept_this_file, _source, _source_key, transactions = _brokerage_file_rows(
             _source_names, extractor, _source_keys, transactions, listing_fixes, overrides,
             override_hits, override_raw, override_renamed, _bare_warned, override_kept, args,
-            kept_aside_per_file, kept_aside_sources, input_path, brokerage_id)
+            kept_aside_per_file, kept_aside_sources, input_path, brokerage_id, split_evidence)
 
         lint_problems = _brokerage_file_report(input_path, transactions, _kept_this_file, extractor,
                                                brokerage_id, args, lint_problems)
 
         for t in transactions:
+            _evidence = split_evidence.pop(id(t), None)
             _row_line, t, clean = _brokerage_clean_row(extractor, t, valid_keys, dropped_keys, args,
                                                        _source, _source_key)
             normalized.append(TaxTransaction(**clean))
+            if _evidence is not None:
+                evidence_rows.append((normalized[-1], _evidence))
             multipliers.append(t.get('multiplier'))
             row_lines.append(_row_line)
             given_ids.append(bool(str(t.get('id') or '').strip()))
@@ -591,6 +632,7 @@ def main():
     _brokerage_findings(override_raw, overrides, dropped_keys, normalized, multipliers, row_lines,
                         args, lint_problems)
 
+    _write_split_evidence(args, evidence_rows)
     _brokerage_write(normalized, source_label, input_paths, source_accounts, source_brokers,
                      parsed_files, args, kept_aside_per_file, brokerage_id, override_renamed,
                      override_kept)
@@ -603,9 +645,12 @@ def _brokerage_file_rows(_source_names: dict[Any, Any], extractor: Any,
                          override_renamed: dict[Any, Any], _bare_warned: set[Any],
                          override_kept: set[Any], args: argparse.Namespace,
                          kept_aside_per_file: list[Any], kept_aside_sources: list[Any],
-                         input_path: Path, brokerage_id: str) -> tuple[int, Any, Any, list[Any]]:
+                         input_path: Path, brokerage_id: str,
+                         split_evidence: dict[int, str]) -> tuple[int, Any, Any, list[Any]]:
     """taxjson-brokerage: one parsed file's rows before the book: its source
-    and key, the listing fixes and the security overrides applied (what
+    and key, a split row's evidence taken off it (`split_evidence`: by the
+    row's id(), kept where no EXTRACT line gave it its symbol), the listing
+    fixes and the security overrides applied (what
     they renamed, kept and pooled recorded; a rename to a bare symbol said
     once), then, without --transfers, its TRANSFER rows set aside as
     custody evidence (a crypto send's note). Returns the count set aside,
@@ -620,6 +665,9 @@ def _brokerage_file_rows(_source_names: dict[Any, Any], extractor: Any,
     # and before the id hash is computed, so dedup and every
     # downstream tool see the right symbol.
     for t in transactions:
+        # A split row's evidence (--split-evidence-out) leaves the row
+        # first: the books never see it (backlog TJ-5947).
+        _evidence = t.pop(EVIDENCE_KEY, None)
         # A listing named from the row currency alone that the
         # project's books name otherwise (lib/listing_suffix): every
         # row of the symbol, before the EXTRACT lines (which win).
@@ -629,6 +677,10 @@ def _brokerage_file_rows(_source_names: dict[Any, Any], extractor: Any,
                 t[_f] = listing_fixes[_sym]
         _before = t.get('symbol') or ''
         _hit = apply_security_override(t, overrides, override_hits)
+        if _evidence is not None and _hit is None:
+            # A row an EXTRACT line names is the user's: a plain SPLIT
+            # row to the second reading, as a .tt line is.
+            split_evidence[id(t)] = _evidence
         if _hit is not None and _before:
             override_raw.setdefault(_hit, set()).add(
                 f"{_before} ({(t.get('currency') or '').upper()})")
@@ -866,6 +918,10 @@ def _brokerage_parse_file(extractor_class: Any, settings: Any, shared_context: A
     extractor.configure(settings, account_context=shared_context)
     extractor.key_names = key_names
     extractor.sibling_finder = same_broker_siblings
+    if args.split_evidence_out and hasattr(extractor, 'split_evidence'):
+        # A split row's evidence for the merge's second reading, on this
+        # parser only (lib/questrade_split_readings; backlog TJ-5947).
+        extractor.split_evidence = True
     try:
         _cut = final_record_cut(input_path)
         transactions = extractor.parse_file(input_path)

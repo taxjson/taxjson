@@ -18,13 +18,21 @@ dividend whose gross and foreign tax were inferred from its net at an
 assumed withholding rate (lib/assumed_withholding; backlog TJ-5548), or a
 US basis adjustment the engine did not apply where no filing figure moves
 (a sheltered account's, or one only an account's own pass leaves unapplied
-where the pass across accounts is the one filed: TJ-6125). It leaves
+where the pass across accounts is the one filed: TJ-6125), or a Canadian
+sheltered account's basis left on an empty pool (TJ-6239), where the
+other reading of an option assignment's delivery gives another figure than
+the books (TJ-3223), a Questrade split row the books read one way and
+the account's rows fit another (`questrade_split_advisories`, TJ-5947), or
+what the books read one way where the rows allow another
+(`other_reading_advisories`: splits booked on one of two readings, a pool
+the accounts' splits do not add up to; TJ-6145, TJ-6124). It leaves
 `complete` as it is: nothing is left out of the totals."""
 import re
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from taxjson.lib.assumed_withholding import READINESS_FIX
+from taxjson.lib.out import END_OF_RUN_MARK
 
 CONSERVATION_PREFIX = "warning: conservation: "
 # The engine's warning that an ASSIGN option leg's premium found no
@@ -45,6 +53,19 @@ UNSETTLED_COMPENSATION_MARK = "ATTENTION: dividend compensation not settled"
 # pass that writes the accounts' wash-adjusted files, the one filed.
 PASS_ACROSS_MIRRORS = ("_blend.diag", "_cryptoblend.diag")
 WASH_SUFFIX = "_gains_wash.json"
+# What the pass across accounts says where the other reading of an option
+# assignment's delivery gives another figure than the books (engine/ca/
+# assign_check, lib/pipeline `_say_assignment_readings`; TJ-3223): its
+# lines' start in that pass's .diag (lib/out END_OF_RUN_MARK), and the
+# advisory's fix (`assignment_reading_lines`).
+ASSIGNMENT_READING_HEAD = f"warning: ATTENTION: {END_OF_RUN_MARK}assignment delivery: "
+ASSIGNMENT_READING_FIX = ("no filing figure waits on it; check on the broker's statement which "
+                          "trades delivered (or took) the shares; no line is offered for it")
+# The words of the line that the check could not run (a fault, text (i)) or
+# the other reading's walk is refused (text (h)): no figure was compared
+# (`assignment_reading_not_run`), and that advisory's fix.
+ASSIGNMENT_NOT_COMPARED = "so the figures are not compared"
+ASSIGNMENT_NOT_RUN_FIX = "the check could not run; the books are as computed: report it"
 # The Canadian engine's lines of a cost row that finds no holding
 # (engine/ca/walk.py _warn_adjust_on_empty_pool) and of basis left on a
 # pool that holds no units (engine/ca/pools.py _warn_stranded_basis).
@@ -75,6 +96,15 @@ UNAPPLIED_ADVISORY_FIX = {
                          "the row, then tjs run",
     UNAPPLIED_OWN_ONLY: "no filing figure moves: the filed figures hold the row; the account's "
                         "own report is a figure short, nothing to do for the filing"}
+# The fix of a Canadian sheltered account's basis left on an empty pool
+# (`stranded_advisories`, said with UNAPPLIED_SHELTERED; TJ-6239).
+STRANDED_SHELTERED_FIX = ("no filing figure moves; to keep the account's books right, re-date "
+                          "the ADJUST that posted after the sale (tjs audit), then tjs run")
+# The fix of a Questrade split row read two ways (`questrade_split_advisories`,
+# TJ-5947).
+QUESTRADE_SPLIT_FIX = ("Check the broker's statement for the units on each line after the split; "
+                       "tjs run --details shows both readings, the rows and the reason. No line "
+                       "is offered for it: the books are booked as before.")
 # Said of a row the pass across accounts could not place where an account's
 # own pass did (`conservation_lines`): its issue's own `fix` (`build`).
 FILED_PASS_ONLY = ("in the gains pass across accounts, the one filed, and in no "
@@ -88,9 +118,9 @@ FILED_PASS_FIX = ("that pass applies a rename, merger or split, and a sale, to e
 
 
 def _diag_lines(gains_paths: Iterable[Any], keep) -> List[str]:
-    """The lines `keep` returns a message for, captured beside each gains
-    file (its `.diag`, and the account's pre-wash
-    `<acct>_gains.json.diag` for a wash file), each once."""
+    """The lines `keep` (a line and its gains file) returns a message
+    for, captured beside each gains file (its `.diag`, and the account's
+    pre-wash `<acct>_gains.json.diag` for a wash file), each once."""
     out: List[str] = []
     seen = set()
     for p in gains_paths:
@@ -105,7 +135,7 @@ def _diag_lines(gains_paths: Iterable[Any], keep) -> List[str]:
             except OSError:
                 continue
             for ln in text.splitlines():
-                msg = keep(ln)
+                msg = keep(ln, p)
                 if msg and msg not in seen:
                     seen.add(msg)
                     out.append(msg)
@@ -122,13 +152,188 @@ def conservation_lines(gains_paths: Iterable[Any], taxable: Any = None) -> List[
     another account emptied, read complete with a wrong figure (backlog
     TJ-6086); and the US engine's rows it did not apply in the filed pass
     of a taxable account (`_unapplied_lines`; `taxable`: the taxable
-    accounts' names, None for every account taxable)."""
-    def keep(ln: str) -> str:
-        return (ln[len(CONSERVATION_PREFIX):].strip()
-                if ln.startswith(CONSERVATION_PREFIX) else "")
+    accounts' names, None for every account taxable). A Canadian account's
+    basis left on an empty pool (_STRANDED_LINE) is one only where the
+    account is taxable: a sheltered account's is an advisory
+    (`stranded_advisories`; backlog TJ-6239)."""
+    def keep(ln: str, p: Path) -> str:
+        if not ln.startswith(CONSERVATION_PREFIX) or _sheltered_stranded(ln, p, taxable):
+            return ""
+        return ln[len(CONSERVATION_PREFIX):].strip()
     paths = [Path(p) for p in gains_paths]
     return (_diag_lines(paths, keep) + _filed_pass_lines(paths)
             + _unapplied_lines(paths, taxable)[0])
+
+
+def _account_of(p: Path) -> str:
+    """The account a gains file is of (`<acct>_gains.json`,
+    `<acct>_gains_wash.json`)."""
+    for suffix in (WASH_SUFFIX, "_gains.json"):
+        if p.name.endswith(suffix):
+            return p.name[:-len(suffix)]
+    return ""
+
+
+def _sheltered_stranded(ln: str, p: Path, taxable: Any):
+    """The match of a Canadian engine line of basis left on an empty pool
+    (_STRANDED_LINE) read beside the gains file `p` of an account outside
+    `taxable` (None: every account taxable), or None."""
+    if taxable is None or _account_of(p) in taxable:
+        return None
+    return _STRANDED_LINE.match(ln)
+
+
+def stranded_advisories(gains_paths: Iterable[Any], taxable: Any = None) -> List[str]:
+    """Canada: each sheltered account's basis left on an empty pool (the
+    engine's conservation line, _STRANDED_LINE: a cost row posted after
+    the position was sold), in no taxable total. `readiness`' advisories,
+    never issues, as the US engine's row of a sheltered account is
+    (`unapplied_advisories`): `tjs sum` read the project not ready on it
+    and `tjs form-export`, which reads the taxable accounts, ready
+    (backlog TJ-6239)."""
+    def keep(ln: str, p: Path) -> str:
+        x = _sheltered_stranded(ln, p, taxable)
+        if not x:
+            return ""
+        a = _account_of(p)
+        return (f"{x.group('sym')}: {a}'s basis of {x.group('amt')} is left on an EMPTY pool "
+                f"(reports/{a}.sum){UNAPPLIED_SHELTERED}")
+    return _diag_lines(gains_paths, keep)
+
+
+def assignment_reading_lines(gains_paths: Iterable[Any]) -> List[str]:
+    """What the pass across accounts that wrote each wash-adjusted file among
+    `gains_paths` (its mirrors beside the account, PASS_ACROSS_MIRRORS) says
+    where the other reading of an option assignment's delivery gives another
+    figure (ASSIGNMENT_READING_HEAD): each line's text, once (every account of
+    the pass holds the same mirror). `readiness`' advisories, never issues: the
+    books' figures are the ones filed (TJ-3223)."""
+    out: List[str] = []
+    for p in map(Path, gains_paths):
+        if not p.name.endswith(WASH_SUFFIX):
+            continue
+        for tag in PASS_ACROSS_MIRRORS:
+            try:
+                text = p.with_name(p.name[:-len(WASH_SUFFIX)] + tag).read_text(errors="replace")
+            except OSError:
+                continue
+            out += [t for t in (ln[len(ASSIGNMENT_READING_HEAD):] for ln in text.splitlines()
+                                if ln.startswith(ASSIGNMENT_READING_HEAD))
+                    if t not in out]
+    return out
+
+
+def assignment_reading_not_run(text: str) -> bool:
+    """Is a line of `assignment_reading_lines` the check's own that it could
+    not compare the figures (ASSIGNMENT_NOT_COMPARED), not a difference?"""
+    return ASSIGNMENT_NOT_COMPARED in text.split(". ", 1)[0]
+
+
+# The Canadian engine's Warning where a call series reads another way than
+# booked (engine/ca/call_reading `CALL_SERIES_HEAD`, CA-SL-08; TJ-6246): its
+# first line, and its settle lines from the first of these words; the words
+# shape E (the check could not run) starts with, and its own fix.
+CALL_SERIES_LINE = "warning: ATTENTION: [end of run] call series: "
+_CALL_SERIES_SETTLE = ("Settle it from ", "No line is offered ")
+CALL_SERIES_FIX = "`tjs wash-sales --explain` shows the booked units"
+CALL_SERIES_FAILED = "the check for another reading of your call series could not run"
+CALL_SERIES_FAILED_FIX = "the check could not run; the books are as computed: report it"
+
+
+def call_series_failed(detail: str) -> bool:
+    """Whether a call series advisory's first line is shape E's: the check
+    could not run, no loss read another way (TJ-6246)."""
+    return detail.startswith(CALL_SERIES_FAILED)
+
+
+def call_series_advisories(gains_paths: Iterable[Any]) -> List[Tuple[str, str]]:
+    """Canada: each loss sale whose call series read another way gives another
+    denial, part lost for good or replacement (engine/ca/call_reading), as
+    (its first line, what settles it): `readiness`' advisories, never issues,
+    the booked figure being the one filed (TJ-6246). Read beside each gains
+    file and, for a wash file, from the pass across accounts that wrote it
+    (its mirror beside the account, PASS_ACROSS_MIRRORS), each once. A later
+    loss of the same series says its first lines alone: its fix is the
+    earlier Warning's whose explanation starts the same. Shape E (the
+    check could not run) is one too, with its own fix
+    (`CALL_SERIES_FAILED_FIX`)."""
+    out: List[Tuple[str, str]] = []
+    seen = set()
+    by_start: Dict[str, str] = {}
+    for p in (Path(x) for x in gains_paths):
+        cands = [p.with_name(p.name + ".diag")]
+        if p.name.endswith(WASH_SUFFIX):
+            acct = p.name[:-len(WASH_SUFFIX)]
+            cands += [p.with_name(acct + tag) for tag in PASS_ACROSS_MIRRORS]
+        for d in cands:
+            try:
+                lines = d.read_text(errors="replace").splitlines()
+            except OSError:
+                continue
+            blocks: List[List[str]] = []
+            on = False
+            for ln in lines:
+                if ln.startswith(CALL_SERIES_LINE):
+                    blocks.append([ln[len(CALL_SERIES_LINE):].strip()])
+                elif on and ln.startswith("  "):
+                    blocks[-1].append(ln.strip())
+                    continue
+                on = ln.startswith(CALL_SERIES_LINE)
+            for b in blocks:
+                if call_series_failed(b[0]):
+                    if b[0] not in seen:
+                        seen.add(b[0])
+                        out.append((b[0], CALL_SERIES_FAILED_FIX))
+                    continue
+                text = " ".join(b[1:])
+                at = min((text.find(w) for w in _CALL_SERIES_SETTLE if w in text), default=-1)
+                start = b[1] if len(b) > 1 else ""
+                if at >= 0:
+                    fix = text[at:].split(" `tjs wash-sales --explain`")[0].strip().rstrip(";")
+                    by_start.setdefault(start, fix)
+                else:
+                    fix = by_start.get(start, CALL_SERIES_FIX)
+                if b[0] not in seen:
+                    seen.add(b[0])
+                    out.append((b[0], fix))
+    return out
+
+
+def questrade_split_advisories(gains_paths: Iterable[Any], taxable: Any = None) -> List[str]:
+    """`<account>: <headline>` of each finding of the account's Questrade
+    split rows read a second time (lib/questrade_split_readings `said`, in
+    work/<account>_split_findings.state, and a line the merge could only
+    leave in work/<account>_base.json.diag: lib/stage_msg SPLIT_READING;
+    tax-logic CA-XLIST-02 / US-XLIST-02, backlog TJ-5947), of each account
+    of the gains files in `taxable` (None: every account; the taxable
+    accounts' books carry one another's splits: `taxable`, else the gains
+    files' accounts). `readiness`' advisories, never issues: the books are
+    booked as before and both readings are to check against the broker's
+    statement."""
+    from taxjson.lib.questrade_split_readings import said
+    from taxjson.lib.stage_msg import SPLIT_READING
+    out: List[str] = []
+    accts: List[str] = []
+    work = None
+    for p in gains_paths:
+        p = Path(p)
+        a = _account_of(p)
+        if not a or a in accts or (taxable is not None and a not in taxable):
+            continue
+        accts.append(a)
+        work = p.parent
+        try:
+            lines = (p.parent / f"{a}_base.json.diag").read_text(errors="replace").splitlines()
+        except OSError:
+            lines = []
+        for ln in lines:
+            t = f"{a}: {ln[len(SPLIT_READING):].strip()}"
+            if ln.startswith(SPLIT_READING) and t not in out:
+                out.append(t)
+    if work is not None:
+        out += [f"{a}: {h}" for a, h, _d in said(work, accts, accts if taxable is None
+                                                 else [t for t in taxable])]
+    return out
 
 
 def unapplied_advisories(gains_paths: Iterable[Any], taxable: Any = None) -> List[str]:
@@ -345,7 +550,7 @@ def unconsumed_premium_lines(gains_paths: Iterable[Any]) -> List[str]:
     """The engine's warnings that an assignment's premium is in no gain
     (engine/rows._warn_undrained_adjustments) captured beside each
     gains file, each once."""
-    def keep(ln: str) -> str:
+    def keep(ln: str, _p: Path) -> str:
         if not ln.startswith(UNCONSUMED_PREFIX) or UNCONSUMED_MARK not in ln:
             return ""
         return ln[len(UNCONSUMED_PREFIX):].strip()
@@ -357,9 +562,37 @@ def unsettled_compensation_lines(gains_paths: Iterable[Any]) -> List[str]:
     short has no settled treatment yet (backlog TJ-1065), each once."""
     prefix = f"warning: {UNSETTLED_COMPENSATION_MARK}: "
 
-    def keep(ln: str) -> str:
+    def keep(ln: str, _p: Path) -> str:
         return ln[len(prefix):].strip() if ln.startswith(prefix) else ""
     return _diag_lines(gains_paths, keep)
+
+
+def other_reading_advisories(work: Path, *, accounts: Optional[Iterable[str]] = None
+                             ) -> List[Dict[str, Any]]:
+    """`build`'s `other`: what the books read one way where the rows allow
+    another, each said by the run already and here an advisory, never an
+    issue, so `complete` is as it was: the `split-reading` entries of the
+    run's state (lib/split_readings `advisories`: splits booked on one of
+    two readings, TJ-6145), its `pool-gap` ones (the pass's own warning
+    that a pool's units are not its accounts' sum, TJ-6124).
+    `accounts`: a report of some accounts only; a split reading of none of
+    them is left out. Never a refusal: a state that cannot be read is none
+    (lib/split_readings `read_state`)."""
+    from taxjson.lib import split_readings as SR
+    keep = None if accounts is None else set(accounts)
+    out: List[Dict[str, Any]] = []
+    try:
+        for a in SR.advisories(SR.read_state(Path(work))):
+            whose = set(a.get("booked") or {}) | set(a.get("other") or {})
+            if keep is not None and a.get("kind") == "split-reading" and whose \
+                    and not whose & keep:
+                continue
+            out.append(a)
+    except Exception:                               # noqa: BLE001
+        # (the check must never stop or change a command: a state it
+        # cannot read has none)
+        out = []
+    return out
 
 
 def build(*, run_state: Iterable[Any] = (), unknown_cost: int = 0,
@@ -372,15 +605,27 @@ def build(*, run_state: Iterable[Any] = (), unknown_cost: int = 0,
           unsettled_compensation: Iterable[str] = (),
           assumed_withholding: Iterable[str] = (),
           assumed_fix: str = "",
-          unapplied: Iterable[str] = ()) -> Dict[str, Any]:
+          unapplied: Iterable[str] = (),
+          stranded: Iterable[str] = (),
+          assignment_reading: Iterable[str] = (),
+          call_series: Iterable[Tuple[str, str]] = (),
+          questrade_splits: Iterable[str] = (),
+          other: Iterable[Dict[str, Any]] = ()) -> Dict[str, Any]:
     """{"complete": bool, "issues": [{"kind", "detail", "count"?}]},
     and `advisories` when `assumed_withholding` (a line per account of
     the gains files' marked income, lib/assumed_withholding
     `advisories`) holds one: each an
     `assumed-withholding` entry, which leaves `complete` as it is, its
     `fix` `assumed_fix` (the country's READINESS_FIX: only Canada's names
-    slip-audit; TJ-5548); and an `unapplied-adjustment` entry for each of
-    `unapplied` (`unapplied_advisories`, its fix by its words; TJ-6125).
+    slip-audit; TJ-5548); an `unapplied-adjustment` entry for each of
+    `unapplied` (`unapplied_advisories`, its fix by its words; TJ-6125);
+    a `stranded-basis` entry for each of `stranded`
+    (`stranded_advisories`; TJ-6239); an `assignment-reading` entry for
+    each of `assignment_reading` (`assignment_reading_lines`; TJ-3223); a
+    `call-series-reading` entry for each of `call_series`
+    (`call_series_advisories`; TJ-6246); and a `questrade-split-reading` entry for
+    each of `questrade_splits` (`questrade_split_advisories`; TJ-5947); then each of `other` as it is
+    (`other_reading_advisories`: split-reading, pool-gap).
     `run_state`: the books' run-state problems (lib/run_problems), each a
     `run-state` issue that carries its problem's kind (`problem`, a KINDS
     name: the document's one vocabulary for it, as `books_state.problems`'
@@ -460,6 +705,27 @@ def build(*, run_state: Iterable[Any] = (), unknown_cost: int = 0,
                     "fix": next((f for w, f in UNAPPLIED_ADVISORY_FIX.items() if w in str(ln)),
                                 UNAPPLIED_ADVISORY_FIX[UNAPPLIED_SHELTERED])}
                    for ln in unapplied]
+    # A Canadian sheltered account's basis left on an empty pool: in no
+    # taxable total (`stranded_advisories`, backlog TJ-6239).
+    advisories += [{"kind": "stranded-basis", "detail": str(ln), "fix": STRANDED_SHELTERED_FIX}
+                   for ln in stranded]
+    # Where the other reading of an option assignment's delivery gives another
+    # figure than the books, which are the ones filed (`assignment_reading_lines`,
+    # TJ-3223).
+    advisories += [{"kind": "assignment-reading", "detail": str(ln),
+                    "fix": ASSIGNMENT_NOT_RUN_FIX if assignment_reading_not_run(str(ln))
+                    else ASSIGNMENT_READING_FIX} for ln in assignment_reading]
+    # A loss whose call series reads another way than booked (CA-SL-08):
+    # the booked figure is filed (`call_series_advisories`, TJ-6246).
+    advisories += [{"kind": "call-series-reading", "detail": str(d), "fix": str(f)}
+                   for d, f in call_series]
+    # A Questrade split row the books read one way and the rows fit
+    # another: booked as before, both readings to check (TJ-5947).
+    advisories += [{"kind": "questrade-split-reading", "detail": str(ln),
+                    "fix": QUESTRADE_SPLIT_FIX} for ln in questrade_splits]
+    # What the books read one way where the rows allow another, said by the
+    # run (`other_reading_advisories`; TJ-6145, TJ-6124).
+    advisories += [dict(a) for a in other]
     if advisories:
         doc["advisories"] = advisories
     return doc

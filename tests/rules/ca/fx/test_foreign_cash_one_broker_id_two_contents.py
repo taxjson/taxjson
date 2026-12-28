@@ -71,7 +71,8 @@ class TestOneIdTwoContents(unittest.TestCase):
                      "exports with different content", "coinbase_new.csv:2",
                      "the copies differ in the amount: 120.00 in coinbase_new.csv:2 (Coinbase "
                      "deposit USD) against 100.00 in coinbase_old.csv:2 (Coinbase deposit USD)",
-                     "keep only the export with the right copy of the row",
+                     "delete the wrong copy's row from its export (coinbase_new.csv:2 or "
+                     "coinbase_old.csv:2), keeping both files",
                      "then `tjs run`"):
             self.assertIn(part, msg)
         self.assertNotIn("CB-SYN-0001", msg)       # the id is masked
@@ -134,13 +135,16 @@ class TestOneIdTwoContents(unittest.TestCase):
         # Another description of the same content: one event.
         self.assertEqual(len(CE.dedup_across_files(
             [a, dict(_move("b.csv", 100.0), desc="Deposit")])), 1)
-        # Another book, another kind, another id: events of their own.
+        # Another book, another id: events of their own.
         self.assertEqual(len(CE.dedup_across_files(
             [a, dict(_move("b.csv", 120.0), book="other/coinbase")])), 2)
         self.assertEqual(len(CE.dedup_across_files([a, _move("b.csv", 120.0, bid="X-9")])), 2)
         flow = dict(CL.flow("2026-03-02", "USD", -1.0, where="b.csv", desc="fee"),
                     file="b.csv", book="coins/coinbase", _broker_id="X-1")
-        self.assertEqual(len(CE.dedup_across_files([a, flow])), 2)
+        # One id of another kind in each export, neither holding the
+        # other's: refused now, as two contents of one id are (TJ-5225).
+        with self.assertRaises(CE.CashIdConflict):
+            CE.dedup_across_files([a, flow])
         # One file holds an event more of the id than the other (a fee
         # the older export did not state): no copy disagrees.
         fee_a = dict(flow, file="a.csv", where="a.csv")
@@ -232,7 +236,8 @@ class TestTheCommandsRefuseIt(unittest.TestCase):
         self.assertEqual(len(said), 1, r.stdout + r.stderr)
         for part in ("the broker's id CB*** of one CASHMOVE is in two exports with different "
                      "content", "120.00 in coinbase_new.csv:2", "100.00 in coinbase_old.csv:2",
-                     "keep only the export with the right copy of the row"):
+                     "delete the wrong copy's row from its export (coinbase_new.csv:2 or "
+                     "coinbase_old.csv:2), keeping both files"):
             self.assertIn(part, r.stdout + r.stderr)
         from taxjson.cli.books_checks import _run_state_problems
         from taxjson.pipeline.config import load_config

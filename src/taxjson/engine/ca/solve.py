@@ -170,23 +170,30 @@ def _ca_solve(*, run: _CanadaRun) -> _CanadaBooks:
         def _taxable_scope(_t: TaxTransaction) -> bool:
             return (_t.id not in run.sheltered_ids
                     and _t.id not in run.affiliated_ids)
-        _assign_pairs = _pair_assign_legs(current_tx_list, _taxable_scope,
-                                          run._assign_underlying, tie_pro_rata=True)
-        _moved_legs = _assign_moved_legs(current_tx_list,
-                                         _assign_pairs)
-        current_tx_list = _place_assign_options(current_tx_list,
-                                                _assign_pairs)
 
-        # Staged option-assignment premiums, paired with their own
-        # stock legs (see _AssignPremiumLedger).
-        pending_adjustments = _AssignPremiumLedger(
-            current_tx_list,
-            lambda _t: (not is_option_symbol(_t.symbol)
-                        and not exercise_target(_t)
-                        and _t.action in ('BUYSELL', 'ASSIGN')
-                        and not is_opening_row(_t)
-                        and _taxable_scope(_t)),
-            _assign_pairs)
+        def _is_leg(_t: TaxTransaction) -> bool:
+            return (not is_option_symbol(_t.symbol)
+                    and not exercise_target(_t)
+                    and _t.action in ('BUYSELL', 'ASSIGN')
+                    and not is_opening_row(_t)
+                    and _taxable_scope(_t))
+        if run.assign_reading is None:
+            _assign_pairs = _pair_assign_legs(current_tx_list, _taxable_scope,
+                                              run._assign_underlying, tie_pro_rata=True)
+            _moved_legs = _assign_moved_legs(current_tx_list,
+                                             _assign_pairs)
+            current_tx_list = _place_assign_options(current_tx_list,
+                                                    _assign_pairs)
+
+            # Staged option-assignment premiums, paired with their own
+            # stock legs (see _AssignPremiumLedger).
+            pending_adjustments = _AssignPremiumLedger(
+                current_tx_list, _is_leg, _assign_pairs)
+        else:
+            # The check's replay under the other reading of a delivery
+            # (engine/ca/assign_reading `swept`; TJ-3223): never the books'.
+            (_assign_pairs, _moved_legs, current_tx_list,
+             pending_adjustments) = run.assign_reading(current_tx_list, _taxable_scope, _is_leg, run)
         iteration_realized_gains: List[Dict[str, Any]] = []
         # Grant-timed closes that leave no record (_suppress_record).
         iteration_grant_nil_closes: List[Dict[str, Any]] = []

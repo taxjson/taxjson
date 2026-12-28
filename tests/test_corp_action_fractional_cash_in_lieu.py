@@ -226,8 +226,11 @@ class TestFractionalDeliveryBrokers(unittest.TestCase):
 
     def test_dust_still_snapped_when_fractional_delivery(self):
         # IB's own dust (100.0026 later journaled as 100) must still
-        # snap — that's the case the snap helper was built for.
-        ev = _event(qty_received=100.0026, fractional_delivery=True)
+        # snap — that's the case the snap helper was built for. The
+        # collapsed chain records the journal's 100 (`journal_qty`):
+        # with no journal, a delivered 100.0026 is kept (TJ-5537).
+        ev = _event(qty_received=100.0026, fractional_delivery=True,
+                    journal_qty=100.0)
         rows = _emit_taxable_exchange(ev, {}, description_base='x')
         buy = next(r for r in rows if r['action'] == 'BUYSELL'
                    and r['quantity'] > 0)

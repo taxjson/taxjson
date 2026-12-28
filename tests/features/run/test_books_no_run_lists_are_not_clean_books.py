@@ -84,9 +84,13 @@ class _Project(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
-        # margin a crypto account; second's table added later (`add_second`).
+        self.project("p")
+
+    def project(self, name: str) -> None:
+        """A new project at `name`: margin a crypto account; second's table
+        added later (`add_second`)."""
         self.root = accounts_files_project(
-            self.tmp / "p", accounts={"margin": "taxable", "second": "taxable"},
+            self.tmp / name, accounts={"margin": "taxable", "second": "taxable"},
             files={"margin/trades.tt": COIN_150},
             settings='local_timezone = "America/Toronto"\nprovince = "ON"')
         self.edit_toml(lambda t: t.replace(MARGIN, MARGIN + "crypto = true\n")
@@ -108,8 +112,8 @@ class _Project(unittest.TestCase):
 
     def aside(self, rel: str) -> Path:
         """`rel` of the project moved out of it."""
-        to = self.tmp / "aside" / rel.replace("/", "_")
-        to.parent.mkdir(exist_ok=True)
+        to = self.tmp / "aside" / self.root.name / rel.replace("/", "_")
+        to.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(self.root / rel), str(to))
         return to
 
@@ -211,29 +215,61 @@ class TestAnOlderTaxjsonsBooksOfAnAccountWithNoInput(_Project):
 
     def test_its_export_put_back(self):
         self.run_ok()
-        shutil.copy2(self.tmp / "aside" / "inputs_margin_trades.tt",
+        shutil.copy2(self.tmp / "aside" / "p" / "inputs_margin_trades.tt",
                      self.root / "inputs" / "margin" / "trades.tt")
         self.run_ok()
         self.assertEqual(self.figures(), (155.0, 155.0))
 
 
 class TestABookPutBackByHand(_Project):
+    """The books of an account whose input was taken out, which the next run
+    removed, copied back by hand: every shape of TJ-6076 (a crypto account's
+    gains file alone, its base book alone, both; an equity account's gains
+    and wash files with new file times or their first ones) is refused,
+    naming the files copied (TJ-6185)."""
 
     def test_after_a_run_that_removed_it(self):
-        self.add_second()
-        self.run_ok()
-        self.assertEqual(self.figures(), (155.0, 155.0))
-        kept = {n: (self.root / "work" / n).read_bytes()
-                for n in ("margin_base.json", "margin_gains.json")}
-        self.aside("inputs/margin/trades.tt")
-        # The run removes the books it listed, and says it.
-        err = self.run_ok()
-        self.assertNotIn("STILL EXIST", err)
-        self.assertEqual(self.books(), [])
-        self.assertTrue(self.sum_refused().startswith(NO_INPUT))
-        for n, data in kept.items():
-            (self.root / "work" / n).write_bytes(data)
-        self.refused_everywhere(SAID)
+        for name, books in (("both", ("margin_base.json", "margin_gains.json")),
+                            ("gains alone", ("margin_gains.json",)),
+                            ("base alone", ("margin_base.json",))):
+            with self.subTest(name):
+                self.project(name.replace(" ", "_"))
+                self.add_second()
+                self.run_ok()
+                self.assertEqual(self.figures(), (155.0, 155.0))
+                kept = {n: (self.root / "work" / n).read_bytes() for n in books}
+                self.aside("inputs/margin/trades.tt")
+                # The run removes the books it listed, and says it.
+                err = self.run_ok()
+                self.assertNotIn("STILL EXIST", err)
+                self.assertEqual(self.books(), [])
+                self.assertTrue(self.sum_refused().startswith(NO_INPUT))
+                for n, data in kept.items():
+                    (self.root / "work" / n).write_bytes(data)
+                self.refused_everywhere(SAID.replace(BOOKS, ", ".join(f"work/{n}" for n in books)))
+
+    def test_an_equity_accounts_gains_and_wash(self):
+        books = ("second_gains.json", "second_gains_wash.json")
+        said = ("books in work/ that the last `tjs run` neither built nor listed: "
+                + ", ".join(f"work/{n}" for n in books))
+        for times in ("new", "kept"):
+            with self.subTest(times=times):
+                self.project(f"equity_{times}")
+                self.add_second()
+                self.run_ok()
+                self.assertEqual(self.figures(), (155.0, 155.0))
+                kept = {n: self.aside(f"work/{n}") for n in books}
+                for n, at in kept.items():
+                    shutil.copy2(at, self.root / "work" / n)
+                self.aside("inputs/second/t.tt")
+                self.run_ok()
+                self.assertFalse(any((self.root / "work" / n).exists() for n in books))
+                for n, at in kept.items():
+                    if times == "kept":
+                        shutil.copy2(at, self.root / "work" / n)
+                    else:
+                        (self.root / "work" / n).write_bytes(at.read_bytes())
+                self.refused_by((("sum",), ("carryover",), ("form-export",)), said)
 
 
 class TestARunWithAccount(_Project):
@@ -403,6 +439,7 @@ class TestAnAccountTakenOut(_Project):
         self.add_second()
         self.run_ok()
         self.saved = {n: (self.root / "work" / n).read_bytes() for n in self.books()}
+        self.times = {n: (self.root / "work" / n).stat().st_mtime for n in self.saved}
         self.aside("inputs/margin/trades.tt")
         self.edit_toml(lambda t: t.replace(MARGIN + "crypto = true\n", ""))
         self.run_ok()
@@ -410,8 +447,13 @@ class TestAnAccountTakenOut(_Project):
         self.assertEqual(self.figures(), (5.0, 5.0))
 
     def put_back(self, *names):
+        # With their own file times, as `mv` or `cp -p` puts a file back: by the
+        # clock, a put-back more than a second after the run (a loaded machine)
+        # lists `stale-gains` of the other account too (backlog TJ-6401).
         for n in names:
-            (self.root / "work" / n).write_bytes(self.saved[n])
+            path = self.root / "work" / n
+            path.write_bytes(self.saved[n])
+            os.utime(path, (self.times[n], self.times[n]))
 
     def test_its_gains_file_alone(self):
         # The review's repro: gains-base filed 155.00, `tjs sum` realized

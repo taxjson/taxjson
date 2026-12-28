@@ -621,9 +621,11 @@ def _identity(e: Dict[str, Any]) -> Tuple:
 
 class CashIdConflict(ValueError):
     """Two exports of one book hold one broker's id with different
-    content (`_id_conflicts`): an input refused, never both copies
-    booked (backlog TJ-5034). `conflicts`: what is said of each id, the
-    exception's text being those lines one below the other."""
+    content (`_id_conflicts`), of one kind or two (TJ-5225), or an ID-less
+    row and an identified one of its day that each export lacks the
+    other of (`_bare_conflicts`, TJ-5226): an input refused, never both
+    copies booked (backlog TJ-5034). `conflicts`: what is said of each,
+    the exception's text being those lines one below the other."""
 
     def __init__(self, conflicts: List[str]) -> None:
         super().__init__("\n".join(conflicts))
@@ -661,52 +663,226 @@ def _id_key(e: Dict[str, Any]) -> Optional[Tuple]:
     return (e.get("book"), e["kind"], bid) if bid else None
 
 
-def _id_conflicts(events: List[Dict[str, Any]]) -> List[str]:
-    """What is said of each broker's id (one book, one kind of event:
-    `_id_key`) that two files hold with different content: each of the
-    two files has an event of the id that the other has no copy of
-    (`_id_differs`). A file that holds one event more of an id than
-    another (a fee the older export did not state) is no conflict. An
-    amount the parse derives (`_derived`: what a Kraken Hybrid Earn row
-    brought back beyond what was parked, from the order of the account's
-    rows) is said as that: the exports list the rows of that second
-    differently, never "different content" of the id."""
+def _same_event(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    """Two events of one broker's id are copies of one event: one kind,
+    one content (`_id_differs`)."""
+    return a["kind"] == b["kind"] and not _id_differs(a, b)
+
+
+def _said(e: Dict[str, Any]) -> str:
+    """An event's money as a message gives it: a signed amount and its
+    currency, a conversion's two sides, a balance."""
+    if e["kind"] == "FXCONV":
+        return (f"{M.shown(e['from_amt'], 2):,.2f} {e['from_ccy']} -> "
+                f"{M.shown(e['to_amt'], 2):,.2f} {e['to_ccy']}")
+    if e["kind"] == "CASHBAL":
+        return f"balance {M.shown(e['balance'], 2):,.2f} {e['currency']}"
+    return f"{M.shown(e['amount'], 2):+,.2f} {e['currency']}"
+
+
+def _where_of(e: Dict[str, Any], file: str) -> str:
+    return str(e.get("line_where") or e.get("where") or file or "?")
+
+
+def _id_conflict_text(book: Any, bid: str, kind_a: List[Dict[str, Any]],
+                      kind_b: List[Dict[str, Any]], f1: str, f2: str) -> str:
+    """What is said of one broker's id whose events in the files f1 and f2
+    (`kind_a`, `kind_b`: each file's events of the id the other has no
+    copy of) disagree: the pair of one kind first, by the field they
+    differ in; an amount the parse derives as that; else the two kinds
+    (TJ-5225). The way out deletes a row, never a file: a file taken out
+    takes its other rows with it (TJ-6289)."""
     from taxjson.lib.privacy import mask_id
+    pair = next(((x, y) for x in kind_a for y in kind_b if x["kind"] == y["kind"]), None)
+    if pair is None:
+        x, y = kind_a[0], kind_b[0]
+        return (f"{book or '?'}: the broker's id {mask_id(bid)} is one {x['kind']} in "
+                f"{_where_of(x, f1)} ({x.get('desc') or x['kind']}, {_said(x)}) and one "
+                f"{y['kind']} in {_where_of(y, f2)} ({y.get('desc') or y['kind']}, "
+                f"{_said(y)}) — one row of the broker, read as two kinds of event. One id "
+                f"is one event, and booking both would count it twice: delete the wrong "
+                f"copy's row from its export ({_where_of(x, f1)} or {_where_of(y, f2)}), "
+                f"keeping both files (a file taken out would take its other rows with "
+                f"it), then `tjs run`")
+    a, b = pair
+    kind = a["kind"]
+    what, va, vb = _id_differs(a, b) or ("content", "", "")
+    wa, wb = _where_of(a, f1), _where_of(b, f2)
+    if a.get("_derived") or b.get("_derived"):
+        return (f"{book or '?'}: {wa} and {wb} are one row of the broker (id "
+                f"{mask_id(bid)}: {a.get('desc') or kind}), and its {what} is "
+                f"derived as {va} from {f1 or '?'} and as {vb} from {f2 or '?'} — "
+                f"the amount follows from the order of the account's rows of that "
+                f"second, and the two exports list those rows differently. List "
+                f"the second's rows in the order they happened in, the same in "
+                f"both exports, keeping both files, then `tjs run`")
+    return (f"{book or '?'}: the broker's id {mask_id(bid)} of one {kind} is in "
+            f"two exports with different content — the copies differ in the {what}: "
+            f"{va} in {wa} ({a.get('desc') or kind}) against {vb} in {wb} "
+            f"({b.get('desc') or kind}). One id is one event, and booking both copies would "
+            f"count it twice: delete the wrong copy's row from its export ({wa} or {wb}), "
+            f"keeping both files (a file taken out would take its other rows with it), "
+            f"then `tjs run`")
+
+
+def _id_conflicts(events: List[Dict[str, Any]],
+                  copies: Optional[Dict[int, Dict[str, Any]]] = None) -> List[str]:
+    """What is said of each broker's id (one book: its events of every
+    kind, backlog TJ-5225) that two files hold with different content:
+    each of the two files has an event of the id that the other has no
+    copy of (`_same_event`: one kind, one content). One export may give
+    one id several kinds (a Kraken deposit and its fee): the other
+    export's copy of the row gives the same ones. A file that holds one
+    event more of an id than another (a fee the older export did not
+    state) is no conflict. An amount the parse derives (`_derived`: what
+    a Kraken Hybrid Earn row brought back beyond what was parked, from
+    the order of the account's rows) is said as that: the exports list
+    the rows of that second differently, never "different content" of
+    the id. Then each ID-less event kept beside an identified one it may
+    be (`_bare_conflicts`, TJ-5226), from `copies` (`_copy_map`, made
+    here when not given)."""
     by: Dict[Tuple, Dict[str, List[Dict[str, Any]]]] = {}
     for e in events:
         k = _id_key(e)
         if k is not None:
-            by.setdefault(k, {}).setdefault(str(e.get("file") or ""), []).append(e)
+            by.setdefault((k[0], k[2]), {}).setdefault(str(e.get("file") or ""), []).append(e)
     out: List[str] = []
-    for (book, kind, bid), files in by.items():
+    for (book, bid), files in by.items():
         names = sorted(files)
         for i, f1 in enumerate(names):
             for f2 in names[i + 1:]:
-                a = [x for x in files[f1] if all(_id_differs(x, y) for y in files[f2])]
-                b = [y for y in files[f2] if all(_id_differs(x, y) for x in files[f1])]
-                if not a or not b:
-                    continue
-                what, va, vb = _id_differs(a[0], b[0]) or ("content", "", "")
-                wa, wb = (str(x.get("line_where") or x.get("where") or f or "?")
-                          for x, f in ((a[0], f1), (b[0], f2)))
-                if a[0].get("_derived") or b[0].get("_derived"):
-                    out.append(
-                        f"{book or '?'}: {wa} and {wb} are one row of the broker (id "
-                        f"{mask_id(bid)}: {a[0].get('desc') or kind}), and its {what} is "
-                        f"derived as {va} from {f1 or '?'} and as {vb} from {f2 or '?'} — "
-                        f"the amount follows from the order of the account's rows of that "
-                        f"second, and the two exports list those rows differently. List "
-                        f"the second's rows in the order they happened in, the same in "
-                        f"both exports (or keep one export of those rows), then `tjs run`")
-                    continue
-                out.append(
-                    f"{book or '?'}: the broker's id {mask_id(bid)} of one {kind} is in "
-                    f"two exports with different content — the copies differ in the {what}: "
-                    f"{va} in {wa} ({a[0].get('desc') or kind}) against {vb} in {wb} "
-                    f"({b[0].get('desc') or kind}). One id is one event, and booking both copies would "
-                    f"count it twice: keep only the export with the right copy of the row "
-                    f"({f1 or '?'} or {f2 or '?'}; remove the other from the account's "
-                    f"folder, or the row from it), then `tjs run`")
+                a = [x for x in files[f1] if not any(_same_event(x, y) for y in files[f2])]
+                b = [y for y in files[f2] if not any(_same_event(x, y) for x in files[f1])]
+                if a and b:
+                    out.append(_id_conflict_text(book, bid, a, b, f1, f2))
+    if copies is None:
+        copies = _copy_map(events)
+    return out + _bare_conflicts(events, copies)
+
+
+# The kinds an ID-less event is held against an identified one of
+# (`_bare_conflicts`): a broker's row, never a statement's balance or a
+# refund netted into its trade.
+_BARE_KINDS = ("CASHMOVE", "FLOW", "FXCONV")
+
+
+def _slot(e: Dict[str, Any]) -> Tuple:
+    """One book, kind and day, the currency (a conversion's two) and the
+    sign of the money (in or out): where an event's copy in another
+    export would be (`_bare_conflicts`)."""
+    if e["kind"] == "FXCONV":
+        return (e.get("book"), e["kind"], e["date"], e["from_ccy"], e["to_ccy"])
+    return (e.get("book"), e["kind"], e["date"], e["currency"], M.units(e["amount"], 2) > 0)
+
+
+def _spans_meet(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    """Whether the times two events' exports cover (`_span`: the first and
+    last instant of the file's rows, UTC) meet; true where either is not
+    known (a sidecar a run wrote before the times were kept: the message
+    then asks for `tjs run`). Two consecutive year reports share the local
+    day of the year's last evening and no instant: each lacks the other's
+    rows by its dates."""
+    x, y = a.get("_span"), b.get("_span")
+    if not x or not y:
+        return True
+    return x[0] <= y[1] and y[0] <= x[1]
+
+
+def _two_events_line(e: Dict[str, Any]) -> str:
+    """The .tt line that books an ID-less event of its own, once its row is
+    out of its export (`_bare_conflicts`): its CASHMOVE line (`?` for its
+    how) or FXCONV line, a FLOW's money as a move at the day's rate."""
+    if e["kind"] == "FLOW":
+        return (f"CASHMOVE {e['date']} {e['currency']} "
+                f"{M.shown(e['amount'], 2):+,.2f} spot")
+    return tt_line(dict(e, decl=None, row_needed=False)) or ""
+
+
+def _row_events(events: List[Dict[str, Any]]) -> Dict[Tuple[str, str], List[Dict[str, Any]]]:
+    """Every event of one export row (its file, and its `file:line` as
+    `_where_of` gives it: a Kraken move's fee names its row in `where`):
+    what removing the row from its export takes out."""
+    out: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    for e in events:
+        f = str(e.get("file") or "")
+        out.setdefault((f, _where_of(e, f)), []).append(e)
+    return out
+
+
+def _bare_conflicts(events: List[Dict[str, Any]],
+                    copies: Dict[int, Dict[str, Any]]) -> List[str]:
+    """What is said of each ID-less event that no identified event
+    matches (`copies`: kept as its own, `_bare_copies`) where an
+    identified event of its book, kind, day, currency and sign (`_slot`)
+    is held by a file that does not hold it, and its own file does not
+    hold that one, the two files' times meeting (`_spans_meet`; backlog
+    TJ-5226): an older export with no ID column holding a deposit of 100,
+    a newer one the same day's deposit with its ID and 120. Each file
+    covers the day and lacks the other's row: one row the broker restated
+    (100 or 120) or two events (220), and the figures differ by reading:
+    refused, naming both rows, as two contents of one id are
+    (`_id_conflicts`). A row that is a trade's too (a Convert's cash leg,
+    `leg`) is the duplicate-rows rule's, never compared here: removing it
+    would remove the trade; so is a row with an event no .tt line books
+    (a Hybrid Earn row's PARKED). The ways out remove a row, never a
+    file (a file taken out takes its other rows with it); the one for two
+    events writes every event the row books (`_row_events`: a move and
+    its fee)."""
+    from taxjson.lib.privacy import mask_id
+    copy_in: Dict[int, Dict[str, Dict[str, Any]]] = {}
+    for e in events:
+        copy_in.setdefault(id(copies.get(id(e), e)), {}).setdefault(
+            str(e.get("file") or ""), e)
+    rows = _row_events(events)
+
+    def kept_out(e: Dict[str, Any]) -> bool:
+        f = str(e.get("file") or "")
+        return any(x.get("leg") == "trade" or not _two_events_line(x)
+                   for x in rows.get((f, _where_of(e, f)), [e]))
+    bare: Dict[Tuple, List[Dict[str, Any]]] = {}
+    known: Dict[Tuple, List[Dict[str, Any]]] = {}
+    for e in events:
+        if (copies.get(id(e), e) is not e or e["kind"] not in _BARE_KINDS
+                or e.get("_fee_of") or kept_out(e)):
+            continue        # (a commission goes with its conversion)
+        (bare if _id_key(e) is None else known).setdefault(_slot(e), []).append(e)
+    out: List[str] = []
+    for slot, mine in bare.items():
+        for e in mine:
+            fe = set(copy_in[id(e)])
+            hit = next(((t, f, g) for t in known.get(slot, ())
+                        for f in sorted(fe - set(copy_in[id(t)]))
+                        for g in sorted(set(copy_in[id(t)]) - fe, key=lambda g, t=t: (
+                            not copy_in[id(t)][g].get("_broker_id"), g))
+                        if _spans_meet(copy_in[id(e)][f], copy_in[id(t)][g])), None)
+            if hit is None:
+                continue
+            t, f, g = hit
+            x, y = copy_in[id(e)][f], copy_in[id(t)][g]
+            said = (f"{x.get('book') or '?'}: {_where_of(x, f)}, a row with no broker's id, is "
+                    f"one {x['kind']} of {_said(x)} on {x['date']} ({x.get('desc') or x['kind']}) "
+                    f"that {g} does not hold, and {_where_of(y, g)} (id "
+                    f"{mask_id(str(y.get('_broker_id') or ''))}) one of {_said(y)} "
+                    f"({y.get('desc') or y['kind']}) that {f} does not")
+            if not x.get("_span") or not y.get("_span"):
+                out.append(f"{said} — the last run recorded no times for {f} and {g} (a run "
+                           f"before this version), so whether each covers the other's row is "
+                           f"not known: `tjs run`, then this again")
+                continue
+            booked = rows.get((f, _where_of(x, f)), [x])
+            lines = [_two_events_line(z) for z in booked]
+            how = " (a move's how in place of `?`)" if any(ln.endswith(" ?") for ln in lines) \
+                else ""
+            what = (f"`{lines[0]}`" if len(lines) == 1 else
+                    f"what it books, each line: {'; '.join(f'`{ln}`' for ln in lines)}")
+            out.append(
+                f"{said} — one row the broker "
+                f"restated, or two events one export lacks: booking both would count one "
+                f"row twice, booking one would leave an event out. One row: delete the "
+                f"wrong copy's row from its export ({_where_of(x, f)} or {_where_of(y, g)}), "
+                f"keeping both files (a file taken out would take its other rows with it). "
+                f"Two events: remove the row from {f} and write {what} in a .tt file of the "
+                f"account's folder{how}. Then `tjs run`")
     return out
 
 
@@ -845,6 +1021,41 @@ def _bare_copies(events: List[Dict[str, Any]], copies: Dict[int, Dict[str, Any]]
                 copies[id(e)] = target
 
 
+def _conversions(events: List[Dict[str, Any]]) -> Dict[Tuple, Dict[str, Any]]:
+    """Each broker conversion by (label, file, book, its row): what a
+    conversion's commission (a FLOW's `_fee_of`) names."""
+    conv_of: Dict[Tuple, Dict[str, Any]] = {}
+    for e in events:
+        if e["kind"] == "FXCONV" and e.get("where"):
+            conv_of.setdefault((e.get("label", ""), e.get("file", ""),
+                                e.get("book"), str(e["where"])), e)
+    return conv_of
+
+
+def _copy_map(events: List[Dict[str, Any]],
+              conv_of: Optional[Dict[Tuple, Dict[str, Any]]] = None
+              ) -> Dict[int, Dict[str, Any]]:
+    """Every event (by `id()`) -> the event `dedup_across_files` keeps for
+    it: of one broker's id (`_id_kept`), then the ID-less ones
+    (`_bare_copies`). A conversion's commission is kept with its own
+    conversion, and also distinguishes otherwise identical ID-less
+    conversions."""
+    if conv_of is None:
+        conv_of = _conversions(events)
+    fee_parts: Dict[int, List[Tuple[str, int]]] = {}
+    for e in events:
+        if e["kind"] == "FLOW" and e.get("_fee_of"):
+            conv = conv_of.get((e.get("label", ""), e.get("file", ""),
+                                e.get("book"), str(e["_fee_of"])))
+            if conv is not None:
+                fee_parts.setdefault(id(conv), []).append((e["currency"], M.units(e["amount"], 2)))
+    fee_bundles = {key: tuple(sorted(parts)) for key, parts in fee_parts.items()}
+    copies: Dict[int, Dict[str, Any]] = {}
+    _id_kept(events, copies)
+    _bare_copies(events, copies, fee_bundles)
+    return copies
+
+
 def dedup_across_files(events: List[Dict[str, Any]],
                        warnings: Optional[List[str]] = None
                        ) -> List[Dict[str, Any]]:
@@ -864,32 +1075,19 @@ def dedup_across_files(events: List[Dict[str, Any]],
     an ID that two files hold with different content (an export edited,
     a row the broker restated: 100 in the older copy, 120 in the newer)
     raises CashIdConflict, naming both rows, the ID (masked) and the
-    field (`_id_conflicts`): both copies were booked (backlog TJ-5034).
-    The settlement date is not part
+    field (`_id_conflicts`): both copies were booked (backlog TJ-5034);
+    so does one ID that is one kind of event in one export and another
+    in the other (TJ-5225), and an ID-less event kept beside an
+    identified one of its day that each export lacks the other of
+    (TJ-5226). The settlement date is not part
     of an event's identity; when two files date one event's settlement
     differently, a line saying so (both files, both dates) is added to
     `warnings` (2026-10 audit #86)."""
-    bad = _id_conflicts(events)
+    conv_of = _conversions(events)
+    copies = _copy_map(events, conv_of)
+    bad = _id_conflicts(events, copies)
     if bad:
         raise CashIdConflict(bad)
-    # A conversion's commission is kept with its own conversion, and
-    # also distinguishes otherwise identical ID-less conversions.
-    conv_of: Dict[Tuple, Dict[str, Any]] = {}
-    for e in events:
-        if e["kind"] == "FXCONV" and e.get("where"):
-            conv_of.setdefault((e.get("label", ""), e.get("file", ""),
-                                e.get("book"), str(e["where"])), e)
-    fee_parts: Dict[int, List[Tuple[str, int]]] = {}
-    for e in events:
-        if e["kind"] == "FLOW" and e.get("_fee_of"):
-            conv = conv_of.get((e.get("label", ""), e.get("file", ""),
-                                e.get("book"), str(e["_fee_of"])))
-            if conv is not None:
-                fee_parts.setdefault(id(conv), []).append((e["currency"], M.units(e["amount"], 2)))
-    fee_bundles = {key: tuple(sorted(parts)) for key, parts in fee_parts.items()}
-    copies: Dict[int, Dict[str, Any]] = {}
-    _id_kept(events, copies)
-    _bare_copies(events, copies, fee_bundles)
     per: Dict[Tuple, Dict[str, int]] = {}
     settles: Dict[Tuple, Dict[str, str]] = {}
     for e in events:
@@ -1141,7 +1339,8 @@ def unbooked_refunds(parsed: Path) -> Dict[Tuple[str, str], Tuple[float, str]]:
 
 def cash_sidecar(broker: str, account: str, paths: List[Path], country: str,
                  built: Optional[Dict[str, List[Dict[str, Any]]]] = None,
-                 problems: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+                 problems: Optional[Dict[str, str]] = None,
+                 spans: Optional[Dict[str, Tuple[str, str]]] = None) -> Dict[str, Any]:
     """The cash-events sidecar of one parse (taxjson-brokerage --cash-out):
     for each of `paths` (one broker group's exports), its name as the run
     lists it (`name`), as diagnostics show it (`file`, `shown_name`), its
@@ -1156,7 +1355,9 @@ def cash_sidecar(broker: str, account: str, paths: List[Path], country: str,
     never an empty list read as no events; another broker's files have
     none. `problems`: why the parse could not build a file's events (the
     parser's `cash_problem`, by `str` of its path, worded as `type:
-    message`): that file's problem, its events none."""
+    message`): that file's problem, its events none. `spans`: the first and
+    last instant of a file's rows (the parser's `cash_span`), its `span`,
+    where the parser reads it (TJ-5226)."""
     from taxjson.lib.brokerages.base import CASH_EVENT_BROKERS, shown_name
     from taxjson.lib.country import stablecoin_model
     stable_cash = stablecoin_model(country) == "cash"
@@ -1172,6 +1373,8 @@ def cash_sidecar(broker: str, account: str, paths: List[Path], country: str,
             entry["problem"] = (f"ValueError: the cash events of {broker}'s exports are "
                                 f"its parse's (taxjson-brokerage --cash-out): none for "
                                 f"this file")
+        if spans and spans.get(str(p)):
+            entry["span"] = list(spans[str(p)])
         files.append(entry)
     return {"files": files,
             "metadata": {"kind": SIDECAR_KIND, "account": account, "brokerage": broker,
@@ -1278,10 +1481,13 @@ def _export_events(root: Path, cfg: Dict[str, Any], country: str,
                                 f"not be read ({entry['problem']})")
                 continue
             found = [dict(ev) for ev in entry["events"]]
+            span = entry.get("span")
             for ev in found:
                 ev["label"] = label
                 ev["broker"] = broker
                 ev["file"] = name
+                if isinstance(span, list) and len(span) == 2:
+                    ev["_span"] = tuple(str(x) for x in span)   # (`_bare_conflicts`)
                 acct = ev.get("account") or ""
                 books.add(label, broker, acct)
             events.extend(found)

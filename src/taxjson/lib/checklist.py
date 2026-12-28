@@ -73,7 +73,8 @@ import sys
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Sequence, Tuple, Union
+from typing import (Any, Callable, Collection, Dict, Iterable, Iterator, List, Mapping, NamedTuple,
+                    Optional, Sequence, Set, Tuple, Union)
 
 from taxjson.lib.exit_codes import EXIT_FAILURE
 from taxjson.project.accounts import AccountSettings, _transfers_accounts, configured_accounts, estimate_of, typed_accounts
@@ -1858,7 +1859,12 @@ _PLANNING_SETTINGS = ("province", "prior_year_record", "holdings_dir",
                       "benchmark",
                       # The command logs kept (lib/command_log): read by
                       # no stage, no figure and no check (TJ-5366).
-                      "log_keep")
+                      "log_keep",
+                      # The LEAPS views' cut-off (`tjs leaps`, `tjs
+                      # leaps-sum`: cli/common `_leaps_months`): read by
+                      # no stage, no figure and no check; the run's
+                      # long-option report is of every tenor (TJ-4983).
+                      "leaps_months")
 _PLANNING_ACCOUNT_KEYS = ("holdings", "brokerage", "account", "query_id",
                           "broker_accounts",
                           # Read by `tjs t1135` only, not by the run.
@@ -1894,13 +1900,19 @@ def _input_paths(root: Path, cfg: Dict[str, Any]) -> List[Path]:
             continue
         elections = _PL.elections_file(folder, root)
         files = sorted(p for p in folder.iterdir()
-                       if p.is_file() and not _skipped_input(p)
-                       and (p.suffix.lower() in (".csv", ".tt", ".toml")
-                            or p.name in _ACCOUNT_SIDECARS[1:]
-                            or p == elections))
+                       if p.is_file() and _account_input(p, elections))
         out += files
         out += _layouts_read(root, files)
     return out
+
+
+def _account_input(p: Path, elections: Path) -> bool:
+    """A file of an account's inputs folder is one `_input_paths` names (it
+    is there): an activity file, a mapping sidecar, the send decisions or
+    the folder's elections file (`elections`), never one `run` skips."""
+    return (not _skipped_input(p)
+            and (p.suffix.lower() in (".csv", ".tt", ".toml")
+                 or p.name in _ACCOUNT_SIDECARS[1:] or p == elections))
 
 
 def _is_layout(root: Path, p: Path) -> bool:
@@ -2141,23 +2153,25 @@ def _input_digest(root: Path, p: Path) -> Optional[str]:
 
 
 def started_fingerprint(root: Path, cfg: Dict[str, Any], config_read: Optional[bytes]
-                        ) -> Tuple[Dict[str, str], Any]:
-    """(the inputs' fingerprint, taxjson.toml's run-read part) as a full run
-    starts, before any stage reads them (record_input_fingerprint's
-    `started` and `config_started`): taxjson.toml's entry and part are of
+                        ) -> Tuple[Dict[str, str], Any, Optional[str]]:
+    """(the inputs' fingerprint, taxjson.toml's run-read part, the sha256 of
+    its bytes) as a full run starts, before any stage reads them
+    (record_input_fingerprint's `started` and `config_started`, and
+    VersionsRead's `config`): taxjson.toml's entry, part and digest are of
     `config_read`, the bytes the run's settings were parsed from (pipeline/run
     `_run_config`), never of the file as it is by now: the run reads its
     settings before it takes its lock, and an edit in between was recorded
     as what the books were built from (backlog TJ-5994). None: the file
     changed while the run read it, so which version it holds is not known:
     EDITED_DURING_RUN, which no content matches."""
+    import hashlib
     fp = input_fingerprint(root, cfg)
     key = _fp_key(root, root / "taxjson.toml")
     if config_read is None:
         fp[key] = EDITED_DURING_RUN
-        return fp, None
+        return fp, None, None
     fp[key] = _run_config_digest_of(config_read)
-    return fp, _run_config_part(config_read)
+    return fp, _run_config_part(config_read), hashlib.sha256(config_read).hexdigest()
 
 
 def _fp_key(root: Path, p: Path) -> str:
@@ -2260,11 +2274,16 @@ class RunWrites:
 
     def __init__(self) -> None:
         self.seen: Dict[str, List[_Written]] = {}
+        # {fingerprint key: the sha256 of each version of the file a stage
+        # whose writers alone changed it found or left} (`watch`): what a
+        # stage after it may read, no version in between (TJ-6036).
+        self.own: Dict[str, Set[str]] = {}
 
     def begin(self, work: Optional[Path] = None) -> None:
         """A run starts, under its lock: nothing seen yet, and the journals a
         stage killed midway left in `work` (`watch`) removed."""
         self.seen = {}
+        self.own = {}
         if work is None:
             return
         from taxjson.lib.fingerprint_record import RUN_WRITES_PREFIX
@@ -2312,9 +2331,13 @@ class RunWrites:
             wrote = _journal(Path(journal)) if journal else {}
             for p, (was, raw) in zip(mine, before):
                 now = _input_digest(root, p)
-                own = _led(raw, wrote.get(str(p.resolve()), []), sha256_file(p))
-                self.seen.setdefault(_fp_key(root, p), []).append(
-                    (was if own else _OUTSIDE, now))
+                end, chain = sha256_file(p), wrote.get(str(p.resolve()), [])
+                own = _led(raw, chain, end)
+                key = _fp_key(root, p)
+                self.seen.setdefault(key, []).append((was if own else _OUTSIDE, now))
+                if own:
+                    self.own.setdefault(key, set()).update(
+                        d for d in (raw, end, *(a for _b, a in chain)) if d is not None)
 
 
 # A watched input changed inside a stage but not by its writers (RunWrites
@@ -2386,6 +2409,75 @@ def _edited_during_run(started: Dict[str, str], now: Dict[str, str],
     return out
 
 
+class VersionsRead(NamedTuple):
+    """What a full run's stages read of its inputs (record_input_fingerprint's
+    `read`, TJ-6036): `asked`, {a file's resolved path, or the path a stage
+    read it through a link by: the sha256 of each version of it (None: no
+    file) a stage of the run asked to build from}
+    (pipeline/run `_versions_read`: the records the run vouches for,
+    taxjson.toml's as each one's `config`); `config`, the sha256 of the
+    taxjson.toml bytes the run's settings were parsed from
+    (`started_fingerprint`); `own`, the versions the run's own stages' writers
+    found or left (RunWrites `own`)."""
+    asked: Mapping[str, Collection[Optional[str]]]
+    config: Optional[str]
+    own: Mapping[str, Collection[str]]
+
+
+def _inputs_asked(root: Path, cfg: Dict[str, Any], asked: Iterable[str]) -> Dict[str, Path]:
+    """{fingerprint key: file} of the run inputs a stage may have read: each
+    one there now (`_input_paths`), and each file a stage asked about
+    (`asked`, resolved paths) that is gone now but would be one, in a
+    configured account's inputs folder (`_account_input`) or a project-root
+    map (TJ-6036)."""
+    out = {_fp_key(root, p): p for p in _input_paths(root, cfg)}
+    gone = {a for a in asked if not os.path.lexists(a)}
+    if not gone:
+        return out
+    for p in (_PL.project_map_path(root, n) for n in _ROOT_INPUTS):
+        if str(p.resolve()) in gone:
+            out.setdefault(_fp_key(root, p), p)
+    folders = {str((_PL.inputs_dir(root) / n).resolve()): _PL.inputs_dir(root) / n
+               for n in sorted(cfg.get("accounts") or {})}
+    for a in sorted(gone):
+        folder = folders.get(str(Path(a).parent))
+        if folder is not None:
+            p = folder / Path(a).name
+            if _account_input(p, _PL.elections_file(folder, root)):
+                out.setdefault(_fp_key(root, p), p)
+    return out
+
+
+def _read_in_between(root: Path, cfg: Dict[str, Any], started: Dict[str, str],
+                     files: Dict[str, str], read: VersionsRead) -> List[str]:
+    """The fingerprint keys of the inputs a stage of the run asked to build
+    from (`read`) in a version that is none of the start's (`started`), the
+    end's (`files`) or the run's own stages' (`read.own`): edited, added or
+    removed and then put back, both while the run read them. The start's and
+    the end's fingerprints agree, and the books hold the version in between
+    (backlog TJ-6036). taxjson.toml's versions are its bytes': the bytes the
+    run's settings were parsed from and its bytes now (whose run-read part is
+    the start's, or the key would be edited already); an input recorded as
+    none at the start (no file, an elections file with no election) also
+    reads right absent."""
+    from taxjson.lib.records import sha256_file
+    toml = _fp_key(root, root / "taxjson.toml")
+    out: List[str] = []
+    for key, p in _inputs_asked(root, cfg, read.asked).items():
+        # (under the file it resolves to, and under its own path: read
+        # through a link that was changed and put back)
+        versions = {*read.asked.get(str(p.resolve()), ()),
+                    *read.asked.get(os.path.abspath(p), ())}
+        if not versions:
+            continue
+        right: Set[Optional[str]] = set(read.own.get(key, ()))
+        right.add(read.config if key == toml else started.get(key))
+        right.add(files[key] if key in files and key != toml else sha256_file(p))
+        if any(v not in right for v in versions):
+            out.append(key)
+    return out
+
+
 def _requirement_raised_alone(root: Path, started: Dict[str, str],
                               files: Dict[str, str],
                               config_started: Any) -> Dict[str, str]:
@@ -2411,7 +2503,8 @@ def record_input_fingerprint(root: Path, cfg: Dict[str, Any], *,
                              code: Optional[str] = None,
                              config_started: Any = None,
                              solver_not_converged: Sequence[str] = (),
-                             writes: Optional[Dict[str, List[_Written]]] = None) -> List[str]:
+                             writes: Optional[Dict[str, List[_Written]]] = None,
+                             read: Optional[VersionsRead] = None) -> List[str]:
     """Called by a successful FULL `tjs run`: what the reports were
     built from, for run-clean's staleness check. `booked_twice`: what
     the run found booked in two accounts (one export file in two
@@ -2424,7 +2517,10 @@ def record_input_fingerprint(root: Path, cfg: Dict[str, Any], *,
     read as stale until the next full run, the file put back as it was
     included: the run may have read either version (backlog TJ-0929,
     TJ-6001). `writes`: what the run's own stages wrote of the inputs
-    (RunWrites), no edit (backlog TJ-5994). `code`: the package fingerprint of the
+    (RunWrites), no edit (backlog TJ-5994). `read`: what its stages read
+    (VersionsRead): an input a stage read in a version that is neither the
+    start's nor the end's, edited and put back while the run read it, is
+    recorded so too (`_read_in_between`, backlog TJ-6036). `code`: the package fingerprint of the
     taxjson that built them (pipeline/freshness), so the filing commands
     refuse books another taxjson built and run-clean says it
     (fingerprint_record `built_by_other_code`).
@@ -2444,6 +2540,8 @@ def record_input_fingerprint(root: Path, cfg: Dict[str, Any], *,
             started = _requirement_raised_alone(root, started, files,
                                                 config_started)
         edited = _edited_during_run(started, files, writes)
+        if read is not None:
+            edited = sorted({*edited, *_read_in_between(root, cfg, started, files, read)})
         for k in edited:
             files[k] = EDITED_DURING_RUN
     doc: Dict[str, Any] = {"version": FINGERPRINT_VERSION,
@@ -6534,8 +6632,8 @@ PLANNING_CONFIG_KEY = "taxjson.toml (planning settings)"
 # The [settings] keys of _PLANNING_SETTINGS that no check reads either:
 # a view's alone, so setting one leaves the kept verdicts fresh too
 # (tjs technicals' and tjs stress' benchmark, TJ-4975; the command logs
-# kept, TJ-5366).
-_VIEW_ONLY_SETTINGS = frozenset({"benchmark", "log_keep"})
+# kept, TJ-5366; the LEAPS views' cut-off, TJ-4983).
+_VIEW_ONLY_SETTINGS = frozenset({"benchmark", "log_keep", "leaps_months"})
 
 
 def _planning_config_digest(path: Path) -> Optional[str]:

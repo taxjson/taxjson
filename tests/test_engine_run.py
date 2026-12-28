@@ -52,6 +52,7 @@ RUN_CALLABLE_INPUTS = ("_assign_underlying", "alias_of", "get_sort_date", "row_c
 # The solve stage (step 4o, `_ca_solve`: the loop itself) reads these.
 SOLVE_FIELDS = sorted([
     "_assign_underlying", "_move_legs", "_short_routed", "affiliated_ids", "all_txs",
+    "assign_reading",
     "cost_timeline", "detect_wash_sales", "final_virtual_txs", "get_sort_date",
     "loss_to_trigger", "loss_to_triggers_multi", "permanent_by_loss", "sheltered_ids",
     "trace", "wash_place", "wash_windows"])

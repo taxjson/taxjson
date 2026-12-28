@@ -161,12 +161,15 @@ def _named_fold(sym: str, where: str) -> str:
         raise
 
 
-def _file_symbol(v: Any, spelled: Dict[str, str], where: str) -> str:
-    """A holdings file's `symbol` as the books spell it: upper case
-    (lib/symbol_case), a future's `/` or `\\` prefix `F:` (_named_fold).
-    `spelled` takes the file's own spelling of a symbol the fold changed
-    (`file_symbol` shows it)."""
-    raw = book_symbol(str(v or "").strip())
+def _file_symbol(v: Any, spelled: Dict[str, str], where: str,
+                 case: Optional[Dict[str, str]] = None) -> str:
+    """A holdings file's `symbol` as the books spell it: upper case, or a
+    spelling a ticker.map DISTINCT line keeps apart in its class spelling
+    (`case`, the map's case pairs: lib/symbol_case, backlog TJ-5073), a
+    future's `/` or `\\` prefix `F:` (_named_fold). `spelled` takes the
+    file's own spelling of a symbol the fold changed (`file_symbol` shows
+    it)."""
+    raw = book_symbol(str(v or "").strip(), case)
     sym = _named_fold(raw, where)
     if sym != raw:
         spelled[sym] = raw
@@ -262,19 +265,24 @@ def _read_books(resolved: Dict[str, Path]) -> Tuple[Dict[str, Dict[str, float]],
 
 
 def _renames(root: Path) -> Tuple[Optional[Dict[str, str]], Optional[Dict[str, str]],
-                                  Set[frozenset], Any]:
+                                  Set[frozenset], Any, Tuple[Dict[str, str], str]]:
     """The renames sanity applies to the files' symbols, as the books were
     merged: (to the base listing, to the native listing, the DISTINCT
-    pairs, the map's map_symbol), each None (or empty) with no map or one
+    pairs, the map's map_symbol, (its case pairs: {an export's spelling:
+    SAME or APART}, lib/symbol_case; what a refusal of two spellings asks
+    to run once ticker.map says which they are: with the map the last run
+    wrote, `tjs run` first)), each None (or empty) with no map or one
     that cannot be read (a warning)."""
     renames: Optional[Dict[str, str]] = None
     native_renames: Optional[Dict[str, str]] = None
     distinct: Set[frozenset] = set()
+    case: Dict[str, str] = {}
     map_symbol = None
     from taxjson.lib.project_layout import EFFECTIVE_MAP as _EFF_MAP
     map_file = root / "work" / _EFF_MAP
+    then = f"`tjs run` (it writes work/{_EFF_MAP}, read here) and the command again"
     if not map_file.is_file():
-        map_file = _PL.ticker_map_path(root)
+        map_file, then = _PL.ticker_map_path(root), "the command again"
     if map_file.exists():
         try:
             from taxjson.lib.ticker_map_rules import map_symbol, merge_renames
@@ -285,12 +293,15 @@ def _renames(root: Path) -> Tuple[Optional[Dict[str, str]], Optional[Dict[str, s
             # The pairs ticker.map declares DISTINCT: two securities,
             # never one spelled two ways (_sanity_spellings).
             distinct = set(_tmap.distinct or ())
+            # How a holdings file's symbol is spelled, as the trade books
+            # spell an export's (backlog TJ-5073).
+            case = dict(_tmap.case_spellings)
         except Exception as e:
             from taxjson.lib.out import warn as _warn
             _warn(f"ticker.map not applied ({e}) — cross-listed symbols "
                   f"may mismatch.", prog="tjs sanity")
             renames = None
-    return renames, native_renames, distinct, map_symbol
+    return renames, native_renames, distinct, map_symbol, (case, then)
 
 
 def _nothing_to_compare_json(*, basis: str, cost_tol: float, _inc: List[Dict[str, Any]],
@@ -562,6 +573,10 @@ class _Files:
         self._unread_cost: Dict[Path, str] = {}
         # (a futures symbol as a file spells it, `/` or `\`: _file_symbol)
         self.spelled: Dict[str, str] = {}
+        # (ticker.map's case pairs: a holdings file's symbols spelled as
+        # the trade books spell an export's, backlog TJ-5073)
+        self.case: Dict[str, str] = {}
+        self.then = "the command again"
         self.base_rows: Dict[str, List[Dict[str, Any]]] = {}
 
         # (the year's holdings/ snapshots: dated by generated_at too —
@@ -677,9 +692,9 @@ class _Files:
                 # A broker's own positions report (CSV): read by
                 # lib/positions_reports, one reader per broker export.
                 try:
-                    rep_ = read_positions(path)
+                    rep_ = read_positions(path, self.case, self.then)
                 except PositionsReportError as e:
-                    _die_input(str(e))
+                    _die_input(str(e), *getattr(e, "details", ()))
                 self.reports_of[path] = rep_
                 labels.append(", ".join(rep_.accounts) or path.stem)
                 for r in rep_.rows:
@@ -693,7 +708,7 @@ class _Files:
             # The same file through the positions reader, for its cost
             # columns (the quantity checks below stay the authority).
             try:
-                self.reports_of[path] = read_positions(path)
+                self.reports_of[path] = read_positions(path, self.case, self.then)
             except (PositionsDateError, PositionsSnapshotError) as e:
                 # An impossible date (an `acquired` of 2024-13-01) is
                 # refused, as `tjs opening` refuses it: never a note.
@@ -702,8 +717,9 @@ class _Files:
                 # contract size that is no positive number. The quantities below
                 # never check those, and a cut-short file compared "OK"
                 # with the positions it lost unseen (audit 2026-10-25
-                # brokers-inputs#1).
-                _die_input(str(e))
+                # brokers-inputs#1). So is one spelling a symbol two ways
+                # no ticker.map line decides (backlog TJ-5073).
+                _die_input(str(e), *getattr(e, "details", ()))
             except PositionsReportError as e:
                 self.reports_of[path] = None
                 self._unread_cost[path] = str(e)
@@ -741,7 +757,8 @@ class _Files:
                                f"entry is not a table")
                 if (str(h.get("asset_type") or "")).lower() == "cash":
                     continue
-                sym = _file_symbol(h.get("symbol"), self.spelled, _named)
+                sym = _file_symbol(h.get("symbol"), self.spelled, _named,
+                                   self.case)
                 _qraw = h.get("quantity")
                 if _qraw is None or (isinstance(_qraw, str)
                                      and not _qraw.strip()):
@@ -1901,7 +1918,7 @@ def cmd_sanity(args: argparse.Namespace) -> None:
     # effective map (ticker.map plus the listings it joined by their
     # transfer journal, lib/cross_listings) when it wrote one, else
     # ticker.map; options follow their underlying.
-    renames, native_renames, distinct, map_symbol = _renames(root)
+    renames, native_renames, distinct, map_symbol, spell = _renames(root)
 
     def _mapped(sym: str) -> str:
         if renames is not None and map_symbol is not None:
@@ -1919,6 +1936,7 @@ def cmd_sanity(args: argparse.Namespace) -> None:
     all_rows: List[Dict[str, Any]] = []
     _cfg_accts, _settings, _ctry, _clock = _sanity_country(root)
     fl = _Files(root, cache, _mapped, _ctry)
+    fl.case, fl.then = spell
     fl.tax = tax
     fl.config_accounts = sorted(_cfg_accts)
 

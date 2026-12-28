@@ -700,9 +700,11 @@ def _say_loss_overrides(root: Path, settings: Settings, cache: Path,
                  f"Each line names ONE sale the rule denies: its date "
                  f"(trade or settlement), its symbol as `tjs "
                  f"wash-sales` spells it and, when another such sale "
-                 f"shares that date, the units sold (`{LON.FORM}`). "
-                 f"For a line that names several, the message gives "
-                 f"the line that names each alone, or says none does.")
+                 f"shares that date, the units sold (`{LON.FORM}`; "
+                 f"with {LON.SETTLED_KEY}= its settlement date, the "
+                 f"date is its trade date only). For a line that names "
+                 f"several, the message gives the line that names each "
+                 f"alone, or says none does.")
     if not any(it.get("status") == LO.STATUS_APPLIED for it in items):
         return
     head, details = LO.warning_message(
@@ -745,13 +747,16 @@ def _parse_reads(cmd: List[str], acct_dir: Path, reads: List[Path]
 
 def _parse_outputs(out: Path) -> Tuple[Any, ...]:
     """A broker parse's outputs as they are on disk: the books, its
-    .diag, its transfers sidecar, its overrides log, its cash events —
-    present or not, each by inode, size and mtime."""
+    .diag, its transfers sidecar, its overrides log, its cash events, its
+    split evidence (TJ-5947) — present or not, each by inode, size and
+    mtime."""
     from taxjson.lib.cash_events import sidecar_path
+    from taxjson.lib.listing_evidence import SIDECAR_SUFFIX
     state = []
     for p in (out, out.with_name(out.name + ".diag"),
               out.with_name(out.stem + "_transfers.json"),
-              out.with_name(out.stem + ".overrides"), sidecar_path(out)):
+              out.with_name(out.stem + ".overrides"), sidecar_path(out),
+              out.with_name(out.stem + SIDECAR_SUFFIX)):
         try:
             st = p.stat()
             state.append((p.name, st.st_ino, st.st_size, st.st_mtime_ns))

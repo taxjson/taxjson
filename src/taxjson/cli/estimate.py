@@ -29,6 +29,9 @@ from taxjson.cli.common import (
     _OTHER_LOSSES_HELP, _add_deduction_flags, _view_income_rules,
 )
 from taxjson.cli.estimate_amt import _ca_amt_lines
+from taxjson.cli.other_readings import (
+    _assignment_reading_check, _call_series_check, _other_reading_check, _split_check,
+)
 from taxjson.cli.estimate_inputs import (
     _own_filed_lock,
     _box18_into_estimate, _carry_inputs, _estimate_deductions,
@@ -560,12 +563,13 @@ def _fx_for_sum(root: Path, cache: Path, filing_rows: List[Dict[str, Any]], _is_
 
 def _book_checks(files: Dict[str, Path], taxable_accounts: Any, tainted_included: int,
                  tainted_routed: int, _full_msgs: bool, _acts: List[str],
-                 _prog: str) -> Tuple[List[str], List[str], List[str], List[str]]:
+                 _prog: str) -> Tuple[List[str], List[str], List[str], List[str], List[str]]:
     """`tjs sum`'s checks of the books: the engine's conservation lines,
     an assignment's premium in no gain, dividend compensation still
     inside its 45 days, and the sales with an unknown cost; each an `! `
     line in `_acts`, or with `_full_msgs` a warning on stderr. Returns
-    the first three's lines and the advisories (the JSON's readiness)."""
+    the first three's lines and the two kinds of advisories (the JSON's
+    readiness)."""
     from taxjson.lib import out as _out
     # The engine's conservation check (a cost or quantity the books lost
     # track of) reached only each account's .sum DIAGNOSTICS: said here
@@ -579,6 +583,15 @@ def _book_checks(files: Dict[str, Path], taxable_accounts: Any, tainted_included
         _acts.append(_out.act(_una, "tjs sum --details"))
     elif _unapplied:
         _out.warn(_una, prog=_prog, details=_unapplied)
+    # A Canadian sheltered account's basis left on an empty pool: in no
+    # filed figure, as the US's row above (TJ-6239).
+    _stranded = _RD.stranded_advisories(files.values(), taxable_accounts)
+    _str = (_count_noun(len(_stranded), "basis", "bases")
+            + " left on an EMPTY pool in a sheltered account, in no filed figure")
+    if _stranded and not _full_msgs:
+        _acts.append(_out.act(_str, "tjs sum --details"))
+    elif _stranded:
+        _out.warn(_str, prog=_prog, details=_stranded)
     if _conservation and not _full_msgs:
         _acts.append(_out.act(
             f"{_count_noun(len(_conservation), 'conservation problem')} in "
@@ -635,7 +648,7 @@ def _book_checks(files: Dict[str, Path], taxable_accounts: Any, tainted_included
                   f"reporting — these totals EXCLUDE them", prog=_prog,
                   details=["`tjs form-export` lists them in its MANUAL "
                            "REPORTING section; report them by hand."])
-    return _conservation, _unconsumed, _unsettled_comp, _unapplied
+    return _conservation, _unconsumed, _unsettled_comp, _unapplied, _stranded
 
 
 def _assumed_check(files: Dict[str, Path], taxable_accounts: Any, _full_msgs: bool,
@@ -848,6 +861,19 @@ class SumModel:
     assumed_withholding_sheltered: List[Dict[str, Any]] = field(default_factory=list)
     # The US rows the engine did not apply that move no filing figure (TJ-6125).
     unapplied_advisories: List[str] = field(default_factory=list)
+    # A Canadian sheltered account's basis left on an empty pool (TJ-6239).
+    stranded_advisories: List[str] = field(default_factory=list)
+    # Where the other reading of an option assignment's delivery gives other
+    # figures than the books (the pass across accounts' lines; TJ-3223).
+    assignment_reading: List[str] = field(default_factory=list)
+    # A superficial loss whose call series reads another way, with its fix (TJ-6246).
+    call_series_advisories: List[Tuple[str, str]] = field(default_factory=list)
+    # A Questrade split row the books read one way and its rows fit another
+    # (TJ-5947).
+    questrade_splits: List[str] = field(default_factory=list)
+    # What the books read one way where the rows allow another (lib/readiness
+    # `other_reading_advisories`; TJ-6145, TJ-6124).
+    other_readings: List[Dict[str, Any]] = field(default_factory=list)
 
 
 def build_sum(args: argparse.Namespace, *, federal_only: bool = False) -> SumModel:
@@ -896,8 +922,10 @@ def build_sum(args: argparse.Namespace, *, federal_only: bool = False) -> SumMod
     # Base currency is just a label here — soft-read, no hard config
     # dependency (the command works from the work/ gains files).
     base = _base_currency(root)
-    _conservation, _unconsumed, _unsettled_comp, _unapplied = _book_checks(
+    _conservation, _unconsumed, _unsettled_comp, _unapplied, _stranded = _book_checks(
         files, taxable_accounts, tainted_included, tainted_routed, _full_msgs, _acts, _prog)
+    _assign_reading = _assignment_reading_check(files, _full_msgs, _acts, _prog)
+    _splits = _split_check(files, taxable_accounts, _full_msgs, _acts, _prog)
     # Scope: unlike the filing commands (carryover/t1135/form-export,
     # taxable-only by law), this summary rolls up EVERY account — say so
     # when sheltered accounts contribute, or the totals look like filing
@@ -912,8 +940,10 @@ def build_sum(args: argparse.Namespace, *, federal_only: bool = False) -> SumMod
         pass
     _assumed, _assumed_sheltered = _assumed_check(files, taxable_accounts, _full_msgs, _acts,
                                                   _prog, sheltered_included)
+    _call_series = _call_series_check(files, _full_msgs, _acts, _prog)      # (TJ-6246)
     _uncovered, _in_totals, _ik_unbooked = _no_purchase_checks(
         names, root, cfg, cache, files, _st, _fyear, base, _full_msgs, _acts, _prog)
+    _other = _other_reading_check(cache, names, files, _full_msgs, _acts, _prog)
     from taxjson.lib import loss_overrides as _LO
     _positions = _LO.positions(
         _LO.gather(files), year,
@@ -936,7 +966,9 @@ def build_sum(args: argparse.Namespace, *, federal_only: bool = False) -> SumMod
         no_purchase_in_totals=_in_totals, in_kind_unbooked_moves=_ik_unbooked,
         sheltered_included=sheltered_included, filing_positions=_positions,
         federal_only=federal_only, assumed_withholding=_assumed,
-        assumed_withholding_sheltered=_assumed_sheltered, unapplied_advisories=_unapplied)
+        assumed_withholding_sheltered=_assumed_sheltered, unapplied_advisories=_unapplied,
+        stranded_advisories=_stranded, assignment_reading=_assign_reading,
+        call_series_advisories=_call_series, questrade_splits=_splits, other_readings=_other)
 
 
 def _sum_json(args: argparse.Namespace, m: SumModel) -> None:
@@ -1008,7 +1040,11 @@ def _sum_json(args: argparse.Namespace, m: SumModel) -> None:
             unsettled_compensation=_unsettled_comp,
             assumed_withholding=m.assumed_withholding,
             assumed_fix="usa" if _is_us else "canada",
-            unapplied=m.unapplied_advisories),
+            unapplied=m.unapplied_advisories, stranded=m.stranded_advisories,
+            assignment_reading=m.assignment_reading,
+            call_series=m.call_series_advisories,
+            questrade_splits=m.questrade_splits,
+            other=m.other_readings),
         "subtotals": {g.lower(): _sum_rows(rows)
                       for g, rows in group_defs}}
     if not getattr(args, "estimate", False):

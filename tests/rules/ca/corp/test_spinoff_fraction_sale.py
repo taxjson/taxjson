@@ -547,14 +547,17 @@ class TestUnchanged(unittest.TestCase):
         self.assertAlmostEqual(buy['net_amount'], ALLOC)
 
     @rule(R.CA_CORP_05)
-    def test_ib_dust_is_snapped_not_sold(self):
+    def test_ib_small_fraction_is_kept_not_sold(self):
         from taxjson.lib.corp_actions import _emit_allocated_basis_spinoff
         ev = _event(qty_received=10.004, ratio_new=10.004,
                     fractional_delivery=True, target_fmv=200.08)
         rows, err = s861(ev)
         self.assertEqual(_rows(rows, 'BUYSELL', -1), [])
         buy, = _rows(rows, 'BUYSELL', +1)
-        self.assertAlmostEqual(buy['quantity'], 10.0)
+        # IB delivered the 0.004 too: kept with its cost, never snapped
+        # to 10 as rounding dust (TJ-5537).
+        self.assertAlmostEqual(buy['quantity'], 10.004)
+        self.assertAlmostEqual(buy['net_amount'], ALLOC)
         self.assertNotIn('UNBOOKED', err)
         # Exactly the rows the shared emitter books without the new path.
         old, _ = _quiet(_emit_allocated_basis_spinoff, ev,

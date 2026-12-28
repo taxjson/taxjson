@@ -50,7 +50,7 @@ def balance_on(transactions: List[dict], symbol: str, date: str,
     # settle ordering the pool splits first. Do the same here, or the
     # pre-split sale was subtracted from the already-split balance (audit
     # S000-07: 1500 shares sized an ADJUST where the engine held 1000).
-    factor = _settle_lag_factors(transactions) \
+    factor = _settle_lag_factors(transactions, own=not clock) \
         if date_basis == "settle" else {}
     # Order like the Canada balance walk (corporate_timeline 'ca_balance'
     # profile, tax-logic CA-DATE-14): at one sort date an opening balance
@@ -125,7 +125,7 @@ def balance_on(transactions: List[dict], symbol: str, date: str,
     return sum(q for (_a, s), q in held.items() if s == symbol)
 
 
-def _settle_lag_factors(transactions: List[dict]) -> dict:
+def _settle_lag_factors(transactions: List[dict], *, own: bool = True) -> dict:
     """{id(row): factor} for BUYSELL/ASSIGN rows whose settle lag
     straddles a plain SPLIT of their symbol: executed (date, time)
     before the split's moment, settling after its date. The same test
@@ -133,7 +133,9 @@ def _settle_lag_factors(transactions: List[dict]) -> dict:
     the same split events: one split reported twice (two sources, dates
     within a week) is ONE event, counted once (split_copies, keyed per
     security like the engine's dedup — GitHub #92: both copies scaled
-    the lagged sale and the record-date holding came out short)."""
+    the lagged sale and the record-date holding came out short); `own`
+    (Canada): at the time of the trade's own account's copy of the event's
+    day where it has one, as its engine reads it (backlog TJ-6082)."""
     from taxjson.lib.corporate_timeline import dedupe_split_events
     splits = [t for t in dedupe_split_events(transactions)
               if t.get("action") == "SPLIT" and t.get("date")
@@ -143,6 +145,14 @@ def _settle_lag_factors(transactions: List[dict]) -> dict:
     out: dict = {}
     if not splits:
         return out
+    times: dict = {}
+    for sp in (transactions if own else ()):
+        if sp.get("action") == "SPLIT" and (sp.get("symbol_new") or sp.get("symbol")) \
+                == sp.get("symbol"):
+            k = (sp.get("symbol"), str(sp.get("date_settle") or sp.get("date")),
+                 str(sp.get("account") or ""))
+            times[k] = min(times.get(k, str(sp.get("time") or "00:00:00")),
+                           str(sp.get("time") or "00:00:00"))
     for t in transactions:
         d, ds = str(t.get("date") or ""), str(t.get("date_settle") or "")
         if t.get("action") not in ("BUYSELL", "ASSIGN") or not d \
@@ -151,9 +161,10 @@ def _settle_lag_factors(transactions: List[dict]) -> dict:
         f = 1.0
         for sp in splits:
             spd = str(sp.get("date_settle") or sp.get("date"))
+            tm = times.get((sp.get("symbol"), spd, str(t.get("account") or "")),
+                         str(sp.get("time") or "00:00:00"))
             if (sp.get("symbol") == t.get("symbol")
-                    and (d, str(t.get("time") or "00:00:00"))
-                    < (spd, str(sp.get("time") or "00:00:00"))
+                    and (d, str(t.get("time") or "00:00:00")) < (spd, tm)
                     and spd < ds):
                 f *= float(sp["quantity"])
         if abs(f - 1.0) > 1e-12:

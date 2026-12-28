@@ -6,7 +6,9 @@ name: release
 # pushed one release commit and an annotated vX.Y.Z tag. This job creates
 # the release from that tag's CHANGELOG section (scripts/release-notes.sh,
 # the notes the gate scanned), after one more scan with the generic
-# patterns. It runs only on the public repo, never in the private dev repo
+# patterns. Notes longer than GitHub takes for a release (125,000
+# characters) are cut, the CHANGELOG named for the rest
+# (scripts/release-body.sh). It runs only on the public repo, never in the private dev repo
 # the same file lives in. Releases are immutable: once created, the tag and
 # assets are locked (the title and notes stay editable). Run again, it
 # leaves an existing release alone.
@@ -38,6 +40,7 @@ jobs:
           bash scripts/release-notes.sh "$TAG" > "$RUNNER_TEMP/notes.md"
           [ -s "$RUNNER_TEMP/notes.md" ] || { echo "CHANGELOG.md has no '## $TAG' section"; exit 1; }
           bash scripts/check-pii.sh --message < "$RUNNER_TEMP/notes.md"
+          bash scripts/release-body.sh "$TAG" "$RUNNER_TEMP/notes.md" > "$RUNNER_TEMP/body.md"
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -46,4 +49,4 @@ jobs:
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "$TAG already has its release"; exit 0
           fi
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag -t "taxjson $TAG" -F "$RUNNER_TEMP/notes.md"
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag -t "taxjson $TAG" -F "$RUNNER_TEMP/body.md"

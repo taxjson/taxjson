@@ -93,6 +93,13 @@ class RunState:
     # What needs_rebuild said was stale and from what: vouched for by
     # commit_records when the run completes (pipeline/freshness).
     pending_records: Dict[Path, Dict[str, Any]] = field(default_factory=dict)
+    # What a stage asked of a file through a link (the file's path, or a
+    # folder above it, a link: pipeline/freshness `_asked_through_link`):
+    # {the path as declared, absolute: the sha256 of each version (None: no
+    # file)}. A record names the file a path resolves to, so a link changed
+    # and put back while the run read it would hide the version read
+    # (pipeline/run `_versions_read`, TJ-6036).
+    asked_through_links: Dict[str, Set[Optional[str]]] = field(default_factory=dict)
     # The outputs the stage table's executor ran (built or found fresh), each
     # with what names its instance (its row, account, broker group, .tt file
     # and blend tag: pipeline/stage_table `_ID`): kept by output, as two rows

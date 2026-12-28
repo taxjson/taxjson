@@ -99,7 +99,19 @@ _CA_EXCHANGE_ACQUISITION = (
     "it received, and that row's election says whether it exchanged them (the "
     "event's election where the row names none). One that held the old shares of a "
     "merger whose accounts' rows give different ratios, with no row of its own, "
-    "counts them at the event's holdings-weighted ratio (CA-CORP-13).")
+    "counts them at the event's holdings-weighted ratio (CA-CORP-13) where the run "
+    "files every figure alike at the lowest and the highest ratio the rows give; "
+    "where one differs the run stops and names the row to add. A listed call on the "
+    "old shares through such a merger, open at day 30, is counted at that ratio too, "
+    "with a Warning: no row states the contract's adjusted deliverable.")
+
+# Split rows the books read as several splits where the rows may report one
+# (lib/split_readings, backlog TJ-6145): one wording for CA-CORP-12 and
+# US-CORP-13.
+_SPLIT_OTHER_READING = (
+    " Split rows booked as several splits that may be one, each account at "
+    "the shares its own row delivered, stay booked as the several; the run "
+    "says the other reading and the units each gives, and no figure changes.")
 
 _CA_MERGER_HOLDINGS = (
     " The holdings are each account's as the pool books them: every earlier "
@@ -1714,7 +1726,12 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
                  "listing the books hold it as. Every row of the symbol in that "
                  "broker's exports of the account takes the listing; "
                  "each correction is a Warning, and `tjs ticker-map "
-                 "--suggest` shows the equivalent explicit lines."),
+                 "--suggest` shows the equivalent explicit lines. A Questrade "
+                 "split row is booked as before; where the "
+                 "account's rows fit another reading of the lines it splits (the "
+                 "names the exports use for each line and the shares each holds), "
+                 "the run says both readings, the rows and the reason, no line "
+                 "offered: a Warning to check, nothing refused."),
             Rule(R.CA_XLIST_03,
                  "A broker's currency journal between the Canadian-dollar "
                  "and US-dollar lines of one security (Questrade's BRW "
@@ -2256,15 +2273,22 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
             Rule(R.CA_SL_18,
                  "A filing position against one denial is yours, not the "
                  "law's test: a .tt line `ALLOWLOSS <sale date> <symbol> "
-                 "[<qty>] reason=\"...\"` in the taxable account that sold "
-                 "keeps that sale's loss allowed, and no ACB is raised for "
-                 "it (no double benefit); the replacement units it would "
-                 "use stay used, so every other sale's denial is "
-                 "unchanged. The line names a whole sale: its units, when "
-                 "given, are the sale's total (one fill of a same-day "
+                 "[<qty>] [settled=<date>] reason=\"...\"` in the taxable "
+                 "account that sold keeps that sale's loss allowed, and no "
+                 "ACB is raised for it (no double benefit); the replacement "
+                 "units it would use stay used, so every other sale's "
+                 "denial is unchanged. The line names a whole sale by its "
+                 "trade or its settlement date, or by both: with "
+                 "`settled=` the date is the trade date only. Its units, "
+                 "when given, are the sale's total (one fill of a same-day "
                  "sell-down names none). A line naming no denied sale, or "
                  "two, or the same sale as another line (with and without "
                  "units, by trade and by settlement date), stops the run; "
+                 "for two, the message gives each sale's own line (its "
+                 "trade date, with `settled=` where that date names another "
+                 "denied sale of the same units) or says none does (one "
+                 "day's sell-down a purchase splits into sales of the same "
+                 "dates and units); "
                  "each position is a Warning on every run and listed with "
                  "the denial the rule would make (`tjs sum` FILING "
                  "POSITIONS, `wash-sales` and its --explain trace, "
@@ -2454,7 +2478,13 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
                  "the earlier expiry), a delivery another assignment took "
                  "part of going whole to each peer it still covers. Among the "
                  "peers the figures are the same in any order of the day's "
-                 "rows, option and share rows alike.", cont=True),
+                 "rows, option and share rows alike. Where reading as an "
+                 "assignment's delivery every trade of its account at its "
+                 "strike from 3 days before to 7 days after it (a marked one "
+                 "first, shared among the day's assignments of that strike "
+                 "by their shares) gives another figure, the run says both "
+                 "and the rows each reading takes; the books keep theirs.",
+                 cont=True),
             Rule(R.CA_OPT_07,
                  "If the premium's year was already filed, `tjs "
                  "option-boundary` flags the T1-ADJ, until that year's "
@@ -2487,7 +2517,20 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
                  "a [[distributions]] record date, in a trade executed "
                  "before the split and settling after it (re-denominated "
                  "through the ratio once), and in each account's share of "
-                 "the pool; a note says it was booked on two dates."),
+                 "the pool; a note says it was booked on two dates. Such a "
+                 "trade is taken through it at its own account's copy's "
+                 "clock time, where its books hold a copy that day (the "
+                 "earliest, where two), else at the kept copy's (the first "
+                 "taxable account's by name) in every count of its shares: "
+                 "an ATTENTION line names a trade the "
+                 "other copies' times read otherwise and the line that "
+                 "decides it. A rename or merger stays on a book's own later "
+                 "row where that book's own rows trade the old ticker "
+                 "between the earliest date and that row's day: the taxable "
+                 "books' row dates the event, and a registered or "
+                 "affiliated account's own row dates its own exchange, its "
+                 "rows of the old ticker before it being the old shares (one "
+                 "settling after it stops the run, as in a taxable book)." + _SPLIT_OTHER_READING),
             Rule(R.CA_CORP_13,
                  "A merger whose accounts received different whole-share "
                  "ratios (12 old shares became 12 new, 40 became 42) is "
@@ -4200,7 +4243,12 @@ def _usa(s: Dict[str, Any]) -> List[RuleSection]:
                  "listing the books hold it as. Every row of the symbol in that "
                  "broker's exports of the account takes the listing; "
                  "each correction is a Warning, and `tjs ticker-map "
-                 "--suggest` shows the equivalent explicit lines."),
+                 "--suggest` shows the equivalent explicit lines. A Questrade "
+                 "split row is booked as before; where the "
+                 "account's rows fit another reading of the lines it splits (the "
+                 "names the exports use for each line and the shares each holds), "
+                 "the run says both readings, the rows and the reason, no line "
+                 "offered: a Warning to check, nothing refused."),
             Rule(R.US_XLIST_03,
                  "A journal you declare in an account's .tt file, `JOURNAL "
                  "YYYY-MM-DD FROM TO QTY` (QTY units moved from listing "
@@ -4857,26 +4905,31 @@ def _usa(s: Dict[str, Any]) -> List[RuleSection]:
                   keys=("transfers_as_acquisitions",))),
             Rule(R.US_WASH_25,
                  "A filing position against one disallowance is yours, not "
-                 "§1091's test: a .tt line `ALLOWLOSS <sale date> "
-                 "<symbol> [<qty>] reason=\"...\"` in the taxable account "
-                 "that sold keeps that sale's loss allowed, with no basis "
-                 "addition and no holding period carried to the "
+                 "§1091's test: a .tt line `ALLOWLOSS <sale date> <symbol> "
+                 "[<qty>] [settled=<date>] reason=\"...\"` in the taxable "
+                 "account that sold keeps that sale's loss allowed, with no "
+                 "basis addition and no holding period carried to the "
                  "replacement (no double benefit); the replacement shares "
                  "it would take stay matched to it, so every other loss's "
-                 "verdict is unchanged. A line naming no disallowed sale, "
-                 "or two, or the same sale as another line, stops the "
-                 "run (the units, when given, are the sale's total); each "
+                 "verdict is unchanged. The line names a whole sale, a "
+                 "trade day's uninterrupted sell-down in the account "
+                 "whatever day each fill settles (a fill under the walk's "
+                 "units neither splits nor joins it), by its trade date or "
+                 "a settlement date every fill has, or by both (`settled=`: "
+                 "the date is the trade date only); a date only some fills "
+                 "settle on names none. A line naming no disallowed sale, "
+                 "or two, or the same sale as another line, stops the run "
+                 "(the units, when given, are the sale's total); each "
                  "position is a Warning on every run and listed with the "
                  "disallowance §1091 would make (`tjs sum` FILING "
-                 "POSITIONS, `wash-sales` and its --explain trace, "
-                 "`audit`, `wash-radar`, `carryover`, `handoff`, the "
-                 "checklist). On Form 8949 (`form-export`, every format) "
-                 "the row is the user's position — no code W, nothing in "
-                 "(g) — with a note; when the 1099-B reports a wash-sale "
-                 "amount in box 1g for that sale the row differs from it, "
-                 "and the Form 8949 instructions for a 1099-B amount "
-                 "believed incorrect apply (taxjson does not pick that "
-                 "code)."),
+                 "POSITIONS, `wash-sales` and its --explain trace, `audit`, "
+                 "`wash-radar`, `carryover`, `handoff`, the checklist). On "
+                 "Form 8949 (`form-export`, every format) the row is the "
+                 "user's position — no code W, nothing in (g) — with a "
+                 "note; when the 1099-B reports a wash-sale amount in box "
+                 "1g for that sale the row differs from it, and the Form "
+                 "8949 instructions for a 1099-B amount believed incorrect "
+                 "apply (taxjson does not pick that code)."),
             Rule(R.US_WASH_26,
                  "Funds you declare look-alikes in ticker.map (`SIMILAR A "
                  "B [C ...]`: two or more share listings with their "
@@ -4956,7 +5009,7 @@ def _usa(s: Dict[str, Any]) -> List[RuleSection]:
                  "a [[distributions]] record date, and in a trade executed "
                  "before the split and settling after it (re-denominated "
                  "through the ratio once); a note says it was booked on "
-                 "two dates."),
+                 "two dates." + _SPLIT_OTHER_READING),
             Rule(R.US_CORP_14,
                  "A merger whose accounts received different whole-share "
                  "ratios (12 old shares became 12 new, 40 became 42) "

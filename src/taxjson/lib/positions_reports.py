@@ -82,7 +82,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from taxjson.project.toml_io import read_toml
-from taxjson.lib.symbol_case import book_symbol
+from taxjson.lib.symbol_case import book_symbol, collision_message
 from taxjson.lib.privacy import mask_id
 from taxjson.lib.futures_prefixes import FUTURES_PREFIXES, canonical_futures_symbol
 from taxjson.lib.ib_listing import _IB_EXT_RE, _ib_currency_ext
@@ -137,6 +137,52 @@ class PositionsSnapshotError(PositionsReportError):
     `tjs sanity` refuses the file for it, as for a date that is no day:
     its quantities are never compared as if complete (audit 2026-10-25
     brokers-inputs#1)."""
+
+
+class PositionsSpellingError(PositionsSnapshotError):
+    """A positions report that spells one symbol two ways that differ only
+    in letter case (`ZYXa.TO` beside `ZYXA.TO`) where no ticker.map line
+    says which they are: refused, as `tjs run` refuses such exports
+    (lib/symbol_case, backlog TJ-5073). `details`: the lines that answer."""
+
+    def __init__(self, message: str, details: List[str]):
+        super().__init__(message)
+        self.details = list(details)
+
+
+class _Spellings:
+    """The symbols one positions report spells, each as read (a reader
+    keeps the cell's case, as the trade parser does before its rows are
+    folded), and their books' spelling (`book`): the project's ticker.map
+    case pairs (`case`, {an export's spelling: SAME or APART},
+    lib/symbol_case) give a spelling a DISTINCT line keeps apart its class
+    spelling, as the trade books do (ZYXa.TO: ZYX.A.TO), where read upper
+    case it was the other class's (backlog TJ-4610, TJ-5073). Two
+    spellings no line decides refuse the report (`checked`)."""
+
+    def __init__(self, case: Optional[Dict[str, str]], then: str):
+        self.case, self.then = dict(case or {}), then
+        self.by: Dict[str, Dict[str, List[str]]] = {}
+
+    def book(self, spelled: str, where: str) -> str:
+        """`spelled` (the symbol as the report gives it) as the books
+        spell it, counted under its upper-case spelling unless a
+        ticker.map line decides it."""
+        if spelled and '(' not in spelled and spelled not in self.case:
+            self.by.setdefault(spelled.upper(), {}).setdefault(
+                spelled, []).append(where)
+        return book_symbol(spelled, self.case)
+
+    def checked(self, rep: "PositionsReport") -> "PositionsReport":
+        """`rep`, refused when its rows spell one symbol two ways that
+        differ only in letter case (PositionsSpellingError)."""
+        for up, by in sorted(self.by.items()):
+            if len(by) > 1:
+                msg, details = collision_message(
+                    up, by, subject="the positions report spells",
+                    then=self.then)
+                raise PositionsSpellingError(msg, details)
+        return rep
 
 
 @dataclass
@@ -347,7 +393,7 @@ def _asset_type_of(symbol: str) -> str:
 
 # ------------------------------------------------------------ IB
 
-def _read_ib(path: Path, text: str) -> PositionsReport:
+def _read_ib(path: Path, text: str, spell: _Spellings) -> PositionsReport:
     from taxjson.lib.brokerages.base import BrokerageParseError, shown_name
     from taxjson.lib.brokerages import ib_extractor as ibx
     name = shown_name(path)
@@ -477,7 +523,7 @@ def _read_ib(path: Path, text: str) -> PositionsReport:
                 atype = 'other'
         except BrokerageParseError as e:
             raise PositionsReportError(str(e)) from e
-        sym = book_symbol(_safe_cell(sym, field='Symbol', where=where))
+        sym = spell.book(_safe_cell(sym, field='Symbol', where=where), where)
         _from = 'Mult'
         if mult is None:
             info = (fii.get((cat, raw))
@@ -599,7 +645,7 @@ def _rbc_cost_label_error(name: str, label: str) -> PositionsReportError:
         f"one of these")
 
 
-def _read_rbc(path: Path, text: str) -> PositionsReport:
+def _read_rbc(path: Path, text: str, spell: _Spellings) -> PositionsReport:
     from taxjson.lib.brokerages.base import shown_name
     from taxjson.lib.brokerages.rbc_direct import RbcBrokerage
     name = shown_name(path)
@@ -721,7 +767,7 @@ def _read_rbc(path: Path, text: str) -> PositionsReport:
                 raise PositionsReportError(str(e)) from None
             sym = ex.apply_currency_suffix(occ, cur)
         else:
-            sym = ex.apply_currency_suffix(raw.upper(), cur)
+            sym = spell.book(ex.apply_currency_suffix(raw, cur), where)
         _safe_cell(sym, field='Symbol', where=where)
         cost = None
         cost_cur = cur
@@ -793,17 +839,19 @@ def toml_as_of(meta: Any, name: str) -> str:
     return _iso_day(meta.get('as_of')) or _iso_day(meta.get('generated_at'))
 
 
-def _holding_symbol(sym: str, where: str) -> str:
-    """A [[holding]] row's symbol as the books spell it: upper case, a
-    future's `/` or `\\` prefix `F:` (lib/futures_prefixes, backlog
-    TJ-5150); one that names no contract (`//QZM26.US`) refuses the row."""
+def _holding_symbol(sym: str, where: str, spell: _Spellings) -> str:
+    """A [[holding]] row's symbol as the books spell it: upper case, or a
+    spelling a ticker.map DISTINCT line keeps apart in its class spelling
+    (`spell`: backlog TJ-5073), a future's `/` or `\\` prefix `F:`
+    (lib/futures_prefixes, backlog TJ-5150); one that names no contract
+    (`//QZM26.US`) refuses the row."""
     try:
-        return canonical_futures_symbol(book_symbol(sym))
+        return canonical_futures_symbol(spell.book(sym, where))
     except ValueError as e:
         raise PositionsReportError(f"{where}: {e}") from None
 
 
-def _read_toml(path: Path) -> PositionsReport:
+def _read_toml(path: Path, spell: _Spellings) -> PositionsReport:
     from taxjson.lib.brokerages.base import shown_name
     name = shown_name(path)
     try:
@@ -992,7 +1040,7 @@ def _read_toml(path: Path) -> PositionsReport:
             accts.add(acct)
         rep.rows.append(PositionRow(
             broker='toml', account=acct, account_key=akey,
-            symbol=_holding_symbol(sym, where), raw_symbol=sym,
+            symbol=_holding_symbol(sym, where, spell), raw_symbol=sym,
             quantity=qty, currency=cur, cost=cost,
             cost_currency=(str(h.get('cost_currency') or '').strip()
                            .upper() or cur),
@@ -1023,22 +1071,30 @@ def _read_toml(path: Path) -> PositionsReport:
 
 # ------------------------------------------------------------ entry
 
-def read_positions(path) -> PositionsReport:
+def read_positions(path, case: Optional[Dict[str, str]] = None,
+                   then: str = "the command again") -> PositionsReport:
     """Read any supported positions report (see the module docstring).
-    Raises PositionsReportError naming the masked file when the file
-    is not one, or cannot be read safely."""
+    `case`: the project's ticker.map case pairs ({an export's spelling:
+    SAME or APART}, `TickerMap.case_spellings`), so a symbol is spelled
+    as the trade books spell it (`_Spellings`, backlog TJ-5073); `then`
+    what a refusal of two spellings asks to run once ticker.map says
+    which they are. Raises
+    PositionsReportError naming the masked file when the file is not
+    one, or cannot be read safely; PositionsSpellingError when it spells
+    one symbol two ways no ticker.map line decides."""
     from taxjson.lib.brokerages.base import shown_name
     path = Path(path)
     if not path.is_file():
         raise PositionsReportError(f"{shown_name(path)}: no such file")
+    spell = _Spellings(case, then)
     if path.suffix.lower() == '.toml':
-        return _read_toml(path)
+        return spell.checked(_read_toml(path, spell))
     text = _decode(path)
     kind = text_kind(text)
     if kind == 'ib_open_positions':
-        return _read_ib(path, text)
+        return spell.checked(_read_ib(path, text, spell))
     if kind == 'rbc_holdings':
-        return _read_rbc(path, text)
+        return spell.checked(_read_rbc(path, text, spell))
     from taxjson.lib.brokerages.detect import looks_like_ib_text
     if looks_like_ib_text(text):
         raise PositionsReportError(

@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Set, Tupl
 from datetime import datetime
 
 from taxjson.lib.corporate_timeline import (
-    DELIVERED_RATIOS, event_sort_key, split_in_settle_lag, split_ratios_close,
+    DELIVERED_RATIOS, event_sort_key, split_in_settle_lag, split_ratios_close, split_time_for,
 )
 from decimal import Decimal
 
@@ -458,36 +458,29 @@ def _walk_adjust(*, is_other_scope: bool, it: _CanadaIteration, pool: AcbPool, r
                     tx, symbol, pool, _excess,
                     note=_EMPTY_ROC_NOTES[_kept]))
         if str(tx.id or '').startswith('WASH_'):
-            # Superficial-loss deferral: the invariant is
-            # "reduce future gains by the denied loss".
-            # For a LONG pool that means RAISING ACB
-            # (+amt); for a SHORT pool, LOWERING the
-            # entry proceeds held in total_cost (-amt).
-            # The creation-time sign keyed off the LOSS
-            # side, but s.47 pools are symbol-GLOBAL: in
-            # a blended multi-account book the pool at
-            # the landing site can be long while the
-            # loss (and its trigger) were short — the
-            # unconditioned -amt then LOWERED long ACB,
-            # inflating every later gain. Decide by the
-            # pool's actual direction here; a flat pool
-            # keeps the creation-sign proxy (the trigger
-            # opens on the loss side).
+            # Superficial-loss deferral: the denied loss is
+            # added to the replacement's ACB, a LONG holding
+            # (s.53(1)(f); CA-SL-07, CA-SL-09), by the pool's
+            # actual direction, never the loss's side (s.47
+            # pools are symbol-GLOBAL across the accounts).
             _mag = abs(_applied_adj)
             if _long:
                 _applied_adj = _mag
             elif _short:
-                _applied_adj = -_mag  # cov: a2-1596-wash-short-pool-sign
+                # A short is an obligation, not property held
+                # at day 30: lowering its entry proceeds gave
+                # the denied loss to its cover. It waits, as on
+                # a flat pool, for the first row that leaves
+                # the pool long (`AcbPool.take_pending`,
+                # CA-SL-19; the ruling on TJ-4258; TJ-4411).
+                pool.park(_mag)  # cov: a2-1596-wash-short-pool-sign
+                _applied_adj = _ZERO
             else:
-                # FLAT pool: the sign cannot be decided
-                # yet — it belongs to whichever
-                # direction the pool NEXT opens
-                # (creation-sign fallback leaked a
-                # short-signed deferral into a
-                # subsequent LONG opening with
-                # inverted effect — conservation
-                # fuzzer, seed 65). Park the magnitude;
-                # the next opening applies it.
+                # FLAT pool: parked for the first row that
+                # leaves the pool long, as above (a sign
+                # taken from the loss's side leaked into a
+                # later LONG opening inverted: conservation
+                # fuzzer, seed 65).
                 pool.park(_mag)
                 _applied_adj = _ZERO
         _tc_before = M.of(pool.total_cost)
@@ -642,12 +635,14 @@ def _held_under_root(it: _CanadaIteration, symbol: str) -> Dict[str, Set[str]]:
 def _split_redenominates(it: _CanadaIteration, run: _CanadaRun, tx: TaxTransaction) -> bool:
     """Whether a taxable trade of the split's symbol was executed before it and settles after
     it: the prepare re-denominated it through the split (`split_in_settle_lag`, on the split's
-    sort date, as `CanadaTaxRules._prepare` reads it), so the split takes effect on those units
-    with the pool empty at its place."""
+    sort date and the time its account's trades read, `split_time_for`, as
+    engine/ca/taxrules `_redenominate_lagged` reads it), so the split takes effect on those
+    units with the pool empty at its place."""
     day = tx.date_settle or tx.date
     return any(t.action in ('BUYSELL', 'ASSIGN') and t.symbol == tx.symbol
                and t.id not in run.sheltered_ids and t.id not in run.affiliated_ids
-               and split_in_settle_lag(t.date, t.time, t.date_settle, day, tx.time)
+               and split_in_settle_lag(t.date, t.time, t.date_settle, day,
+                                       split_time_for(tx, t.account))
                for t in it.current_tx_list)
 
 

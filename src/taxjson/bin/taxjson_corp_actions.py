@@ -161,6 +161,21 @@ def _read_events(args, csv_paths):
     return combine_broker_copies(events), reads
 
 
+def _refuse_conflicts(manifest: Manifest, shown: str,
+                      account: Optional[str]) -> None:
+    """Exit 2, before any election is applied or asked, on each event two
+    saved elections could apply to, choosing differently
+    (Manifest._spelling_conflicts, backlog TJ-4622): each said, its
+    `tjs elections` line naming the account."""
+    for msg, details in manifest.migration_conflicts:
+        _out.error(f"{msg} (the elections file {shown})",
+                   prog="taxjson-corp-actions",
+                   details=[d.replace("<account>", account) if account
+                            else d for d in details])
+    if manifest.migration_conflicts:
+        raise SystemExit(EXIT_INPUT)
+
+
 def extractor_for(label):
     """The extractor of a parser named by its id or any spelling (a
     sources list's or a group's label, folded through the registry), or
@@ -534,6 +549,7 @@ def main():
             manifest_path, lambda m: m.migrate_legacy(events))
     for _note in manifest.migration_notes:
         emit_line(f"note: {_note}.", file=sys.stderr)
+    _refuse_conflicts(manifest, shown, args.account_name)
 
     # Auto-defaults first: event types with exactly one sane treatment
     # (name changes) are elected without prompting — the manifest record

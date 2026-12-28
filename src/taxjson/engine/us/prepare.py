@@ -24,7 +24,7 @@ from taxjson.engine.consts import _ZERO, _HALF_CENT, _MINUS_HALF_CENT
 from taxjson.engine.journal import _is_listing_journal
 from taxjson.engine.rows import _currency_mismatch_advice, not_a_purchase
 from taxjson.engine.us.lot_store import _lot_wash_held, _us_real_stamp
-from taxjson.engine.us.terms import _LOT_EVENT_TYPES, _us_taxable_events
+from taxjson.engine.us.terms import _LOT_EVENT_TYPES, _US_EPSILON, _us_taxable_events
 from taxjson.engine.us.wash import _us_note, _us_rkey_on, _us_rep_units_factor
 
 if TYPE_CHECKING:
@@ -718,6 +718,43 @@ def _us_disposition_groups(*, epsilon: float, non_capital: Callable[[str, str], 
             _disp_total[_t.id] = abs(_t.quantity)
             _disp_prev[_k] = (_t, _t.id)
     return (_disp_member, _disp_total)
+
+
+def _us_override_sales(rows: List[TaxTransaction]) -> Dict[int, int]:
+    """The sales a .tt ALLOWLOSS line names in a US project (US-WASH-25),
+    for lib/loss_overrides.plan: consecutive BUYSELL rows of one account
+    and symbol, the same direction and trade date, with no row between
+    them that moves that position. A trade day's sell-down is one sale
+    whatever day each fill settles, as before TJ-5995 (the owner's
+    decision on backlog TJ-6045; Canada's sale settles on one day,
+    lib/sale_groups). Only the naming: the §1091 matching groups fills
+    by its own rule (`_us_disposition_groups`). `rows` in the walk's
+    order; returns id(row) -> id(the sale's first row) for every BUYSELL
+    row of the walk's units (`_US_EPSILON`); income and cost-adjustment
+    rows never break a sale, a SPLIT breaks every account's. A row under
+    those units is in no sale and breaks none: the walk books nothing
+    for it (`_us_dust`)."""
+    out: Dict[int, int] = {}
+    prev: Dict[Tuple[str, str], Tuple[TaxTransaction, int]] = {}
+    for t in rows:
+        k = (t.account, t.symbol)
+        if t.action == 'SPLIT':
+            for kk in [kk for kk in prev if kk[1] == t.symbol]:
+                prev.pop(kk)
+            continue
+        if t.action != 'BUYSELL' or abs(t.quantity or 0) < _US_EPSILON:
+            if (t.action in ('ASSIGN', 'TRANSFER', 'OPENING_BALANCE')
+                    and abs(t.quantity or 0) >= _US_EPSILON):
+                prev.pop(k, None)
+            continue
+        p = prev.get(k)
+        if (p is not None and p[0].date == t.date
+                and (p[0].quantity > 0) == (t.quantity > 0)):
+            out[id(t)] = p[1]
+        else:
+            out[id(t)] = id(t)
+        prev[k] = (t, out[id(t)])
+    return out
 
 
 def _us_pil_row(tx: TaxTransaction) -> bool:

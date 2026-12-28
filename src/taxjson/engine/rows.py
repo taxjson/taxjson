@@ -14,7 +14,7 @@ from typing import (
 )
 from datetime import datetime
 
-from taxjson.lib.corporate_timeline import account_tie
+from taxjson.lib.corporate_timeline import account_tie, delivered_moment, held_before_own_row
 from decimal import Decimal
 
 from taxjson.lib.row_types import OPENING_TYPE, TRANSFER_BOOK_VALUE_TYPE, TRANSFER_CUSTODY_TYPE
@@ -305,8 +305,11 @@ def _warn_ticker_reused_after_rename(txs: Sequence[TaxTransaction],
     `RENAME OLD NEW <date> late=fold` folds those rows into NEW (and
     `late=separate` records the other case). `tjs renames` lists
     the rows and `run --strict` stops until each is declared. One line
-    per (symbol, rename)."""
-    renamed: Dict[str, Tuple[str, str]] = {}
+    per (symbol, rename). A registered or affiliated account's rows before
+    its own row's day, where that row dates its exchange (corporate_timeline
+    `delivered_moment`, `held_before_own_row`; backlog TJ-6099), are no
+    reuse; one on that day is its late row, said."""
+    renamed: Dict[str, Tuple[str, str, TaxTransaction]] = {}
     for t in txs:
         if t.action != 'SPLIT':
             continue
@@ -314,15 +317,18 @@ def _warn_ticker_reused_after_rename(txs: Sequence[TaxTransaction],
         if new and new != t.symbol:
             d = str(date_of(t) or '')
             if t.symbol not in renamed or d < renamed[t.symbol][0]:
-                renamed[t.symbol] = (d, new)
+                renamed[t.symbol] = (d, new, t)
     if not renamed:
         return
     seen = set()
     for t in txs:
         if t.action not in ('BUYSELL', 'ASSIGN') or t.symbol not in renamed:
             continue
-        d_r, new = renamed[t.symbol]
+        d_r, new, row = renamed[t.symbol]
         d = str(date_of(t) or '')
+        own = delivered_moment(row, t.account)
+        if own is not None and held_before_own_row(t, d_r, own[0]):
+            continue
         if d > d_r and t.symbol not in seen:
             seen.add(t.symbol)
             emit_line(f"warning: {t.symbol} trades on {d}, after its "

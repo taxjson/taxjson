@@ -1,6 +1,6 @@
 [project]
 name = "taxjson"
-version = "5.0.0"
+version = "5.1.0"
 description = "Capital gains, dividend income, and wash-sale / superficial-loss computation from brokerage CSVs (Canada + US)"
 readme = "README.md"
 license = { file = "LICENSE" }

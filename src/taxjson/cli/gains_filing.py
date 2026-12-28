@@ -352,7 +352,8 @@ def cmd_gains_cra(args: argparse.Namespace) -> None:
             no_purchase=np_, unbacked_cover=ub, covers_by_hand=True,
             conservation=_RD.conservation_lines(paths), in_kind_unbooked=ik,
             unconsumed_premium=_RD.unconsumed_premium_lines(paths),
-            unsettled_compensation=_RD.unsettled_compensation_lines(paths))
+            unsettled_compensation=_RD.unsettled_compensation_lines(paths),
+            assignment_reading=_RD.assignment_reading_lines(paths))
         json_out(_GC.for_json(doc), schema="gains-cra", said=said_by(args), form=SORTED)
         return
     tail = _FE._not_in_rows({"not_in_rows": {"in_kind_unbooked": ik, "no_purchase": np_,

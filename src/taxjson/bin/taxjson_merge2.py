@@ -41,7 +41,7 @@ from taxjson.lib.tx_load import coerce_transaction_row, strip_json_comments
 from taxjson.bin.taxjson_sort import (RenameDestinationConflict, deduplicate,
                                       rename_conflicts, sort_transactions,
                                       source_accounts_of, source_brokers_of,
-                                      source_lines_of)
+                                      source_lines_of, tt_files_of)
 from taxjson.lib.ticker_map_rules import merge_renames, bare_target_warnings
 from taxjson.lib.map_file import load_map_file
 from taxjson.bin.taxjson_ticker_map import (apply_mapping, apply_drops,
@@ -532,6 +532,74 @@ def _release_openings(txs, opening_cut, held):
     return release_declared_openings(txs, held)
 
 
+# --- The second reading of Questrade split rows (TJ-5947) ---------------
+# A block of its own: it reads a copy of the rows and the parse's evidence
+# and says what it finds; nothing it does reaches the books.
+def _say_questrade_split_readings(args: argparse.Namespace, txs: list[Any],
+                                  sources: list[dict[str, Any]], cut: list[Any]) -> None:
+    """The findings of the account's Questrade split rows read a second
+    time (lib/questrade_split_readings; tax-logic CA-XLIST-02 / US-XLIST-02, backlog
+    TJ-5947), written to `--split-findings` (the run, `tjs sum` and `tjs
+    form-export` say them): on a deep copy, made only when a sidecar holds
+    evidence; what the reused code prints is discarded; a fault of its
+    own, an exception or an exit, is one finding that the check did not
+    run, and the books are as they were. The findings file that cannot
+    be written: its one line in this .diag, the exceptions' names only."""
+    if not (args.split_readings and args.split_findings):
+        return
+    import contextlib
+    import copy
+    import io
+    rid = _xlist_id(args.country)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            from taxjson.bin.taxjson_sort import _RELABEL
+            from taxjson.lib.questrade_split_readings import read_sidecars, readings, write_findings
+            entries = read_sidecars(args.split_readings)
+            write_findings(args.split_findings, readings(
+                copy.deepcopy(txs), evidence=entries, map_file=args.map_file,
+                to_base=bool(args.target_currency), country=args.country,
+                lines=source_lines_of(s.get('original_metadata') for s in sources),
+                cut=cut, unlabel=lambda i: _RELABEL.sub("", i)) if entries else [])
+        return
+    # Any fault of the check, taxjson's own error classes too (they derive
+    # straight from Exception, raised by the base code it calls), and an
+    # exit: the check must never stop or change the run.
+    except (Exception, SystemExit) as e:   # noqa: BLE001 (the check must never stop or change the run)
+        fault = {"head": _READINGS_FAILED.format(type(e).__name__, rid),
+                 "detail": ["the books are booked as before; the cause:",
+                            " ".join(str(e).split()) or type(e).__name__],
+                 "lines": [], "to": ""}
+    # The fault's finding, written by this block alone (the check's own
+    # code may be what failed); a file that cannot be written: its line
+    # here, the exceptions' class names only, never their text (a path or a
+    # cause a .diag reader could take a line from, TJ-5947).
+    try:
+        from taxjson.lib.cli_diag import write_text_atomic
+        write_text_atomic(Path(args.split_findings), json.dumps(
+            {"kind": _FINDINGS_KIND, "findings": [fault]}, indent=1, sort_keys=True) + "\n")
+    except OSError as e:
+        from taxjson.lib.stage_msg import SPLIT_READING
+        emit_line(SPLIT_READING + fault["head"]
+                  + "\n  the findings could not be written: " + type(e).__name__)
+
+
+# The findings file's kind (lib/questrade_split_readings FINDINGS_KIND).
+_FINDINGS_KIND = "split_findings"
+# The headline of a second reading that did not run: its exception's name,
+# the rule's id (`_xlist_id`).
+_READINGS_FAILED = "the Questrade split-row check did not run ({}); books as before ({})"
+
+
+def _xlist_id(country: str) -> str:
+    """The rule the second reading cites: CA-XLIST-02, US-XLIST-02 in a US
+    project (the country read through lib/country)."""
+    from taxjson.lib.country import is_usa
+    from taxjson.rules import ids as R
+    return R.US_XLIST_02 if is_usa(country) else R.CA_XLIST_02
+# --- end of the second reading ------------------------------------------
+
+
 @guard_main("taxjson-merge2")
 def main():
     args = _parse_args()
@@ -584,6 +652,8 @@ def main():
         emit_line(f"error: {e}")
         return EXIT_FAILURE
     txs = _release_openings(txs, opening_cut, held_openings)
+    # (TJ-5947) reads; books nothing
+    _say_questrade_split_readings(args, txs, sources, opening_cut)
 
     # Post-mapping (a DELETE'd or renamed row is judged as the engine will
     # see it): a holding renamed to two symbols is refused, one account
@@ -800,6 +870,21 @@ def _parse_args() -> argparse.Namespace:
              "later snapshot replaces them), and are not written to the "
              "output: the stages that compute open them.",
     )
+    parser.add_argument(
+        '--split-readings', metavar='FILE', action='append', default=[],
+        help="A Questrade parse's split evidence (taxjson-brokerage "
+             "--split-evidence-out), repeatable: the rows are read a second "
+             "time, on a copy, by the placement rule (tax-logic CA-XLIST-02 "
+             "/ US-XLIST-02), and where it reads a split row otherwise the "
+             "finding names both readings (--split-findings). Nothing is "
+             "booked by it.",
+    )
+    parser.add_argument(
+        '--split-findings', metavar='FILE', default=None,
+        help="With --split-readings (without it nothing is read): where "
+             "its findings are written (none: no file); the run, `tjs sum` "
+             "and `tjs form-export` say them.",
+    )
     args = parser.parse_args()
 
     if args.rates_file and not args.target_currency:
@@ -821,7 +906,9 @@ def _sort_dedup(args: argparse.Namespace, txs: list[Any],
             source_accounts=source_accounts_of(
                 s.get('original_metadata') for s in sources),
             source_brokers=source_brokers_of(
-                s.get('original_metadata') for s in sources))
+                s.get('original_metadata') for s in sources),
+            # (an older conversion's other lines: what it is told to do, TJ-5214)
+            tt_files=tt_files_of(s.get('original_metadata') for s in sources))
         if dropped:
             emit_line(f"note: --dedup removed {len(dropped)} duplicate row(s):")
             # One line per dropped row so the user can audit which

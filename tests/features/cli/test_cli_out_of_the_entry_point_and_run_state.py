@@ -75,7 +75,7 @@ class TestEachGroupRegistersItsCommands(unittest.TestCase):
     the top parser)."""
     NOT_GROUPS = {"__init__", "books_checks", "books_state", "carry_ledger", "checklist_run",
                   "command_checks", "common", "estimate_amt", "estimate_inputs", "freeze", "main",
-                  "parser"}
+                  "other_readings", "parser"}
 
     @staticmethod
     def _registered_by(group):

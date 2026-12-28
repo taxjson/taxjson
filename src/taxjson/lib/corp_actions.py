@@ -123,6 +123,15 @@ class CorporateAction:
     # actual fractional (e.g. a 1-for-2 split-up of an odd lot).
     # False (default): unknown broker semantics — snap as before.
     fractional_delivery: bool = False
+    # The shares a cross-listing journal moved on from the delivered
+    # listing, when it moved fewer than the merger delivered (IB journals
+    # 120 of a delivered 120.0041), in this statement or another of the
+    # account's: the delivered listing is IB's intermediate one, and a
+    # fraction under _FRACTIONAL_DUST is its rounding residue, snapped as
+    # before (`_snap_received`; TJ-5537). 0: no journal, or one that moved
+    # them all, and the delivered fraction is kept. NOT part of the event
+    # id.
+    journal_qty: float = 0.0
     # Currency `target_fmv` is denominated in, when it differs from
     # `target_currency`: a cross-listing chain keeps the value of the
     # ECONOMIC merger hop (ABH.CAD in-leg, CAD) while the position
@@ -1131,9 +1140,53 @@ def parse_ib_corporate_actions(csv_path: Path, account: str = 'IB',
     events.extend(_ib_unsupported_events(
         [r for _why, recs in blocked for r in recs], account, _acct,
         quiet=True))
-    events = _collapse_cross_listing_chains(events)
+    events = _journal_evidence(_collapse_cross_listing_chains(events), buckets, _acct)
     _ib_warn_currency_tags(events)
     return events
+
+
+def _ib_journal_moves(buckets, acct_of) -> List[Tuple[str, str, str, float,
+                                                      str]]:
+    """(date, ISIN, currency of the listing left, shares moved, broker
+    account) of each 1-for-1 listing journal among `buckets` (a security
+    "merged" with itself, both legs: IB moving it between its listings),
+    of any statement of the account (TJ-5537)."""
+    out = []
+    for b in buckets:
+        outs = [leg for leg in b['legs'] if leg['qty'] < 0]
+        if ((b['ratio_new'], b['ratio_old']) != (1.0, 1.0) or not outs
+                or b['src_isin'] != b['with_isin']
+                or not any(leg['qty'] > 0 for leg in b['legs'])):
+            continue
+        out.append((b['date_time'].partition(',')[0].strip(), b['src_isin'],
+                    outs[-1]['currency'], abs(sum(leg['qty'] for leg in outs)),
+                    acct_of([leg['rec'] for leg in b['legs']])))
+    return out
+
+
+def _journal_evidence(events: List[CorporateAction], buckets,
+                      acct_of) -> List[CorporateAction]:
+    """`events`, each merger given `journal_qty` from a listing journal of
+    the shares it delivered that the chain collapse did not fold in
+    (another statement's, or one moving one broker account's shares of
+    several; `_ib_journal_moves` of `buckets`, every statement's): on or
+    after it, out of the delivered listing (its ISIN and currency), of
+    its broker account, moving fewer shares than it delivered (TJ-5537).
+    The rest as they are."""
+    import dataclasses
+    journals = _ib_journal_moves(buckets, acct_of)
+    out = []
+    for ev in events:
+        mine = set(filter(None, (ev.broker_account or '').split(',')))
+        moved = [q for d, isin, cur, q, acct in journals
+                 if ev.fractional_delivery and not ev.journal_qty
+                 and ev.action_type == 'merger'
+                 and isin == ev.target_isin and cur == ev.target_currency
+                 and d >= ev.date and 0.0 < q < abs(ev.qty_received) - 1e-9
+                 and (not mine or not acct or set(acct.split(',')) <= mine)]
+        out.append(dataclasses.replace(ev, journal_qty=max(moved))
+                   if moved else ev)
+    return out
 
 
 parse_ib_corporate_actions.accepts_context = True
@@ -1352,6 +1405,16 @@ def _journal_continues(prev: CorporateAction, hop: CorporateAction) -> bool:
             or prev.broker_account == hop.broker_account)
 
 
+def _journal_left(merger: CorporateAction, last: CorporateAction) -> float:
+    """The shares the chain's last journal (`last`) moved on to the final
+    listing when it moved fewer than `merger` delivered (IB journals 120
+    of a delivered 120.0041: the rest is the broker's rounding residue on
+    the intermediate listing), else 0: `CorporateAction.journal_qty`
+    (TJ-5537)."""
+    moved = abs(last.qty_received)
+    return moved if 0.0 < moved < abs(merger.qty_received) - 1e-9 else 0.0
+
+
 def _collapse_cross_listing_chains(events: List[CorporateAction]) -> List[CorporateAction]:
     """Fold IB's cross-listing journals into the upstream merger.
 
@@ -1463,6 +1526,7 @@ def _collapse_cross_listing_chains(events: List[CorporateAction]) -> List[Corpor
                 cash_in_lieu=ev.cash_in_lieu or current.cash_in_lieu,
                 cash_in_lieu_currency=(ev.cash_in_lieu_currency
                                        or current.cash_in_lieu_currency),
+                journal_qty=_journal_left(ev, current),
                 account=ev.account,
                 raw_descriptions=descriptions,
             )
@@ -3124,6 +3188,10 @@ class Manifest:
     def __init__(self, records: Optional[Dict[str, ElectionRecord]] = None):
         self.records = records or {}
         self.migration_notes: List[str] = []
+        # (the message, its detail lines) of each event two saved
+        # elections that disagree could apply to (`_spelling_conflicts`):
+        # the caller refuses the run on them.
+        self.migration_conflicts: List[Tuple[str, List[str]]] = []
 
     @classmethod
     def load(cls, path: Path) -> "Manifest":
@@ -3305,8 +3373,13 @@ class Manifest:
         resolved only by the record's saved summary (A2-0217, A2-0978).
         Every adoption, and every record that could belong to more than
         one event, is described in `self.migration_notes` (the caller
-        prints them)."""
+        prints them). An event whose own id's record was saved for another
+        spelling of its symbol, beside a record saved for the spelling it
+        is read in that makes another choice, is in
+        `self.migration_conflicts` (`_spelling_conflicts`: the caller
+        refuses it)."""
         self.migration_notes: List[str] = []
+        self.migration_conflicts = []
         migrated = 0
         current = {ev.event_id for ev in events}
         by_id = {}
@@ -3349,6 +3422,7 @@ class Manifest:
         # (Its own count after the call: `_adopt` counts what it moves.)
         set_aside = self._respelled(uniq, _adopt)
         migrated += set_aside
+        self._spelling_conflicts(uniq, current)
         unclaimed = []
         for ev in uniq:
             if ev.event_id in self.records:
@@ -3441,6 +3515,53 @@ class Manifest:
                     f"kept under {rec.read_event_id}, applied to neither")
                 moved += 1
         return moved
+
+    def _spelling_conflicts(self, uniq: List["CorporateAction"],
+                            current: set) -> None:
+        """The events of this run (`uniq`, their ids `current`) that two
+        saved elections could apply to, making different choices: the
+        record under the event's id, saved for another spelling of its
+        symbol (its `read_event_id` not the event's: an export once spelled
+        it in upper case), and one saved for the spelling the event is read
+        in (`read_event_id` the event's) under an id no event of this run
+        has. Removing one security's exports and its ticker.map DISTINCT
+        lines folds the other's spelling into the first's id: its merger
+        was booked under the removed security's election, its own unused,
+        with no note (backlog TJ-4622). Each such event is added to
+        `migration_conflicts`, never guessed; two that make the same
+        choice give the same books and apply."""
+        for ev in uniq:
+            rec = self.records.get(ev.event_id)
+            if (rec is None or not ev.read_event_id
+                    or rec.read_event_id == ev.read_event_id):
+                continue
+            own = [(eid, r) for eid, r in sorted(self.records.items())
+                   if eid not in current
+                   and r.read_event_id == ev.read_event_id]
+            other = [(eid, r) for eid, r in own
+                     if (r.election, r.hints or {})
+                     != (rec.election, rec.hints or {})]
+            if not other:
+                continue
+
+            def said(eid: str, r: ElectionRecord) -> str:
+                hints = ", ".join(f"{k}={v}" for k, v in
+                                  sorted((r.hints or {}).items()))
+                return f"{eid} ({r.election}{'; ' + hints if hints else ''})"
+            self.migration_conflicts.append((
+                f"two saved elections could apply to {ev.event_id} "
+                f"({ev.summary()}): {said(ev.event_id, rec)}, saved for "
+                f"the event an export spelled "
+                + (f"another way (read as {rec.read_event_id})"
+                   if rec.read_event_id else "in upper case")
+                + ", and " + " and ".join(said(e, r) for e, r in other)
+                + f", saved for the spelling this export reads "
+                f"({ev.read_event_id}) — not guessed",
+                [f"A ticker.map line that kept two spellings apart is gone, "
+                 f"or the exports of one of them: say which election is "
+                 f"this event's with `tjs elections <account> --set "
+                 f"{ev.event_id}=<election>` (the hints are in the "
+                 f"elections file), then `tjs run`."]))
 
     def migration_aliases(self, events: List["CorporateAction"]
                           ) -> Dict[str, str]:
@@ -3580,29 +3701,65 @@ def _snap_qty_to_whole_shares(
     return whole, (whole / qty_abs) * total_fmv, frac
 
 
-# Residue smaller than this is broker dust (e.g. IB's 100.0026 that a
-# later journal moves as 100) — always snapped. Anything bigger on a
-# fractional-delivery broker is a REAL position the user can sell.
+# A fraction under this on whole shares, kept as delivered with no
+# journal to say otherwise, is said (`_snap_received`): it is the size
+# a broker's rounding residue is (IB's 100.0026 that a later journal
+# moves as 100; TJ-5537).
 _FRACTIONAL_DUST = 0.01
+_SMALL_FRACTION_SAID = said_set()
 
 
 def _snap_received(event: CorporateAction, qty_received: float,
                    total_fmv: float) -> Tuple[float, float, float]:
     """Broker-aware wrapper around _snap_qty_to_whole_shares: on a
-    fractional-delivery broker (event.fractional_delivery), only dust
-    is snapped — the delivered fraction stays in the book. Dust is a
-    residue ON whole shares (100.0026): a delivery that is all fraction
-    (0.005 shares, under one share) is the holding itself and is kept
-    with its value. Snapped as dust, it vanished with the child's
-    acquisition and the parent's cost reduction (TJ-0841)."""
-    if getattr(event, 'fractional_delivery', False):
-        import math
-        qty_abs = abs(qty_received)
+    fractional-delivery broker (event.fractional_delivery) the delivered
+    quantity is the holding, fraction and value included, whatever the
+    fraction's size: a delivery that is all fraction (0.005 shares) was
+    dropped with the child's acquisition and the parent's cost reduction
+    (TJ-0841), and 100.005 delivered booked 100, the 0.005's cost lost
+    and its later sale a short (TJ-5537). Only a cross-listing journal
+    that moved fewer shares on from the delivered listing (`journal_qty`)
+    tells IB's rounding residue: then the delivery is read as before, a
+    fraction under _FRACTIONAL_DUST snapped as the cash in lieu. A
+    fraction under it on whole shares with no such journal is kept and
+    said once (the filed gain of the whole shares is the same either
+    way: a residue the broker never delivered stays in the books, where
+    `tjs sanity` shows it)."""
+    if not getattr(event, 'fractional_delivery', False):
+        return _snap_qty_to_whole_shares(qty_received, total_fmv)
+    qty_abs = abs(qty_received)
+    landed = float(getattr(event, 'journal_qty', 0.0) or 0.0)
+    if 0.0 < landed < qty_abs - 1e-9:
+        # A journal moved fewer shares on: as before TJ-5537, a fraction
+        # under _FRACTIONAL_DUST on whole shares is the residue (snapped,
+        # its value the cash in lieu), any other delivery is kept.
         whole = math.floor(qty_abs + 1e-9)
-        frac = qty_abs - whole
-        if frac >= _FRACTIONAL_DUST or (whole == 0 and qty_abs >= 1e-6):
+        if (qty_abs - whole >= _FRACTIONAL_DUST
+                or (whole == 0 and qty_abs >= 1e-6)):
             return qty_received, total_fmv, 0.0
-    return _snap_qty_to_whole_shares(qty_received, total_fmv)
+        return _snap_qty_to_whole_shares(qty_received, total_fmv)
+    nearest = float(math.floor(qty_abs + 0.5))
+    if abs(qty_abs - nearest) < 1e-6:
+        return nearest, total_fmv, 0.0
+    frac = qty_abs - math.floor(qty_abs)
+    if qty_abs >= 1.0 and frac < _FRACTIONAL_DUST:
+        _say_small_fraction(event, qty_abs, frac)
+    return qty_received, total_fmv, 0.0
+
+
+def _say_small_fraction(event: CorporateAction, qty: float,
+                        frac: float) -> None:
+    """The note for a fraction under _FRACTIONAL_DUST on whole shares kept
+    as delivered, once per event (TJ-5537)."""
+    key = (event.event_id, event.target_symbol)
+    if key in _SMALL_FRACTION_SAID:
+        return
+    _SMALL_FRACTION_SAID.add(key)
+    emit_line(f"note: corp-action {event.event_id}: {qty:.10g} "
+              f"{event.target_symbol} kept as delivered, its fraction "
+              f"{frac:.6g} included — the size of a broker's rounding "
+              f"residue: if the broker holds {math.floor(qty):g}, `tjs "
+              f"sanity` shows the {frac:.6g} more in the books.")
 
 
 def _corp_cash(*parts) -> str:
@@ -5770,7 +5927,6 @@ def combine_broker_copies(events: List[CorporateAction], *,
     disposition (or deemed dividend) silently and leave its old shares
     in inventory (2026-09 audit). Copies in different currencies cannot
     be summed and stay separate events (same id, same election)."""
-    import dataclasses
     order: List[str] = []
     groups: Dict[str, List[CorporateAction]] = {}
     for ev in events:
@@ -5860,38 +6016,7 @@ def combine_broker_copies(events: List[CorporateAction], *,
             if tgt is None:
                 merged.append(h)
                 continue
-            # Each account's cash on the day it was paid: the first day
-            # alone sold a January fraction in December (TJ-5057).
-            parts = dated_cil_parts(_own_cil_parts(tgt) + _own_cil_parts(h))
-            merged[merged.index(tgt)] = dataclasses.replace(
-                tgt,
-                qty_disposed=tgt.qty_disposed + h.qty_disposed,
-                qty_received=tgt.qty_received + h.qty_received,
-                fmv=tgt.fmv + h.fmv,
-                target_fmv=tgt.target_fmv + h.target_fmv,
-                cash_in_lieu=tgt.cash_in_lieu + h.cash_in_lieu,
-                cash_in_lieu_currency=(tgt.cash_in_lieu_currency
-                                       or h.cash_in_lieu_currency),
-                fraction_in_lieu=tgt.fraction_in_lieu + h.fraction_in_lieu,
-                # (With parts, the first part's day, always.)
-                cash_in_lieu_date=parts[0][0] if parts else min(
-                    (d for d in (tgt.cash_in_lieu_date, h.cash_in_lieu_date)
-                     if d), default=''),
-                cash_in_lieu_parts=parts,
-                cil_broker_booked=(tgt.cil_broker_booked
-                                   or h.cil_broker_booked),
-                # A broker that delivers real fractions (IB) makes the
-                # combined quantity exact: inheriting the first copy's
-                # flag snapped 4.5 delivered shares to 4 when a
-                # whole-share broker's copy came first (2026-10 audit
-                # #106; the journal collapse ORs it the same way).
-                fractional_delivery=(tgt.fractional_delivery
-                                     or h.fractional_delivery),
-                raw_descriptions=(list(tgt.raw_descriptions)
-                                  + list(h.raw_descriptions)),
-                broker_account='+'.join(
-                    x for x in (tgt.broker_account, h.broker_account) if x),
-                event_id=tgt.event_id)
+            merged[merged.index(tgt)] = _copies_added(tgt, h)
         accts = ', '.join(_mask_account(h.broker_account) or '(unnamed)'
                           for h in holdings)
         emit_line(f"note: corp-action {eid} is held in {len(holdings)} broker "
@@ -5901,6 +6026,50 @@ def combine_broker_copies(events: List[CorporateAction], *,
                   file=stream or sys.stderr)
         out.extend(merged)
     return out
+
+
+def _copies_added(tgt: CorporateAction, h: CorporateAction) -> CorporateAction:
+    """The event of two broker accounts' copies `tgt` and `h` of one
+    event id: their shares, values and cash in lieu added
+    (combine_broker_copies)."""
+    import dataclasses
+    # Each account's cash on the day it was paid: the first day
+    # alone sold a January fraction in December (TJ-5057).
+    parts = dated_cil_parts(_own_cil_parts(tgt) + _own_cil_parts(h))
+    return dataclasses.replace(
+        tgt,
+        qty_disposed=tgt.qty_disposed + h.qty_disposed,
+        qty_received=tgt.qty_received + h.qty_received,
+        fmv=tgt.fmv + h.fmv,
+        target_fmv=tgt.target_fmv + h.target_fmv,
+        cash_in_lieu=tgt.cash_in_lieu + h.cash_in_lieu,
+        cash_in_lieu_currency=(tgt.cash_in_lieu_currency
+                               or h.cash_in_lieu_currency),
+        fraction_in_lieu=tgt.fraction_in_lieu + h.fraction_in_lieu,
+        # (With parts, the first part's day, always.)
+        cash_in_lieu_date=parts[0][0] if parts else min(
+            (d for d in (tgt.cash_in_lieu_date, h.cash_in_lieu_date)
+             if d), default=''),
+        cash_in_lieu_parts=parts,
+        cil_broker_booked=(tgt.cil_broker_booked
+                           or h.cil_broker_booked),
+        # A broker that delivers real fractions (IB) makes the
+        # combined quantity exact: inheriting the first copy's
+        # flag snapped 4.5 delivered shares to 4 when a
+        # whole-share broker's copy came first (2026-10 audit
+        # #106; the journal collapse ORs it the same way).
+        fractional_delivery=(tgt.fractional_delivery
+                             or h.fractional_delivery),
+        # What each copy's journal landed, its delivery where it
+        # had none (TJ-5537).
+        journal_qty=(((tgt.journal_qty or tgt.qty_received)
+                      + (h.journal_qty or h.qty_received))
+                     if tgt.journal_qty or h.journal_qty else 0.0),
+        raw_descriptions=(list(tgt.raw_descriptions)
+                          + list(h.raw_descriptions)),
+        broker_account='+'.join(
+            x for x in (tgt.broker_account, h.broker_account) if x),
+        event_id=tgt.event_id)
 
 
 def _mask_account(acct: str) -> str:

@@ -15,7 +15,8 @@ from typing import (Any, Callable, Dict, Iterable, List, NamedTuple, Optional, P
                     Sequence, Set, Tuple, TypeAlias)
 
 from taxjson.lib.corporate_timeline import (
-    DELIVERED_ELECTIONS, DELIVERED_RATIOS, SPLIT_COPIES, SPLIT_DATES, SplitTimeline, event_sort_key,
+    DELIVERED_ELECTIONS, DELIVERED_MOMENTS, DELIVERED_RATIOS, SPLIT_COPIES, SPLIT_COPY_TIMES,
+    SPLIT_DATES, SPLIT_OWN_TIMES, SplitTimeline, event_sort_key, holder_moments, own_copy_times,
     lag_timed_copies, moved_copies, normalize_symbol_new, note_split_time_conflict,
     rename_keeps_own_date, renamed_later,
     split_events_across_books, split_in_settle_lag, split_seen, split_dates_key,
@@ -74,15 +75,16 @@ def _at_copy(t: TaxTransaction, first: TaxTransaction,
              copies: Optional[Dict[Any, Tuple[str, str]]] = None) -> TaxTransaction:
     """`t` at `first`'s moment: its date (trade and settle date alike: a
     split's moment is its date) and time, its id, ratio, account and
-    election kept, with its delivered ratios and elections
-    (DELIVERED_RATIOS, DELIVERED_ELECTIONS), the loader's marks (its file and index, its .tt line: lib/tx_load
+    election kept, with its delivered ratios, elections and moments
+    (DELIVERED_RATIOS, DELIVERED_ELECTIONS, DELIVERED_MOMENTS), the
+    loader's marks (its file and index, its .tt line: lib/tx_load
     TT_LINES_MARK, which a word names) and the copies it stands for
     (SPLIT_COPIES, with `copies`: {row id: own (date, time)}). A row
     already on `first`'s date keeps its own time."""
     from taxjson.lib.tx_load import TT_LINES_MARK
     moved = (_dc_replace(t, date=first.date, date_settle=first.date, time=first.time)
              if t.date != first.date else _dc_replace(t))
-    for k in (DELIVERED_RATIOS, DELIVERED_ELECTIONS, '_row_ctx', TT_LINES_MARK):
+    for k in (DELIVERED_RATIOS, DELIVERED_ELECTIONS, DELIVERED_MOMENTS, '_row_ctx', TT_LINES_MARK):
         if hasattr(t, k):
             setattr(moved, k, getattr(t, k))
     stands = {**(getattr(t, SPLIT_COPIES, None) or {}), **(copies or {})}
@@ -111,30 +113,49 @@ def _dedupe_corporate_splits_across(taxable: List[TaxTransaction],
     (SPLIT_COPIES, `moved_copies`: for the gains files' `split_dates`);
     `clock` (the US engine, which takes a day by the clock): or time
     otherwise, the kept row's moment (`_at_copy`); without it (Canada, a
-    split at the open): or time otherwise where the settle-lag test reads
-    the time (`lag_timed_copies`; backlog TJ-6061), the event said once
-    with the trades they read otherwise (`note_split_time_conflict`; which
-    copy's time is read is not decided, TJ-6082). A copy of another
+    split at the open): each account's trades read in the settle-lag test
+    at its own earliest copy's time of the day, else the kept copy's
+    (SPLIT_OWN_TIMES, corporate_timeline `own_copy_times`; backlog
+    TJ-6082), and a copy recorded where an account's own walk would read
+    that test otherwise, at the time it is read (`lag_timed_copies`,
+    SPLIT_COPY_TIMES; TJ-6061), the event said once with a trade still
+    read otherwise (`note_split_time_conflict`). A copy of another
     account that names another election is kept on the row
-    (`_own_elections`; backlog TJ-6030). Order kept."""
+    (`_own_elections`; backlog TJ-6030), and without `clock` the moment of
+    a registered or affiliated account's own copy of a rename where its
+    own rows trade the old ticker before it (corporate_timeline
+    `holder_moments`; backlog TJ-6099). Order kept."""
     books = (taxable, sheltered, affiliated)
     drop, events = split_events_across_books(books, note=True)
     in_taxable = {id(t) for t in taxable}
+    in_book = {id(t): li for li, book in enumerate(books) for t in book}
     now: Dict[int, TaxTransaction] = {}
     for kept, copies, at in events:
         when = at if kept.date != at.date else kept         # (`_at_copy`)
         mine = [c for c in copies if id(c) in in_taxable]
         stands = moved_copies(mine, at.date, (when.time or '00:00:00') if clock else None)
+        moments: Dict[str, Tuple[str, str]] = {}
+        own_times: Dict[str, str] = {}
+        lag_at: Dict[Any, str] = {}
         if not clock:
-            lagged = lag_timed_copies(mine, at.date, when.time or '00:00:00', taxable)
+            lagged, lag_at = lag_timed_copies(mine, at.date, when.time or '00:00:00', taxable)
             stands.update(lagged)
-            note_split_time_conflict(when, [c for c in mine if c.id in lagged], taxable)
+            note_split_time_conflict(when, mine, taxable)
+            own_times = own_copy_times(copies, at.date, when.time or '00:00:00')
+            moments = holder_moments([(in_book[id(c)], c) for c in copies], at, books)
         elections = _own_elections(kept, copies)
-        if kept.date != at.date or stands or elections:
+        if kept.date != at.date or stands or elections or moments or own_times:
             now[id(kept)] = _at_copy(kept, at, stands)
+        if own_times:
+            setattr(now[id(kept)], SPLIT_OWN_TIMES, own_times)
+        if lag_at:
+            setattr(now[id(kept)], SPLIT_COPY_TIMES, lag_at)
         if elections:
             setattr(now[id(kept)], DELIVERED_ELECTIONS,
                     {**elections, **(getattr(kept, DELIVERED_ELECTIONS, None) or {})})
+        if moments:
+            setattr(now[id(kept)], DELIVERED_MOMENTS,
+                    {**moments, **(getattr(kept, DELIVERED_MOMENTS, None) or {})})
     out = [[now.get(id(t), t) for t in book if id(t) not in drop] for book in books]
     return out[0], out[1], out[2]
 
@@ -229,15 +250,23 @@ def _settle_lag_units(rows: List[TaxTransaction]) -> List[TaxTransaction]:
     symbol and settling after it in post-split units, as the engine books
     it (engine/ca/taxrules `_prepare`: corporate_timeline
     `split_in_settle_lag`, CA-CORP-12): the weights counted its executed,
-    pre-split units after the split (backlog TJ-6087)."""
-    splits = SplitTimeline.dedupe([t for t in rows if t.action == 'SPLIT' and not
-                                   normalize_symbol_new(t.symbol, t.symbol_new)], set())
+    pre-split units after the split (backlog TJ-6087); at the time of its own
+    account's copy of that day, where it has one (its first in this order,
+    which takes a day's copies by clock time: the earliest stamp; TJ-6082)."""
+    plain = [t for t in rows if t.action == 'SPLIT' and not
+             normalize_symbol_new(t.symbol, t.symbol_new)]
+    splits = SplitTimeline.dedupe(plain, set())
+    own: Dict[Tuple[str, str, str], str] = {}
+    for sp in plain:
+        own.setdefault((sp.symbol, sp.date_settle or sp.date, sp.account), sp.time or '00:00:00')
 
     def _factor(t: TaxTransaction) -> float:
         f = 1.0
         for sp in splits:
+            day = sp.date_settle or sp.date
             if sp.symbol == t.symbol and split_in_settle_lag(
-                    t.date, t.time, t.date_settle, sp.date_settle or sp.date, sp.time):
+                    t.date, t.time, t.date_settle, day,
+                    own.get((sp.symbol, day, t.account), sp.time)):
                 f *= float(sp.quantity or 0) or 1.0
         return f
     return [_dc_replace(t, quantity=float(t.quantity or 0) * _factor(t))
@@ -245,13 +274,18 @@ def _settle_lag_units(rows: List[TaxTransaction]) -> List[TaxTransaction]:
 
 
 def _folded_row(base: _RenameRow, at: TaxTransaction, rows: List[_RenameRow],
-                r_eff: float, ratio_of: Dict[str, float], clock: bool = False) -> TaxTransaction:
+                r_eff: float, ratio_of: Dict[str, float], clock: bool = False,
+                lists: Sequence[Sequence[TaxTransaction]] = ()) -> TaxTransaction:
     """The folded row: `base`'s, at `at`'s moment (`_fold_base`), at the
     holdings-weighted ratio, keeping each account's delivered ratio
     (DELIVERED_RATIOS: a registered holder receives its own units,
     CA-SL-07; backlog TJ-5996) and election where one differs
     (`_own_elections`, TJ-6030), and the taxable rows it stands for dated
-    otherwise (SPLIT_COPIES; `clock`, the US engine's: or timed otherwise)."""
+    otherwise (SPLIT_COPIES; `clock`, the US engine's: or timed otherwise).
+    Without `clock`, the moment of a registered or affiliated account's
+    own row where its own rows of `lists` (the three books) trade the old
+    ticker between `at` and that row (DELIVERED_MOMENTS, corporate_timeline
+    `holder_moments`; backlog TJ-6099)."""
     t = base[2]
     row = TaxTransaction(**{**t.to_dict(), 'quantity': r_eff, 'id': t.id,
                             'date': at.date, 'date_settle': at.date, 'time': at.time})
@@ -259,6 +293,9 @@ def _folded_row(base: _RenameRow, at: TaxTransaction, rows: List[_RenameRow],
     elections = _own_elections(t, [r[2] for r in rows])
     if elections:
         setattr(row, DELIVERED_ELECTIONS, elections)
+    moments = {} if clock or not lists else holder_moments([(r[0], r[2]) for r in rows], at, lists)
+    if moments:
+        setattr(row, DELIVERED_MOMENTS, moments)
     stands = moved_copies([r[2] for r in rows if r[0] == 0], at.date,
                           (at.time or '00:00:00') if clock else None)
     if stands:
@@ -400,7 +437,7 @@ def _fold_per_account_rename_ratios(taxable: List[TaxTransaction],
         if tot <= 1e-9:
             continue
         r_eff = sum(q * ratio_of.get(a, r0) for a, q in w.items()) / tot
-        replace[(base[0], base[1])] = _folded_row(base, at, rows, r_eff, ratio_of, clock)
+        replace[(base[0], base[1])] = _folded_row(base, at, rows, r_eff, ratio_of, clock, lists)
         drop.update((li, i) for li, i, _t in rows if (li, i) != (base[0], base[1]))
         emit_line(f"NOTE: {sym} -> {new} on {at.date}: per-account merger ratios "
               f"{sorted(set(M.units(v, 6) for v in ratio_of.values()))} "

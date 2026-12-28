@@ -470,6 +470,14 @@ _UNDATED_WHY = {"split": UNDATED_LISTING, "unshown": UNSHOWN_LISTING,
 # (pipeline/stages._flag_undated_listings): `run --strict` stops on
 # it and the checklist's run step lists it (lib/checklist).
 UNDATED_LISTING_GAIN = "warning: ATTENTION: undated listing: "
+# The head of the merge's second reading of a Questrade split row, where
+# its findings file could not be written
+# (bin/taxjson_merge2 `_say_questrade_split_readings`; lib/questrade_split_readings; tax-logic
+# CA-XLIST-02 / US-XLIST-02, backlog TJ-5947): marked for the end-of-run
+# list (lib/first_run `parser_warnings`), an advisory of `tjs sum --json`
+# / `tjs form-export --json` (lib/readiness); no refusal and no run-state
+# problem.
+SPLIT_READING = "warning: ATTENTION: " + out.END_OF_RUN_MARK + "split: "
 _UNDATED_RE = re.compile(
     r"^note: (?P<file>.*?)(?: line (?P<line>\d+))?: (?P<what>[a-z ]+) on "
     r"(?P<symbol>\S+) of (?P<day>\d{4}-\d{2}-\d{2}) (?P<why>"

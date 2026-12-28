@@ -125,14 +125,14 @@ class TestWorkflowPins(unittest.TestCase):
 
     def test_actions_run_on_node24_releases(self):
         # The releases whose action.yml says `using: node24` (checked
-        # against the actions' own tags with gh api, 2026-10-10).
+        # against the actions' own tags, 2026-10-10; setup-python 2026-12-27).
         text = "".join(wf.read_text() for wf in WORKFLOWS)
         for ref in re.findall(r"uses:\s*(actions/checkout@\S+)", text):
             self.assertEqual(ref, "actions/checkout@"
                              "3d3c42e5aac5ba805825da76410c181273ba90b1")
         for ref in re.findall(r"uses:\s*(actions/setup-python@\S+)", text):
             self.assertEqual(ref, "actions/setup-python@"
-                             "5fda3b95a4ea91299a34e894583c3862153e4b97")
+                             "6d4fd22b20465ccc0f7354476588e8df7c9ca0e0")
 
 
 class TestRunners(unittest.TestCase):
@@ -577,6 +577,80 @@ class TestReleaseWorkflow(unittest.TestCase):
         self.assertLess(notes, scan)
         self.assertLess(scan, create)
         self.assertIn("--verify-tag", job[create:])
+        # The release's text is the scanned notes, cut when GitHub would
+        # refuse them (backlog TJ-6400): made after the scan, from its file.
+        body = job.index('bash scripts/release-body.sh "$TAG" "$RUNNER_TEMP/notes.md" > "$RUNNER_TEMP/body.md"')
+        self.assertLess(scan, body)
+        self.assertLess(body, create)
+        self.assertIn('-F "$RUNNER_TEMP/body.md"', job[create:])
+        self.assertNotIn('-F "$RUNNER_TEMP/notes.md"', job)
+
+    def test_release_body_script(self):
+        # Backlog TJ-6400: GitHub refuses a release text of more than 125,000
+        # characters; v5.0.0's notes had 294,396 and its release was not made.
+        script = str(REPO / "scripts" / "release-body.sh")
+        with __import__("tempfile").TemporaryDirectory() as d:
+            notes = Path(d) / "notes.md"
+            env = {"PATH": os.environ["PATH"], "LC_ALL": "C.UTF-8"}
+
+            def run(text, *more, tag="v1.2.3", **extra):
+                notes.write_bytes(text.encode())
+                return subprocess.run(["bash", script, tag, str(notes), *more], capture_output=True,
+                                      env={**env, **extra})
+
+            # Notes GitHub takes: as they are, byte for byte.
+            short = "### Fixed\n\n- One.\n- Two: caf\u00e9.\n"
+            r = run(short)
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (0, short.encode(), b""))
+            # Longer ones: their start, in whole lines, then where the rest is.
+            entries = [f"- Entry {n}: " + "made-up words " * 70 for n in range(400)]
+            long = "### Fixed\n\n" + "\n".join(entries) + "\n"
+            self.assertGreater(len(long), 125000)
+            r = run(long)
+            out = r.stdout.decode()
+            self.assertEqual((r.returncode, r.stderr), (0, b""))
+            self.assertLessEqual(len(r.stdout), 120000)
+            self.assertGreater(len(r.stdout), 118000)
+            rest = ("These notes are cut here: GitHub takes 125,000 characters for a release, and v1.2.3's "
+                    "notes are longer. All of them are the `## v1.2.3` section of CHANGELOG.md.\n")
+            self.assertTrue(out.endswith("\n\n" + rest), out[-300:])
+            kept = out[:-len(rest) - 1]
+            self.assertTrue(long.startswith(kept))
+            self.assertTrue(kept.endswith("made-up words \n"))               # a whole entry, not a part of one
+            # On GitHub Actions the CHANGELOG is a link to the file at the tag.
+            r = run(long, GITHUB_SERVER_URL="https://github.com", GITHUB_REPOSITORY="taxjson/taxjson")
+            self.assertTrue(r.stdout.decode().endswith(
+                "the `## v1.2.3` section of [CHANGELOG.md](https://github.com/taxjson/taxjson/blob/v1.2.3/"
+                "CHANGELOG.md).\n"))
+            # Bytes are counted, so characters of more than one byte still fit, whole.
+            r = run("".join(f"- {n} " + "\u00e9" * 500 + "\n" for n in range(300)))
+            self.assertLessEqual(len(r.stdout), 120000)
+            self.assertLessEqual(len(r.stdout.decode()), 125000)
+            # Never cut inside a ``` block, and no heading left with nothing under it.
+            fenced = ("- Before.\n\n### Changed\n\n```\n" + "code\n" * 100 + "```\n\n- After.\n"
+                      + "- More. " * 200 + "\n")
+            r = run(fenced, "400")
+            out = r.stdout.decode()
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertTrue(out.startswith("- Before.\n\nThese notes are cut here"), out)
+            self.assertNotIn("```", out)
+            self.assertNotIn("### Changed", out)
+            r = run(fenced, "1000")                                           # the block fits: kept whole
+            out = r.stdout.decode()
+            self.assertEqual(out.count("```"), 2)
+            self.assertIn("```\n\n- After.\n\nThese notes are cut here", out)
+            # A first line longer than the room: the paragraph alone.
+            r = run("- " + "x" * 5000 + "\n- Two.\n", "1000")
+            self.assertTrue(r.stdout.decode().startswith("These notes are cut here"), r.stdout[:80])
+            self.assertEqual(r.stdout.count(b"\n"), 1)
+            # What it refuses, before anything is printed.
+            for args, why in ((("v1.2.3", str(Path(d) / "none.md")), "cannot read"),
+                              (("v1.2", str(notes)), "not a release tag"),
+                              (("v1.2.3](x)", str(notes)), "not a release tag"),
+                              (("v1.2.3", str(notes), "many"), "whole number"), (("v1.2.3",), "usage:")):
+                r = subprocess.run(["bash", script, *args], capture_output=True, text=True, env=env)
+                self.assertEqual((r.returncode, r.stdout), (2, ""), args)
+                self.assertIn(why, r.stderr)
 
     def test_release_notes_script(self):
         with __import__("tempfile").TemporaryDirectory() as d:

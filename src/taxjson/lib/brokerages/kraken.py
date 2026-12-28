@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional, Union
 
 from taxjson.parsers.protocol import UNBOOKED_PREFIX, Outcome, Row, builds
 from taxjson.lib.brokerages.base import (BaseBrokerage, BrokerageParseError,
-                                         carried_text, read_broker_text,
+                                         carried_text, instant_span, read_broker_text,
                                          row_cells, shown_name, unbooked_text)
 from taxjson.lib.brokerages.schema import QTY_ZERO
 from taxjson.lib.brokerages._crypto_common import (FIAT_CURRENCIES,
@@ -2663,6 +2663,10 @@ class KrakenBrokerage(BaseBrokerage):
         if st.kind != 'ledgers' or not rows:
             self._cash_events_from(list)
             return
+        # The time the events cover: the rows' first and last (TJ-5226).
+        self.cash_span = instant_span(
+            k[0] for k in (self._instant_key(str(row.get('time') or ''))
+                           for row, _line in rows) if k)
 
         def build() -> List[Dict[str, Any]]:
             global _KNOWN_ASSETS

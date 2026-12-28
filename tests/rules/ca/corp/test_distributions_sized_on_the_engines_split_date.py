@@ -326,13 +326,14 @@ class TestASplitOnlyAnotherAccountReports(unittest.TestCase):
 class TestTwoCopiesOfOneDateAtTwoTimes(unittest.TestCase):
     """cash's copy of a split is stamped 00:00 and margin's 20:25, both on
     2025-02-03; margin's 6 bought at 09:30 that day settle 2025-02-05. The
-    engine keeps cash's copy (the first taxable account's) and its time:
-    the purchase came after the split's moment, so its 6 are post-split
-    shares (CA-CORP-12; the settle lag, CA-DATE-14), and the pool holds 54.
-    The count, `tjs list --date` and the per-account split read margin's own
-    copy's time, took the 6 through the split, and gave margin 36 (backlog
-    TJ-6061). The run says both readings: which copy's time is read is not
-    decided (backlog TJ-6082)."""
+    engine keeps cash's copy (the first taxable account's), and each
+    account's trades read the settle-lag test at its own copy's time
+    (CA-CORP-12; the settle lag, CA-DATE-14): margin's 6 came before its
+    broker's split, 12 post-split shares, and the pool holds 60. The pool
+    read cash's 00:00 for margin's trade and held 54, where the count, `tjs
+    list --date` and the per-account split read margin's own copy (backlog
+    TJ-6061); which copy's time is read is margin's own (backlog TJ-6082),
+    so every view reads 36, whatever the accounts' names."""
 
     FILES = {"margin/a.tt": "BUYSELL 2024-10-01 09:30:00 ZZQ.TO 12 CAD 10 -120 0\n"
                             "BUYSELL 2025-02-03 09:30:00 ZZQ.TO 6 CAD 6 -36 0 settled=2025-02-05\n"
@@ -341,49 +342,49 @@ class TestTwoCopiesOfOneDateAtTwoTimes(unittest.TestCase):
                           "SPLIT 2025-02-03 00:00:00 ZZQ.TO ZZQ.TO 2\n"}
 
     @rule(R.CA_CORP_12, R.CA_DATE_14)
-    def test_every_view_takes_the_kept_copys_time(self):
+    def test_every_view_takes_the_accounts_own_copys_time(self):
         from _support.cli_inproc import inproc
         td, console = _run(self.FILES, WITH_CASH[1])
         with td:
-            # 12 x 2 + 6 = 30 and 12 x 2 = 24: the pool's 54 (it was 36 and 24)
+            # 12 x 2 + 6 x 2 = 36 and 12 x 2 = 24: the pool's 60 (it was 54:
+            # margin's 6 read at cash's 00:00)
             self.assertEqual(_adjust(td.name, "margin"),
-                             (3.0, "reinvested distribution (ACB up): 30 sh x 0.1/sh "
+                             (3.6, "reinvested distribution (ACB up): 36 sh x 0.1/sh "
                                    "per [[distributions]]"))
             self.assertEqual(_adjust(td.name, "cash")[0], 2.4)
-            # 276.00 + 5.40 = 281.40, by the shares each holds (it was 188.00
-            # and 125.33 of 282.00, 60 shares where the pool held 54)
-            self.assertEqual(_pool(td.name, "margin"), (30.0, 156.33))
-            self.assertEqual(_pool(td.name, "cash"), (24.0, 125.07))
+            # 276.00 + 6.00 = 282.00, by the shares each holds (it was 156.33
+            # and 125.07 of 281.40)
+            self.assertEqual(_pool(td.name, "margin"), (36.0, 169.2))
+            self.assertEqual(_pool(td.name, "cash"), (24.0, 112.8))
             self.assertNotIn("per-account split accounts for", console)
-            self.assertIn("warning: ATTENTION: split: ZZQ.TO x2 is booked on 2025-02-03 at "
-                          "00:00:00 (cash) and at 20:25:00 (margin): applied ONCE, at 00:00:00 "
-                          "(the copy kept)", console)
-            self.assertIn("margin's trade of 6 executed 2025-02-03 09:30:00, settling 2025-02-05: "
-                          "after it at 00:00:00 (6 units), before it at 20:25:00 (12 units)",
-                          console)
-            self.assertIn("Where a statement reads margin's purchase of 09:30:00 as 12 units, the "
-                          "books do not", console)
+            # nothing is read otherwise: no block (it said both readings)
+            self.assertNotIn("is booked on 2025-02-03", console)
             code, out, err = inproc(td.name, "list", "--date", "2025-06-30")
             self.assertEqual(code, 0, out + err)
             held = {ln.split()[0]: ln.split()[2] for ln in out.splitlines()
                     if " ZZQ.TO " in ln}
-            self.assertEqual(held, {"margin": "30", "cash": "24"})
-            self.assertIn("total book cost 281.40 CAD", out)
+            self.assertEqual(held, {"margin": "36", "cash": "24"})
+            self.assertIn("total book cost 282.00 CAD", out)
             code, out, err = inproc(td.name, "roc")
             self.assertEqual(code, 0, out + err)
-            self.assertIn("margin ADJUST 2025-06-30 23:59:58 ZZQ.TO CAD 3.00", out)
+            self.assertIn("margin ADJUST 2025-06-30 23:59:58 ZZQ.TO CAD 3.60", out)
 
     def test_one_block_for_one_event(self):
-        # A .tt file of cash's books the split at 20:25 too: cash's two
-        # copies and margin's are one event, said in one block (it said one
-        # for each copy at 20:25, each with margin's trade).
-        files = dict(self.FILES, **{"cash/d.tt": "SPLIT 2025-02-03 20:25:00 ZZQ.TO ZZQ.TO 2\n"})
-        td, console = _run(files, WITH_CASH[1])
+        # A .tt file of cash's books the split at 20:25 too, and joint, with no
+        # copy, buys 6 at 09:30 settling later: cash's two copies and margin's
+        # are one event, said in one block, with joint's trade, read at the
+        # kept copy's time (it said one for each copy at 20:25).
+        files = dict(self.FILES, **{
+            "cash/d.tt": "SPLIT 2025-02-03 20:25:00 ZZQ.TO ZZQ.TO 2\n",
+            "joint/j.tt": "BUYSELL 2024-10-01 09:30:00 ZZQ.TO 12 CAD 10 -120 0\n"
+                          "BUYSELL 2025-02-03 09:30:00 ZZQ.TO 6 CAD 6 -36 0 settled=2025-02-05\n"})
+        td, console = _run(files, dict(WITH_CASH[1], joint="taxable"))
         with td:
             self.assertEqual(console.count("is booked on 2025-02-03"), 1, console)
-            self.assertIn("is booked on 2025-02-03 at 00:00:00 (cash) and at 20:25:00 (cash and "
-                          "margin): applied ONCE, at 00:00:00 (the copy kept)", console)
-            self.assertEqual(console.count("margin's trade of 6 executed"), 1, console)
+            self.assertIn("is booked on 2025-02-03 at 00:00:00 (cash, the copy kept) and at "
+                          "20:25:00 (cash and margin): applied ONCE", console)
+            self.assertEqual(console.count("joint's trade of 6 executed"), 1, console)
+            self.assertNotIn("margin's trade of 6", console)
 
     def test_the_kept_copy_keeps_its_tt_line(self):
         # cash's copy (00:00, line 1 of c.tt) is kept, and stands for

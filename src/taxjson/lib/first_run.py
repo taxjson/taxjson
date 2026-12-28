@@ -39,6 +39,7 @@ from __future__ import annotations
 
 
 import json
+import re
 from datetime import date as _date, timedelta
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
@@ -876,12 +877,14 @@ def collect(root: Path, cfg: Dict[str, Any], *,
         # 2026-11-19): a key only when there is one, so a summary
         # without one keeps its bytes.
         **({"parser_warnings": pw}
-           if (pw := parser_warnings(cache, list(accounts))) else {}),
+           if (pw := parser_warnings(cache, list(accounts),
+                                     taxable=[n for n, a in accounts.items() if a.taxable]))
+           else {}),
     }
 
 
-def parser_warnings(cache: Path, accounts: Sequence[str]
-                    ) -> List[Dict[str, str]]:
+def parser_warnings(cache: Path, accounts: Sequence[str],
+                    taxable: Sequence[str] = ()) -> List[Dict[str, str]]:
     """The parsers' warnings marked for the end-of-run list (a booking
     the owner ruled is said, not refused: lib/out.END_OF_RUN_MARK), read
     back from each account's work/<account>_*.json.diag (not another
@@ -891,10 +894,16 @@ def parser_warnings(cache: Path, accounts: Sequence[str]
     accounts' and the files' order. Two accounts' exports of one name
     say one text: each account keeps its own (review round 1). A
     parser's warning otherwise reaches only the console mid-run, which
-    scrolls away, and its .diag."""
+    scrolls away, and its .diag. Then the account's Questrade split rows
+    read a second time (lib/questrade_split_readings `said`; `taxable`: the taxable
+    accounts, whose books carry one another's splits, and the only ones
+    said here, as `tjs sum` and the JSON advisory; TJ-5947), each
+    `split: <headline>`."""
     from taxjson.lib.out import END_OF_RUN_MARK
+    from taxjson.lib.questrade_split_readings import said
     head = _MARKED + END_OF_RUN_MARK
     found: List[Dict[str, str]] = []
+    split_said = said(cache, [a for a in accounts if a in taxable], taxable)
     for acct in accounts:
         others = [a for a in accounts if a != acct
                   and a.startswith(f"{acct}_")]
@@ -921,7 +930,9 @@ def parser_warnings(cache: Path, accounts: Sequence[str]
         for ln in lines:
             if ln.startswith(head) and not any(
                     f["text"] == ln[len(head):] for f in found):
-                found.append({"account": acct, "text": ln[len(head):]})
+                text = ln[len(head):]
+                found.append({"account": _loss_account(text, accounts) or acct,
+                              "text": text})
         # The run's own end-of-run lines for the account: a cost row on a
         # listing no dated row shows held (pipeline/stages
         # `_flag_undated_listings`, lib/stage_msg.UNDATED_LISTING_GAIN).
@@ -934,7 +945,80 @@ def parser_warnings(cache: Path, accounts: Sequence[str]
             it = {"account": acct, "text": ln[len(_MARKED):]}
             if ln.startswith(_MARKED + _UNDATED_TOPIC) and it not in found:
                 found.append(it)
+        found += [{"account": acct, "text": SPLIT_TOPIC + h}
+                  for a, h, _d in split_said if a == acct]
     return found
+
+
+# The Canadian engine's Warning where a loss's call series reads another way
+# (engine/ca/call_reading `CALL_SERIES_TOPIC`; TJ-6246): its topic, and the
+# sale its first line ends with, `... : <symbol> loss of <date> (<account>).`
+_CALL_SERIES_TOPIC = "call series: "
+_CALL_SERIES_SALE = re.compile(r": \S+ loss of \d{4}-\d{2}-\d{2} \(([^()]+)\)\.$")
+
+
+def _loss_account(text: str, accounts: Sequence[str]) -> str:
+    """The account of the loss a call series line names, where it is one of
+    `accounts` ('' otherwise): the pass across the accounts mirrors its lines
+    beside each account, and the list files each under its loss's."""
+    m = _CALL_SERIES_SALE.search(text) if text.startswith(_CALL_SERIES_TOPIC) else None
+    return m.group(1) if m and m.group(1) in accounts else ""
+
+
+def _call_series_concise(ws: Sequence[Dict[str, str]]) -> List[Tuple[str, str]]:
+    """The call series lines of the losses in the one-line list: one line
+    for them all, their accounts in front, naming the command that lists
+    each (TJ-6246); every loss's own line is the console's mid-run, the
+    .diag's and `tjs run --details`'."""
+    from taxjson.lib.out import shown_topic
+    if not ws:
+        return []
+    accts = ", ".join(dict.fromkeys(w["account"] for w in ws))
+    n = len(ws)
+    return [("Warning", f"[{accts}] " + shown_topic(
+        f"{_CALL_SERIES_TOPIC}{n} superficial {'loss' if n == 1 else 'losses'} read another way — "
+        "`tjs sum --details`"))]
+
+
+def _gives_way(item: Tuple[str, str]) -> bool:
+    """A call series line of the one-line list (_call_series_concise, or the
+    check's own fault): it gives way to the list's other lines when they
+    fill CONCISE_BUDGET (_fold), never folding one of them away."""
+    return bool(re.match(r"\[[^\]]*\] Call series: ", item[1]))
+
+
+# The topic of a Questrade split row read a second time (lib/questrade_split_readings
+# `said`; TJ-5947), and its entry's after the account in the one-line list
+# (`_split_fit`).
+SPLIT_TOPIC = "split: "
+_SPLIT_ITEM = "Split: "
+
+
+def _split_fit(found: Sequence[Tuple[str, str]], width_: int, room: int) -> List[Tuple[str, str]]:
+    """The Questrade split-row check's entries of the closing block's
+    one-line list (`found`: (account, `split: <headline>`), the taxable
+    accounts' findings, parser_warnings) in the `room` lines the base's own
+    and the other checks' leave (`_checks_fit`): each headline, `[<account>]
+    Split: ...`, where every one is one line at `width_` (`_one_line`; any
+    at 0) and they fit; else one line counting them, its accounts named
+    while they fit, else counted, then the command goes; else none. The
+    whole headlines stay in `tjs run --details`, `tjs sum` and `tjs
+    form-export` (TJ-5947)."""
+    from taxjson.lib.out import shown_topic
+    if not found or room < 1:
+        return []
+    heads = [_one_line([f"[{a}] {shown_topic(t)}"], width_) for a, t in found]
+    if None not in heads and len(heads) <= room:
+        return [("Warning", str(h)) for h in heads]
+    accts = list(dict.fromkeys(a for a, _t in found))
+    n = len(found)
+    noun = f"{_SPLIT_ITEM}{n} {'split' if n == 1 else 'splits'} to check"
+    forms = [f"[{', '.join(accts)}] {noun} — `tjs run --details`", f"[{', '.join(accts)}] {noun}"]
+    if len(accts) > 1:
+        forms += [f"[{len(accts)} accounts] {noun} — `tjs run --details`",
+                  f"[{len(accts)} accounts] {noun}"]
+    count = _one_line(forms + [f"{noun} — `tjs run --details`", noun], width_)
+    return [("Warning", count)] if count is not None else []
 
 
 # The run's `undated listing` lines (lib/stage_msg.UNDATED_LISTING_GAIN):
@@ -976,20 +1060,183 @@ def _undated_concise(texts: List[str]) -> List[Tuple[str, str]]:
                     + " — the remedy: `tjs run --details`")]
 
 
+# The pass across accounts' `assignment delivery` lines (engine/ca/
+# assign_check, TJ-3223): their topic, and how many the one-line list
+# names by their headline before a line counts the rest.
+_ASSIGN_TOPIC = "assignment delivery: "
+_ASSIGN_SHOWN = 3
+
+
+def _assignment_fit(base: Sequence[Tuple[str, str]], texts: List[str],
+                    budget: Optional[int] = None, width_: int = 0, *,
+                    room: Optional[int] = None) -> List[Tuple[str, str]]:
+    """The check's lines (`texts`) the closing block's one-line list may
+    add after the lines `base` (the base's, already folded, `_fold`), in
+    `budget` lines with the closing line (CONCISE_BUDGET): its headlines (`_assignment_items`) where
+    they fit; else its one count line; else none, the whole text on the
+    console mid-run, in the pass's .diag and under --details. Each line is
+    one line at `width_` (`_assignment_line`; any at 0) or not offered.
+    `room`: the lines left instead, where the caller counts them in text
+    lines at the width, after the other check's (`_checks_fit`). So no line of the base ever folds for them
+    (TJ-3223)."""
+    from taxjson.lib.out import shown_topic, split_message
+    if not texts:
+        return []
+    if room is None:
+        room = (CONCISE_BUDGET if budget is None else budget) - 1 - len(base)
+    heads = [split_message(shown_topic(t))[0] for t in texts]
+    n, more = len(heads), len(heads) - _ASSIGN_SHOWN
+    shown = [_assignment_line(h, width_) for h in heads[:_ASSIGN_SHOWN]]
+    if more > 0:
+        shown.append(_one_line([
+            f"Assignment delivery: {n} underlyings give other figures read the other way, "
+            f"{more} more than shown",
+            f"Assignment delivery: {n} underlyings give other figures, {more} more than shown",
+            f"Assignment delivery: {more} more underlyings give other figures"], width_))
+    if None not in shown and len(shown) <= room:
+        return [("Warning", str(h)) for h in shown]
+    who = f"Assignment delivery: {_n(n, 'underlying gives', 'underlyings give')} other figures"
+    count = _one_line([f"{who} read the other way — `tjs run --details`",
+                       f"{who} read the other way", who], width_)
+    return [("Warning", count)] if room >= 1 and count is not None else []
+
+
+def _assignment_line(head: str, width_: int) -> Optional[str]:
+    """An `assignment delivery` headline as one line at `width_`: whole;
+    else its underlying and accounts with no figure; else its underlying
+    alone (a headline may name no account: a long name, several accounts
+    or large figures); else None. Only the check that could not run says
+    that the figures are not compared."""
+    from taxjson.lib.readiness import ASSIGNMENT_NOT_COMPARED
+    forms = [head]
+    m = re.match(r"(Assignment delivery: )(\S+?)(?: in (.+?))?: ", head)
+    if ASSIGNMENT_NOT_COMPARED in head or not m:
+        forms += ["Assignment delivery: the figures are not compared — `tjs run --details`",
+                  "Assignment delivery: the figures are not compared"]
+    else:
+        topic, under, accts = m.groups()
+        if accts:
+            forms.append(f"{topic}{under} in {accts}: other figures read the other way")
+        forms.append(f"{topic}{under}: other figures read the other way")
+    return _one_line(forms, width_)
+
+
+# A closing entry's label (`Warning: `), counted in its width.
+_ENTRY_LABEL = len("Warning: ")
+
+
+def _one_line(forms: Sequence[str], width_: int) -> Optional[str]:
+    """The first of `forms` (longest first) that is one line at `width_`
+    after its `Warning: ` label (the first at width 0); None where none is:
+    a check's closing entry is one line or not offered."""
+    for f in forms:
+        if width_ <= 0 or _ENTRY_LABEL + len(f) <= width_:
+            return f
+    return None
+
+
+def _call_series_line(text: str, width_: int) -> Optional[str]:
+    """A call series entry of the one-line list (`_call_series_concise`'s
+    line, or the check's own fault) as one line at `width_`: its accounts
+    named while they fit, else counted, else left off; then the command or
+    the fault's detail goes; else None (TJ-6246)."""
+    from taxjson.lib.readiness import CALL_SERIES_FAILED
+    m = re.match(r"\[([^\]]*)\] (Call series: )(.*)$", text)
+    if not m:
+        return _one_line([text], width_)
+    accts, topic, rest = m.groups()
+    k = len(accts.split(", "))
+    fault = rest.startswith(CALL_SERIES_FAILED)
+    short = (f"{CALL_SERIES_FAILED} — `tjs run --details`" if fault
+             else rest.split(" — ")[0])
+    named = [f"[{accts}] {topic}{rest}", f"[{accts}] {topic}{short}"]
+    counted = [f"[{k} accounts] {topic}{rest}", f"[{k} accounts] {topic}{short}"] if k > 1 else []
+    bare = [f"{topic}{short}"] + ([f"{topic}{CALL_SERIES_FAILED}", f"{topic}the check could not run"]
+                                  if fault else [])
+    return _one_line(named + counted + bare, width_)
+
+
+def _checks_fit(used: int, calls: Sequence[Tuple[str, str]], assign: List[str],
+                width_: int = 0, budget: Optional[int] = None,
+                splits: Sequence[Tuple[str, str]] = (), readings: Sequence[Tuple[str, str]] = (),
+                one: Any = None) -> List[Tuple[str, str]]:
+    """The closing block's lines of the four checks of another reading,
+    after the base's own: together in the room the base leaves under
+    `budget` (CONCISE_BUDGET, docs/output-style.md's cap), `used` the text
+    lines its own entries (already folded, `_fold`) and the closing line
+    take at the width (render_blocks), so the checks never fold, replace or
+    reorder a base line nor take the block past the cap; each is one line at
+    `width_` (the longest form at 0). The call series' entries first
+    (`calls`: `_call_series_concise`'s line, or its fault;
+    `_call_series_line`, else none), then the assignment check's in what is
+    left (`_assignment_fit`: its headlines, else its count line, else none),
+    then the Questrade split-row check's in what those leave (`splits`:
+    (account, text) of the taxable accounts' findings; `_split_fit`: its
+    headlines, else its count line, else none): each check takes what it
+    can of what the ones before it leave, so the assignment check's
+    headlines can leave the split-row check no line (TJ-6340). The whole
+    texts of the first two stay on the console mid-run, in the .diag and
+    under --details; the split-row check's are under `tjs run --details`,
+    in `tjs sum` and in the JSON (TJ-6246, TJ-3223, TJ-5947). Last, the
+    split readings' line in what is left (`readings`, `_readings_fit`: one
+    text line at render_blocks' own wrap `one`, TJ-6145), the first to go."""
+    room = (CONCISE_BUDGET if budget is None else budget) - used
+    out: List[Tuple[str, str]] = []
+    for kind, text in calls:
+        line = _call_series_line(text, width_)
+        if line is not None and len(out) < room:
+            out.append((kind, line))
+    out += _assignment_fit((), assign, budget, width_, room=room - len(out))
+    out += _split_fit(splits, width_, room - len(out))
+    return out + _readings_fit(room - len(out), readings, one)
+
+
+def _assignment_items(texts: List[str], concise: bool) -> List[Tuple[str, str]]:
+    """The `assignment delivery` lines in the list, with no account in front
+    (each names its own): `concise`, each line's headline alone (up to
+    _ASSIGN_SHOWN; more: those three and one line counting them all, the
+    whole text on the console mid-run and under --details); else each
+    whole."""
+    from taxjson.lib.out import shown_topic, split_message
+    if not concise:
+        return [("Warning", shown_topic(t)) for t in texts]
+    heads = [split_message(shown_topic(t))[0] for t in texts]
+    if len(heads) <= _ASSIGN_SHOWN:
+        return [("Warning", h) for h in heads]
+    return [("Warning", h) for h in heads[:_ASSIGN_SHOWN]] + [
+        ("Warning", f"Assignment delivery: {len(heads)} underlyings give other figures read "
+         f"the other way, {len(heads) - _ASSIGN_SHOWN} more than shown")]
+
+
 def _parser_items(doc: Dict[str, Any], concise: bool = False
                   ) -> List[Tuple[str, str]]:
     """The marked parser warnings (parser_warnings) as the list shows
     them: one `Warning:` each, its account in front (`[margin] `, as the
     .sum names another account's message) and its text as the run's
-    console shows it. `concise`: the run's `undated listing` lines in
-    their short form (_undated_concise), after the others."""
+    console shows it. `concise`: the losses' call series lines as one
+    (_call_series_concise), the run's `undated listing` lines in their
+    short form (_undated_concise), after the others, and the pass across
+    accounts' `assignment delivery` lines and the Questrade split-row
+    check's left to render_blocks, after the base's folded lines
+    (`_checks_fit`); else the assignment lines last, whole
+    (_assignment_items), and each split line in its place."""
     from taxjson.lib.out import shown_topic
     ws = doc.get("parser_warnings") or []
     short = [w["text"] for w in ws
              if concise and w["text"].startswith(_UNDATED_TOPIC)]
-    return [("Warning", f"[{w['account']}] {shown_topic(w['text'])}")
-            for w in ws if w["text"] not in short] + (
-                _undated_concise(short) if short else [])
+    assign = [w["text"] for w in ws if w["text"].startswith(_ASSIGN_TOPIC)]
+    # (concise: the losses' call series lines are one, in the first one's place)
+    calls = [w for w in ws if concise and w["text"].startswith(_CALL_SERIES_TOPIC)
+             and _CALL_SERIES_SALE.search(w["text"])]
+    items: List[Tuple[str, str]] = []
+    for w in ws:
+        if w in calls:
+            items += _call_series_concise(calls) if w is calls[0] else []
+        elif w["text"] not in short and w["text"] not in assign and not (
+                concise and w["text"].startswith(SPLIT_TOPIC)):
+            items.append(("Warning", f"[{w['account']}] {shown_topic(w['text'])}"))
+    return items + (_undated_concise(short) if short else []) + (
+        _assignment_items(assign, concise) if assign and not concise else [])
 
 
 def _booked_twice(root: Path) -> List[str]:
@@ -1296,8 +1543,12 @@ def _heading(doc: Dict[str, Any]) -> List[str]:
     """The closing list's heading, naming the step of
     docs/getting-started.md its lines belong to: step 6 (check against
     the broker) when they are only the holdings ones (the accounts with
-    no holdings file, the files `tjs sanity` compares), else step 5."""
-    step = 6 if is_clean(dict(doc, unchecked_accounts=[])) else 5
+    no holdings file, the files `tjs sanity` compares) or the Questrade
+    split-row check's (also to check against the broker's statement;
+    TJ-5947), else step 5."""
+    step = 6 if is_clean(dict(doc, unchecked_accounts=[], parser_warnings=[
+        x for x in doc.get("parser_warnings") or []
+        if not str(x.get("text", "")).startswith(SPLIT_TOPIC)])) else 5
     return [f"==> Before you trust these numbers "
             f"(docs/getting-started.md, step {step})"]
 
@@ -1307,9 +1558,13 @@ def concise_items(doc: Dict[str, Any],
                   holdings: Sequence[str] = ()) -> List[Tuple[str, str]]:
     """Each finding as (kind, one line naming the command with the
     detail): the default view of the run's closing block. Every warning
-    class render_blocks says is here; the explanation is in --details.
-    `width_`: the console's, for the item that shortens itself to one
-    line (the rows at an unknown cost)."""
+    class render_blocks says is here but the pass across accounts'
+    `assignment delivery` lines and the Questrade split-row check's;
+    render_blocks adds those, and the call series line here
+    (`_gives_way`), after the fold of the others (`_checks_fit`); the
+    explanation is in --details. `width_`: the
+    console's, for the item that shortens itself to one line (the rows at
+    an unknown cost)."""
     items: List[Tuple[str, str]] = []
     tw = doc.get("booked_twice") or []
     if tw:
@@ -1393,6 +1648,9 @@ def _fold(items: List[Tuple[str, str]]) -> List[Tuple[str, str]]:
     room = CONCISE_BUDGET - 1
     if len(items) <= room:
         return items
+    if any(_gives_way(i) for i in items):
+        # (no room for the call series line: it gives way, the others as without it; TJ-6328)
+        return _fold([i for i in items if not _gives_way(i)])
     warns = [i for i in items if i[0] == "Warning"]
     kept = [i for i in items if i[1] == HOLDINGS_TO_COMPARE]
     infos = [i for i in items
@@ -1402,6 +1660,32 @@ def _fold(items: List[Tuple[str, str]]) -> List[Tuple[str, str]]:
     return warns + kept + infos[:keep] + (
         [("Info", f"{len(rest)} more check(s) not yet made — "
                   f"`tjs checklist --run`")] if rest else [])
+
+
+def _quiet_and_readings(doc: Dict[str, Any], concise: bool, details_hint: bool,
+                        holdings: Sequence[str]) -> Tuple[bool, List[Tuple[str, str]]]:
+    """render_blocks' block is quiet (none) where the doc is clean, unless
+    the split readings (lib/split_readings `closing_items`, TJ-6145) have a
+    line for it."""
+    from taxjson.lib.split_readings import closing_items
+    return (is_clean(doc) and not holdings and not (concise and details_hint),
+            closing_items(doc.get("split_readings"), details=not concise))
+
+
+def _readings_fit(room: int, other: Sequence[Tuple[str, str]], one: Any) -> List[Tuple[str, str]]:
+    """The check's closing lines (lib/split_readings `closing_items`) the
+    concise block keeps after the base's own and the other checks'
+    (`_checks_fit`): each only where it is one text line at the width
+    (`one`, render_blocks' own wrap) and the block, counted in text lines
+    as render_blocks prints them, stays within CONCISE_BUDGET (`room`, the
+    lines left; docs/output-style.md's cap), so the check never folds or
+    replaces a base line nor takes the block past the cap; else none: the
+    run's console said each finding, and --details lists them (TJ-6145)."""
+    fit: List[Tuple[str, str]] = []
+    for kind, it in other:
+        if len(fit) < room and len(one(f"{kind}: {it}")) == 1:
+            fit.append((kind, it))
+    return fit
 
 
 def render_blocks(doc: Dict[str, Any], *,
@@ -1419,13 +1703,15 @@ def render_blocks(doc: Dict[str, Any], *,
     `tjs run --details` when `details_hint`. `holdings`: where the
     project's holdings files are (holdings_dir.where_used), for the line
     naming `tjs sanity`; worked out by the caller, never stored."""
-    if is_clean(doc) and not holdings and not (concise and details_hint):
+    quiet, other = _quiet_and_readings(doc, concise, details_hint, holdings)
+    if quiet and not other:
         return []
     from taxjson.lib import out
     if concise:
         w = out.width() if width_ is None else width_
         heading = _heading(doc)
-        items = _fold(concise_items(doc, w, holdings))
+        every = concise_items(doc, w, holdings)
+        items = _fold([i for i in every if not _gives_way(i)])
         closing = ("Info: Then `tjs checklist --run` (the next step); "
                    "each message's detail: `tjs run --details`"
                    if details_hint else
@@ -1435,11 +1721,18 @@ def render_blocks(doc: Dict[str, Any], *,
         def _one(text: str) -> List[str]:
             if 0 < w < len(text):
                 # Still too long: the names go (the command lists them).
-                import re as _re
-                text = _re.sub(r" \([^()]*\)(?= — )", "", text, count=1)
+                text = re.sub(r" \([^()]*\)(?= — )", "", text, count=1)
             return out.wrap(text, w, "", "" if w > 0 else "  ")
-        return (([heading] if items else [])
-                + [_one(f"{kind}: {it}") for kind, it in items] + [_one(closing)])
+        # (the four checks' lines after the base's own, in the text lines
+        # those and the closing line leave at the width: `_checks_fit`)
+        used = sum(len(_one(f"{kind}: {it}")) for kind, it in items) + len(_one(closing))
+        ws = doc.get("parser_warnings") or []
+        items += _checks_fit(used, [i for i in every if _gives_way(i)],
+                             [t["text"] for t in ws if t["text"].startswith(_ASSIGN_TOPIC)], w,
+                             splits=[(t["account"], t["text"]) for t in ws
+                                     if t["text"].startswith(SPLIT_TOPIC)], readings=other, one=_one)
+        return [] if quiet and not items else (
+            ([heading] if items else []) + [_one(f"{kind}: {it}") for kind, it in items] + [_one(closing)])
     yr = doc.get("year")
     items: List[Tuple[str, str]] = []
     for tw in doc.get("booked_twice") or []:
@@ -1535,7 +1828,7 @@ def render_blocks(doc: Dict[str, Any], *,
                      f"paid income in {yr} that the books do not hold (a "
                      f"holding with no purchase in your files?): "
                      f"{_names(inc)}. Run `tjs sanity`."))
-    items += _parser_items(doc)
+    items += _parser_items(doc) + other
     w = out.width() if width_ is None else width_
     hang = "" if w > 0 else "  "
     blocks = [_heading(doc)]

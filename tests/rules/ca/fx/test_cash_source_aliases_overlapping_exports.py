@@ -137,8 +137,6 @@ class TestCashSourceAliases(unittest.TestCase):
 
     def test_distinct_ids_and_different_content_never_take_each_others_rows(self):
         controls = [_move("other.csv", 2, "CB-B"),
-                    _move("other.csv", 2, amount=120),
-                    _move("other.csv", 2, desc="other deposit"),
                     dict(_move("other.csv", 2), book="other/coinbase"),
                     dict(_move("other.csv", 2), kind="FLOW")]
         for other in controls:
@@ -148,6 +146,16 @@ class TestCashSourceAliases(unittest.TestCase):
                 self.assertEqual(len(kept), 2)
                 self.assertIsNot(self._owner(kept, "new.csv:2"),
                                  self._owner(kept, "other.csv:2"))
+        # An ID-less row of another content (amount, description) on the
+        # identified row's day, each export lacking the other's row: one
+        # row restated or two events, refused naming both (TJ-5226; both
+        # were kept, 200 or 220 for what may be one deposit).
+        for other in (_move("other.csv", 2, amount=120),
+                      _move("other.csv", 2, desc="other deposit")):
+            with self.subTest(other=other):
+                with self.assertRaises(CE.CashIdConflict) as cm:
+                    CE.dedup_across_files([_move("new.csv", 2, "CB-A"), other])
+                self.assertIn("other.csv:2, a row with no broker's id", str(cm.exception))
 
     def test_idless_overlap_keeps_multiplicity_and_file_tiebreak(self):
         events = [_move("a.csv", 2), _move("z.csv", 2), _move("z.csv", 3)]

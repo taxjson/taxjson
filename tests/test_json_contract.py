@@ -164,6 +164,8 @@ NOT_JSON_OUTPUT = {
     ("src/taxjson/bin/taxjson_gains.py", "_main"): "the cost timeline (--cost-timeline)",
     ("src/taxjson/bin/taxjson_merge.py", "main"): "a stage's book on stdout",
     ("src/taxjson/bin/taxjson_merge2.py", "main"): "a stage's book on stdout",
+    ("src/taxjson/bin/taxjson_merge2.py", "_say_questrade_split_readings"):
+        "the split-row check's fault, work/<account>_split_findings.state",
     ("src/taxjson/bin/taxjson_redact.py", "redact_record_paths"): "a redacted value in the copy of a JSON file",
     ("src/taxjson/bin/taxjson_sort.py", "main"): "a stage's book on stdout",
     ("src/taxjson/bin/taxjson_ticker_map.py", "main"): "a stage's book on stdout",

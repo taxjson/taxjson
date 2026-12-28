@@ -289,7 +289,9 @@ class TestDeliveredFractionKept(unittest.TestCase):
                                msg=log)
 
     def test_dust_on_whole_shares_still_snaps(self):
-        ev = s861_spinoff(100.0026)
+        # Dust a journal left behind (it moved 100 on): a delivered
+        # 100.0026 with no journal is kept (TJ-5537).
+        ev = dataclasses.replace(s861_spinoff(100.0026), journal_qty=100.0)
         q, _v, frac = CA._snap_received(ev, 100.0026, 500.0)
         self.assertEqual(q, 100.0)
         self.assertAlmostEqual(frac, 0.0026)

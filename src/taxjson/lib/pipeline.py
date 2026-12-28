@@ -1471,6 +1471,13 @@ class GainsRequest:
     # the words only the books together show are that walk's (TJ-5973,
     # TJ-5970; both countries).
     pooled_elsewhere: bool = False
+    # The books are the taxable accounts' together, `tjs run`'s pass across
+    # the accounts, the one filed (taxjson-gains --pass-across-accounts, an
+    # internal flag): Canada's engine also says there where a call series reads
+    # another way (engine/ca/call_reading, TJ-6246), and the check of the other
+    # reading of an option assignment's delivery is said by this walk alone
+    # (`_say_assignment_readings`; TJ-3223). No figure moves.
+    across_accounts: bool = False
     tax_date: Optional[str] = None            # None → country-aware default
     incomplete_history: Optional[Path] = None
     # The books are a native-currency view (taxjson-gains --native-books).
@@ -1906,6 +1913,9 @@ def engine_options(req: GainsRequest) -> Dict[str, Any]:
         extra['option_buyback_loss_superficial'] = \
             req.option_buyback_loss_superficial
         extra['option_grant_basis'] = req.effective_tax_date()
+        if req.across_accounts:
+            # The pass filed: the other reading of a call series is its own (TJ-6246).
+            extra['across_accounts'] = True
     # The pools (Canada) or lots (US) at the end of the year too
     # (inventory_year_end: backlog TJ-0282, TJ-0284).
     if req.year:
@@ -1931,6 +1941,7 @@ def engine_options(req: GainsRequest) -> Dict[str, Any]:
 _REQUEST_FLAGS: Tuple[Tuple[str, str], ...] = (
     ('year', 'year'), ('taxable', 'taxable'),
     ('registered_book', 'registered_book'), ('pooled_elsewhere', 'pooled_elsewhere'),
+    ('across_accounts', 'pass_across_accounts'),
     ('tax_date', 'tax_date'),
     ('incomplete_history', 'incomplete_history'),
     ('native_books', 'native_books'), ('trace', 'full_traces'),
@@ -1946,7 +1957,8 @@ _REQUEST_FLAGS: Tuple[Tuple[str, str], ...] = (
     ('cost_timeline', 'cost_timeline'), ('lots_at', 'lots_at'),
 )
 _REQUEST_BOOLS = frozenset({
-    'taxable', 'registered_book', 'pooled_elsewhere', 'native_books', 'trace', 'no_wash',
+    'taxable', 'registered_book', 'pooled_elsewhere', 'across_accounts', 'native_books', 'trace',
+    'no_wash',
     'option_buyback_loss_superficial', 'spot_crypto',
     'transfers_as_acquisitions', 'cost_timeline'})
 _REQUEST_TUPLES = frozenset({
@@ -1961,7 +1973,7 @@ _REQUEST_TUPLES = frozenset({
 # (tests/features/run/test_engine_request_one_builder.py).
 OUTPUT_ONLY_KEYWORDS = frozenset({
     'trace', 'year_end', 'year_end_basis', 'cost_timeline', 'lots_at',
-    'lots_at_basis', 'pooled_elsewhere'})
+    'lots_at_basis', 'pooled_elsewhere', 'across_accounts'})
 
 
 def engine_request(args: Any = None, /, **named: Any) -> GainsRequest:
@@ -2224,6 +2236,7 @@ def _gains_with_stock_dividend_lines(rules, sd_lines, transactions, order_reques
         results = rules.compute_gains(transactions, **kw)
         from taxjson.lib.untimed_trade_order import warn_order_sensitivity
         warn_order_sensitivity(rules, transactions, results, order_request, kw)
+        _say_assignment_readings(rules, transactions, results, order_request, kw)
         return results
     import contextlib
     import io
@@ -2244,7 +2257,54 @@ def _gains_with_stock_dividend_lines(rules, sd_lines, transactions, order_reques
             emit_line(held.getvalue().rstrip("\n"))
     from taxjson.lib.untimed_trade_order import warn_order_sensitivity
     warn_order_sensitivity(rules, transactions, results, order_request, kw)
+    _say_assignment_readings(rules, transactions, results, order_request, kw)
     return results
+
+
+def _say_assignment_readings(rules, transactions, results, req, kw) -> None:
+    """Where the other reading of an option assignment's delivery (the trades of
+    its account at its strike from 3 days before to 7 after it, shared by
+    shares) gives another figure than the books, say both, one line an
+    underlying (CA-OPT-08; engine/ca/assign_check, TJ-3223): in the pass across
+    the taxable accounts alone (`req.across_accounts`), in Canada, not for a
+    coin book. The books are complete before it starts and it moves none of
+    their figures; a fault of the check's own is one line (`assignment_check_fault_line`),
+    never the run's end."""
+    from taxjson.lib.country import is_canada
+    if req is None or not req.across_accounts or req.spot_crypto or not is_canada(req.country):
+        return
+    try:
+        lines = rules.assignment_reading_lines(transactions, results, kw,
+                                               req.effective_tax_date())
+    # Any fault of the check or of the replays it walks (taxjson's own error
+    # classes, a MemoryError among them), and only theirs: the books are
+    # computed before the try. The second reading must never stop or change
+    # the books, so its fault is one line; KeyboardInterrupt and SystemExit
+    # still end the run.
+    except Exception as e:  # noqa: BLE001 - the second reading must never stop or change the books
+        lines = [assignment_check_fault_line(e)]
+    for line in lines:
+        emit_line(line)
+
+
+def assignment_check_fault_line(e: BaseException) -> str:
+    """Text (i): the check of the other reading could not run. Names the
+    exception's type and the last place of taxjson's code it passed, never its
+    message (it can hold a row's figures)."""
+    import traceback
+    import taxjson
+    from taxjson.lib.out import END_OF_RUN_MARK
+    from taxjson.lib.readiness import ASSIGNMENT_NOT_COMPARED
+    package = Path(taxjson.__file__).resolve().parent
+    where = ""
+    for frame in reversed(traceback.extract_tb(e.__traceback__)):
+        path = Path(frame.filename).resolve()
+        if package in path.parents:
+            where = f" at {path.relative_to(package.parent).as_posix()}:{frame.lineno}"
+            break
+    return (f"warning: ATTENTION: {END_OF_RUN_MARK}assignment delivery: the check of the other "
+            f"reading could not run, {ASSIGNMENT_NOT_COMPARED}. A fault in taxjson "
+            f"({type(e).__name__}{where}): please report it; the books are as computed (CA-OPT-08).")
 
 
 class EngineWalk(NamedTuple):

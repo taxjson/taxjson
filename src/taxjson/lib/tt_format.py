@@ -2955,14 +2955,15 @@ def withholding_mark_problems(rows: List[Any]) -> List[Tuple[Any, str]]:
     return out
 
 
-def tt_row_place(tx: Any) -> Optional[str]:
+def tt_row_place(tx: Any, folder: bool = False) -> Optional[str]:
     """Where a row read from a .tt line is, as a person finds it: `<file>:<line>`, the
     file's name as the row's `source` shows it (backlog TJ-5971). From the loader's mark
     (lib/tx_load `_mark_tt_lines`: each converted .tt file whose line map names the row's
     id, with its line), the one that is the row's own file (lib/brokerages/base
     `source_identity` of its name and key against the row's `source` and `source_key`): a
     row of another file with the same content is not that line. None for a row no .tt line
-    holds."""
+    holds. `folder`: the file's folder in front (`margin/<file>:<line>`), where several
+    accounts' files may share a name (engine/ca/assign_check, TJ-3223)."""
     from taxjson.lib.brokerages.base import shown_name, source_identity, source_key
     from taxjson.lib.tx_load import TT_LINES_MARK
     hits = getattr(tx, TT_LINES_MARK, None)
@@ -2972,7 +2973,8 @@ def tt_row_place(tx: Any) -> Optional[str]:
     mine = source_identity(src, getattr(tx, "source_key", ""))
     for path, line in hits:
         if source_identity(shown_name(path), source_key(path)) == mine:
-            return f"{src}:{line}"
+            parent = Path(path).parent.name if folder else ""
+            return f"{parent}/{src}:{line}" if parent else f"{src}:{line}"
     return None
 
 def _json_book_rows(input_path: Path) -> list:

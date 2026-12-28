@@ -15,7 +15,7 @@ from taxjson.parsers.toolbox.money import money_close
 from taxjson.parsers.toolbox.staking import reward_value, valued_reward_legs
 from taxjson.model import money as M
 from taxjson.lib.brokerages.base import (BaseBrokerage, carried_text,
-                                         read_broker_text,
+                                         instant_span, read_broker_text,
                                          shown_name, unbooked_text,
                                          zero_units_refusal)
 from taxjson.lib.brokerages._crypto_common import (FIAT_CURRENCIES,
@@ -863,8 +863,11 @@ class CoinbaseBrokerage(BaseBrokerage):
                 f"{', '.join(assets[:8])}) move coins or cash: NOT in the "
                 f"books (each its UNBOOKED line).")
         # The rows' instants are the build's: `_ts` records none for the
-        # cash rows read again here.
+        # cash rows read again here. The first and last of them and of the
+        # cash rows: the time the file's cash events cover (TJ-5226).
         st.row_start = None
+        self.cash_span = instant_span([*self.instant_of_line.values(),
+                                       *self._cash_row_instants()])
         self._cash_events_from(self._cash_events_of_rows)
         return transactions
 
@@ -1302,6 +1305,15 @@ class CoinbaseBrokerage(BaseBrokerage):
         for r in self._cash_rows:
             out.extend(self._cash_events_of_row(r, cash_coins))
         return out
+
+    def _cash_row_instants(self) -> List[Optional[datetime]]:
+        """The UTC instant of each row noted for the cash events (`_ts`
+        records none of a row the build books nothing of: a Deposit), None
+        where its stamp does not read (the build said so)."""
+        st = self._cb
+        return [self.parse_date(str(self._col(r.cells, st.header_map, 'timestamp') or '')
+                                .replace(' UTC', ''), "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%SZ")
+                for r in self._cash_rows]
 
     def _cash_events_of_row(self, r, cash_coins) -> List[Dict[str, Any]]:
         """The cash events of one row noted, each with the row's ID: a

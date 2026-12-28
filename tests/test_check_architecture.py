@@ -1417,6 +1417,18 @@ class TestPipefailHead(unittest.TestCase):
         )) + "\n"
         self.assertEqual(self._sites(text), [(9, ""), (10, "")])
 
+    def test_the_end_of_a_pipeline_is_read_in_little_time(self):
+        # TJ-6402 (code scanning alert #7): the braces, and the blanks
+        # between pipes, could be read many ways, so text that does not end
+        # in `|| true` took twice as long for each one more. In a child
+        # process: a pattern that does not end cannot be stopped in this one.
+        code = ("import sys; sys.path.insert(0, 'scripts'); import check_architecture as ca\n"
+                "for piece in (' }', '  }', ' ;', '| ', '|  ', '|\\n ', '|\\\\\\n'):\n"
+                "    assert ca._SH_DISCARDED.match(piece * 60 + '!') is None, piece\n"
+                "    assert ca._SH_DISCARDED.match(piece * 60 + '|| true') or ';' in piece, piece\n")
+        r = subprocess.run([sys.executable, "-c", code], cwd=REPO, capture_output=True, text=True, timeout=60)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+
     def test_not_without_pipefail_and_a_functions_own(self):
         self.assertEqual(self._sites("#!/bin/bash\nset -eu\na | head -1\n"), [])
         text = "f() {\n  set -o pipefail\n  a | head -1\n}\ng() {\n  a | sed 1q\n}\n"

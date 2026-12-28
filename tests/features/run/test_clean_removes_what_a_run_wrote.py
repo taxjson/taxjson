@@ -365,7 +365,8 @@ class TestWhatStaysAndWhatGoes(unittest.TestCase):
         self.assertIn(SUMMARY_FILE, CL.REPORT_FILES)
         self.assertEqual(run._EXPORTS_MANIFEST, ".taxjson-exports.json")
         from taxjson.lib import (cross_listings, dated_events, fingerprint_record,
-                                 in_kind, loss_overrides, similar, xlist_state)
+                                 in_kind, loss_overrides, similar, split_readings,
+                                 xlist_state)
         from taxjson.lib.brokerages import generic
         from taxjson.bin import taxjson_redact
         from taxjson.lib import project_layout as PL
@@ -377,7 +378,7 @@ class TestWhatStaysAndWhatGoes(unittest.TestCase):
                      stages.MISSING_HISTORY_STATE, in_kind.IN_KIND_FILE,
                      stages._SKIPPED_ACCOUNTS_FILE, PL.EFFECTIVE_MAP,
                      dated_events.STATE, similar.STATE, xlist_state.STATE,
-                     cross_listings.STATE, loss_overrides.STATE):
+                     cross_listings.STATE, loss_overrides.STATE, split_readings.STATE):
             self.assertIn(name, CL.WORK_FILES)
         self.assertEqual(set(stage_table._LEGACY), CL.LEGACY_WORK)
         self.assertIn(generic.LAYOUTS_DIR, CL._USER_PLACES)

@@ -653,6 +653,9 @@ class QtAccountContext:
     journal_legs: Dict[Tuple[str, int], Dict[str, Any]] = field(
         default_factory=dict)
     journal_codes: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    # The description keys each journal leg's listing moves under (the
+    # legs are no Trades or Transfers row: `lines_named`, TJ-5947).
+    journal_names: Dict[str, set] = field(default_factory=dict)
     # Every broker account (`Account #`) in ANY of the account's exports:
     # its Account Types, and the files (resolved paths) that hold it. The
     # taxable-versus-registered check spans the files (backlog TJ-0527):
@@ -735,6 +738,50 @@ class QtAccountContext:
         cls = [k for k in self.desc_to_ticker
                if re.fullmatch(re.escape(key) + r" CL [A-Z]", k)]
         return set(self.desc_to_ticker[cls[0]]) if len(cls) == 1 else set()
+
+    def lines_named(self, helper, root: str, key: str) -> Dict[str, str]:
+        """{listing: verdict} for each line of `root` the account's exports
+        use (trades, transfers in, both legs of a journal): how its names
+        there compare with `key`, a split row's company name
+        (lib/listing_evidence `name_verdict`; equal where `key_candidates`
+        finds it under the key). What the merge places the row by (tax-logic
+        CA-XLIST-02, backlog TJ-5947)."""
+        from taxjson.lib.cross_listings import listing_root
+        from taxjson.lib.listing_evidence import EQUAL, merge_verdicts, name_verdict
+        from taxjson.lib.listing_evidence import DIFFERENT
+        names: Dict[str, set] = {}
+        for k, pairs in self.desc_to_ticker.items():
+            for s, c in pairs:
+                names.setdefault(helper.apply_currency_suffix(s, c), set()).add(k)
+        traded = {lst: set(keys) for lst, keys in names.items()}
+        for lst, keys in self.journal_names.items():
+            # A journal leg's listing is its currency's: its name is no
+            # name for a line whose trades name only other companies
+            # (TJ-5947).
+            own = traded.get(lst, set())
+            names.setdefault(lst, set()).update(
+                k for k in keys
+                if not own or any(name_verdict(k, o) != DIFFERENT for o in own))
+        equal = {helper.apply_currency_suffix(s, c) for s, c in self.key_candidates(key)}
+        return {lst: EQUAL if lst in equal else merge_verdicts(
+                    name_verdict(key, k) for k in sorted(keys))
+                for lst, keys in sorted(names.items())
+                if listing_root(lst) == root}
+
+    def line_names(self, helper, root: str) -> Dict[str, str]:
+        """{listing: the first name (description key) the account's exports
+        use it under} for each line of `root` the trades, transfers and
+        journals name: the words the merge's second reading names a line
+        by (TJ-5947)."""
+        from taxjson.lib.cross_listings import listing_root
+        names: Dict[str, set] = {}
+        for k, pairs in self.desc_to_ticker.items():
+            for s, c in pairs:
+                names.setdefault(helper.apply_currency_suffix(s, c), set()).add(k)
+        for lst, keys in self.journal_names.items():
+            names.setdefault(lst, set()).update(keys)
+        return {lst: sorted(keys)[0] for lst, keys in sorted(names.items())
+                if keys and listing_root(lst) == root}
 
     def emit(self) -> None:
         if self.emitted:
@@ -1002,6 +1049,8 @@ def _plan_qt_journals(ctx: QtAccountContext, helper) -> None:
             g['key'])
         ctx.journal_legs[(g['file'], g['line'])] = {
             'symbol': g['listing'], 'pair': g['pair']}
+        if g['key']:
+            ctx.journal_names.setdefault(g['listing'], set()).add(g['key'])
     # Codes named by a journal leg's description, account and currency.
     by_name: Dict[Tuple[str, str, str], int] = {}
     for n, g in enumerate(legs):
@@ -1886,6 +1935,11 @@ class QuestradeBrokerage(BaseBrokerage):
     # warnings that matter in a taxable account (a dividend booked net
     # of non-resident withholding, a transfer-in with no book value).
     account_taxable: Optional[bool] = None
+
+    # Whether a split row carries its evidence for the merge's second
+    # reading (`_split_evidence`): only taxjson-brokerage
+    # --split-evidence-out sets it, on its own parser (backlog TJ-5947).
+    split_evidence: bool = False
 
     # ------------------------------------------------------------ helpers
 
@@ -3885,6 +3939,44 @@ class QuestradeBrokerage(BaseBrokerage):
             return False
         return abs(qty) < 1e-9 and abs(net) >= 0.005
 
+    def _cell_kind(self, row, currency: str) -> str:
+        """What a row's Symbol cell names (lib/listing_evidence CELL_*): a
+        listing (SYQ.TO), a bare ticker, an internal or dotted dividend
+        code, or nothing."""
+        from taxjson.lib import listing_evidence as LP
+        raw = (row.get('Symbol') or '').strip().upper()
+        sym = raw.lstrip('.')
+        if not sym:
+            return LP.CELL_BLANK
+        if _INTERNAL_CODE_RE.match(sym) or raw.startswith('.'):
+            return LP.CELL_CODE
+        return (LP.CELL_LISTING if canonical_ca_listing(sym, currency) is not None
+                else LP.CELL_BARE)
+
+    def _evidence(self, row, lineno, currency, at, *, n, q) -> str:
+        """A split row's evidence (lib/listing_evidence `evidence_text`):
+        what it states, for the merge's second reading of the lines of its
+        security (tax-logic CA-XLIST-02; backlog TJ-5947). `at`: the
+        listing the parse books it on, as before. It reads the parse and
+        writes nothing of it: its key is `row_key`'s, never `unbooked_key`'s
+        (which numbers the rows it is asked of, and would renumber an
+        UNBOOKED row's key)."""
+        from taxjson.lib import listing_evidence as LP
+        from taxjson.lib.brokerages.base import row_key
+        from taxjson.lib.cross_listings import listing_root
+        kind = self._cell_kind(row, currency)
+        sym = (row.get('Symbol') or '').strip().upper()
+        name = _get_desc_key(row.get('Description') or '')
+        own = (self.apply_currency_suffix(sym, currency)
+               if kind in (LP.CELL_BARE, LP.CELL_LISTING) else '')
+        lines = (self._ctx.lines_named(self, listing_root(at), name)
+                 if self._ctx and name and at else {})
+        names = self._ctx.line_names(self, listing_root(at)) if self._ctx and at else {}
+        return LP.evidence_text(
+            n=n, q=q, cell=kind,
+            row=row_key(self._qt.path, lineno, row, 1, self.key_names.get(str(self._qt.path))),
+            name=name, side=currency, own=own, at=at, lines=lines, names=names)
+
     def _parse_split(self, row, currency, desc, lineno):
         """Emit a SPLIT scaling the existing pool by (held + received)/held —
         a non-taxable share-count change, not a dividend. Questrade reports the
@@ -3974,7 +4066,29 @@ class QuestradeBrokerage(BaseBrokerage):
             'net_amount': 0.0,
             'account': self.DEFAULT_ACCOUNT,
             'description': desc,
+            **self._split_evidence(row, lineno, currency, symbol, held, received),
         }
+
+    def _split_evidence(self, row, lineno, currency, symbol, held, received
+                        ) -> Dict[str, str]:
+        """{"listing_evidence": the row's evidence} for the merge's second
+        reading of the split (lib/questrade_split_readings; tax-logic CA-XLIST-02,
+        backlog TJ-5947), only where `split_evidence` asks for it
+        (taxjson-brokerage --split-evidence-out, which takes the key off
+        the row before the books see it); else {} and the row is the
+        base's, key for key. A fault of its own is the evidence FAILED
+        (the second reading then says it did not run), never the parse's."""
+        if not self.split_evidence:
+            return {}
+        from taxjson.lib import listing_evidence as LP
+        try:
+            text = self._evidence(row, lineno, currency, symbol, n=held, q=received)
+        # Any fault of the evidence code, taxjson's own error classes too
+        # (they derive straight from Exception): the check must never stop
+        # or change the run.
+        except Exception:                   # noqa: BLE001 (the check must never stop or change the run)
+            text = LP.FAILED
+        return {LP.EVIDENCE_KEY: text}
 
     def _parse_dividend(self, row, currency, desc, lineno):
         """Questrade DIV row: cash dividend on a security. Net Amount holds

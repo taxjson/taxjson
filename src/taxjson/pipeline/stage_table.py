@@ -59,6 +59,12 @@ a file with bytes in it), NOT_DIR (anything but a folder). A folder declared
 is refused, as an ask refuses one (freshness.FolderInputError).
 
 A row with no steps bound is built at its own call site.
+
+A finding a stage writes beside the table's outputs, from them, is no row's
+output: work/split_readings.state (pipeline/stages `_write_split_readings`,
+TJ-6145) is recorded with freshness `mark_built`, and a full run removes it
+before any stage runs (pipeline/run `_run_folders`), so none outlives the pass
+that wrote it and no sweep needs to know it.
 """
 import json
 import os
@@ -523,8 +529,9 @@ def companions(row: str, out: Path) -> List[Path]:
     """The files a row's build writes beside its output, which go with it
     when its instance is gone: the stage's captured stderr (`.diag`), a
     gains run's traces and cost timeline, a radar's sidecar, a parse's
-    transfer evidence and cash events, a holdings handoff's last copy (the
-    diff it shows)."""
+    transfer evidence, cash events and split evidence (TJ-5947), an
+    equity merge's split findings (TJ-5947), a holdings handoff's last
+    copy (the diff it shows)."""
     out = Path(out)
     also = [out.with_name(out.name + ".diag")]
     if out.suffix == ".json":
@@ -533,10 +540,20 @@ def companions(row: str, out: Path) -> List[Path]:
         also.append(out.with_suffix(".json"))
     if row == "parse":
         from taxjson.lib.cash_events import sidecar_path
-        also += [out.with_name(out.stem + "_transfers.json"), sidecar_path(out)]
+        from taxjson.lib.listing_evidence import SIDECAR_SUFFIX
+        also += [out.with_name(out.stem + "_transfers.json"), sidecar_path(out),
+                 out.with_name(out.stem + SIDECAR_SUFFIX)]
     if row in ("holdings", "crypto_holdings"):
         also.append(out.parent.parent / "work" / out.name.replace(
             "_holdings.toml", "_holdings_prev.toml"))
+    acct = (out.name[1:-len("_merged.json")] if row == "merged" and out.name.startswith(".")
+            and out.name.endswith("_merged.json") else out.name[:-len("_base.json")]
+            if row == "base" and out.name.endswith("_base.json") else "")
+    if acct:
+        # (the merge's second reading of Questrade split rows, beside the
+        # account's books whichever row merges: work/<a>_split_findings.state)
+        from taxjson.lib.questrade_split_readings import findings_path
+        also.append(findings_path(out.parent, acct))
     return also
 
 
@@ -1465,6 +1482,19 @@ def beside_books(ctx: "StageCtx", account: str) -> List[Path]:
     return [output(Inst("merged", ctx, member=m)) for m in ctx.peers if m != account]
 
 
+def _split_evidence(i: Inst) -> List[Path]:
+    """The split evidence beside the account's Questrade parse, which the
+    account's merge reads a second time (stages `_split_readings_args`,
+    lib/questrade_split_readings; TJ-5947): in its record where the parse wrote it
+    (the account's export holds a split row the parse books, TJ-6344), else
+    none."""
+    from taxjson.lib.listing_evidence import SIDECAR_SUFFIX
+    name = f"{i.account}_questrade.json"
+    return [q for q in (p.with_name(p.stem + SIDECAR_SUFFIX)
+                        for p in (output(j) for j in instances("parse", i)) if p.name == name)
+            if q.exists()]
+
+
 def _mh_maps(i: Inst) -> List[Path]:
     from taxjson.lib.missing_history import missing_history_maps
     return missing_history_maps(i.ctx.mh) if i.ctx.mh is not None else []
@@ -1487,7 +1517,35 @@ TREES: Dict[str, Callable[[Inst], Sequence[Path]]] = {
     "radar_gains": _radar_gains,
     "fees_books": _fees_books,
     "beside": lambda i: beside_books(i.ctx, i.account),
+    "split_evidence": _split_evidence,
 }
+
+
+def _map_overlay(i: Inst) -> Optional[Path]:
+    """The tobase.map the map a stage is given is read with (TJ-6036): a
+    ticker.map's own (lib/map_file `parse_map_file`, lib/tobase_map
+    `overlay_for`, at the stage); the run's effective map the project's
+    ticker.map's, with whose text it was written (lib/cross_listings
+    `effective_map_text`). None with no map: tobase.map is read only with
+    a ticker.map. Declared beside the map (TOBASE), so that the version a
+    stage read is in its record and the run's end compares it (lib/checklist
+    `_read_in_between`)."""
+    tm = i.ctx.ticker_map
+    if not tm:
+        return None
+    tm = Path(tm)
+    if tm.name != _PL.TICKER_MAP:
+        tm = _PL.ticker_map_path(i.ctx.root)
+        if not tm.is_file():
+            return None
+    from taxjson.lib.tobase_map import tobase_path
+    return tobase_path(tm.parent)
+
+
+# The overlay of the map a stage is given (`_map_overlay`), declared beside
+# every `@ticker_map`; a folder at its name is no map (lib/tobase_map
+# `read_tobase`), so it is not declared.
+TOBASE = File(_map_overlay, keep=NOT_DIR)
 
 
 def _mh(when: Pred = always) -> Tuple[Ref, ...]:
@@ -1507,7 +1565,7 @@ MOVED_COST: Tuple[Ref, ...] = (File("{work}/{a}_gains_wash.json", when=_taxable)
 # the day it counts from.
 RADAR_READS: Tuple[Ref, ...] = (
     Tree("radar_bases"), Tree("radar_gains"), File("@sheltered"),
-    File("@ticker_map"), File(_loss_state), Out("today")) + _mh()
+    File("@ticker_map"), TOBASE, File(_loss_state), Out("today")) + _mh()
 
 
 # The account's books' sources: its .tt files', its parses', its corporate
@@ -1518,6 +1576,12 @@ SOURCES: Tuple[Ref, ...] = (
     File(TRANSFER_COSTS, when=_arrivals, keep=FILE),
     File(OWN_MOVES, when=_own_moves, keep=FILE),
 )
+# The account's .tt files, read whole by the dedup of a merge that holds
+# their rows (taxjson_sort `tt_files_of`: an older conversion's lines beside
+# a newer one's, and what it is told to do, TJ-5214). Declared by each row
+# whose build runs that dedup, so the version it read is in the record and
+# the run's end compares it (TJ-6036).
+TT_TEXTS = Tree("tt_files")
 # An account's base book: the equity merge's, or the crypto chain's.
 BOOK: Tuple[Ref, ...] = (Out("base", when=_equity), Out("crypto_base", when=_crypto))
 # What a gains run reads beside its book: the ALLOWLOSS state, the filed-year
@@ -1562,7 +1626,7 @@ ROWS: Tuple[Stage, ...] = (
     # mapping, TJ-4133).
     Stage("parse", BROKER, "{work}/{a}_{b}.json", (
         Tree("csvs"), Out("sources", when=_equity), File("@overrides"),
-        File("@ticker_map"), Out("codes", when=_qt),
+        File("@ticker_map"), TOBASE, Out("codes", when=_qt),
         Out("ib_project", when=_ib), Tree("ib_statements", when=_ib),
         Out("ib_tt", when=_ib), Out("renames", when=_lookalike),
         Out("suffix", when=_suffix), Tree("mappings", when=_generic, keep=FILE),
@@ -1578,7 +1642,7 @@ ROWS: Tuple[Stage, ...] = (
     # by hand books its cash in lieu (workflow audit 2026-10-22 #14).
     Stage("corp", BROKER, "{work}/{a}_{b}_corp.json", (
         Tree("csvs"), File("@manifest", keep=NOT_DIR), Out("sources"),
-        Out("rates"), File("@ticker_map"), Out("codes", when=_questrade, keep=FILE),
+        Out("rates"), File("@ticker_map"), TOBASE, Out("codes", when=_questrade, keep=FILE),
         Tree("tt_files")), when=_corp),
     # 3: each .tt file
     Stage("tt", TT, _tt_out, (File("@tt"), Out("sources"), File(_markets_map))),
@@ -1590,9 +1654,9 @@ ROWS: Tuple[Stage, ...] = (
     Stage("crypto_merged", ACCOUNT, "{work}/{a}_merged.json",
           SOURCES + (Out("sources"), Out("fingerprint")), when=_crypto),
     Stage("crypto_sorted", ACCOUNT, "{work}/{a}_sorted.json",
-          (Out("crypto_merged"),), when=_crypto),
+          (Out("crypto_merged"), TT_TEXTS), when=_crypto),
     Stage("crypto_mapped", ACCOUNT, "{work}/{a}_mapped.json",
-          (Out("crypto_sorted"), File("@ticker_map")) + _mh(), when=_crypto_map),
+          (Out("crypto_sorted"), File("@ticker_map"), TOBASE) + _mh(), when=_crypto_map),
     Stage("crypto_filled", ACCOUNT, "{work}/{a}_filled.json",
           (Out("crypto_mapped", when=_has_map), Out("crypto_sorted", when=_no_map),
            Out("crypto_map")), when=_crypto),
@@ -1607,7 +1671,8 @@ ROWS: Tuple[Stage, ...] = (
     # globs (`<a>_*.diag`, `<a>_*.json`) never read it beside its base.
     Stage("merged", ACCOUNT, "{work}/.{a}_merged.json",
           SOURCES + (Out("rates"), Out("sources"), Out("fingerprint"),
-                     File(TRANSFER_COSTS), File("@ticker_map")) + _mh(),
+                     File(TRANSFER_COSTS), File("@ticker_map"), TOBASE, TT_TEXTS) + _mh()
+          + (Tree("split_evidence"),),
           when=both(_equity, _dists)),
     # 4: the equity merge, or the [[distributions]] applied to the merged
     # row's books: crypto_base's output, for an account that is not crypto.
@@ -1618,7 +1683,9 @@ ROWS: Tuple[Stage, ...] = (
     # R1-253), their record checked (tests/test_record_edges, TJ-4184).
     Stage("base", ACCOUNT, "{work}/{a}_base.json",
           _only(_merged_here, SOURCES + (Out("rates"), Out("sources"), Out("fingerprint"),
-                                         File(TRANSFER_COSTS))) + (File("@ticker_map"),) + _mh()
+                                         File(TRANSFER_COSTS), TT_TEXTS,
+                                         Tree("split_evidence")))
+          + (File("@ticker_map"), TOBASE) + _mh()
           + (Out("merged", when=_dists), Tree("beside", when=_dists),
              File("@sheltered", when=_dists)),
           when=_equity),
@@ -1629,8 +1696,8 @@ ROWS: Tuple[Stage, ...] = (
     # transfer evidence and the rates: the journals between listings are
     # written into this merge (_raw_book_journals).
     Stage("raw", ACCOUNT, "{work}/{a}_raw.json",
-          SOURCES + (Out("sources"), File("@ticker_map"), Tree("sidecars"),
-                     Out("rates", keep=FILE)) + _mh(), when=_equity),
+          SOURCES + (Out("sources"), File("@ticker_map"), TOBASE, Tree("sidecars"),
+                     Out("rates", keep=FILE), TT_TEXTS) + _mh(), when=_equity),
     # Not built when the raw row's every_run finds the native books pool
     # mixed currencies (`raw_mixed`): after it.
     Stage("raw_gains", ACCOUNT, "{work}/{a}_raw_gains.json",
@@ -1668,7 +1735,7 @@ ROWS: Tuple[Stage, ...] = (
     # then what they wrote: units moved in from another of your accounts
     # take their cost from it (TJ-0598).
     Stage("holdings", ACCOUNT, "{root}/reports/{a}_holdings.toml",
-          (Out("raw"), Out("raw_gains"), Out("raw_base_gains"), File("@ticker_map"))
+          (Out("raw"), Out("raw_gains"), Out("raw_base_gains"), File("@ticker_map"), TOBASE)
           + MOVED_COST, when=_native, after=("raw",)),
     Stage("crypto_holdings", ACCOUNT, "{root}/reports/{a}_holdings.toml",
           (Out("gains"), Out("parse"), Tree("venue_books")) + BOOK + MOVED_COST,
@@ -1702,10 +1769,10 @@ ROWS: Tuple[Stage, ...] = (
     Stage("radar_combined", PROJECT, "{root}/reports/wash_radar_COMBINED.rpt",
           RADAR_READS),
     Stage("crosslistings", PROJECT, "{root}/reports/crosslistings.rpt",
-          (Tree("radar_bases"), File("@sheltered"), File("@ticker_map"))),
+          (Tree("radar_bases"), File("@sheltered"), File("@ticker_map"), TOBASE)),
     # stages.stage_fees: every parsed book's fees, at the rates
     Stage("fees", PROJECT, "{root}/reports/fees.rpt",
-          (Tree("fees_books"), Out("rates"), File("@ticker_map"))),
+          (Tree("fees_books"), Out("rates"), File("@ticker_map"), TOBASE)),
     # cli/common.py: the full-history gains, built every time a view reads
     # them (once per command). gains_all and gains_all_split share an
     # output: an account the run blended with others is split from their

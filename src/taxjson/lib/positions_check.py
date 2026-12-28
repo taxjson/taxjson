@@ -142,18 +142,23 @@ def pool_splits(pool_rows: Iterable[Dict[str, Any]],
     unsplit, so its share of a pool was apportioned on the old count and
     `sanity` compared the old count (backlog TJ-0696). An event the
     account reports itself is not added, and an event several other
-    accounts report is added once, its earliest copy. A split that keeps
+    accounts report is added once, its earliest copy (of one date, the
+    first account's by name, `account_tie`: the copy the engines keep, so
+    the walk of an account with no copy reads the settle lag at the kept
+    copy's clock time, as the engine does, whatever the order of the
+    accounts' tables: backlog TJ-6082). A split that keeps
     its ticker is one event by `_events_lacked` (two splits one account
     reports are two, one split two accounts report at two ratios one:
     backlog TJ-6100). A rename is one event by its symbol and
     new symbol within SPLIT_DATE_WINDOW_DAYS, whatever its ratio (an
     account's own, a merger's per-account one, which the engines fold
     into one event: CA-CORP-13; `_rename_seen`)."""
+    from taxjson.lib.corporate_timeline import account_tie
     splits = [r for r in pool_rows if isinstance(r, dict)
               and str(r.get("action") or "").upper() == "SPLIT"]
     own = [r for r in splits if str(r.get("account") or "") == account]
     others = sorted((r for r in splits if str(r.get("account") or "") != account),
-                    key=lambda r: str(r.get("date") or ""))
+                    key=lambda r: (str(r.get("date") or ""), account_tie(r)))
     lacked = _events_lacked(own + others, account)
     renames: Dict[Tuple[str, str], List[Any]] = {}
     for r in own:

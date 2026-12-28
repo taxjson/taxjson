@@ -107,14 +107,14 @@ class AllowLossWholeSaleTest(unittest.TestCase):
         return AllowLossWholeSaleTest._item(book, line_date, qty)
 
     @staticmethod
-    def _item(book, line_date, qty=None):
-        """The run's item for `ALLOWLOSS <line_date> XYZ.TO [qty]` over
-        BOOK (account margin)."""
+    def _item(book, line_date, qty=None, settled=None):
+        """The run's item for `ALLOWLOSS <line_date> XYZ.TO [qty]
+        [settled=<settled>]` over BOOK (account margin)."""
         import contextlib
         import io
         from taxjson.lib.pipeline import GainsRequest, run_gains
         ov = {"account": "margin", "date": line_date, "symbol": "XYZ.TO", "qty": qty,
-              "reason": "r", "where": "inputs/margin/x.tt:1",
+              "settled": settled, "reason": "r", "where": "inputs/margin/x.tt:1",
               "line": f"ALLOWLOSS {line_date} XYZ.TO"}
         with contextlib.redirect_stderr(io.StringIO()):
             res = run_gains(book, (), (), req=GainsRequest(
@@ -185,25 +185,30 @@ class AllowLossWholeSaleTest(unittest.TestCase):
         self.assertEqual([[t.id for t in s] for s in p.groups[0]],
                          [["0", "1"]])
 
-    def _named(self, book, day, qty):
+    def _named(self, book, day, qty, settled=None):
         """The sales a line names, as (trade date, settlement date), and
         its status."""
-        it = self._item(book, day, qty)
+        it = self._item(book, day, qty, settled)
         return it["status"], [(s["date"], s["date_settle"]) for s in it["sales"]]
 
     def _each(self, book, day, qty):
         """An ambiguous line's message, and per sale (trade date,
-        settlement date, the date of the line that names it alone)."""
+        settlement date, the date of the line that names it alone, with
+        its ` settled=` when the line gives one: TJ-6063)."""
         it = self._item(book, day, qty)
         self.assertEqual(it["status"], LO.STATUS_AMBIGUOUS, (day, qty))
         (msg,) = LO.problems([it])
-        return msg, [(s["date"], s["date_settle"], s["alone"]) for s in it["sales"]]
+        return msg, [(s["date"], s["date_settle"],
+                      s["alone"] and s["alone"] + (f" settled={s['alone_settled']}"
+                                                   if s["alone_settled"] else ""))
+                     for s in it["sales"]]
 
     def _assert_alone(self, book, each):
         # Each advised line, with the sale's 50 units, names that sale.
         for day, settle, alone in each:
             if alone:
-                self.assertEqual(self._named(book, alone, 50.0),
+                line_day, _, settled = alone.partition(" settled=")
+                self.assertEqual(self._named(book, line_day, 50.0, settled or None),
                                  (LO.STATUS_APPLIED, [(day, settle)]), alone)
 
     @staticmethod
@@ -226,19 +231,21 @@ class AllowLossWholeSaleTest(unittest.TestCase):
     def test_two_denied_sales_of_equal_units(self):
         # Both fills denied (a rebuy on 02-20): the trade date names two
         # sales of 50 units, with or without the units. Units cannot tell
-        # them apart: the message gives each its own line, by its
-        # settlement date (it said "add the units sold to the line to name
-        # one", the line's units included; backlog TJ-6046), and that
-        # line names it.
+        # them apart: the message gives each its own line, its trade date
+        # with `settled=` (it said "add the units sold to the line to name
+        # one", the line's units included, backlog TJ-6046; then the
+        # settlement date alone, TJ-6063), and a line by its settlement
+        # date still names it.
         for qty in (50.0, None):
             it = self._engine("2025-02-06", qty, rebuy_on="2025-02-20")
             self.assertEqual(it["status"], LO.STATUS_AMBIGUOUS, qty)
             (msg,) = LO.problems([it])
             self.assertIn("names 2 denied sales of XYZ.TO sold 2025-02-06", msg)
             self.assertIn("; the line that names each alone: 2025-02-06 settling "
-                          "2025-02-07 (50 units, 100.00 denied): `ALLOWLOSS 2025-02-07 "
-                          "XYZ.TO 50 ...`; 2025-02-06 settling 2025-02-10 (50 units, "
-                          "150.00 denied): `ALLOWLOSS 2025-02-10 XYZ.TO 50 ...`", msg)
+                          "2025-02-07 (50 units, 100.00 denied): `ALLOWLOSS 2025-02-06 "
+                          "XYZ.TO 50 settled=2025-02-07 ...`; 2025-02-06 settling "
+                          "2025-02-10 (50 units, 150.00 denied): `ALLOWLOSS 2025-02-06 "
+                          "XYZ.TO 50 settled=2025-02-10 ...`", msg)
             self.assertNotIn("add the units sold", msg)
         for day in ("2025-02-07", "2025-02-10"):
             for qty in (50.0, None):
@@ -249,13 +256,15 @@ class AllowLossWholeSaleTest(unittest.TestCase):
     @rule(RID.CA_SL_08)
     def test_units_inside_the_tolerance_are_the_same_units(self):
         # 50 and 50.00002 units: one figure to the plan (_QTY_TOL), so the
-        # units name neither; each settlement date does.
+        # units name neither; the trade date with each one's settled= does.
         book = self._book(("2025-02-06", "2025-02-07", 50),
                           ("2025-02-06", "2025-02-10", 50.00002))
         for qty in (None, 50.0, 50.00002):
             _msg, each = self._each(book, "2025-02-06", qty)
-            self.assertEqual(each, [("2025-02-06", "2025-02-07", "2025-02-07"),
-                                    ("2025-02-06", "2025-02-10", "2025-02-10")], qty)
+            self.assertEqual(each, [("2025-02-06", "2025-02-07",
+                                     "2025-02-06 settled=2025-02-07"),
+                                    ("2025-02-06", "2025-02-10",
+                                     "2025-02-06 settled=2025-02-10")], qty)
         self._assert_alone(book, each)
 
     @rule(RID.CA_SL_08)
@@ -275,13 +284,14 @@ class AllowLossWholeSaleTest(unittest.TestCase):
     def test_two_days_in_a_row(self):
         # 50 sold on 02-03 settling 02-04 and 50 on 02-04 settling 02-05:
         # a line dated 02-04 names both. The first is named by its trade
-        # date, the second by its settlement date.
+        # date, the second by its trade date with settled= (TJ-6063).
         book = self._book(("2025-02-03", "2025-02-04", 50),
                           ("2025-02-04", "2025-02-05", 50))
         for qty in (50.0, None):
             msg, each = self._each(book, "2025-02-04", qty)
             self.assertEqual(each, [("2025-02-03", "2025-02-04", "2025-02-03"),
-                                    ("2025-02-04", "2025-02-05", "2025-02-05")])
+                                    ("2025-02-04", "2025-02-05",
+                                     "2025-02-04 settled=2025-02-05")])
             self.assertIn("2025-02-03 settling 2025-02-04 (50 units, 100.00 denied): "
                           "`ALLOWLOSS 2025-02-03 XYZ.TO 50 ...`", msg)
         self._assert_alone(book, each)
@@ -291,20 +301,25 @@ class AllowLossWholeSaleTest(unittest.TestCase):
         # Sold 02-03, 02-04 and 02-05, each settling the next day: the
         # middle sale shares its trade date with the first one's
         # settlement and its settlement with the third one's trade date.
-        # No line names it alone, and the message says so, where it sent
-        # the reader from one of those dates to the other.
+        # Its trade date with settled= names it alone (TJ-6063; the
+        # message said none did, and before that sent the reader from one
+        # of those dates to the other).
         book = self._book(("2025-02-03", "2025-02-04", 50),
                           ("2025-02-04", "2025-02-05", 50),
                           ("2025-02-05", "2025-02-06", 50))
         msg, each = self._each(book, "2025-02-04", 50.0)
         self.assertEqual(each, [("2025-02-03", "2025-02-04", "2025-02-03"),
-                                ("2025-02-04", "2025-02-05", None)])
-        self.assertIn("2025-02-04 settling 2025-02-05 (50 units, 100.00 denied): none, "
-                      "a denied sale of the same units shares each of its dates", msg)
+                                ("2025-02-04", "2025-02-05",
+                                 "2025-02-04 settled=2025-02-05")])
+        self.assertIn("2025-02-04 settling 2025-02-05 (50 units, 100.00 denied): "
+                      "`ALLOWLOSS 2025-02-04 XYZ.TO 50 settled=2025-02-05 ...`", msg)
+        self.assertNotIn("none", msg)
         self._assert_alone(book, each)
         _msg, each = self._each(book, "2025-02-05", 50.0)
-        self.assertEqual(each, [("2025-02-04", "2025-02-05", None),
-                                ("2025-02-05", "2025-02-06", "2025-02-06")])
+        self.assertEqual(each, [("2025-02-04", "2025-02-05",
+                                 "2025-02-04 settled=2025-02-05"),
+                                ("2025-02-05", "2025-02-06",
+                                 "2025-02-05 settled=2025-02-06")])
         self._assert_alone(book, each)
 
     @rule(RID.CA_SL_08)
@@ -326,28 +341,37 @@ class AllowLossWholeSaleTest(unittest.TestCase):
     def test_shape_3_a_sale_settling_its_trade_day(self):
         # One sale traded and settled 02-04 beside one traded 02-03
         # settling 02-04: the second is named by its trade date; the first
-        # has one date, and it is the second's too.
+        # has one date, and it is the second's too: settled= tells them
+        # apart (TJ-6063; the message said none did).
         book = self._book(("2025-02-03", "2025-02-04", 50),
                           ("2025-02-04", "2025-02-04", 50))
         msg, each = self._each(book, "2025-02-04", 50.0)
         self.assertEqual(each, [("2025-02-03", "2025-02-04", "2025-02-03"),
-                                ("2025-02-04", "2025-02-04", None)])
-        self.assertIn("2025-02-04 settling 2025-02-04 (50 units, 100.00 denied): none, "
-                      "a denied sale of the same units shares its date", msg)
+                                ("2025-02-04", "2025-02-04",
+                                 "2025-02-04 settled=2025-02-04")])
+        self.assertIn("2025-02-04 settling 2025-02-04 (50 units, 100.00 denied): "
+                      "`ALLOWLOSS 2025-02-04 XYZ.TO 50 settled=2025-02-04 ...`", msg)
         self._assert_alone(book, each)
 
     @rule(RID.CA_SL_08)
     def test_shape_4_three_sales_on_three_dates(self):
         # Two sales of 02-06 settling 02-07 and 02-10, one of 02-07
-        # settling 02-10: each date names two of them, so no line names
-        # any one (each message pointed at another of the three dates).
+        # settling 02-10: each date names two of them, so no date alone
+        # names any one (each message pointed at another of the three
+        # dates, then said none did); each one's trade date with settled=
+        # does (TJ-6063).
         book = self._book(("2025-02-06", "2025-02-07", 50),
                           ("2025-02-06", "2025-02-10", 50),
                           ("2025-02-07", "2025-02-10", 50))
+        line = {("2025-02-06", "2025-02-07"): "2025-02-06 settled=2025-02-07",
+                ("2025-02-06", "2025-02-10"): "2025-02-06 settled=2025-02-10",
+                ("2025-02-07", "2025-02-10"): "2025-02-07 settled=2025-02-10"}
         for day in ("2025-02-06", "2025-02-07", "2025-02-10"):
             msg, each = self._each(book, day, 50.0)
-            self.assertEqual([a for _d, _s, a in each], [None, None], day)
-            self.assertNotIn("`ALLOWLOSS", msg)
+            self.assertEqual([a for _d, _s, a in each],
+                             [line[(d, st)] for d, st, _a in each], day)
+            self.assertNotIn("none", msg)
+            self._assert_alone(book, each)
 
     @rule(RID.CA_SL_08)
     def test_the_total_of_sales_settling_apart_gives_each_line(self):
@@ -355,18 +379,19 @@ class AllowLossWholeSaleTest(unittest.TestCase):
         # neither (TJ-5995). Each denied one's settlement date names it
         # alone unless another denied sale of the same units shares that
         # date: shape 4, where both dates of each name two (it said "dated
-        # its settlement date" for both), and a third sale of 50 traded on
-        # the first one's settlement date, the trade date with its units
-        # naming the first alone (backlog TJ-6046).
+        # its settlement date" for both, then "none": backlog TJ-6046),
+        # takes its trade date with settled= (TJ-6063); a third sale of
+        # 50 traded on the first one's settlement date leaves the trade
+        # date with its units naming the first alone.
         book = self._book(("2025-02-06", "2025-02-07", 50),
                           ("2025-02-06", "2025-02-10", 50),
                           ("2025-02-07", "2025-02-10", 50))
         (msg,) = LO.problems([self._item(book, "2025-02-06", 100.0)])
         self.assertIn("are 2 sales that settle on different days: one line per "
-                      "denied sale (2025-02-07: 50 units, 100.00 denied: none, a "
-                      "denied sale of the same units shares each of its dates; "
-                      "2025-02-10: 50 units, 100.00 denied: none, a denied sale of "
-                      "the same units shares each of its dates)", msg)
+                      "denied sale (2025-02-07: 50 units, 100.00 denied: `ALLOWLOSS "
+                      "2025-02-06 XYZ.TO 50 settled=2025-02-07 ...`; 2025-02-10: 50 "
+                      "units, 100.00 denied: `ALLOWLOSS 2025-02-06 XYZ.TO 50 "
+                      "settled=2025-02-10 ...`)", msg)
         self.assertNotIn("dated its settlement date", msg)
         book = self._book(("2025-02-06", "2025-02-07", 50),
                           ("2025-02-06", "2025-02-10", 30),

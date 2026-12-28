@@ -205,11 +205,13 @@ SURFACE = {
     # TRANSFER row's export row, which the transfer sidecar keeps (TJ-5663);
     # `money_fallbacks`, the rows the template took as UNBOOKED because the
     # parser answered a skip or a non-event for a row that carries money
-    # (the conformance kit reports each: TJ-5668).
+    # (the conformance kit reports each: TJ-5668); `cash_span`, the first
+    # and last instant of the file's rows where the parser reads them (the
+    # time its cash events cover, TJ-5226).
     "result": ("parse_file", "parse_rows", "row_counts", "skip_classes",
                "emit_skip_summary", "lint_findings", "instant_of_line", "expiry_rows",
                "broker_name", "zero_tx_reason", "cash_events", "cash_problem",
-               "symbol_spellings", "transfer_row_key", "money_fallbacks"),
+               "symbol_spellings", "transfer_row_key", "money_fallbacks", "cash_span"),
     # The counting a parser does beside its Outcomes: the rows read drops,
     # the finish's moves, the export line of a row, the rows its cash
     # events are built from (`note_cash`), and a row it leaves UNBOOKED

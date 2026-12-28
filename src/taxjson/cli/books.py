@@ -1149,6 +1149,23 @@ def _opening_lines(report, *, country: str, base_currency: str,
     return lines, skipped, notes
 
 
+def _opening_case(root: Path) -> Dict[str, str]:
+    """ticker.map's case-pair lines, so `tjs opening` spells a positions
+    report's symbols as the trade books spell an export's (lib/map_file
+    `case_spellings`, backlog TJ-5073). A map that cannot be read stops
+    the command, as `tjs run` stops: read upper case, a class's shares
+    were written under the other class's symbol with nothing said."""
+    from taxjson.lib.map_file import case_spellings
+    try:
+        return case_spellings(root)
+    except (OSError, ValueError) as e:
+        _die_input(f"ticker.map cannot be read: {e}",
+                   "`tjs opening` spells the report's symbols as ticker.map's "
+                   "GLOBAL and DISTINCT lines of two spellings say. Fix the "
+                   "file, then the command again.")
+        raise
+
+
 def cmd_opening(args: argparse.Namespace) -> None:
     """`tjs opening ACCOUNT FILE [--date D] [--dry-run] [--force]`:
     turn a broker's positions report (lib/positions_reports: an IB
@@ -1186,9 +1203,9 @@ def cmd_opening(args: argparse.Namespace) -> None:
                    "A relative FILE is looked for from the shell's folder, "
                    "then from the project's.")
     try:
-        report = read_positions(path)
+        report = read_positions(path, _opening_case(root))
     except PositionsReportError as e:
-        _die_input(str(e))
+        _die_input(str(e), *getattr(e, "details", ()))
     snapshot = _opening_snapshot(args, path, report)
     if args.date and report.as_of and args.date != report.as_of:
         _note(f"the report is as of {report.as_of}; the opening is dated "

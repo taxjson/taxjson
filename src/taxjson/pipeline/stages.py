@@ -2171,6 +2171,13 @@ def _parse_build(i: ST.Inst, r: ST.Ready) -> None:
         # never the exports again (PLAN step 16 commit 6).
         from taxjson.lib.cash_events import sidecar_path
         cmd += ["--cash-out", str(sidecar_path(out))]
+    # (TJ-5947) The evidence of the Questrade split rows, for the account's
+    # base merge's second reading (lib/questrade_split_readings): a file of its own,
+    # written where the account's exports hold a split row (taxjson-brokerage
+    # `_write_split_evidence`, TJ-6344); the books are the parse's as before.
+    _evid = _split_evidence_path(out) if broker == "questrade" and not c.crypto else None
+    if _evid is not None:
+        cmd += ["--split-evidence-out", str(_evid)]
     cmd += [str(p) for p in csvs]
     # The first pass (transfers / sends between your accounts)
     # parsed this account in this run: the same command over
@@ -2197,6 +2204,9 @@ def _parse_build(i: ST.Inst, r: ST.Ready) -> None:
     if not security_overrides:
         out.with_name(out.stem + ".overrides").unlink(
             missing_ok=True)
+    if _evid is not None:
+        # (TJ-5947) never an earlier run's evidence beside this parse
+        _evid.unlink(missing_ok=True)
     run_state.current.parsed.pop(out, None)
     run_to_file(cmd, out)
     _mark_booked_rows(c, out, of_parse=True)
@@ -2687,10 +2697,38 @@ def _merge_cmd(i: ST.Inst) -> List[str]:
     if c.ticker_map:
         cmd += ["--map", str(c.ticker_map)]
     cmd += _held_openings_arg(i)
+    cmd += _split_readings_args(c.account, a.sources, c.work)
     cmd += [str(p) for p in a.sources]
     _step("Sorting, de-duplicating, mapping tickers, converting "
           "currency")
     return cmd
+
+
+# --- The second reading of Questrade split rows (TJ-5947) ---------------
+def _split_evidence_path(out: Path) -> Path:
+    """The Questrade parse `out`'s split evidence (lib/listing_evidence
+    SIDECAR_SUFFIX: work/<account>_questrade_split_evidence.state)."""
+    from taxjson.lib.listing_evidence import SIDECAR_SUFFIX
+    return out.with_name(out.stem + SIDECAR_SUFFIX)
+
+
+def _split_readings_args(account: str, sources: Sequence[Path], work: Path) -> List[str]:
+    """`--split-readings FILE` of the account's Questrade parse among the
+    base merge's `sources`, where the parse wrote one, and `--split-findings`
+    (the merge reads its split rows a second time, on a copy:
+    lib/questrade_split_readings); only this merge, never the native, raw or
+    across-accounts ones. The account's findings of an earlier merge are
+    removed first: every merge writes its own, or none."""
+    from taxjson.lib.questrade_split_readings import findings_path
+    findings = findings_path(work, account)
+    findings.unlink(missing_ok=True)
+    out: List[str] = []
+    for p in sources:
+        p = Path(p)
+        if p.name == f"{account}_questrade.json" and _split_evidence_path(p).exists():
+            out += ["--split-readings", str(_split_evidence_path(p))]
+    return out + (["--split-findings", str(findings)] if out else [])
+# --- end of the second reading ------------------------------------------
 
 
 def _merged_build(i: ST.Inst, _r: ST.Ready) -> None:
@@ -3291,6 +3329,11 @@ def _blend_gains_prepare(i: ST.Inst) -> List[str]:
     ]
     if _per_account_basis(country):
         cmd.append("--per-account-basis")
+    # The pass filed: what only it says (the other reading of a call series,
+    # TJ-6246, and of an assignment's delivery, lib/pipeline
+    # `_say_assignment_readings`, TJ-3223; an account's own pass sees its own
+    # rows alone).
+    cmd.append("--pass-across-accounts")
     if b.no_wash:
         # A US project's crypto accounts (§1091 does not reach digital
         # assets): blended only so moves between them carry their lots.
@@ -5829,11 +5872,20 @@ def stage_blended_wash_pass(names: List[str],
     # shares than the accounts' positions give (CA-CORP-13, backlog TJ-6087):
     # said by the pass that folds it, this one: on the console.
     echo_attention_lines(combined_wash, prefix="merger: ", once=True)
+    # The other reading of a call series beside the booked one (CA-SL-08,
+    # TJ-6246): said by the run whose denial is filed, this one where the
+    # project passes several accounts across: on the console.
+    echo_attention_lines(combined_wash, prefix=_outlib.END_OF_RUN_MARK + "call series: ", once=True)
     # A cost row the US engine did not apply in this pass, the one filed
     # (an account's own pass may have applied it: another account's rename
     # retired its ticker here): on the console, as the own passes' lines are
     # (backlog TJ-6125; the readiness reads both, lib/readiness).
     echo_attention_lines(combined_wash, prefix="unapplied basis adjustment: ", once=True)
+    # Where the other reading of an option assignment's delivery gives other
+    # figures than the books (CA-OPT-08; lib/pipeline `_say_assignment_readings`,
+    # TJ-3223): said by this pass alone, the one filed: on the console.
+    echo_attention_lines(combined_wash, prefix=f"{_outlib.END_OF_RUN_MARK}assignment delivery: ",
+                         once=True)
     # A SPLIT that scales no units in the books passed across the accounts
     # (TJ-5945, TJ-5970): said by this pass where the project passes several
     # accounts across together (each one's own pass leaves it here,
@@ -5878,9 +5930,14 @@ def stage_blended_wash_pass(names: List[str],
     # from the .tt OPENING cost=unknown lines — those shares silently vanish from every
     # per-account holding. Compare Σ per-account qty vs the blended
     # row and say so instead of staying silent.
-    for _msg in _blend_gap_messages(combined_wash, cache, names):
+    _gaps = _blend_gap_items(combined_wash, cache, names)
+    for _sym, _msg in _gaps:
         _echo_captured(f"{_PROG}: warning: {_msg}", indent="",
                        file=sys.stderr, source=False)
+    # The other reading of the split rows, said beside the books; the gaps
+    # just said kept with it for the readiness advisories (TJ-6145, TJ-6124).
+    _say_split_readings(cache, tag, names, sheltered_base if not no_wash else None,
+                        _us, _gaps)
 
 
 def _blend_gap_messages(combined_wash: Path, cache: Path,
@@ -5889,15 +5946,136 @@ def _blend_gap_messages(combined_wash: Path, cache: Path,
     inventory quantities (what it reads) through the row checks (a view
     reads a 400-digit qty as inf: step 6c(6c3), backlog TJ-3046; only
     those, TJ-3053); none when a file cannot be read or is refused."""
+    return [msg for _sym, msg in _blend_gap_items(combined_wash, cache, names)]
+
+
+def _blend_gap_items(combined_wash: Path, cache: Path,
+                     names: List[str]) -> List[Tuple[str, str]]:
+    """`_blend_gap_messages`, each with its symbol: (symbol, message)."""
     from taxjson.lib.json_input import read_rows_doc
     try:
         docs = [read_rows_doc(p, key="inventory", fields=("qty",))
                 for p in [combined_wash] + [cache / f"{name}_gains_wash.json" for name in names]]
         if any(d is None for d in docs):
             return []
-        return _blend_conservation_gaps(docs[0], docs[1:])
+        return _blend_conservation_gap_items(docs[0], docs[1:])
     except (ValueError, AttributeError):
         return []
+
+
+def _say_split_readings(cache: Path, tag: str, names: List[str],
+                        sheltered: Optional[Path], us: bool,
+                        gaps: List[Tuple[str, str]]) -> None:
+    """The other reading of the pass's split rows (lib/split_readings;
+    CA-CORP-12 / US-CORP-13; TJ-6145, TJ-6305, TJ-6310, TJ-6311): one
+    Warning a security, the first SHOWN (a registered account's units
+    only: with --details alone, provisional: owner question, TJ-6356), the rest
+    counted; the findings and the pool gaps the pass said (`gaps`, TJ-6124)
+    written to work/split_readings.state where there is one (a project with
+    nothing to say gains no byte). No figure, refusal or verdict
+    reads them, `--strict` never stops for one, and the closing lines keep
+    their words (`details_hidden` as the books' messages left it). A fault
+    in the check, its state's writing too, is one Warning that it could
+    not run, and the run goes on as computed: the state then says so, or
+    none is left (the readers' silence)."""
+    from taxjson.lib import split_readings as SR
+    hidden = run_state.current.details_hidden
+    try:
+        found = SR.analyze(cache, tag, names, sheltered, us)
+        _show_split_readings(found, tag)
+        _write_split_readings(cache, tag, names, sheltered, us, found, None, gaps)
+    except Exception as e:                          # noqa: BLE001
+        # (the check must never stop or change the run: one Warning)
+        _say_once(("split-readings-fault", tag), "warning", SR.not_run_text(e),
+                  indent="  ", file=sys.stdout, short=_not_run_short())
+        try:
+            _write_split_readings(cache, tag, names, sheltered, us, None,
+                                  f"{type(e).__name__}: {e}", gaps)
+        except Exception:                           # noqa: BLE001
+            # (the check must never stop or change the run: no state is
+            # the readers' silence)
+            SR.drop_state(cache)
+    finally:
+        run_state.current.details_hidden = hidden
+
+
+def _not_run_short() -> Optional[str]:
+    """The default view's line where the check could not run: the first of
+    lib/split_readings NOT_RUN_SHORT that fits the width (the fault itself
+    is --details'); None (the whole text) on --details."""
+    from taxjson.lib import split_readings as SR
+    from taxjson.pipeline.messages import _run_concise
+    if not _run_concise(sys.stdout):
+        return None
+    w = _outlib.width(sys.stdout)
+    lab = _outlib.label("warning", stream=sys.stdout)
+    return next((t for t in SR.NOT_RUN_SHORT if not w or len(_outlib.printable(lab + t)) <= w),
+                SR.NOT_RUN_SHORT[-1])
+
+
+def _show_split_readings(found: List[Any], tag: str) -> None:
+    """The findings on the run's console: the default view one line each
+    (`short`; a registered account's units only, and a security not
+    compared, left out), the first
+    min(SHOWN, the fold's own count) of them, so the console's fold
+    counts none of them; --details and a captured console each one whole,
+    the first SHOWN; then the rest counted in one line. A default line the
+    width has no room for drops its figures (`brief`), never the command
+    it names."""
+    from taxjson.lib import split_readings as SR
+    from taxjson.pipeline.messages import _run_concise
+    concise = _run_concise(sys.stdout)
+    w = _outlib.width(sys.stdout) if concise else 0
+    lab = _outlib.label("warning", stream=sys.stdout)
+    # (a registered account's units only: --details alone, provisional: owner
+    # question, TJ-6356; a security not compared: --details alone)
+    shown = [f for f in found if (f.taxable and f.shape != SR.NOT_COMPARED) or not concise]
+    # (the first pass's findings counted: one budget for the run's passes)
+    said = sum(1 for k in run_state.current.shown
+               if isinstance(k, tuple) and k[:1] == ("split-reading",))
+    first = max(0, (min(SR.SHOWN, _outlib.FOLD_SHOWN) if concise else SR.SHOWN) - said)
+    for f in shown[:first]:
+        short = f.short
+        if w and len(_outlib.printable(" ".join(f"{lab}{short}".split()))) > w:
+            short = f.brief
+        _say_once(("split-reading", tag, f.symbol), "warning", f.head, *f.details,
+                  indent="  ", file=sys.stdout, short=short)
+    if len(shown) > first:
+        _say_once(("split-reading-more", tag), "warning", SR.more_text(len(shown) - first),
+                  indent="  ", file=sys.stdout)
+
+
+def _write_split_readings(cache: Path, tag: str, names: List[str],
+                          sheltered: Optional[Path], us: bool,
+                          found: Optional[List[Any]], why: Optional[str],
+                          gaps: List[Tuple[str, str]]) -> None:
+    """work/split_readings.state: this pass's part (`tag`) beside the part
+    an earlier pass of this run wrote (it is one of this run's records
+    still to be vouched for: pipeline/freshness `mark_built`), the hash of
+    each file read, and its record (a completed run vouches for it; lib/
+    split_readings `read_state` reads nothing else)."""
+    from taxjson.lib import split_readings as SR
+    from taxjson.lib.safe_write import write_changed
+    from taxjson.pipeline.freshness import mark_built
+    state = cache / SR.STATE
+    passes: Dict[str, Any] = {}
+    read: List[Path] = []
+    if state in run_state.current.pending_records and state.is_file():
+        import json as _json
+        earlier = _json.loads(state.read_text(encoding="utf-8"))
+        passes = dict(earlier.get("passes") or {})
+        read = [cache.parent / n for n in earlier.get("inputs") or {}]
+    passes[tag] = SR.pass_doc(found, why, gaps)
+    if not SR.worth_keeping(passes):
+        # (nothing to say: no state, no record, as before the check)
+        SR.drop_state(cache)
+        return
+    read += [p for p in SR.inputs_of(cache, tag, names, sheltered) if p not in read]
+    doc = SR.state_doc(passes, us, SR.file_hashes(read, cache.parent))
+    if state.is_dir() or state.is_symlink():
+        return
+    write_changed(state, SR.state_text(doc))
+    mark_built(state, *read)
 
 
 def _blend_conservation_gaps(blended_doc: Dict[str, Any],
@@ -5905,6 +6083,13 @@ def _blend_conservation_gaps(blended_doc: Dict[str, Any],
     """One message per blended inventory row whose per-account split
     does not add back up to it (the blended-pass conservation check —
     pinned by tests, G1-13)."""
+    return [msg for _sym, msg in _blend_conservation_gap_items(blended_doc, split_docs)]
+
+
+def _blend_conservation_gap_items(blended_doc: Dict[str, Any],
+                                  split_docs: List[Dict[str, Any]]
+                                  ) -> List[Tuple[str, str]]:
+    """`_blend_conservation_gaps`, each with its symbol: (symbol, message)."""
     from taxjson.model.result import Holding
     blended_inv = {r.get("symbol"): float(Holding(r).quantity or 0.0)
                    for r in (blended_doc.get("inventory") or [])
@@ -5916,26 +6101,26 @@ def _blend_conservation_gaps(blended_doc: Dict[str, Any],
                 split_sums[r.get("symbol")] = (
                     split_sums.get(r.get("symbol"), 0.0)
                     + float(Holding(r).quantity or 0.0))
-    out: List[str] = []
+    out: List[Tuple[str, str]] = []
     for sym, total in sorted(blended_inv.items()):
         got = split_sums.get(sym, 0.0)
         # Name the direction (audit A2-0021/A2-0074: an EXCESS was
         # reported as 'only ... under-report' and blamed on the
         # missing-history openings).
         if total - got > 1e-4:
-            out.append(f"blended {sym} holds {total:g} but the per-account "
+            out.append((sym, f"blended {sym} holds {total:g} but the per-account "
                        f"split accounts for only {got:g} — "
                        f"{total - got:g} short. Shares from .tt OPENING cost=unknown lines "
                        f"cannot be attributed to an account; otherwise a "
                        f"rename or split of {sym} is read differently by "
                        f"the per-account walk. Per-account holdings "
-                       f"under-report by the gap.")
+                       f"under-report by the gap."))
         elif got - total > 1e-4:
-            out.append(f"blended {sym} holds {total:g} but the per-account "
+            out.append((sym, f"blended {sym} holds {total:g} but the per-account "
                        f"split accounts for {got:g} — {got - total:g} MORE "
                        f"than the pool. Check the renames and splits of "
                        f"{sym} (and any ticker reused after a rename). "
-                       f"Per-account holdings over-report by the excess.")
+                       f"Per-account holdings over-report by the excess."))
     return out
 
 

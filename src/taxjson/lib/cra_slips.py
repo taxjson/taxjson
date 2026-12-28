@@ -1091,6 +1091,54 @@ class ImportPlan:
     notes: List[str] = field(default_factory=list)
 
 
+def same_slip(e: Existing, pl: Placement, key: str) -> bool:
+    """Could table `e` be placed slip `pl`'s, under broker-account `key`?
+    No key (its account named, its broker account not known): any table
+    of the account may be it, keyed or not. Only a table of no key was: a
+    slip imported under a key and again naming its account was added
+    beside itself (backlog TJ-1208)."""
+    from taxjson.lib.slip_audit import _root
+    return (e.type == pl.slip.type and e.account == pl.account
+            and e.security == (_root(pl.security) if pl.security else "")
+            and e.currency == pl.slip.currency
+            and (not key or key in e.keys))
+
+
+def same_issuer(e: Existing, pl: Placement) -> bool:
+    return not e.imported or _norm(e.issuer) == _norm(pl.slip.issuer)
+
+
+def _keyless_amended_note(pl: Placement, key: str,
+                          existing: List[Existing]) -> str:
+    """The note for amended slip `pl`, placed under broker-account `key`,
+    with no original to amend in the import or a table of its key, when
+    a table of no broker account of its type, account, fund, currency
+    and issuer is there: it may amend that table, or that table be
+    another broker account's slip, which cannot be told; "" when none
+    is (backlog TJ-1353). Added, the audit kept both, one slip counted
+    twice."""
+    loose = [e for e in existing if key and not e.keys
+             and same_slip(e, pl, "") and same_issuer(e, pl)]
+    if pl.slip.status != "amended" or not loose:
+        return ""
+    tables = ", ".join(f"#{e.index}" for e in loose)
+    one = len(loose) == 1
+    that = "that table" if one else "one of them"
+    if any(e.imported for e in loose):
+        return (f"{pl.slip.shown} (amended): it may amend [[slip]] "
+                f"{tables}, which {'names' if one else 'name'} no broker "
+                f"account; not imported. If it amends {that}, delete it "
+                f"and import this one again, to record its broker "
+                f"account; if {that} is another broker account's slip, "
+                f"delete it and import both files together (`--import-cra "
+                f"FOLDER`)")
+    return (f"{pl.slip.shown} (amended): it may amend [[slip]] {tables}, "
+            f"typed with no broker account; not imported. If it amends "
+            f"{that}, delete it and import this one again; if {that} is "
+            f"another broker account's slip, give it its `broker_account` "
+            f"and import this one again")
+
+
 def plan_import(placed: List[Tuple[Placement, str]],
                 existing: List[Existing]) -> ImportPlan:
     """What --import-cra adds to slips.toml: each placed slip (with the
@@ -1105,8 +1153,8 @@ def plan_import(placed: List[Tuple[Placement, str]],
     (its account named) meets a keyed table only if they share a box.
     Where it cannot
     be told which slip an amended slip replaces (two it may amend, two
-    amended slips of one fund in one import), none is imported
-    (listed)."""
+    amended slips of one fund in one import, a table of no broker account
+    beside a keyed one: TJ-1353), none is imported (listed)."""
     from taxjson.lib.slip_audit import _root
     plan = ImportPlan()
 
@@ -1115,28 +1163,13 @@ def plan_import(placed: List[Tuple[Placement, str]],
         return (pl.slip.type, pl.account or "", _root(pl.security)
                 if pl.security else "", key, pl.slip.currency)
 
-    def same_slip(e: Existing, pl: Placement, key: str) -> bool:
-        # No key (its account named, its broker account not known): any
-        # table of the account may be it, keyed or not. Only a table of
-        # no key was: a slip imported under a key and again naming its
-        # account was added beside itself (backlog TJ-1208).
-        return (e.type == pl.slip.type and e.account == pl.account
-                and e.security == (_root(pl.security) if pl.security
-                                   else "")
-                and e.currency == pl.slip.currency
-                and (not key or key in e.keys))
-
-    def same_issuer(e: Existing, pl: Placement) -> bool:
-        return not e.imported or _norm(e.issuer) == _norm(pl.slip.issuer)
-
     def shares_box(e: Existing, pl: Placement) -> bool:
         return any(abs(v) >= 0.005 and abs(e.boxes.get(b, 0.0)) >= 0.005
                    for b, v in pl.slip.boxes.items())
 
     live =[(pl, k) for pl, k in placed if pl.account]
     # In this import: an amended slip and the original it amends.
-    drop = set()
-    hold = set()
+    drop, hold, here = set(), set(), set()      # here: amending one in it
     for i, (pl, k) in enumerate(live):
         if pl.slip.status != "amended":
             continue
@@ -1167,6 +1200,7 @@ def plan_import(placed: List[Tuple[Placement, str]],
                 and _norm(q.slip.issuer) == _norm(pl.slip.issuer)]
         if len(orig) == 1:
             drop.add(orig[0])
+            here.add(i)
             plan.superseded.append(
                 f"{live[orig[0]][0].slip.shown} (original): replaced by "
                 f"the amended slip {pl.slip.shown}")
@@ -1272,6 +1306,10 @@ def plan_import(placed: List[Tuple[Placement, str]],
                 # slip slips.toml holds, never adds beside it (both
                 # would be counted).
                 origs = [e for e in twins if e.status == "amended"]
+            if not origs and i not in here and (
+                    note := _keyless_amended_note(pl, k, existing)):
+                plan.notes.append(note)
+                continue
             if len(origs) == 1:
                 # Its table's broker account stays when the import names
                 # only the account (TJ-1208).

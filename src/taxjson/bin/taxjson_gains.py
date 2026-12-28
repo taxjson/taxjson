@@ -64,7 +64,8 @@ def _day(text: str) -> str:
 
 def _add_account_type_args(parser: argparse.ArgumentParser) -> None:
     """--taxable, --registered-book and --pooled-elsewhere: what kind of account the
-    input book is, and whether another walk books its taxable pool."""
+    input book is, and whether another walk books its taxable pool (and the internal
+    --pass-across-accounts: the walk is that one)."""
     parser.add_argument(
         "--taxable",
         action="store_true",
@@ -95,6 +96,13 @@ def _add_account_type_args(parser: argparse.ArgumentParser) -> None:
               "pool, the US's split reaching every account's lots), as `tjs run` passes "
               "for each such account's own pass: what only the books together show (a "
               "SPLIT that scales no units) is left to that walk. No figure moves."))
+    # Internal: the book is the taxable accounts' together, `tjs run`'s pass across
+    # the accounts, the one filed, as `tjs run` passes for its blend alone
+    # (pipeline/stages `_blend_gains_prepare`): Canada's engine also says there where
+    # a call series reads another way (CA-SL-08, TJ-6246), and that walk says the
+    # check of the other reading of an assignment's delivery (lib/pipeline
+    # `_say_assignment_readings`, TJ-3223). No figure moves; not a user's option.
+    parser.add_argument("--pass-across-accounts", action="store_true", help=argparse.SUPPRESS)
 
 
 def _parse_args():

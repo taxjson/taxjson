@@ -258,6 +258,8 @@ ATTENTION_TOPICS = {
     "marked cover": "Marked cover",
     "long and short": "Long and short",
     "same-day order": "Same-day trade order",
+    "assignment delivery": "Assignment delivery",
+    "call series": "Call series",
 }
 _TOPIC_RE = re.compile(r"(?P<topic>[a-z][a-z -]*?): ")
 

@@ -13,6 +13,7 @@ the result to stdout. Optionally deduplicates by transaction ID or synthetic UID
 
 from taxjson.lib.stage_msg import emit_line
 import argparse
+import dataclasses
 import json
 import re
 import sys
@@ -148,6 +149,22 @@ def _row_brief(tx) -> str:
             f"{_row_get(tx, 'symbol', '') or '-'} {qty}")
 
 
+def _content_id(t: Any, **over: Any) -> Optional[str]:
+    """The content id of row t (model/transaction `compute_id`; a dict
+    row's by lib/tt_format `compute_tt_id`, the same hash) with the
+    fields in `over` in place of its own; None for a row it cannot be
+    made of."""
+    try:
+        if isinstance(t, dict):
+            from taxjson.lib.tt_format import compute_tt_id
+            return compute_tt_id({**t, **over})
+        if not callable(getattr(t, "compute_id", None)):
+            return None
+        return (dataclasses.replace(t, **over) if over else t).compute_id()
+    except (TypeError, ValueError):
+        return None
+
+
 def _overlap(ia: Dict[str, Set[Any]], ib: Dict[str, Set[Any]]
              ) -> Tuple[str, str, Set[Any], Set[Any]]:
     """The dates both of two files cover (`lo`..`hi`, from their rows'
@@ -266,12 +283,15 @@ class DedupPlan:
 
 
 def plan_dedup(rows, source_accounts: Optional[Dict[str, Any]] = None,
-               source_brokers: Optional[Dict[str, str]] = None
+               source_brokers: Optional[Dict[str, str]] = None,
+               tt_files: Optional[Dict[str, Dict[str, Any]]] = None
                ) -> DedupPlan:
     """Decide, for every row (TaxTransaction or dict), whether it is a
     duplicate. See the block comment above for the rules.
     `source_brokers` maps an input file to the broker a generic mapping
-    names (`generic:<name>`, metadata.source_brokers)."""
+    names (`generic:<name>`, metadata.source_brokers). `tt_files`: the
+    converted .tt files' lines (`tt_files_of`), for what an older
+    conversion's line is told to do (`_older_tt_lines`)."""
     source_accounts = source_accounts or {}
     source_brokers = source_brokers or {}
     plan = DedupPlan()
@@ -466,38 +486,196 @@ def plan_dedup(rows, source_accounts: Optional[Dict[str, Any]] = None,
         if uid is None or i in keep_set:
             plan.keep.append(i)
     plan.drop.sort()
+    _dedup_messages(plan, rows, events, verdicts, shown)
+    plan.attention.extend(_older_tt_lines(rows, uids, srcs, shown, plan.keep, is_tt,
+                                          tt_files or {}))
+    plan.attention.extend(_tt_near_duplicates(
+        rows, [shown.get(x, x) for x in srcs], plan.keep,
+        lambda x: x.lower().endswith(TT_SUFFIX)))
+    return plan
 
+
+def _pair_names(shown: Dict[str, str], ka: str, kb: str) -> Tuple[str, str]:
+    """Two files as a dedup line names them: two shown alike (masked
+    account tokens) told apart."""
+    a, b = shown.get(ka, ka), shown.get(kb, kb)
+    if a == b:
+        a, b = f"{a} (one file)", f"{b} (another file)"
+    return a, b
+
+
+def _examples(rows: Sequence[Any], ex: Sequence[int]) -> str:
+    """The first _DEDUP_EXAMPLES rows of `ex` (`_row_brief`), and how many more."""
+    more = (f"; +{len(ex) - _DEDUP_EXAMPLES} more"
+            if len(ex) > _DEDUP_EXAMPLES else "")
+    return "; ".join(_row_brief(rows[i]) for i in ex[:_DEDUP_EXAMPLES]) + more
+
+
+def _dedup_messages(plan: DedupPlan, rows: Sequence[Any],
+                    events: Dict[Tuple[str, str, str], List[int]],
+                    verdicts: Dict[Tuple[str, str], Tuple[str, str]],
+                    shown: Dict[str, str]) -> None:
+    """The ATTENTION and note lines of `plan_dedup`'s file pairs: per
+    (file, file, verdict), the rows it read so."""
     for (ka, kb, v), ex in events.items():
-        a, b = shown.get(ka, ka), shown.get(kb, kb)
-        if a == b:      # two files shown alike (masked account tokens)
-            a, b = f"{a} (one file)", f"{b} (another file)"
-        sample = "; ".join(_row_brief(rows[i])
-                           for i in ex[:_DEDUP_EXAMPLES])
-        more = (f"; +{len(ex) - _DEDUP_EXAMPLES} more"
-                if len(ex) > _DEDUP_EXAMPLES else "")
+        a, b = _pair_names(shown, ka, kb)
+        sample = _examples(rows, ex)
         n = len(ex)
         if v == "copy-ambiguous":
             plan.attention.append(
                 f"dedup: {a} and {b} both hold {n} identical row(s) "
-                f"({sample}{more}) — {verdicts[(ka, kb) if ka <= kb else (kb, ka)][1]}. "
+                f"({sample}) — {verdicts[(ka, kb) if ka <= kb else (kb, ka)][1]}. "
                 f"Booked ONCE (read as the same row exported twice). If "
                 f"they are separate trades, book the missing one as a "
                 f".tt line.")
         elif v == "distinct-ambiguous":
             plan.attention.append(
                 f"dedup: {a} and {b} both hold {n} identical line(s) "
-                f"({sample}{more}). Hand-kept .tt files are separate "
+                f"({sample}). Hand-kept .tt files are separate "
                 f"records, so each line is booked. If it is one trade "
                 f"entered in both files, delete one line.")
         else:
             plan.notes.append(
                 f"dedup: {a} and {b} are statements of different broker "
-                f"accounts; {n} identical row(s) in them ({sample}{more}) "
+                f"accounts; {n} identical row(s) in them ({sample}) "
                 f"are booked separately.")
-    plan.attention.extend(_tt_near_duplicates(
-        rows, [shown.get(x, x) for x in srcs], plan.keep,
-        lambda x: x.lower().endswith(TT_SUFFIX)))
-    return plan
+
+
+def _one_date_ids(t: Any, uid: Any) -> Set[str]:
+    """The ids a .tt row with two dates (a line's `settled=` or `traded=`)
+    has written with its line's one date as both, as taxjson-convert-tt
+    wrote a row before it wrote a second date (the line's date is the
+    trade or pay date, or the settlement date: both are tried); none for
+    a row with one date, or whose id is not its content id."""
+    d = str(_row_get(t, "date", "") or "")
+    sd = str(_row_get(t, "date_settle", "") or "")
+    if not d or not sd or d == sd or uid is None or _content_id(t) != uid:
+        return set()
+    return {x for x in (_content_id(t, date=v, date_settle=v) for v in (d, sd)) if x}
+
+
+def _line_list(nums: Sequence[int]) -> str:
+    """Line numbers as runs: `2-5, 8`."""
+    runs: List[List[int]] = []
+    for n in sorted(set(nums)):
+        if runs and n == runs[-1][1] + 1:
+            runs[-1][1] = n
+        else:
+            runs.append([n, n])
+    return ", ".join(f"{a}-{b}" if b > a else f"{a}" for a, b in runs)
+
+
+def tt_files_of(metadata_blocks: Iterable[Any]) -> Dict[str, Dict[str, Any]]:
+    """Each converted .tt file the metadata names (`source_file`, with its
+    `source_lines`), by its identity as `source_lines_of` gives it:
+    `lines`, its rows' lines ({id: line}); `other`, its lines that book
+    no row (a RENAME, JOURNAL, ALLOWLOSS, NOTOWN, INKIND, unknown-cost
+    OPENING or cash line: the .tt reader's), as (line, text); `texts`,
+    every line's text. Texts without a comment, each run of white space
+    one space;
+    `other` and `texts` None when the file cannot be read now. What
+    `_older_tt_lines` tells to do with an older conversion (TJ-5214)."""
+    import io
+    from taxjson.lib.brokerages.base import shown_name, source_key
+    from taxjson.lib.cli_diag import read_text_utf8
+    from taxjson.lib.tt_format import strip_tt_comment
+    out: Dict[str, Dict[str, Any]] = {}
+    for meta in metadata_blocks:
+        if not isinstance(meta, dict):
+            continue
+        lines, path = meta.get("source_lines"), meta.get("source_file")
+        if not isinstance(lines, dict) or not path \
+                or not str(path).lower().endswith(TT_SUFFIX):
+            continue
+        ident = source_identity(shown_name(path), source_key(path))
+        rows = {str(k): v for k, v in lines.items()
+                if isinstance(v, int) and not isinstance(v, bool)}
+        info: Dict[str, Any] = {"lines": rows, "other": None, "texts": None}
+        try:
+            text = read_text_utf8(path)
+        except (OSError, ValueError):
+            out.setdefault(ident, info)
+            continue
+        held = set(rows.values())
+        other: List[Tuple[int, str]] = []
+        texts: Set[str] = set()
+        with io.StringIO(text) as f:
+            for n, line in enumerate(f, 1):
+                body = " ".join(strip_tt_comment(line).split())
+                if body:
+                    texts.add(body)
+                    if n not in held:
+                        other.append((n, body))
+        info["other"], info["texts"] = other, texts
+        out.setdefault(ident, info)
+    return out
+
+
+def _older_tt_lines(rows: Sequence[Any], uids: Sequence[Any], srcs: Sequence[str],
+                    shown: Dict[str, str], keep: Sequence[int],
+                    is_tt: Callable[[str], bool],
+                    tt_files: Dict[str, Dict[str, Any]]) -> List[str]:
+    """An ATTENTION line per two .tt files where one's lines are the
+    other's rows as taxjson-convert-tt wrote them before a line gave a
+    row its second date (`_one_date_ids`): an old conversion kept beside
+    a new one of the same book. Their ids differ (the dates are part of
+    them), so the duplicate-rows ATTENTION named only the rows whose ids
+    still agree, and each row was booked twice (backlog TJ-5214). Both
+    are booked, as two .tt files' identical lines are; the line names
+    the rows (their lines, from `tt_files`). It says to delete the older
+    file, if each row is one trade in both, only where every line of it
+    is in the newer: its rows, and its other lines (a RENAME, a cash
+    line: `tt_files_of`), each named to copy over first; where its lines
+    cannot be read, or a row of it is not the newer file's, it says to
+    delete the rows' lines alone."""
+    by_uid: Dict[Any, List[int]] = {}
+    for i in keep:
+        if is_tt(srcs[i]) and uids[i] is not None:
+            by_uid.setdefault(uids[i], []).append(i)
+    pairs: Dict[Tuple[str, str], List[int]] = {}
+    for i in keep:
+        if not is_tt(srcs[i]):
+            continue
+        # (each older file that holds the line: two copies of one, each named)
+        for j in (j for alt in sorted(_one_date_ids(rows[i], uids[i]))
+                  for j in by_uid.get(alt, ()) if srcs[j] != srcs[i]):
+            if j not in pairs.setdefault((srcs[i], srcs[j]), []):
+                pairs[(srcs[i], srcs[j])].append(j)
+    out: List[str] = []
+    for (ka, kb), olds in pairs.items():
+        a, b = _pair_names(shown, ka, kb)
+        new_ids = {u for u, x in zip(uids, srcs) if x == ka}
+        mine = [j for j, x in enumerate(srcs) if x == kb]
+        every = all(j in olds or uids[j] in new_ids for j in mine)
+        old, new = tt_files.get(kb), tt_files.get(ka)
+        nums = [n for n in ((old or {}).get("lines", {}).get(str(uids[j])) for j in olds)
+                if n is not None]
+        where = f" ({b}:{_line_list(nums)})" if nums and len(nums) == len(olds) else ""
+        to_copy = None
+        if old is not None and old["other"] is not None:
+            have = (new or {}).get("texts") or set()
+            to_copy = [(n, t) for n, t in old["other"] if t not in have]
+        if every and to_copy == []:
+            tail = (f"Every line of {b} is a row of {a}: if each is one trade written in both "
+                    f"files, delete {b}, the older conversion.")
+        elif every and to_copy:
+            # (every line to copy named: the first few with their text, TJ-5214)
+            shown_lines = "; ".join(f"{b}:{n} `{t}`" for n, t in to_copy[:_DEDUP_EXAMPLES])
+            more = (f"; and {b}:{_line_list([n for n, _t in to_copy[_DEDUP_EXAMPLES:]])}"
+                    if len(to_copy) > _DEDUP_EXAMPLES else "")
+            tail = (f"Every row of {b} is a row of {a}, and {len(to_copy)} other line(s) of "
+                    f"{b} are not in {a} ({shown_lines}{more}): if each row is one trade "
+                    f"written in both files, copy those lines to {a}, then delete {b}, the "
+                    f"older conversion.")
+        else:
+            tail = (f"If each is one trade written in both files, delete those lines from "
+                    f"{b}{where}; keep every other line of it.")
+        out.append(
+            f"dedup: {len(olds)} line(s) of {b} ({_examples(rows, olds)}) are rows of {a} "
+            f"as taxjson-convert-tt wrote them before a row's second date was written on "
+            f"its line (`settled=` / `traded=`). Hand-kept .tt files are separate records, "
+            f"so both copies are booked: each of those rows twice. {tail}")
+    return out
 
 
 class RenameDestinationConflict(InputContentError):
@@ -811,7 +989,8 @@ def deduplicate(transactions: List[TaxTransaction], return_dropped: bool = False
                 *, source_accounts: Optional[Dict[str, Any]] = None,
                 source_brokers: Optional[Dict[str, str]] = None,
                 report=None, check_renames: bool = True,
-                lines: Optional[Dict[Tuple[str, str], int]] = None):
+                lines: Optional[Dict[Tuple[str, str], int]] = None,
+                tt_files: Optional[Dict[str, Dict[str, Any]]] = None):
     """Remove duplicate transactions (rules: `plan_dedup`).
 
     With `return_dropped=True` returns `(kept, dropped)` so callers can
@@ -833,7 +1012,7 @@ def deduplicate(transactions: List[TaxTransaction], return_dropped: bool = False
         conflicts = rename_conflicts(transactions, lines=lines)
         if conflicts:
             raise RenameDestinationConflict(" ".join(conflicts))
-    plan = plan_dedup(transactions, source_accounts, source_brokers)
+    plan = plan_dedup(transactions, source_accounts, source_brokers, tt_files)
     for i, new_id in plan.relabel.items():
         transactions[i].id = new_id
     for i, facts in plan.fill.items():
@@ -933,6 +1112,7 @@ def main():
     meta_accounts: Dict[str, List[str]] = {}
     meta_brokers: Dict[str, str] = {}
     meta_lines: Dict[Tuple[str, str], int] = {}
+    meta_tt: Dict[str, Dict[str, Any]] = {}
     try:
         if args.input:
             transactions = load_transactions(Path(args.input))
@@ -940,6 +1120,7 @@ def main():
             meta_accounts = _doc_source_accounts(_text)
             meta_brokers = source_brokers_of(_doc_metadata_blocks(_text))
             meta_lines = source_lines_of(_doc_metadata_blocks(_text))
+            meta_tt = tt_files_of(_doc_metadata_blocks(_text))
         else:
             import io
             from taxjson.lib.pipeline import load_stdin_transactions
@@ -949,6 +1130,7 @@ def main():
             meta_accounts = _doc_source_accounts(_stdin)
             meta_brokers = source_brokers_of(_doc_metadata_blocks(_stdin))
             meta_lines = source_lines_of(_doc_metadata_blocks(_stdin))
+            meta_tt = tt_files_of(_doc_metadata_blocks(_stdin))
     except ValueError as e:
         emit_line(f"{PROG}: error: {e}")
         sys.exit(EXIT_FAILURE)
@@ -987,7 +1169,7 @@ def main():
         transactions = deduplicate(transactions, report=sys.stderr,
                                    source_accounts=meta_accounts,
                                    source_brokers=meta_brokers,
-                                   lines=meta_lines)
+                                   lines=meta_lines, tt_files=meta_tt)
 
     # Sort is a passthrough — preserve full input precision so downstream
     # calculations don't see truncated values.

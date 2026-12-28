@@ -196,10 +196,13 @@ def collisions(sources: Iterable[Tuple[str, Mapping]]
     return {up: by for up, by in sorted(kept.items()) if len(by) > 1}
 
 
-def collision_message(up: str, by: Mapping[str, Iterable[str]]
-                      ) -> Tuple[str, List[str]]:
+def collision_message(up: str, by: Mapping[str, Iterable[str]], *,
+                      subject: str = "the exports spell",
+                      then: str = "`tjs run`") -> Tuple[str, List[str]]:
     """(the message, its detail lines) of one symbol read in two or more
-    spellings (`collisions`)."""
+    spellings (`collisions`): `subject` says what read them (a positions
+    report names itself: "FILE spells"), `then` what to run once
+    ticker.map says which they are."""
     spellings = sorted(by, key=lambda s: (has_lower(s), s))
     said = "; ".join(f"{s} in {', '.join(by[s])}" for s in spellings)
     lowers = [s for s in spellings if has_lower(s)]
@@ -207,14 +210,14 @@ def collision_message(up: str, by: Mapping[str, Iterable[str]]
     apart = [s for s in lowers if class_spelling(s)]
     details = [f"taxjson reads a symbol in any letter case as one "
                f"security: it would book them all as {up}, one ACB pool. "
-               f"Say in ticker.map which they are, then `tjs run`.",
+               f"Say in ticker.map which they are, then {then}.",
                f"One security (an export spelled by hand): {same}."]
     if apart:
         details.append(
             "Two securities (a broker's class letter in lower case): "
             + " and ".join(f"`DISTINCT {s} {up}` (booked "
                            f"{class_spelling(s)})" for s in apart) + ".")
-    return (f"the exports spell {up} {len(spellings)} ways, differing only "
+    return (f"{subject} {up} {len(spellings)} ways, differing only "
             f"in letter case: {said}", details)
 
 

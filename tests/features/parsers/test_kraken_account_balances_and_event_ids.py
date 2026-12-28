@@ -491,7 +491,8 @@ class TestCashEventsCarryTheLedgersIds(_Exports):
                      "kraken_ledgers_b.csv:2",
                      "the copies differ in the amount: 100.00 in kraken_ledgers_a.csv:2",
                      "against 120.00 in kraken_ledgers_b.csv:2",
-                     "keep only the export with the right copy"):
+                     "delete the wrong copy's row from its export (kraken_ledgers_a.csv:2 "
+                     "or kraken_ledgers_b.csv:2), keeping both files"):
             self.assertIn(part, msg)
         self.assertNotIn("LC1", msg)        # the id is masked
 

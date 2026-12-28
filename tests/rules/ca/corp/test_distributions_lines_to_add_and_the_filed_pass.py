@@ -15,7 +15,8 @@ add. The line a warning gives for a split another account reports
 carries the ratio whole, or added it is a second split (backlog TJ-6107).
 An account that sold more than its unsplit count holds a short in its own
 pass: no row, the line to add (backlog TJ-6058). A split booked at two
-times on one day: the run's block names, for each trade read otherwise,
+times on one day: each trade is read at its own account's copy's time; the
+run's block names, for a trade of an account with no copy read otherwise,
 the purchase or sale the books do not take (backlog TJ-6082).
 
 Made-up tickers and accounts; amounts under 1,000.
@@ -398,12 +399,13 @@ class TestAnAccountThatSoldMoreThanItsUnsplitCount(unittest.TestCase):
 class TestASplitAtThreeTimesOfOneDay(unittest.TestCase):
     """One split booked on 2025-02-03 at 00:00 (cash, the copy kept), 12:00
     (third) and 20:25 (margin); third bought 6 at 09:30 and margin 6 at
-    15:00, each settling 2025-02-05. The books take both after the split
-    (the kept copy's 00:00: 6 units each). At 12:00 margin's is after it
-    too: the block said "Where margin or third's statement holds the units
-    of 20:25:00 or 12:00:00, the books do not", where margin's units of
-    12:00:00 are the books' (backlog TJ-6082). It names, per trade, the
-    purchase or the sale the books do not take."""
+    15:00, each settling 2025-02-05. Each trade is read at its own
+    account's copy's time (CA-CORP-12; the settle lag, CA-DATE-14): both
+    before the split, 12 units each, and nothing is read otherwise (the
+    books took both after the kept copy's 00:00, 6 units each, and the block
+    said so: backlog TJ-6082). An account with no copy of its own reads the
+    kept copy's time: the block names, for its trade, the purchase or the
+    sale the books do not take."""
 
     @rule(R.CA_CORP_12, R.CA_DATE_14)
     def test_the_units_the_books_do_not_hold(self):
@@ -415,31 +417,36 @@ class TestASplitAtThreeTimesOfOneDay(unittest.TestCase):
                  "margin/a.tt": "BUYSELL 2024-10-01 09:30:00 ZZQ.TO 12 CAD 10 -120 0\n"
                                 "BUYSELL 2025-02-03 15:00:00 ZZQ.TO 6 CAD 6 -36 0 settled=2025-02-05\n"
                                 "SPLIT 2025-02-03 20:25:00 ZZQ.TO ZZQ.TO 2\n"}
-        td, console = _project(files, {"cash": "taxable", "margin": "taxable", "third": "taxable"})
+        td, console = _project(files, {"cash": "taxable", "margin": "taxable", "third": "taxable"},
+                               dist="")
         with td:
-            self.assertIn("margin's trade of 6 executed 2025-02-03 15:00:00, settling 2025-02-05: "
-                          "after it at 00:00:00 (6 units)", console)
-            self.assertIn("Where a statement reads margin's purchase of 15:00:00 as 12 units, or "
-                          "third's purchase of 09:30:00 as 12 units, the books do not", console)
-            self.assertNotIn("units of 12:00:00", console)
+            self.assertNotIn("is booked on 2025-02-03", console)
+            # 24 + 36 + 36 (it was 24 + 30 + 30)
+            self.assertEqual(_held(td.name, ".blend_gains_wash.json"), [("ZZQ.TO", 96.0, 432.0)])
 
     @rule(R.CA_CORP_12, R.CA_DATE_14)
     def test_a_sale(self):
-        # margin sells 6 at 15:00 on the split's day, settling 2025-02-05:
-        # the books (cash's 00:00 kept) take 6 units sold, margin's 20:25
-        # copy 12. It said "Where margin's statement holds the units of
-        # 20:25:00, the books do not": a statement holds no units of a sale.
+        # third, with no copy of its own, sells 6 at 15:00 on the split's day,
+        # settling 2025-02-05: the books (cash's 00:00 kept) take 6 units sold,
+        # margin's 20:25 copy 12. A statement holds no units of a sale: the
+        # block names the sale.
         files = {"cash/c.tt": "BUYSELL 2024-10-01 09:30:00 ZZQ.TO 12 CAD 10 -120 0\n"
                               "SPLIT 2025-02-03 00:00:00 ZZQ.TO ZZQ.TO 2\n",
                  "margin/a.tt": "BUYSELL 2024-10-01 09:30:00 ZZQ.TO 20 CAD 10 -200 0\n"
-                                "BUYSELL 2025-02-03 15:00:00 ZZQ.TO -6 CAD 12 72 0 settled=2025-02-05\n"
-                                "SPLIT 2025-02-03 20:25:00 ZZQ.TO ZZQ.TO 2\n"}
-        td, console = _project(files, {"cash": "taxable", "margin": "taxable"}, dist="")
+                                "SPLIT 2025-02-03 20:25:00 ZZQ.TO ZZQ.TO 2\n",
+                 "third/t.tt": "BUYSELL 2024-10-01 09:30:00 ZZQ.TO 10 CAD 10 -100 0\n"
+                               "BUYSELL 2025-02-03 15:00:00 ZZQ.TO -6 CAD 12 72 0 settled=2025-02-05\n"}
+        td, console = _project(files, {"cash": "taxable", "margin": "taxable", "third": "taxable"},
+                               dist="")
         with td:
-            self.assertIn("Where a statement reads margin's sale of 15:00:00 as 12 units, the books "
-                          "do not", console)
-            # 24 + 40 less the 6 sold
-            self.assertEqual(_held(td.name, ".blend_gains_wash.json"), [("ZZQ.TO", 58.0, 290.0)])
+            self.assertIn("third's trade of 6 executed 2025-02-03 15:00:00, settling 2025-02-05, "
+                          "read at the kept copy's time: it has none: after it at 00:00:00 "
+                          "(6 units), before it at 20:25:00 (12 units)", console)
+            self.assertIn("Where a statement reads third's sale of 15:00:00 as 12 units, the books "
+                          "do not: a copy of the split in third's books, at its broker's time (a "
+                          ".tt SPLIT line), decides its trades.", console)
+            # 24 + 40 + 20 less the 6 sold
+            self.assertEqual(_held(td.name, ".blend_gains_wash.json"), [("ZZQ.TO", 78.0, 390.0)])
 
 
 if __name__ == "__main__":

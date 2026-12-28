@@ -31,6 +31,7 @@ from taxjson.engine.ca.indexes import (
     _SL_WASH_AFTER_ACTIONS, WashPlace, _own_move_held, _ClassBalances, _WashAdjustIndex,
 )
 from taxjson.engine.ca.holders import _SL_BOOKKEEPING_ACTIONS, _SLLoss, _SLHeld, _SLPass
+from taxjson.engine.ca.share_exchange import holder_renames
 
 if TYPE_CHECKING:
     from decimal import Decimal
@@ -135,7 +136,7 @@ def _sl_trigger_scan(*, loss: Dict[str, Any], pas: _SLPass, run: _CanadaRun) -> 
     _trg_rows = pas._sl_trg.get(loss_alias)
     for t in (_trg_rows.within(loss_date.toordinal(), 30)
               if _trg_rows is not None else ()):
-        if not same(t.symbol, t.date, _sl_view(run, t)):
+        if not same(t.symbol, run._sl_idx.at_event.get(t.id, t.date), _sl_view(run, t)):
             continue
         # The loss row itself is a candidate only when it is
         # a cover that also OPENS a long (buy 150 while short
@@ -269,9 +270,13 @@ def _sl_row_loss_units(t: TaxTransaction, q: float, *, rec: _SLLoss, run: _Canad
     backlog TJ-6030). A row that pre-exists its
     sort date (`_sl_pre_exists`) is scaled by a same-date SPLIT, one
     executed that day is not (the day-30 walk's unit helper, backlog
-    TJ-1873)."""
-    d = run.get_sort_date(t)
-    pre = _sl_pre_exists(t, d, run=run)
+    TJ-1873). A holder's row of the old ticker before its own row dates
+    its exchange (`_SLIndexes.at_event`) is old shares held at the event:
+    converted from the event's date, the event applied to it at the
+    holder's own ratio (backlog TJ-6099)."""
+    at = run._sl_idx.at_event.get(t.id)
+    d = at if at is not None else run.get_sort_date(t)
+    pre = True if at is not None else _sl_pre_exists(t, d, run=run)
     timeline = _sl_timeline(run, _sl_view(run, t))
     return q * timeline.lineage_factor(
         t.symbol, d, rec.tx.symbol, rec.loss_sort,
@@ -284,14 +289,78 @@ def _sl_call_units(t: TaxTransaction, q: float, *, pas: _SLPass, rec: _SLLoss,
     share units: the contract size per contract, through the underlying's
     split lineage (backlog TJ-1873); the share helper's boundary,
     `_sl_pre_exists` (TJ-1957)."""
+    return q * option_contract_size(t) * _call_factor(
+        t, run._sl_idx.exchange_identity or run.split_timeline, pas=pas, rec=rec, run=run)
+
+
+def _call_factor(t: TaxTransaction, timeline: SplitTimeline, *, pas: _SLPass, rec: _SLLoss,
+                 run: _CanadaRun) -> float:
+    """The underlying's split lineage from `t`'s call row to the loss through
+    `timeline`'s events (`_sl_call_units`; `_say_calls_through_merger` reads it
+    on the events at the lowest and the highest ratio too, backlog TJ-6144)."""
     d = run.get_sort_date(t)
     pre = _sl_pre_exists(t, d, run=run)
     _und = _sl_call_und(pas._cls_root, t.symbol)
     assert _und is not None, "a call trigger's underlying parses (_SLIndexes.build_calls)"
-    timeline = run._sl_idx.exchange_identity or run.split_timeline
-    return q * option_contract_size(t) * timeline.lineage_factor(
-        _und, d, rec.tx.symbol,
-        rec.loss_sort, from_inclusive=pre, ref_inclusive=rec.loss_pre)
+    return timeline.lineage_factor(_und, d, rec.tx.symbol, rec.loss_sort,
+                                   from_inclusive=pre, ref_inclusive=rec.loss_pre)
+
+
+def _say_calls_through_merger(held: Dict[Any, float], open_at_end: Dict[Any, float], *,
+                              pas: _SLPass, rec: _SLLoss, run: _CanadaRun) -> None:
+    """A call on the loss's shares whose units back the loss (`held`, the day-30
+    walk's per (holder, contract) count, where a contract is still open at day
+    30, `open_at_end`: some of it opened in the window and still held then; a call
+    sold by then backs none of it, whatever its units read), counted through a
+    merger whose accounts' rows gave different ratios: at the pool's ratio, the
+    event's one (CA-CORP-13), for every holder, as no row states the contract's
+    adjusted deliverable (each broker rounds its own whole shares). Said once per
+    call and merger, where the ratio decides the call's units (its units on the
+    events at the lowest and the highest of them differ: share_exchange
+    `ratio_bound_timeline`). The mergers and the rows are found once per run, so
+    a book with none pays nothing per call (backlog TJ-6144)."""
+    from taxjson.engine.ca.share_exchange import given_ratios, ratio_bound_timeline
+    from taxjson.lib.corporate_timeline import split_ratios_close
+    from taxjson.lib.stage_msg import emit_line
+    idx = run._sl_idx
+    if idx.mergers is None:
+        idx.merger_rows = ([x for x in run.all_txs if not is_share_exchange(x)]
+                           if idx.exchange_identity else list(run.all_txs))
+        idx.mergers = [x for x in idx.merger_rows if x.action == 'SPLIT' and given_ratios(x)]
+    if not idx.mergers:
+        return
+    rows = idx.merger_rows or []
+
+    def bound(only: Optional[TaxTransaction], end: int) -> SplitTimeline:
+        key = (None if only is None else only.id, end)
+        if key not in idx.bounds:
+            idx.bounds[key] = ratio_bound_timeline(rows, run.get_sort_date, end, only)
+        return idx.bounds[key]
+
+    for t in rec.call_triggers:
+        k = ('call', _sl_holder(run, t), _ca_opt_root(run, t.symbol))
+        if min(held.get(k, 0.0), open_at_end.get(k, 0.0)) <= pool_qty_eps(t.symbol):
+            continue
+
+        def moves(only: Optional[TaxTransaction]) -> bool:
+            return not split_ratios_close(
+                *(_call_factor(t, bound(only, e), pas=pas, rec=rec, run=run) for e in (0, -1)))
+        if not moves(None):
+            continue
+        size = _sl_call_units(t, 1.0, pas=pas, rec=rec, run=run)
+        for m in idx.mergers:
+            if ('call', t.id, m.id) in idx.said or not moves(m):
+                continue
+            idx.said.add(('call', t.id, m.id))
+            ends = given_ratios(m)
+            emit_line(f"warning: ATTENTION: merger: {m.symbol} to {m.symbol_new} on {m.date}: the "
+                      f"call {t.symbol} ({t.account}, bought {t.date}) is counted at the pool's "
+                      f"ratio {float(m.quantity or 0):.6g}, {size:g} units a contract, in the "
+                      f"superficial loss of {rec.tx.symbol} on {rec.tx.date}, where the accounts' "
+                      f"rows give {ends[0]:g} to {ends[-1]:g}\n  No row states the contract's "
+                      "adjusted deliverable (each broker rounds its own whole shares): check it "
+                      "against the option's adjustment notice; `tjs wash-sales --explain` shows "
+                      "the denial's units.")
 
 
 def _sl_avail_native(t: TaxTransaction, *, pas: _SLPass, rec: _SLLoss) -> float:
@@ -325,7 +394,10 @@ def _sl_identical_units(cb: _ClassBalances, same: Callable[[str, Any, Optional[s
     reduces the identical holding only past them, so after the rename the
     merged pool's balance is the identical property held. The older units
     are keyed by the pool as of each row (`_sl_symbol_asof`: a source's go
-    to the target's key once the rename applies, TJ-3299); a kept purchase
+    to the target's key once the rename applies, TJ-3299; units booked on
+    the source after the main pass applied its rename, a late row it keeps
+    in the old pool, stay there: each bucket is moved only by a rename
+    applied after its first row, TJ-3301); a kept purchase
     first nets the pool's negative older units (a short in the target
     opened before the window, covered inside it: TJ-3300); an own move's
     out leg carries what it took from them to its paired in leg, which
@@ -333,22 +405,31 @@ def _sl_identical_units(cb: _ClassBalances, same: Callable[[str, Any, Optional[s
     class is kept whole."""
     if cb.unit_symbol is not None:
         return [(t, t.quantity * 1.0) for t in cb.rows]
-    renames = pas._renames
     own: Dict[Tuple[_Holder, str], float] = {}
+    # Each bucket's first row's main-pass key: a rename moves its units only
+    # when applied after it (`_sl_symbol_asof`'s `lo_key`; TJ-3301).
+    since: Dict[Tuple[_Holder, str], _EvKey] = {}
     pend: Dict[Tuple[str, str], List[float]] = {}      # (symbol, move type): takes
     out = []
     for t in cb.rows:
         q = units(t, t.quantity)
-        if renames and own:
-            k = _ca_ev_key(run, t)
+        k = _ca_ev_key(run, t)
+        if own:
             for (oh, os), n in list(own.items()):
-                ns = _sl_symbol_asof(renames, os, k)
+                # (the holder's own chain: where it exchanged its shares they
+                # left at the fact, and no rename moves them, TJ-6379)
+                chain = holder_renames(run, pas._renames, oh[1] if len(oh) > 1 else None)
+                ns = _sl_symbol_asof(chain, os, k, since.get((oh, os)))
                 if ns != os:
+                    lo = since.pop((oh, os))
+                    since[(oh, ns)] = min(since[(oh, ns)], lo) if (oh, ns) in own else lo
                     own[(oh, ns)] = own.get((oh, ns), 0.0) + own.pop((oh, os))
         key = (_sl_holder(run, t), t.symbol)
+        if key not in own:
+            since[key] = k
         kind = (getattr(t, 'type', '') if t.action == 'TRANSFER' else '')
         leg = kind in (OWN_MOVE_TYPE, LOT_MOVE_TYPE)
-        if not same(t.symbol, t.date, _sl_view(run, t)):
+        if not same(t.symbol, run._sl_idx.at_event.get(t.id, t.date), _sl_view(run, t)):
             own[key] = own.get(key, 0.0) + q
             continue
         if q < 0.0 and own.get(key, 0.0) > 0.0:
@@ -498,6 +579,7 @@ def _sl_window_walk(*, pas: _SLPass, rec: _SLLoss, run: _CanadaRun) -> _SLHeld:
             _call_acq[_k] = (_call_acq.get(_k, 0.0)
                              + _call_units(t, _sl_opening_qty(pas, t)))
         _call_end: Dict[Any, float] = {}
+        _call_open: Dict[Any, float] = {}      # (its contracts open at day 30, TJ-6144)
         _call_roots = {_ca_opt_root(run, sym) for sym in rec._call_syms}
         _call_walk = sorted(
             {sym for _r in _call_roots
@@ -515,9 +597,11 @@ def _sl_window_walk(*, pas: _SLPass, rec: _SLLoss, run: _CanadaRun) -> _SLHeld:
                 _k = ('call', _sl_holder(run, t), _ca_opt_root(run, t.symbol))
                 _call_end[_k] = (_call_end.get(_k, 0.0)
                                  + _call_units(t, t.quantity))
+                _call_open[_k] = _call_open.get(_k, 0.0) + t.quantity
         for _k, a in _call_acq.items():
             _held_h[_k] = max(0.0, min(a, _call_end.get(_k, 0.0))
                               - rec._grp_claim.get(_k, 0.0))
+        _say_calls_through_merger(_held_h, _call_open, pas=pas, rec=rec, run=run)
     held_substituted = sum(_held_h.values())
     return _SLHeld(_cb=_cb, _k_end=_k_end, _unit=_unit, rows=rows,
                    _held_h=_held_h, held_substituted=held_substituted)
@@ -660,7 +744,7 @@ def _sl_pool_rows(*, account: Optional[str], pas: _SLPass, rec: _SLLoss, run: _C
     a rename's merge read as a sell-out and the loss was lost, TJ-2760), a
     transfer the walk skips, a row of another holder, or a marked or futures
     short's. The symbol's rows, then the symbols a rename moves the pool to
-    by day 30 (`pas._renames`). `account` None: the taxable pool; else that
+    by day 30 (`holder_renames`). `account` None: the taxable pool; else that
     registered or affiliated account's own. Returns (rows, the last row
     after which the pool holds no long position, None for none; the rows'
     processing positions are the pass's, read at use, since the virtual rows
@@ -701,7 +785,7 @@ def _sl_pool_rows(*, account: Optional[str], pas: _SLPass, rec: _SLLoss, run: _C
         rows += [t for t in (_idx.within(rec.loss_date.toordinal(), 30)
                              if _idx is not None else ())
                  if _own(t, lo_key)]
-        _nxt = pas._renames.get(sym)
+        _nxt = holder_renames(run, pas._renames, account).get(sym)
         sym, lo_key = ((_nxt[1], _nxt[0]) if _nxt and _nxt[0] <= _eow_key
                        else (None, None))
     rows.sort(key=lambda t: pas._pos.get(id(t), -1))
@@ -1321,7 +1405,11 @@ def _sl_class_balances(pas: _SLPass, run: _CanadaRun, c: str) -> _ClassBalances:
             if ((t.action in ('BUYSELL', 'ASSIGN', 'TRANSFER',
                              'OPENING_BALANCE') or t.id in run._sl_idx.exchange_balances)
                     and _ca_row_pool_key(run, t) == t.symbol):
-                bal.setdefault(run.row_cls(t), []).append(t)
+                # (a holder's old shares, their departure too, in the class
+                # of the event's date: `_SLIndexes.at_event`, TJ-6375)
+                at = run._sl_idx.at_event.get(t.id)
+                c_t = run.row_cls(t) if at is None else run.split_timeline.class_at(t.symbol, at)
+                bal.setdefault(c_t, []).append(t)
                 pas._sl_bal_sym.setdefault(t.symbol, []).append(t)
         pas._sl_bal_cell.append(bal)
     if c not in pas._sl_views:
@@ -1489,8 +1577,14 @@ def _superficial_loss_pass(*, it: _CanadaIteration, run: _CanadaRun) -> Tuple[bo
     for loss in sorted(it.iteration_losses,
                        key=lambda l: _sl_pkey(run, it._pos, l['tx'])):
         rec = _sl_trigger_scan(pas=pas, run=run, loss=loss)
+        if not rec.potential_triggers and run._sl_idx.other is not None:
+            run._sl_idx.other.read(held=None, pas=pas, rec=rec, run=run)       # (engine/ca/call_reading, TJ-6246)
         if not rec.potential_triggers: continue
 
         held = _sl_window_walk(pas=pas, run=run, rec=rec)
+        if run._sl_idx.other is not None:          # before the allocation: its state as the walk left it
+            run._sl_idx.other.read(held=held, pas=pas, rec=rec, run=run)       # (engine/ca/call_reading, TJ-6246)
+        run._sl_idx.counted.update(((rec.tx.id, h), n) for h, n in held._held_h.items()
+                                   if h[0] == 'other')      # (a holder's units, TJ-6030)
         found_new_wash_sale |= _sl_allocate(held=held, pas=pas, run=run, rec=rec)
     return found_new_wash_sale, _ov_would

@@ -13,7 +13,8 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Set, Tuple, cast
 
 from taxjson.rules.country import CANADA as _CANADA, check_engine_allowed as _check_engine_allowed
-from taxjson.lib.corporate_timeline import SplitTimeline, event_sort_key, split_dates_key, split_in_settle_lag
+from taxjson.lib.corporate_timeline import (SplitTimeline, delivered_moment, event_sort_key,
+                                            split_dates_key, split_in_settle_lag, split_time_for)
 from decimal import Decimal
 
 from taxjson.model import money as M
@@ -43,6 +44,7 @@ from taxjson.engine.ca.router import (
     _unbacked_openings,
 )
 from taxjson.engine.ca.holders import _SLIndexes, _CanadaRun
+from taxjson.engine.ca.share_exchange import holder_row_class
 
 from taxjson.engine.ca.walk import (
     SPLITS_GIVEN, STKDIV_DELIVERED, STKDIV_DELIVERY, STOCK_DIVIDENDS_AFTER_COVER,
@@ -52,10 +54,11 @@ from taxjson.lib.stock_dividend_cover import no_share_rows
 from taxjson.lib.row_types import is_stock_dividend
 from taxjson.engine.ca.solve import _ca_solve
 from taxjson.engine.ca.denial import _ca_live_rules
+from taxjson.engine.ca.call_reading import OtherReading
 
 if TYPE_CHECKING:
     from taxjson.engine.rows import RowId, RuleTable
-    from taxjson.engine.ca.holders import _CanadaBooks
+    from taxjson.engine.ca.holders import AssignReading, _CanadaBooks
     from taxjson.engine.ca.pool import AcbPool
 
 
@@ -108,11 +111,123 @@ def _stock_dividend_lines(run: _CanadaRun, transactions: List[TaxTransaction],
             str(run.get_sort_date(cover))[:4] if cover is not None else ''))
 
 
+
+def _seed_memo(run: _CanadaRun, transactions: List[TaxTransaction], owed: List[RowId],
+               gone: Dict[RowId, Dict[str, Any]]) -> None:
+    """The facts a solve of `run` reads beside its rows: the stock dividends owed to a
+    short (`owed`), the splits each row was given (TJ-5945) and a covered short's row's
+    delivered cost, joined to its cover (`gone`)."""
+    run._ev_memo[STOCK_DIVIDENDS_OWED] = frozenset(owed)
+    run._ev_memo[SPLITS_GIVEN] = splits_given(transactions)
+    for _id, _f in gone.items():
+        run._ev_memo.setdefault(STKDIV_DELIVERY, {}).setdefault(
+            _f['cover'], []).append((_id, max(M.of(_f['cost']), M.of(0.0))))
+
+
+def _redenominate_lagged(all_txs: List[TaxTransaction], transactions: List[TaxTransaction],
+                         sheltered: List[TaxTransaction], affiliated: List[TaxTransaction]
+                         ) -> Tuple[List[TaxTransaction], List[TaxTransaction],
+                                    List[TaxTransaction], List[TaxTransaction]]:
+    """The books (`all_txs`, the three books in order, and each book) with each
+    trade executed before a SPLIT of its symbol and settling after it
+    re-denominated through it: after the execution MOMENT (date, clock time)
+    and before the settle date. The engine orders by settle date, so the pool
+    splits before the executed (pre-split-denominated) quantity is consumed;
+    the executed quantity and price go into post-split terms (qty x ratio,
+    price / ratio; the MONEY, net_amount, is untouched), which books the trade
+    correctly against the post-split pool. Splits ON the settle date are
+    already handled by the phase ladder and excluded here. The execution side
+    compares clock time because IB posts corporate actions in an evening
+    batch (20:25) dated the trade day: a sale executed that morning was
+    pre-split, and a date-only "strictly between" test left phantom
+    fractional shares after an 11-for-10 split. A split with no meaningful
+    time (00:00:01, parser default) still sorts before every same-day
+    execution, the ladder's convention. The split's time a trade reads is its
+    own account's copy's, where the account booked one that day, else the
+    kept copy's (corporate_timeline `split_time_for`, CA-CORP-12; backlog
+    TJ-6082). A RENAME-split (symbol changes) straddling the lag would also
+    need re-symboling mid-flight: refused loudly (rare squared), and so is a
+    registered or affiliated account's trade straddling its own row of the
+    event where that row dates its exchange (corporate_timeline
+    `delivered_moment`), as the same trade is in a taxable book whose own
+    later row stands (backlog TJ-6099)."""
+    _lag_splits = [t for t in all_txs if t.action == 'SPLIT' and t.date]
+    if not _lag_splits:
+        return all_txs, transactions, sheltered, affiliated
+    _redenoms: Dict[int, float] = {}
+    for _i, _t in enumerate(all_txs):
+        if not (_t.action in ('BUYSELL', 'ASSIGN') and _t.date
+                and _t.date_settle
+                and _t.date < _t.date_settle):
+            continue
+        _f = 1.0
+        for _sp in _lag_splits:
+            # The ladder places a SPLIT at its SORT date (settle when set):
+            # the straddle test must use the same date, or a settle-desynced
+            # SPLIT row re-denominates the trade while the pool splits later:
+            # silent phantom shares (round-six adversarial audit finding 2).
+            _spd = _sp.date_settle or _sp.date
+            _own = delivered_moment(_sp, _t.account)
+            _at = (_own if _own is not None and _sp.symbol == _t.symbol
+                   and split_in_settle_lag(_t.date, _t.time, _t.date_settle, *_own)
+                   else None)
+            if not ((_at is not None or split_in_settle_lag(
+                        _t.date, _t.time, _t.date_settle,
+                        _spd, split_time_for(_sp, _t.account)))
+                    and _sp.symbol == _t.symbol):
+                continue
+            _new = getattr(_sp, 'symbol_new', '') or ''
+            if _new and _new != _sp.symbol:
+                _day, _tm = _at or (_sp.date, _sp.time)
+                raise SplitStraddlesSettlementError(
+                    f"{_t.symbol}: the RENAME-split dated "
+                    f"{_day} {_tm or ''} ({_sp.symbol} "
+                    f"-> {_new}) falls between the {_t.date} "
+                    f"{_t.time or ''} execution and "
+                    f"{_t.date_settle} "
+                    f"settlement of a {_t.quantity:g}-share "
+                    f"trade (account {_t.account}) — the "
+                    f"trade would need re-symboling "
+                    f"mid-flight. Set that row's date_settle "
+                    f"equal to its trade date, or re-date "
+                    f"the SPLIT off the lag.")
+            if float(_sp.quantity or 0):
+                _f *= float(_sp.quantity)
+        if abs(_f - 1.0) > 1e-12:
+            _redenoms[_i] = _f
+    if not _redenoms:
+        return all_txs, transactions, sheltered, affiliated
+    all_txs = list(all_txs)
+    for _i, _f in _redenoms.items():
+        _t = all_txs[_i]
+        _d = _t.to_dict()
+        _d['quantity'] = float(_t.quantity) * _f
+        if float(_t.price or 0):
+            _d['price'] = float(_t.price) / _f
+        _r = TaxTransaction(**{**_d, 'id': _t.id})
+        all_txs[_i] = _r
+        emit_line(f"NOTE: {_t.symbol}: re-denominated a "
+                  f"{_t.quantity:g}-share trade executed "
+                  f"{_t.date} through the x{_f:g} split "
+                  f"inside its settle lag (booked as "
+                  f"{_d['quantity']:g} post-split shares; "
+                  f"money unchanged).")
+    # The per-book lists from the same slices (all_txs is transactions +
+    # sheltered + affiliated, in order), so every downstream walk sees the
+    # re-denominated rows.
+    _n1 = len(transactions)
+    _n2 = _n1 + len(sheltered or [])
+    return all_txs, all_txs[:_n1], all_txs[_n1:_n2], all_txs[_n2:]
+
 class CanadaTaxRules(TaxRules):
     country = _CANADA
+    # The other reading of an assignment's delivery, walked in place of the
+    # books' pairing by the check's replay alone (`_AssignReplay`, below;
+    # TJ-3223): never set on the books' walk.
+    _assign_reading: Optional[AssignReading] = None
 
     @M.engine
-    def compute_gains(self, transactions: List[TaxTransaction], sheltered_transactions: Optional[List[TaxTransaction]] = None, affiliated_transactions: Optional[List[TaxTransaction]] = None, cross_asset: bool = False, trace: bool = False, detect_wash_sales: bool = True, option_premium_timing: str = 'close', option_grant_since: Optional[int] = None, option_buyback_loss_superficial: bool = False, option_grant_basis: str = 'settle', loss_overrides: Sequence[Dict[str, Any]] = (), year_end: Optional[str] = None, year_end_basis: Optional[str] = None, cost_timeline: Optional[str] = None, registered_book: bool = False, pooled_elsewhere: bool = False) -> Dict[str, Any]:
+    def compute_gains(self, transactions: List[TaxTransaction], sheltered_transactions: Optional[List[TaxTransaction]] = None, affiliated_transactions: Optional[List[TaxTransaction]] = None, cross_asset: bool = False, trace: bool = False, detect_wash_sales: bool = True, option_premium_timing: str = 'close', option_grant_since: Optional[int] = None, option_buyback_loss_superficial: bool = False, option_grant_basis: str = 'settle', loss_overrides: Sequence[Dict[str, Any]] = (), year_end: Optional[str] = None, year_end_basis: Optional[str] = None, cost_timeline: Optional[str] = None, registered_book: bool = False, pooled_elsewhere: bool = False, across_accounts: bool = False) -> Dict[str, Any]:
         """
         Detects Superficial Losses (Wash Sales) based on CRA rules and calculates gains.
         Handles multi-account pooling and iterative adjustments.
@@ -147,6 +262,11 @@ class CanadaTaxRules(TaxRules):
         pooled taxable books alone (a SPLIT that scales no units: `pool_words`,
         TJ-5973). A registered account's own book is the one walk of its pool:
         it says them. No figure moves.
+
+        `across_accounts`: the book is the taxable accounts' together, the pass
+        filed (`tjs run`'s pass across the accounts, taxjson-gains
+        --pass-across-accounts): it also says where a call series reads another
+        way (engine/ca/call_reading, TJ-6246). No figure moves.
         """
         _kw: Dict[str, Any] = dict(
             affiliated_transactions=affiliated_transactions,
@@ -165,13 +285,17 @@ class CanadaTaxRules(TaxRules):
             pool_words=not pooled_elsewhere,
             trace=trace,
             transactions=transactions, **_kw)
-        _run._ev_memo[STOCK_DIVIDENDS_OWED] = frozenset(_owed)
-        _run._ev_memo[SPLITS_GIVEN] = splits_given(transactions)     # (TJ-5945)
-        for _id, _f in _gone.items():       # (a covered short's row: its cost joins its cover)
-            _run._ev_memo.setdefault(STKDIV_DELIVERY, {}).setdefault(
-                _f['cover'], []).append((_id, max(M.of(_f['cost']), M.of(0.0))))
+        _seed_memo(_run, transactions, _owed, _gone)
+        # The other reading of a call series, said beside the booked one by the
+        # run whose denial is filed (engine/ca/call_reading, backlog TJ-6246).
+        if detect_wash_sales and across_accounts and not pooled_elsewhere and not registered_book:
+            _run._sl_idx.other = OtherReading()
         books = _ca_solve(run=_run)
+        if detect_wash_sales:
+            self._refuse_unread_deliveries(_run, transactions, _kw, loss_overrides, _owed, _gone)
         res = self._finish(books=books, run=_run)
+        if _run._sl_idx.other is not None:       # (engine/ca/call_reading, TJ-6246)
+            _run._sl_idx.other.emit(_run, books.final_realized_gains)
         _stock_dividend_lines(_run, transactions, _gone)
         if _owed:       # (the gains document keeps it: the views read these rows as the engine did, TJ-5281)
             res[STOCK_DIVIDENDS_OWED] = _owed
@@ -180,6 +304,55 @@ class CanadaTaxRules(TaxRules):
         if _gone:       # (a key of the gains files: every reader of the rows leaves these out)
             res[STOCK_DIVIDENDS_AFTER_COVER] = sorted(_gone, key=str)
         return res
+
+    def assignment_reading_lines(self, transactions: List[TaxTransaction], results: Dict[str, Any],
+                                 kw: Dict[str, Any], tax_date: str) -> List[str]:
+        """The lines of the check that walks the books beside `results` (this engine's of
+        `transactions` and the keywords `kw`) under the other reading of an assignment's
+        delivery and says where it gives another figure (CA-OPT-08; engine/ca/assign_check,
+        TJ-3223): none where the two agree. Not on the books' path: the check's module is
+        loaded here. `tax_date`: the project's ("settle" or "trade")."""
+        from taxjson.engine.ca.assign_check import reading_lines
+        return reading_lines(_AssignReplay, transactions, results, kw, tax_date)
+
+    def _refuse_unread_deliveries(self, run: _CanadaRun, transactions: List[TaxTransaction],
+                                  kw: Dict[str, Any], loss_overrides: Sequence[Dict[str, Any]],
+                                  owed: List[RowId], gone: Dict[RowId, Dict[str, Any]]) -> None:
+        """A registered or affiliated account that held the old shares of a merger whose
+        accounts' rows give different ratios, with no row of its own, counts them at the
+        event's holdings-weighted ratio (CA-CORP-13), what it received unknown. Where that
+        decides a figure the run stops: each such account (share_exchange
+        `unread_deliveries`) is walked again, silently, with a row of its own at the lowest
+        and at the highest ratio the rows give (`delivery_row`), and where the two walks
+        file any figure differently (`filed_figures`: a disposition's gain or denied
+        amount, a loss's denied units or the part lost for good) the run is refused,
+        naming the first and the `.tt` line to add; a walk that stops at one of them is a
+        difference too (CA-SL-07; backlog TJ-6030). Elsewhere the run stands as computed."""
+        from taxjson.engine.ca.share_exchange import (
+            UnknownDeliveryError, delivery_row, filed_difference, filed_figures, given_ratios,
+            holder_counts, unknown_delivery_line, unread_deliveries)
+        from taxjson.lib import once
+        shelter = {t.account for t in run.all_txs if t.id in run.sheltered_ids}
+        for m, a in unread_deliveries(run):
+            scope = 'sheltered_transactions' if a in shelter else 'affiliated_transactions'
+            walks: List[Dict[Tuple[str, Any], Any]] = []
+            counts: List[Optional[Dict[RowId, float]]] = []
+            for r in (given_ratios(m)[0], given_ratios(m)[-1]):
+                books = dict(kw, **{scope: list(kw.get(scope) or []) + [delivery_row(m, a, r)]})
+                try:
+                    with once.nested(), contextlib.redirect_stderr(io.StringIO()):
+                        probe = self._prepare(
+                            cost_timeline=None, detect_wash_sales=True,
+                            loss_overrides=loss_overrides, pool_words=False, trace=False,
+                            transactions=transactions, **books)
+                        _seed_memo(probe, transactions, owed, gone)
+                        walks.append(filed_figures(_ca_solve(run=probe), probe))
+                    counts.append(holder_counts(probe, a))
+                except ValueError:
+                    counts.append(None)
+            found = filed_difference(run, walks) if len(walks) == 2 else None
+            if found is not None or None in counts:
+                raise UnknownDeliveryError(unknown_delivery_line(m, a, run, found, counts))
 
     def _stock_dividends_owed(self, transactions: List[TaxTransaction], kw: Dict[str, Any],
                               registered_book: bool = False) -> Tuple[List[TaxTransaction], List[RowId],
@@ -314,91 +487,8 @@ class CanadaTaxRules(TaxRules):
             return event_sort_key(x, profile='ca_main', date_of=get_sort_date)
         _ov_plan = _LO.plan(loss_overrides, sorted(transactions, key=_ca_sort))
 
-        # A SPLIT inside a trade's settle lag — after the execution
-        # MOMENT (date, clock time) and before the settle date: the
-        # engine orders by settle date, so the pool splits before the
-        # executed (pre-split-denominated) quantity is consumed. The
-        # executed quantity/price are re-denominated into post-split
-        # terms (qty x ratio, price / ratio; the MONEY — net_amount —
-        # is untouched), which books the trade correctly against the
-        # post-split pool. Splits ON the settle date are already
-        # handled by the pre-existing phase ladder and excluded here.
-        # The execution side compares clock time because IB posts
-        # corporate actions in an evening batch (20:25) dated the
-        # trade day: a sale executed that morning was pre-split, and
-        # a date-only "strictly between" test left phantom
-        # fractional shares after an 11-for-10 split. A split with no
-        # meaningful time (00:00:01, parser default) still sorts
-        # before every same-day execution — the ladder's convention.
-        # A RENAME-split (symbol changes) straddling the lag would
-        # also need re-symboling mid-flight — refuse loudly, as
-        # before (rare squared).
-        _lag_splits = [t for t in all_txs
-                       if t.action == 'SPLIT' and t.date]
-        if _lag_splits:
-            _redenoms: Dict[int, float] = {}
-            for _i, _t in enumerate(all_txs):
-                if not (_t.action in ('BUYSELL', 'ASSIGN') and _t.date
-                        and _t.date_settle
-                        and _t.date < _t.date_settle):
-                    continue
-                _f = 1.0
-                for _sp in _lag_splits:
-                    # The ladder places a SPLIT at its SORT date
-                    # (settle when set): the straddle test must use
-                    # the same date, or a settle-desynced SPLIT row
-                    # re-denominates the trade while the pool splits
-                    # later — silent phantom shares (round-six
-                    # adversarial audit finding 2).
-                    _spd = _sp.date_settle or _sp.date
-                    if not (split_in_settle_lag(
-                                _t.date, _t.time, _t.date_settle,
-                                _spd, _sp.time)
-                            and _sp.symbol == _t.symbol):
-                        continue
-                    _new = getattr(_sp, 'symbol_new', '') or ''
-                    if _new and _new != _sp.symbol:
-                        raise SplitStraddlesSettlementError(
-                            f"{_t.symbol}: the RENAME-split dated "
-                            f"{_sp.date} {_sp.time or ''} ({_sp.symbol} "
-                            f"-> {_new}) falls between the {_t.date} "
-                            f"{_t.time or ''} execution and "
-                            f"{_t.date_settle} "
-                            f"settlement of a {_t.quantity:g}-share "
-                            f"trade (account {_t.account}) — the "
-                            f"trade would need re-symboling "
-                            f"mid-flight. Set that row's date_settle "
-                            f"equal to its trade date, or re-date "
-                            f"the SPLIT off the lag.")
-                    if float(_sp.quantity or 0):
-                        _f *= float(_sp.quantity)
-                if abs(_f - 1.0) > 1e-12:
-                    _redenoms[_i] = _f
-            if _redenoms:
-                all_txs = list(all_txs)
-                for _i, _f in _redenoms.items():
-                    _t = all_txs[_i]
-                    _d = _t.to_dict()
-                    _d['quantity'] = float(_t.quantity) * _f
-                    if float(_t.price or 0):
-                        _d['price'] = float(_t.price) / _f
-                    _r = TaxTransaction(**{**_d, 'id': _t.id})
-                    all_txs[_i] = _r
-                    emit_line(f"NOTE: {_t.symbol}: re-denominated a "
-                          f"{_t.quantity:g}-share trade executed "
-                          f"{_t.date} through the x{_f:g} split "
-                          f"inside its settle lag (booked as "
-                          f"{_d['quantity']:g} post-split shares; "
-                          f"money unchanged).")
-                # Rebuild the per-book lists from the same slices
-                # (all_txs is transactions + sheltered + affiliated,
-                # in order) so every downstream walk sees the
-                # re-denominated rows.
-                _n1 = len(transactions)
-                transactions = all_txs[:_n1]
-                _n2 = _n1 + len(sheltered_transactions or [])
-                sheltered_transactions = all_txs[_n1:_n2]
-                affiliated_transactions = all_txs[_n2:]
+        all_txs, transactions, sheltered_transactions, affiliated_transactions = _redenominate_lagged(
+            all_txs, transactions, sheltered_transactions, affiliated_transactions)
 
         # A trade that crosses between a marked short and the long pool is two
         # rows from here on (CA-DISP-04); a one-account book's own-move leg first
@@ -493,8 +583,10 @@ class CanadaTaxRules(TaxRules):
         # renamed shares — ticker.map's `RENAME ... late=fold` folds
         # those into NEW before the engine runs). Same classes as
         # alias_of for every book with no such row. alias_of stays for
-        # the warn-only replacement detectors. Within a class: `_sl_same_fn`.
-        row_cls = split_timeline.class_of_row
+        # the warn-only replacement detectors. Within a class: `_sl_same_fn`;
+        # a holder's row before its own row of the event: `holder_row_class`.
+        row_cls = holder_row_class(split_timeline, all_txs, {
+            t.account for t in all_txs if t.id in sheltered_ids or t.id in affiliated_ids})
 
         # Each class's rows in book order, grouped in one pass (one
         # walk of the book per class cost classes x rows: TJ-0105).
@@ -559,6 +651,7 @@ class CanadaTaxRules(TaxRules):
         # TJ-2735). The main pass routes such rows to the symbol's short pool
         # (SHORT_POOL_SUFFIX) and records them here (_row_pool_key).
         _short_routed, _move_notes = cast("Set[RowId]", set()), cast("Set[str]", set())   # and the moves warned about (TJ-3243)
+        assign_reading = self._assign_reading      # (None: the books' pairing; TJ-3223)
 
         _run = _CanadaRun(
             _assign_underlying=_assign_underlying,
@@ -580,6 +673,7 @@ class CanadaTaxRules(TaxRules):
             affiliated_ids=affiliated_ids,
             alias_of=alias_of,
             all_txs=all_txs,
+            assign_reading=assign_reading,
             cost_timeline=cost_timeline,
             detect_wash_sales=detect_wash_sales,
             final_virtual_txs=final_virtual_txs,
@@ -1009,3 +1103,18 @@ class CanadaTaxRules(TaxRules):
                 'wash_solver_iterations': books.solver_iterations_used,
             }
         }
+
+
+class _AssignReplay(CanadaTaxRules):
+    """The engine walked again under `reading` (None: the books' own pairing) by the check
+    of the other reading of an assignment's delivery (engine/ca/assign_check, TJ-3223),
+    its last walk's books and run kept (`kept`) for the check's words. Here, beside the
+    engine, so the check's module imports no module that imports it."""
+
+    def __init__(self, reading: Optional[AssignReading]) -> None:
+        self._assign_reading = reading
+        self.kept: Optional[Tuple[_CanadaBooks, _CanadaRun]] = None
+
+    def _finish(self, *, books: _CanadaBooks, run: _CanadaRun) -> Dict[str, Any]:
+        self.kept = (books, run)
+        return super()._finish(books=books, run=run)

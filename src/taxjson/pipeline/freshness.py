@@ -26,7 +26,8 @@ its record as soon as it is written (`record_written`: the `pending` hash), so
 a file taxjson wrote is known as its own even when that run stops later; the
 pending hash says who wrote the bytes, never what they are built from, so no
 ask reads it (backlog TJ-5273). A build decided on another ground (a
-rates file whose coverage ended) says so with `mark_built`. An input the stage no longer declares (a map removed,
+rates file whose coverage ended, the other split reading's state written from
+the pass across accounts' files: lib/split_readings) says so with `mark_built`. An input the stage no longer declares (a map removed,
 the missing history withdrawn) or one now absent is a change by itself: no
 marker says so (backlog TJ-1807). Input names in a record are relative to
 the project, so a moved project keeps its records. The record's format, its
@@ -196,7 +197,22 @@ def _input_name(path: Path, root: Path) -> str:
 
 def _inputs_now(out: Path, inputs: Tuple[Path, ...]) -> Dict[str, Optional[str]]:
     root = _project_root(out)
-    return {_input_name(p, root): _input_key(p) for p in inputs}
+    now: Dict[str, Optional[str]] = {}
+    for p in inputs:
+        now[_input_name(p, root)] = digest = _input_key(p)
+        _asked_through_link(p, digest)
+    return now
+
+
+def _asked_through_link(path: Path, digest: Optional[str]) -> None:
+    """A version of a file asked through a link (the file's path, or a
+    folder above it, a link), kept under the path as declared too
+    (run_state `asked_through_links`): the record names the file it resolves
+    to, which a link changed and put back while the run reads it leaves
+    no input's (TJ-6036)."""
+    own = os.path.abspath(path)
+    if own != os.path.realpath(path):
+        run_state.current.asked_through_links.setdefault(own, set()).add(digest)
 
 
 def _config_key() -> Optional[str]:

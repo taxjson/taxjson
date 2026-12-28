@@ -432,7 +432,7 @@ class TestTheParseRecordsTheFixturesEvents(unittest.TestCase):
         from taxjson.bin import taxjson_brokerage as TB
         from taxjson.lib import cash_events as CE
 
-        def reader(broker, account, paths, country, built=None, problems=None):
+        def reader(broker, account, paths, country, built=None, problems=None, spans=None):
             print("note: a line only the reader says", file=sys.stderr)
             return {"files": [], "metadata": {"kind": CE.SIDECAR_KIND}}
         err = io.StringIO()

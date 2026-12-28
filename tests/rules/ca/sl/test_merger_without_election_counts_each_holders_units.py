@@ -5,8 +5,10 @@ at its own row's ratio (CA-SL-07: 12 old shares became 12 new, not 12.6
 at the holdings-weighted 1.05), and its own row's exchange election makes
 the shares it received inside a loss's window a replacement. A
 registered holder of the old shares with no row of its own counts them at
-the pool's weighted ratio, as before: the books where no loss reads those
-units compute as they did, and its own row answers the rest.
+the pool's weighted ratio where no filed figure depends on the ratio:
+those books compute as they did, and its own row answers the rest (a book
+where a figure differs at the rows' ratios stops:
+test_merger_delivery_unknown_where_it_decides).
 
 Made-up tickers and accounts; amounts under 1,000.
 """
@@ -197,8 +199,10 @@ class TestRegisteredHolderWithNoRowOfItsOwn(unittest.TestCase):
     """A registered account that held the old shares at a merger whose
     rows give different ratios, with no row of its own: the shares it
     received are unknown, and it counts them at the pool's weighted ratio
-    (backlog TJ-6030). Its own row answers it; a book where no loss reads
-    those units computes, whatever ratio its broker delivered."""
+    where no filed figure depends on the ratio (backlog TJ-6030; where one
+    does, the run stops: test_merger_delivery_unknown_where_it_decides).
+    Its own row answers it; a book where no loss reads those units
+    computes, whatever ratio its broker delivered."""
 
     @rule(R.CA_SL_07, R.CA_CORP_13)
     def test_its_row_answers_it(self):

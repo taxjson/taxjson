@@ -81,4 +81,5 @@ def cash_sidecar(broker: str, account: str, paths: Sequence[Path], country: str
     return CE.cash_sidecar(
         broker, account, [Path(p) for p in paths], country,
         built={k: ex.cash_events for k, ex in parsers.items()},
-        problems={k: ex.cash_problem for k, ex in parsers.items() if ex.cash_problem})
+        problems={k: ex.cash_problem for k, ex in parsers.items() if ex.cash_problem},
+        spans={k: ex.cash_span for k, ex in parsers.items() if ex.cash_span})

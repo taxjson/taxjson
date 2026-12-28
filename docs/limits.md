@@ -427,13 +427,38 @@ change; taxjson does not infer an acquisition from the new ticker alone.
 When a merger's rows give the accounts different share ratios and a registered or affiliated account that
 held the old shares has no row of the merger of its own, the shares it received are not known: the
 superficial-loss rule counts them at the taxable pool's holdings-weighted ratio (12 held, 12.48 counted at a
-weighted 1.04), with or without an exchange election. The run's NOTE names the ratios, not the account.
-Where a loss's window reads those shares (their receipt, where the merger is an exchange for the account; its
-purchase in the window carried through the merger to day 30; its trades between the merger and day 30), the
-denied units can be off; elsewhere the figures are the same at any ratio. Add the account's row of the merger
-as a `.tt` SPLIT line at the ratio its broker delivered (`SPLIT <date> <time> <OLD> <NEW> <ratio>`), then
-`tjs run`.
-**Code:** `src/taxjson/engine/ca/share_exchange.py` — `replacement_balances`; `src/taxjson/lib/corporate_timeline.py` — `delivered_ratio`
+weighted 1.04), with or without an exchange election, where that decides no filed figure. The run walks the
+books again at the lowest and the highest ratio the rows give and stops where a loss's denied units or
+amount, the part lost for good or a gain differ between the two, naming the `.tt` SPLIT line to add
+(`SPLIT <date> <time> <OLD> <NEW> RATIO`, at the ratio its statement gives). A ratio outside the rows' range
+is not tried. A listed call on the old shares through such a merger, open at day 30, keeps the pool's
+ratio, with a Warning: no row states the contract's adjusted deliverable.
+**Code:** `src/taxjson/engine/ca/share_exchange.py` — `replacement_balances`, `unread_deliveries`, `delivery_row`, `filed_difference`; `src/taxjson/engine/ca/taxrules.py` — `_refuse_unread_deliveries`; `src/taxjson/engine/ca/denial.py` — `_say_calls_through_merger`; `src/taxjson/lib/corporate_timeline.py` — `delivered_ratio`
+
+#### Splits: rows that may be one split are booked as several
+
+A broker writes a split's ratio from the whole shares it delivered, so two accounts' rows of one 3-for-2
+can read x1.48 and x1.5, and a row can come days after another account's. The books count split rows by
+CA-CORP-12 / US-CORP-13: a row at another ratio, more than 7 days after, or after a ticker change, is
+another split, applied to every account's shares; rows at one ratio within 7 days are one split. Where the
+rows also read as fewer splits (or as more), with other holdings, `tjs run` says a Warning naming both
+counts, each account's units on each reading and what its statement settles: if the statement shows the
+second figures, the filed figures of that security are wrong. No input line books the other reading, and
+none is offered: each Warning ends sending you to the broker's statement for the units after each split.
+A difference only in a registered account's units, which can move a superficial-loss (US: wash-sale)
+count, is said in `tjs run --details` and `tjs sum --json` only. The run's closing block gives them one
+line, after the other three checks' lines (call series, assignment delivery, Questrade split rows) and the
+first of the block's lines to go: only where it is one line at the width and the block keeps within six
+lines. `tjs sum`, `tjs estimate` and `tjs form-export` print one `! ` line for them
+(`— tjs sum --details`), `tjs amt` relays the headline
+(`Warning: tjs estimate: splits of 1 security booked on one of two readings the rows allow`; each finding
+with `tjs amt --details`), and their `--json` carries each as a `split-reading` advisory in
+`readiness.advisories`; the readiness verdict is unchanged. The check claims a reading only where its own
+walk of each account's rows gives the units the books recorded. It cannot do that for most securities with
+a ticker change (a split to another ticker, a rename) booked on different days or at different ratios in
+different accounts, so there it claims nothing: "not compared" is said with `tjs run --details` and in the
+advisory (`"compared": false`) alone, and the books are as computed.
+**Code:** `src/taxjson/lib/split_readings.py` — `analyze`, `finding`, `CHECK`, `not_compared`; `src/taxjson/lib/split_identity.py` — `split_events`
 
 ### Engine scope: Canada
 
@@ -865,7 +890,7 @@ The figures go on real returns, so correctness is checked in layers, not by test
   ACB or FIFO and the superficial-loss / wash-sale decision, and ties each figure to the pipeline's
   saved gains; any disagreement exits 1. The other filing commands (`sum`, `carryover`, `form-export`,
   `t1135`) are checked against it.
-- **20,000+ tests** (`scripts/ci.sh` prints the exact count): every fix lands with a regression test that
+- **21,000+ tests** (`scripts/ci.sh` prints the exact count): every fix lands with a regression test that
   failed before it. This figure is the one the deck and the website quote (`tests/test_deck.py`).
 - **Property fuzzers.** Seeded generators build thousands of random books per run and check
   conservation, determinism and ordering laws (the engine, custody transfers, settlement-lag and split

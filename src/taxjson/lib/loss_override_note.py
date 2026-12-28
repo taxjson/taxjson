@@ -37,19 +37,28 @@ def _money(x) -> str:
     return f"{M.shown(float(x or 0), 2):,.2f}"
 
 
-FORM = 'ALLOWLOSS <sale date> <symbol> [<qty>] reason="<text>"'
+FORM = ('ALLOWLOSS <sale date> <symbol> [<qty>] [settled=<date>] '
+        'reason="<text>"')
 
+# The sale's settlement date beside its trade date (`settled=`, the
+# spelling of a .tt row's settlement date, lib/tt_format SETTLED_KEY):
+# with it, the line's date is the trade date only (backlog TJ-6063).
+SETTLED_KEY = "settled"
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _REASON_RE = re.compile(r'reason\s*=\s*"([^"]*)"')
+_SETTLED_RE = re.compile(r'(?<!\S)' + SETTLED_KEY + r'\s*=\s*(\S*)')
 
 
 def parse_line(line: str, source: str = "") -> Optional[Dict[str, Any]]:
-    """`ALLOWLOSS <date> <symbol> [<qty>] reason="<text>"` -> {date,
-    symbol, qty (None when not given), reason, line}, or None when the
-    line is not an ALLOWLOSS line. Raises ValueError naming the form on
-    a malformed one. A `#` inside the quoted reason is text; after it, a
-    comment."""
+    """`ALLOWLOSS <date> <symbol> [<qty>] [settled=<date>]
+    reason="<text>"` -> {date, symbol, qty (None when not given),
+    settled (None when not given), reason, line}, or None when the line
+    is not an ALLOWLOSS line. Raises ValueError naming the form on a
+    malformed one: a `settled=` given twice, that is no date, or before
+    the line's date (with it, the line's date is the sale's trade date;
+    backlog TJ-6063). A `#` inside the quoted reason is text; after it,
+    a comment."""
     where = f"{source}: " if source else ""
     # The comment starts at the first `#` outside a quoted text: a
     # reason="..." written after it is part of the comment, never the
@@ -63,6 +72,16 @@ def parse_line(line: str, source: str = "") -> Optional[Dict[str, Any]]:
     if not parts or parts[0] != KEYWORD:
         return None
     shown = line.strip()
+    # One `settled=<date>`, anywhere after the keyword (TJ-6063).
+    found = list(_SETTLED_RE.finditer(rest))
+    if len(found) > 1:
+        raise ValueError(
+            f"{where}malformed {KEYWORD} line — one {SETTLED_KEY}=<date>, "
+            f"the sale's settlement date (expected `{FORM}`): {shown!r}")
+    settled = found[0].group(1) if found else None
+    if found:
+        rest = rest[:found[0].start()] + " " + rest[found[0].end():]
+        parts = rest.split()
     if '"' in rest:
         raise ValueError(
             f"{where}malformed {KEYWORD} line — the reason is one quoted "
@@ -99,6 +118,17 @@ def parse_line(line: str, source: str = "") -> Optional[Dict[str, Any]]:
         raise ValueError(
             f"{where}{KEYWORD} line is dated {date}, in the future — it "
             f"names a sale that has happened (check the year): {shown!r}")
+    if settled is not None and not _is_date(settled):
+        raise ValueError(
+            f"{where}{KEYWORD} {SETTLED_KEY}= {settled!r} is not a valid "
+            f"YYYY-MM-DD date, the sale's settlement date (expected "
+            f"`{FORM}`): {shown!r}")
+    if settled is not None and settled < date:
+        raise ValueError(
+            f"{where}{KEYWORD} {SETTLED_KEY}={settled} is before the "
+            f"line's date {date}: with {SETTLED_KEY}= the line's date is "
+            f"the sale's trade date, and a sale settles on it or later "
+            f"(expected `{FORM}`): {shown!r}")
     qty = None
     if len(toks) == 3:
         from taxjson.lib.brokerages.base import parse_strict_number
@@ -119,8 +149,8 @@ def parse_line(line: str, source: str = "") -> Optional[Dict[str, Any]]:
     from taxjson.lib.option_symbols import is_option_symbol
     if not is_option_symbol(symbol):
         symbol = canonical_ca_listing(symbol, "") or symbol
-    return {"date": date, "symbol": symbol, "qty": qty, "reason": reason,
-            "line": shown}
+    return {"date": date, "symbol": symbol, "qty": qty, "settled": settled,
+            "reason": reason, "line": shown}
 
 
 def _comment_start(line: str) -> int:

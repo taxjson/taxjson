@@ -31,6 +31,14 @@ if TYPE_CHECKING:
     from taxjson.engine.ca.pools import _Pools
     from taxjson.engine.ca.run_helpers import _Renames
     from taxjson.lib.cost_timeline import Recorder
+    from taxjson.engine.assign import _AssignPairs
+    # The other reading of an assignment's delivery (engine/ca/assign_reading
+    # `swept`; TJ-3223): a pass's stream, its taxable scope and leg test and
+    # the run, to the pairs, the moved legs, the stream placed and its ledger.
+    AssignReading = Callable[[List[TaxTransaction], Callable[[TaxTransaction], bool],
+                              Callable[[TaxTransaction], bool], "_CanadaRun"],
+                             Tuple[_AssignPairs, Dict[RowId, TaxTransaction],
+                                   List[TaxTransaction], _AssignPremiumLedger]]
 
 
 _SL_BOOKKEEPING_ACTIONS = ('DISALLOW', 'ADJUST', 'DIVIDEND', 'TAX', 'INTEREST',
@@ -55,10 +63,25 @@ class _SLIndexes:
     exchange_balances: Dict[RowId, TaxTransaction] = _dc_field(default_factory=dict)
     exchange_opening: Dict[RowId, float] = _dc_field(default_factory=dict)
     exchange_sources: Dict[RowId, TaxTransaction] = _dc_field(default_factory=dict)
+    # A holder's receipt dated at its own row's moment: the row walked before it,
+    # whose position it takes (share_exchange `replacement_balances`, TJ-6099).
+    exchange_anchors: Dict[RowId, TaxTransaction] = _dc_field(default_factory=dict)
     exchange_identity: Optional[SplitTimeline] = None
     # A registered or affiliated account's own view of the events, where
     # its own row gave another ratio or election (backlog TJ-6030).
     holder_identity: Dict[str, SplitTimeline] = _dc_field(default_factory=dict)
+    # Such an account's rows read as on an event's date, before its own row
+    # dates its exchange (share_exchange `holder_rows_at_event`, TJ-6099).
+    at_event: Dict[RowId, str] = _dc_field(default_factory=dict)
+    # A holder's own rename chain where its election differs (share_exchange
+    # `holder_renames`, TJ-6379).
+    renames_of: Dict[str, _Renames] = _dc_field(default_factory=dict)
+    # The denial passes' units per (loss row id, holder): the least of those
+    # acquired in its window and held at day 30 (CA-SL-08; backlog TJ-6030).
+    counted: Dict[Tuple[RowId, Any], float] = _dc_field(default_factory=dict)
+    # The units each holder held at a SPLIT row (`replacement_balances`), by
+    # (row id, holder): one that held none received none (TJ-6030).
+    held_at: Dict[Tuple[RowId, str], float] = _dc_field(default_factory=dict)
     # A pool's rows in one loss's window with the walk's units after each
     # (`_sl_pool_rows`), by (window, pool, tolerance); whether a trigger's
     # position is sold out before day 30 (`_sl_sold_out`), by (window,
@@ -68,6 +91,18 @@ class _SLIndexes:
     pool_rows: Optional[Dict[Tuple[Any, ...], Tuple[List[TaxTransaction], Optional[TaxTransaction]]]] = None
     sold_out: Optional[Dict[Tuple[Any, ...], bool]] = None
     ordered: Optional[Dict[Tuple[Any, ...], List[TaxTransaction]]] = None
+    # The pool's events with a merger's per-account ratios at their lowest and
+    # highest (share_exchange `ratio_bound_timeline`), by (the merger's row id or
+    # None for all, end), and what the run has said once (backlog TJ-6144).
+    bounds: Dict[Tuple[Any, int], SplitTimeline] = _dc_field(default_factory=dict)
+    said: Set[Any] = _dc_field(default_factory=set)
+    # Those mergers and the rows their events are built from, found once (None:
+    # not yet; denial `_say_calls_through_merger`).
+    mergers: Optional[List[TaxTransaction]] = None
+    merger_rows: Optional[List[TaxTransaction]] = None
+    # The other reading of a call series (engine/ca/call_reading `OtherReading`,
+    # backlog TJ-6246): set by the run whose denial is filed, None elsewhere.
+    other: Optional[Any] = None
 
     def build(self, *, all_txs: List[TaxTransaction], rows_of_cls: Dict[str, List[TaxTransaction]],
               get_sort_date: Callable[[TaxTransaction], str],
@@ -107,14 +142,23 @@ class _SLIndexes:
                     for _s, _r in _sym_rows.items()}
         self.book_pos = {id(t): i for i, t in enumerate(all_txs)}
         for identity, fact in self.exchange_balances.items():
-            self.book_pos[id(fact)] = self.book_pos[id(self.exchange_sources[identity])]
+            self.book_pos[id(fact)] = self.book_pos[id(self.exchange_anchors.get(
+                identity, self.exchange_sources[identity]))]
         if any(is_share_exchange(t) for t in all_txs):
             # The acquired company's OLD shares are not identical to the
             # acquirer's NEW shares. Only actual renames bridge this test.
             self.exchange_identity = SplitTimeline.from_transactions(
                 [t for t in all_txs if not is_share_exchange(t)], date_of=get_sort_date)
-        from taxjson.engine.ca.share_exchange import holder_timelines
+        from taxjson.engine.ca.share_exchange import holder_rows_at_event, holder_timelines
         self.holder_identity = holder_timelines(all_txs, get_sort_date, holders)
+        self.at_event = holder_rows_at_event(all_txs, holders)
+        # The old shares leaving at a holder's own later moment are the event's
+        # old shares too: filed as a reused ticker's row, they never left the
+        # day-30 balance of the shares they were (TJ-6375).
+        for identity in self.exchange_anchors:
+            source = self.exchange_sources[identity]
+            if self.exchange_balances[identity].symbol == source.symbol:
+                self.at_event[identity] = source.date
 
     def build_calls(self, *, all_txs: List[TaxTransaction],
                     get_sort_date: Callable[[TaxTransaction], str],
@@ -174,6 +218,9 @@ class _CanadaRun:
     affiliated_ids: Set[RowId]
     alias_of: Callable[[str], str]
     all_txs: List[TaxTransaction]
+    # The other reading `_ca_solve` walks in place of the books' pairing: None
+    # on every walk but the check's replay of it (engine/ca/assign_check, TJ-3223).
+    assign_reading: Optional[AssignReading]
     cost_timeline: Optional[str]
     detect_wash_sales: bool
     final_virtual_txs: List[TaxTransaction]

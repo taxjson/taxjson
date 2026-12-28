@@ -32,11 +32,14 @@ class TestTheRunGivesEachSalesLine(unittest.TestCase):
             r = cli(root, "run", "--no-input")
             self.assertNotEqual(r.returncode, 0)
             out = " ".join((r.stdout + r.stderr).split())
+            # Each sale's trade date with settled= (TJ-6063; its
+            # settlement date alone before).
             self.assertIn("names 2 denied sales of XYZ.TO sold 2025-02-06 (50 units); "
                           "the line that names each alone: 2025-02-06 settling "
-                          "2025-02-07 (50 units, 100.00 denied): `ALLOWLOSS 2025-02-07 "
-                          "XYZ.TO 50 ...`; 2025-02-06 settling 2025-02-10 (50 units, "
-                          "150.00 denied): `ALLOWLOSS 2025-02-10 XYZ.TO 50 ...`", out)
+                          "2025-02-07 (50 units, 100.00 denied): `ALLOWLOSS 2025-02-06 "
+                          "XYZ.TO 50 settled=2025-02-07 ...`; 2025-02-06 settling "
+                          "2025-02-10 (50 units, 150.00 denied): `ALLOWLOSS 2025-02-06 "
+                          "XYZ.TO 50 settled=2025-02-10 ...`", out)
             self.assertIn("when another such sale shares that date, the units sold", out)
             self.assertIn("For a line that names several, the message gives the line "
                           "that names each alone, or says none does.", out)

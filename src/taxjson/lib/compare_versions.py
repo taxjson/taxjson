@@ -117,7 +117,7 @@ NOT_RESULTS: Tuple[Tuple[str, str, str], ...] = (
     # The .state files that are stamps: what a stage read, kept to know
     # when to rebuild. Every other .state file is a finding of the run
     # that later commands read (cross_listings, dated_events, similar,
-    # xlist_loss_radar, <account>_symbol_codes,
+    # split_readings, xlist_loss_radar, <account>_symbol_codes,
     # <account>_<broker>_listing_suffix): compared.
     ("radar_today.state", "stamps",
      "the day the wash radar counts its windows from: today's date"),

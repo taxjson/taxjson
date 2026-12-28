@@ -151,6 +151,10 @@ WORK_OUTPUTS = ("to_base.csv",                  # pipeline/stage_table "rates"
 # before completing leaves its note only: `tjs clean` refuses the file until
 # a run completes (or the file is moved out of work/).
 COMPLETED_OUTPUTS = ("to_base.csv",)
+# Outputs a run writes only as a file, and only where it has something to
+# say (lib/split_readings STATE, TJ-6145): a folder at the name is not the
+# run's, left as any folder of the user's is, its record or not.
+FILE_ONLY_OUTPUTS = frozenset(("split_readings.state",))
 # A row's output that pipeline/stages `stage_in_kind_context` also writes
 # for an in-kind contribution alone (the registered accounts' book), with no
 # stage's record: it goes as its writer's note says (lib/safe_write `noted`,
@@ -173,6 +177,7 @@ WORK_FILES = frozenset((
     "ticker.map.effective",                     # lib/project_layout EFFECTIVE_MAP
     "dated_events.state",                       # lib/dated_events STATE
     "similar.state",                            # lib/similar STATE
+    "split_readings.state",                     # lib/split_readings STATE
     "xlist_loss_radar.state",                   # lib/xlist_state STATE
     "cross_listings.state",                     # lib/cross_listings STATE
     "loss_overrides.json",                      # lib/loss_overrides STATE
@@ -220,12 +225,14 @@ ACCOUNT_WORK = (
     # pipeline/stages: the crypto sends' notes, the elections a run left pending
     "{a}_crypto_sends.diag", "{a}_pending_elections.json",
     "{a}_listing_evidence.diag",                # pipeline/stages `_flag_undated_listings`
+    "{a}_split_findings.state",                 # stage_table companions (base, merged; TJ-5947)
 )
 GROUP_WORK = (
     *(n for b in GROUP_BOOKS for n in _row(b)),
     # the parse's transfer evidence, overrides log and cash events
     # (pipeline/inputs `_parse_outputs`)
     "{a}_{b}_transfers.json", "{a}_{b}.overrides", "{a}_{b}.cash",
+    "{a}_{b}_split_evidence.state",             # a Questrade parse's split evidence (TJ-5947)
     "{a}_{b}_listing_suffix.state",             # stage_table STAMPS "suffix"
 )
 TT_WORK = tuple(n for b in TT_BOOKS for n in _row(b))
@@ -1237,7 +1244,8 @@ def _plan_work(root: Path, base: Path, plan: Plan, k: Known,
             stays = True
             continue
         if why is None and not never_removed(name) and (
-                name in k.outputs or (not is_dir and work_ours(name, False, k))):
+                (name in k.outputs and not (is_dir and name in FILE_ONLY_OUTPUTS))
+                or (not is_dir and work_ours(name, False, k))):
             # Every file it removes, only as taxjson wrote it (TJ-6186)
             unproven = _unproven(p, completed=name in COMPLETED_OUTPUTS,
                                  by=_WRITTEN_BY.get(name))

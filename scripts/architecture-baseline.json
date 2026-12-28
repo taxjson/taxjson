@@ -26,7 +26,7 @@
    "src/taxjson/bin/taxjson_gains.py": 1,
    "src/taxjson/bin/taxjson_harvest.py": 1,
    "src/taxjson/bin/taxjson_merge.py": 1,
-   "src/taxjson/bin/taxjson_merge2.py": 1,
+   "src/taxjson/bin/taxjson_merge2.py": 2,
    "src/taxjson/bin/taxjson_missing_history.py": 5,
    "src/taxjson/bin/taxjson_redact.py": 8,
    "src/taxjson/bin/taxjson_t1135.py": 1,
@@ -48,8 +48,10 @@
    "src/taxjson/cli/positions.py": 1,
    "src/taxjson/cli/setup.py": 1,
    "src/taxjson/cli/tips.py": 8,
+   "src/taxjson/engine/ca/call_reading.py": 2,
    "src/taxjson/lib/brokerages/base.py": 1,
    "src/taxjson/lib/brokerages/ib_extractor.py": 5,
+   "src/taxjson/lib/brokerages/questrade.py": 1,
    "src/taxjson/lib/channels.py": 1,
    "src/taxjson/lib/checklist.py": 24,
    "src/taxjson/lib/cli_diag.py": 1,
@@ -77,15 +79,18 @@
    "src/taxjson/lib/missing_history.py": 6,
    "src/taxjson/lib/option_boundary.py": 3,
    "src/taxjson/lib/out.py": 1,
+   "src/taxjson/lib/pipeline.py": 1,
    "src/taxjson/lib/positions_check.py": 1,
    "src/taxjson/lib/price_chain.py": 12,
    "src/taxjson/lib/project_layout.py": 3,
    "src/taxjson/lib/rbc_corp_actions.py": 1,
+   "src/taxjson/lib/readiness.py": 1,
    "src/taxjson/lib/rename_migration.py": 1,
    "src/taxjson/lib/renames.py": 1,
    "src/taxjson/lib/requires.py": 1,
    "src/taxjson/lib/similar.py": 3,
    "src/taxjson/lib/slip_audit.py": 3,
+   "src/taxjson/lib/split_readings.py": 5,
    "src/taxjson/lib/timezones.py": 3,
    "src/taxjson/lib/tobase_map.py": 1,
    "src/taxjson/lib/trade_stats.py": 1,
@@ -97,7 +102,7 @@
    "src/taxjson/pipeline/inputs.py": 1,
    "src/taxjson/pipeline/run.py": 16,
    "src/taxjson/pipeline/sanity.py": 2,
-   "src/taxjson/pipeline/stages.py": 21,
+   "src/taxjson/pipeline/stages.py": 23,
    "tests/_money_oracle.py": 2,
    "tests/test_crypto_parse_hardening.py": 1,
    "tests/test_model_evidence_corp_settle.py": 1,
@@ -441,6 +446,7 @@
   "BLE001": {
    "src/taxjson/bin/taxjson_audit.py": 2,
    "src/taxjson/bin/taxjson_gains.py": 1,
+   "src/taxjson/bin/taxjson_merge2.py": 1,
    "src/taxjson/bin/taxjson_missing_history.py": 5,
    "src/taxjson/bin/taxjson_redact.py": 8,
    "src/taxjson/bin/taxjson_t1135.py": 1,
@@ -456,7 +462,9 @@
    "src/taxjson/cli/positions.py": 1,
    "src/taxjson/cli/setup.py": 1,
    "src/taxjson/cli/tips.py": 2,
+   "src/taxjson/engine/ca/call_reading.py": 2,
    "src/taxjson/lib/brokerages/base.py": 1,
+   "src/taxjson/lib/brokerages/questrade.py": 1,
    "src/taxjson/lib/channels.py": 1,
    "src/taxjson/lib/checklist.py": 21,
    "src/taxjson/lib/cli_diag.py": 1,
@@ -478,14 +486,17 @@
    "src/taxjson/lib/missing_history.py": 6,
    "src/taxjson/lib/option_boundary.py": 3,
    "src/taxjson/lib/out.py": 1,
+   "src/taxjson/lib/pipeline.py": 1,
    "src/taxjson/lib/positions_check.py": 1,
    "src/taxjson/lib/price_chain.py": 5,
    "src/taxjson/lib/project_layout.py": 3,
+   "src/taxjson/lib/readiness.py": 1,
    "src/taxjson/lib/rename_migration.py": 1,
    "src/taxjson/lib/renames.py": 1,
    "src/taxjson/lib/requires.py": 1,
    "src/taxjson/lib/similar.py": 3,
    "src/taxjson/lib/slip_audit.py": 3,
+   "src/taxjson/lib/split_readings.py": 5,
    "src/taxjson/lib/timezones.py": 2,
    "src/taxjson/lib/tobase_map.py": 1,
    "src/taxjson/lib/trade_stats.py": 1,
@@ -494,7 +505,7 @@
    "src/taxjson/pipeline/config.py": 1,
    "src/taxjson/pipeline/dispatch.py": 1,
    "src/taxjson/pipeline/run.py": 8,
-   "src/taxjson/pipeline/stages.py": 19,
+   "src/taxjson/pipeline/stages.py": 21,
    "tests/_money_oracle.py": 3,
    "tests/test_settle_straddle_fuzz.py": 5,
    "tests/test_transfer_fuzz.py": 4
@@ -702,7 +713,7 @@
    287
   ],
   "src/taxjson/bin/taxjson_sort.py::plan_dedup": [
-   233
+   211
   ],
   "src/taxjson/bin/taxjson_split_gains.py::split_for_account": [
    152
@@ -732,16 +743,16 @@
    248
   ],
   "src/taxjson/engine/ca/solve.py::_ca_solve": [
-   325
+   332
   ],
   "src/taxjson/engine/ca/taxrules.py::CanadaTaxRules._finish": [
    405
   ],
   "src/taxjson/engine/ca/taxrules.py::CanadaTaxRules._prepare": [
-   320
+   241
   ],
   "src/taxjson/engine/ca/walk.py::_walk_adjust": [
-   240
+   233
   ],
   "src/taxjson/engine/ca/walk.py::_walk_rows": [
    282
@@ -831,7 +842,7 @@
    252
   ],
   "src/taxjson/lib/cra_slips.py::plan_import": [
-   205
+   195
   ],
   "src/taxjson/lib/cross_listings.py::analyze": [
    403
@@ -984,10 +995,10 @@
    393
   ],
   "src/taxjson/lib/tax_logic.py::_canada": [
-   2781
+   2812
   ],
   "src/taxjson/lib/tax_logic.py::_usa": [
-   2078
+   2088
   ],
   "src/taxjson/lib/ticker_map_rules.py::_parse_map_text": [
    243

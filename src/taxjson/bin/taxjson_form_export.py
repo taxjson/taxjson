@@ -584,7 +584,32 @@ def _not_in_rows(rep: Dict[str, Any]) -> List[str]:
     if n:
         out.append(act(f"{n} dividend compensation payment{'s' if n != 1 else ''} on a short "
                        f"inside its 45 days: not settled", "tjs sum --details"))
+    n = int(miss.get("split_readings") or 0)
+    if n:
+        # Splits booked on one of two readings the rows allow: no figure of
+        # these rows moves, the run says the other (TJ-6145).
+        out.append(act(f"splits of {n} securit{'y' if n == 1 else 'ies'} booked on one of two "
+                       f"readings the rows allow", "tjs sum --details"))
     return out
+
+
+def _other_readings(paths: List[Any]) -> List[Dict[str, Any]]:
+    """The readiness advisories of the splits booked on one of two readings
+    and of the pass's pool gaps (lib/readiness `other_reading_advisories`,
+    TJ-6145, TJ-6124) of the project whose work/ holds `paths`, the
+    accounts' gains files read (each file's account its name without the
+    `_gains_wash.json` or `_gains.json` it ends in: an account's own name
+    may hold `_gains`); [] for files of no one work/ folder."""
+    from taxjson.lib import readiness as _RD
+    folders = {Path(p).resolve().parent for p in paths}
+    if len(folders) != 1:
+        return []
+    names = set()
+    for p in paths:
+        n = Path(p).name
+        names.add(next((n[:-len(e)] for e in ("_gains_wash.json", "_gains.json")
+                        if n.endswith(e)), n))
+    return _RD.other_reading_advisories(folders.pop(), accounts=names)
 
 
 def render_8949(rep: Dict[str, Any], year: Optional[int], cur: str,
@@ -1325,7 +1350,10 @@ def _main(args) -> int:
     _book = {} if args.json else {
         "conservation": len(_RD.conservation_lines(_paths)),
         "unconsumed_premium": len(_RD.unconsumed_premium_lines(_paths)),
-        "unsettled_compensation": len(_RD.unsettled_compensation_lines(_paths))}
+        "unsettled_compensation": len(_RD.unsettled_compensation_lines(_paths)),
+        "split_readings": len({a.get("symbol") for a in _other_readings(_paths)
+                               if a.get("kind") == "split-reading" and a.get("taxable")
+                               and a.get("compared")})}
     if not args.json and (args.in_kind_unbooked or args.no_purchase
                           or args.unbacked_cover or any(_book.values())):
         # The text view's `! ` lines (--json: the readiness record).
@@ -1505,7 +1533,13 @@ def _export_report(args: argparse.Namespace, rep: Optional[Dict[str, Any]], tain
                     list(args.files) + list(args.crypto)),
                 unsettled_compensation=_RD.unsettled_compensation_lines(
                     list(args.files) + list(args.crypto)),
-                unapplied=_RD.unapplied_advisories(list(args.files) + list(args.crypto)))
+                unapplied=_RD.unapplied_advisories(list(args.files) + list(args.crypto)),
+                assignment_reading=_RD.assignment_reading_lines(
+                    list(args.files) + list(args.crypto)),
+                # (a call series read another way than booked: TJ-6246)
+                call_series=_RD.call_series_advisories(list(args.files) + list(args.crypto)),
+                questrade_splits=_RD.questrade_split_advisories(list(args.files)),
+                other=_other_readings(list(args.files) + list(args.crypto)))
         # A NaN figure is refused, never written (issue #8).
         from taxjson.lib.json_contract import said_by
         from taxjson.lib.json_out import SORTED, json_out

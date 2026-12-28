@@ -844,6 +844,15 @@ def refuse_pasted_overlap(name: str, segments, what: str) -> None:
             f"booked twice. {PASTED_EXPORTS_FIX}")
 
 
+def instant_span(instants: Iterable[Any]) -> Optional[Tuple[str, str]]:
+    """The first and last of a file's row instants (datetimes, UTC), as
+    `YYYY-MM-DDTHH:MM:SS`: a parser's `cash_span`; None for none."""
+    got = sorted(d for d in instants if isinstance(d, datetime))
+    if not got:
+        return None
+    return (got[0].strftime("%Y-%m-%dT%H:%M:%S"), got[-1].strftime("%Y-%m-%dT%H:%M:%S"))
+
+
 def shown_name(path) -> str:
     """A file's name as diagnostics print it: account-id-shaped tokens
     masked to their first 2 characters + *** (the parsers' rule for ids
@@ -1387,6 +1396,11 @@ class BaseBrokerage:
         self._cash_rows: List[Any] = []
         self.cash_events: Optional[List[Dict[str, Any]]] = None
         self.cash_problem: str = ""
+        # The first and last instant of the file's rows, UTC (`instant_span`):
+        # the time its cash events cover, where the parser reads it (the
+        # crypto exports; None elsewhere). Two exports of one book whose
+        # times do not meet each lack the other's rows (backlog TJ-5226).
+        self.cash_span: Optional[Tuple[str, str]] = None
         # The symbol spellings the parse read ({SYMBOL: {spelling:
         # rows}}, lib/symbol_case.record): what taxjson-brokerage writes
         # for `tjs run`'s check of two spellings of one symbol.
@@ -1891,6 +1905,7 @@ class BaseBrokerage:
         self._cash_rows = []            # (the same)
         # (the same: a refused file has no events, not the last file's)
         self.cash_events, self.cash_problem = None, ""
+        self.cash_span = None
         self.money_fallbacks = []
         self._keyed_rows = set()
         # The lint reconciliation's count: every row the template iterates,

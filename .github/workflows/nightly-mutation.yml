@@ -1,0 +1,48 @@
+# The nightly mutation check (scripts/nightly_mutation.py): plants bugs in the
+# tax engines (six nights) or one importer (the seventh) and reports each one no
+# test notices. On the private dev repo only, on its self-hosted runner, where the
+# hours cost no Actions minutes. Red means a survivor not seen before: a question
+# to look at, never a gate (the release and promote checks read push runs only).
+name: nightly mutation
+
+on:
+  schedule:
+    - cron: "17 8 * * *"     # daily (UTC)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-mutation
+  cancel-in-progress: false
+
+jobs:
+  mutation:
+    if: github.repository == 'cksci/taxjson-dev'
+    runs-on: taxjson-dev
+    timeout-minutes: 420
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      # In the checkout: the harness runs its tests with venv/bin/python3.
+      - run: |
+          python -m venv venv
+          venv/bin/pip install -e .
+      # The survivors of earlier nights stay on the runner, outside the checkout.
+      - name: Tonight's part
+        run: |
+          venv/bin/python3 scripts/nightly_mutation.py --yes \
+            --state "$HOME/.local/state/taxjson-nightly-mutation/known.json" \
+            --report "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: mutation-report
+          path: mutation_report.txt
+          if-no-files-found: ignore
+          retention-days: 30

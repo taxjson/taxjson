@@ -309,6 +309,11 @@ with the module's generator in a scratch script and shrink from there.
 
 ### Mutation testing
 
+Every night `.github/workflows/nightly-mutation.yml` runs a part of this on the dev repo's own
+runner (`scripts/nightly_mutation.py`; `--plan` says which): a sixth of the engine's mutants six
+nights a week, 30 mutants of one importer the seventh. The run's summary lists the survivors not
+seen before. An engine survivor new since that part's first night makes it red; it gates nothing.
+
 `scripts/mutation_audit.py --yes` mutates the wash-relevant regions of
 the gains engines one operator at a time: the functions its `TARGET_FUNCS`
 names, in the modules below `src/taxjson/engine/` (step 10 of the engine

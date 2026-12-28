@@ -54,7 +54,14 @@ its rulesets let only the publisher's deploy key update `main` and create
    `Release vX.Y.Z`) and an annotated `vX.Y.Z` tag on it.
 5. The public repo's `.github/workflows/release.yml` creates the GitHub
    release from that tag's CHANGELOG section (`scripts/release-notes.sh`),
-   and `tests.yml` runs on the release commit.
+   and `tests.yml` runs on the release commit. GitHub takes 125,000
+   characters for a release's text: longer notes are cut after the last
+   whole line within 120,000 bytes, and end with a line that names the
+   CHANGELOG at the tag for the rest (`scripts/release-body.sh`; backlog
+   TJ-6400: v5.0.0's notes had 294,396 characters, GitHub answered "body
+   is too long", and the workflow made no release). The publisher's issue
+   "a public workflow failed" is how such a failure shows: `kit status`
+   names the failed step and the log's error line.
 
 A channel move takes the fast lane: `scripts/promote.sh` lands the
 `channels.json` change on the dev `main` and pushes a

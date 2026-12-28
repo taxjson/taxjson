@@ -623,7 +623,9 @@ def _run_config(args: argparse.Namespace) -> Tuple[Path, Dict[str, Any],
     lib/checklist `started_fingerprint`), and what is
     said before anything is read (_cmd_run): the US engine's note, folders
     others can read, orphaned work/ files (an exit with --strict),
-    taxjson.toml's warnings; an exit with no account, year or country."""
+    taxjson.toml's warnings; an exit with no account, year or country, or
+    with an --account taxjson.toml does not name, before anything is
+    written (TJ-4374)."""
     # Every stage is built every run: stale cached artifacts must never
     # feed a filing decision (`--fast` is gone, 2026-11-17).
     run_state.begin_run(full=not args.account)
@@ -725,6 +727,12 @@ def _run_config(args: argparse.Namespace) -> Tuple[Path, Dict[str, Any],
     for required in ("year", "country"):
         if not settings.has(required):
             _die(f"missing [settings] {required} in taxjson.toml")
+    if args.account and args.account not in accounts:
+        # Before the run's lock, before it sets the last full run's record
+        # aside and before anything is written into work/ or reports/: a
+        # run that stops here rewrote nothing, so the record still vouches
+        # for the books (TJ-4374, TJ-5070).
+        _die(f"no [accounts.{args.account}] in taxjson.toml")
     if not settings.base_currency:
         # Unset means the country's currency, as every other command
         # reads it (INPUTS-07; re-audit A2-0712: only `run` refused it).
@@ -743,10 +751,13 @@ def _config_bytes(root: Path) -> Optional[bytes]:
 
 def _run_folders(root: Path, args: argparse.Namespace, cfg: Dict[str, Any],
                  config_read: Optional[bytes] = None
-                 ) -> Tuple[Path, Path, Path, Optional[Dict[str, str]], Any, bool]:
+                 ) -> Tuple[Path, Path, Path, Optional[Tuple[Dict[str, str], Any, Optional[str]]],
+                            bool]:
     """`tjs run`'s inputs/, work/ and reports/ (an exit when work/ or
     reports/ cannot be used), the run's lock, the inputs' fingerprint as
-    the run starts (and taxjson.toml's run-read part), the reports kept for `tjs compare`, the last full run's
+    the run starts (with taxjson.toml's run-read part and its bytes' digest:
+    lib/checklist `started_fingerprint`; None on an --account run or when it
+    could not be taken), the reports kept for `tjs compare`, the last full run's
     record set aside (and whether an earlier run's mark was there:
     `_drop_run_records`), the project's files that cannot be read refused, and
     the note naming a retired file (tv_exchange.map) (_cmd_run)."""
@@ -781,16 +792,15 @@ def _run_folders(root: Path, args: argparse.Namespace, cfg: Dict[str, Any],
     # reads is told apart from what the books were built from, but what
     # the run's own stages write (RUN_WRITES; record_input_fingerprint,
     # backlog TJ-0929, TJ-5994).
-    _fp_started: Optional[Dict[str, str]] = None
-    _cfg_started: Any = None
+    _started: Optional[Tuple[Dict[str, str], Any, Optional[str]]] = None
     from taxjson.lib.checklist import RUN_WRITES
     RUN_WRITES.begin(cache)
     if not args.account:
         try:
             from taxjson.lib.checklist import started_fingerprint
-            _fp_started, _cfg_started = started_fingerprint(root, cfg, config_read)
+            _started = started_fingerprint(root, cfg, config_read)
         except Exception as _e:          # advisory, never a crash, but said
-            _fp_started = None
+            _started = None
             _say("warning", f"could not fingerprint the inputs as this run starts: {_e}",
                  "This run cannot tell an input edited while it reads them from what the "
                  "books are built from: run `tjs run` again if you saved a file meanwhile.",
@@ -814,6 +824,11 @@ def _run_folders(root: Path, args: argparse.Namespace, cfg: Dict[str, Any],
     # first run's (TJ-6185).
     run_state.current.list_rejected = ST.list_rejected(cache)
     _stopped_before = _drop_run_records(cache)
+    if not args.account:
+        # The other reading of the split rows: this full run's, or none
+        # where it does not run the pass across accounts (TJ-6145).
+        from taxjson.lib.split_readings import drop_state
+        drop_state(cache)
     # A project map that exists as a NAME but cannot be opened (a
     # dangling or looping symlink) read as "absent": the run exited 0
     # with other gains (audit A2-0313). Absent and unreadable differ.
@@ -825,7 +840,7 @@ def _run_folders(root: Path, args: argparse.Namespace, cfg: Dict[str, Any],
     if _retired:
         _say("note", *_split_msg(retired_file_note(_retired)),
              prog=_PROG)
-    return inputs_dir, cache, reports_dir, _fp_started, _cfg_started, _stopped_before
+    return inputs_dir, cache, reports_dir, _started, _stopped_before
 
 
 def _run_maps(root: Path, accounts: Dict[str, AccountSettings],
@@ -965,8 +980,8 @@ def _run_first_pass(settings: Settings, cache: Path, root: Path, inputs_dir: Pat
                     cfg: Dict[str, Any]) -> Tuple[Path, List[Tuple[str, AccountSettings]],
                                                   List[Tuple[str, AccountSettings]], Any,
                                                   List[PendingElectionsError]]:
-    """`tjs run`'s currency rates, the accounts it builds (an exit when
-    --account names none), and the parse before any book: every crypto
+    """`tjs run`'s currency rates, the accounts it builds (--account's
+    alone), and the parse before any book: every crypto
     account's exports (an exit with --strict when the same exchange rows
     are in two of them), then every equity account's transfer evidence
     (an account whose listing evidence moved read again), then the moves
@@ -981,10 +996,9 @@ def _run_first_pass(settings: Settings, cache: Path, root: Path, inputs_dir: Pat
                      if c.taxable]
 
     if args.account:
+        # (an account taxjson.toml names: `_run_config` stopped on any other)
         sheltered_items = [(n, c) for n, c in sheltered_items if n == args.account]
         taxable_items = [(n, c) for n, c in taxable_items if n == args.account]
-        if not sheltered_items and not taxable_items:
-            _die(f"no [accounts.{args.account}] in taxjson.toml")
 
     no_input = getattr(args, "no_input", False)
     pending_accounts: List[PendingElectionsError] = []
@@ -1566,6 +1580,19 @@ def _run_reports(root: Path, settings: Settings, cache: Path, ticker_map_arg: Op
                          file=sys.stdout)
 
 
+# --- The second reading of Questrade split rows (TJ-5947) ---------------
+def _say_split_findings(cache: Path, names: List[str],
+                        accounts: Dict[str, AccountSettings]) -> None:
+    """`run --details`: each finding of the accounts this run built, with
+    its detail (lib/questrade_split_readings `said`: the taxable accounts' books
+    carry one another's splits); its headline is the closing block's in
+    any run."""
+    from taxjson.lib.questrade_split_readings import said
+    for a, head, detail in said(cache, names, [n for n, c in accounts.items() if c.taxable]):
+        _say("attention", f"[{a}] Split: {head}", *detail, indent="  ")
+# --- end of the second reading ------------------------------------------
+
+
 def _run_pending_elections(pending_accounts: List[PendingElectionsError], cache: Path,
                            args: argparse.Namespace, root: Path) -> None:
     """`tjs run`'s corp-action elections: with an account deferred on
@@ -1717,11 +1744,12 @@ def _run_finish(cache: Path, settings: Settings, rates: Path, reports_dir: Path,
                 taxable_outputs: List[Tuple[str, Dict[str, Path], bool]], root: Path,
                 accounts: Dict[str, AccountSettings], args: argparse.Namespace,
                 cfg: Dict[str, Any], _booked_twice: List[str],
-                _fp_started: Optional[Dict[str, str]], inputs_dir: Path,
-                _cfg_started: Any = None, unconverged: Sequence[str] = ()) -> None:
+                _started: Optional[Tuple[Dict[str, str], Any, Optional[str]]], inputs_dir: Path,
+                unconverged: Sequence[str] = ()) -> None:
     """`tjs run`'s close: the fees report, the year and option-grant
     warnings, the filed years checked, the inputs' fingerprint recorded
-    (with `unconverged`, the accounts whose books the superficial-loss
+    (against `_started`, the run's start's, and what its stages read:
+    `_versions_read`; with `unconverged`, the accounts whose books the superficial-loss
     solver built without converging: `_solver_not_converged_in`), the
     fx-cash report, the filing reminder, the late sweep, the exports,
     an earlier run's summary removed (`_first_run_summary` writes this
@@ -1777,12 +1805,15 @@ def _run_finish(cache: Path, settings: Settings, rates: Path, reports_dir: Path,
         # checklist's run-clean step sees a deleted input or a
         # corrected export copied with an old mtime (S067-07).
         try:
-            from taxjson.lib.checklist import RUN_WRITES, record_input_fingerprint
+            from taxjson.lib.checklist import (RUN_WRITES, VersionsRead,
+                                               record_input_fingerprint)
+            _fp_started, _cfg_started, _cfg_digest = _started or (None, None, None)
             _edited = record_input_fingerprint(
                 root, cfg, booked_twice=_booked_twice,
                 started=_fp_started, code=package_fingerprint(),
                 config_started=_cfg_started, solver_not_converged=unconverged,
-                writes=RUN_WRITES.seen)
+                writes=RUN_WRITES.seen,
+                read=VersionsRead(_versions_read(root), _cfg_digest, RUN_WRITES.own))
             if _edited:
                 _say("warning", f"{len(_edited)} input(s) changed while "
                      f"this run read them: {', '.join(_edited[:3])}"
@@ -1824,7 +1855,31 @@ def _run_finish(cache: Path, settings: Settings, rates: Path, reports_dir: Path,
         # reports/ are one full run's again (lib/compare, TJ-0254).
         from taxjson.lib import compare as _cmp_done
         _cmp_done.full_run_done(root)
+    if run_state.current_details:
+        # (after the base's notes, TJ-5947)
+        _say_split_findings(cache, [n for n, _o, _c in taxable_outputs]
+                            + [n for n, _o in sheltered_outputs], accounts)
     _step(f"Done. Reports are in {_out_relpath(reports_dir, root)}/")
+
+
+def _versions_read(root: Path) -> Dict[str, Set[Optional[str]]]:
+    """{a file's resolved path, or the path a stage read it through a link
+    by: the sha256 of each version of it (None: no file) a stage of this run
+    asked to build from}: the inputs of every record the run is to vouch for
+    (pipeline/freshness: the run's `pending_records`, each input named
+    relative to the project `root`), taxjson.toml's as each record's
+    `config`, and what a stage asked through a link (run_state
+    `asked_through_links`) (lib/checklist VersionsRead, TJ-6036)."""
+    out: Dict[str, Set[Optional[str]]] = {}
+    config = str((root / "taxjson.toml").resolve())
+    for rec in run_state.current.pending_records.values():
+        for name, digest in (rec.get("inputs") or {}).items():
+            out.setdefault(str(root / name), set()).add(digest)
+        if "config" in rec:
+            out.setdefault(config, set()).add(rec["config"])
+    for own, digests in run_state.current.asked_through_links.items():
+        out.setdefault(own, set()).update(digests)
+    return out
 
 
 def _cmd_run(args: argparse.Namespace) -> None:
@@ -1841,8 +1896,8 @@ def _cmd_run(args: argparse.Namespace) -> None:
 def _run_all(args: argparse.Namespace) -> None:
     root, cfg, accounts, settings, config_read = _run_config(args)
 
-    (inputs_dir, cache, reports_dir, _fp_started, _cfg_started,
-     _stopped_before) = _run_folders(root, args, cfg, config_read)
+    inputs_dir, cache, reports_dir, _started, _stopped_before = _run_folders(
+        root, args, cfg, config_read)
     ticker_map_arg, _tmap_parsed, sec_overrides_arg, mh_arg = _run_maps(root, accounts, cache)
 
     _booked_twice = _run_duplicate_inputs(inputs_dir, accounts, args)
@@ -1950,8 +2005,7 @@ def _run_all(args: argparse.Namespace) -> None:
     _unconverged = _solver_not_converged_in(
         cache, [n for n, _o, _c in taxable_outputs] + [n for n, _o in sheltered_outputs])
     _run_finish(cache, settings, rates, reports_dir, sheltered_outputs, taxable_outputs, root,
-                accounts, args, cfg, _booked_twice, _fp_started, inputs_dir, _cfg_started,
-                _unconverged)
+                accounts, args, cfg, _booked_twice, _started, inputs_dir, _unconverged)
 
     if not args.account:
         _first_run_summary(root, cfg, cache, mh_arg, _unconverged)
@@ -2341,6 +2395,13 @@ def _first_run_summary(root: Path, cfg: Dict[str, Any], cache: Path,
         doc = FR.collect(root, cfg, missing_history=mh_file,
                          arrivals=transfer_arrivals(root, cache,
                                                     accounts_of(cfg)))
+        # Splits booked on one of two readings (lib/split_readings, TJ-6145):
+        # the run's own state, vouched for by now (`_run_finish`); the key
+        # only where there is something to say (None: the check could not run).
+        from taxjson.lib.split_readings import summary_of
+        _said = summary_of(cache)
+        if _said != []:
+            doc["split_readings"] = _said
         # Worked out here, never written to run_summary.json: a holdings
         # file is a check-only input. The doc's `unchecked_accounts`
         # (lib/first_run) is read from the same files and is written,
@@ -2707,8 +2768,8 @@ def _check_cash_ids(root: Path, cfg: Dict[str, Any], *, strict: bool) -> None:
     if found and strict:
         _die(f"--strict: {len(found)} broker's id(s) on cash events are in two "
              f"exports with different content — aborting",
-             "See the warnings above: keep only the export with the right copy "
-             "of each row.")
+             "See the warnings above: delete the wrong copy's row from its "
+             "export, keeping both files.")
 
 
 def _check_refund_lines(root: Path, cfg: Dict[str, Any], cache: Path) -> None:

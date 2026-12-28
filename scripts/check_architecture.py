@@ -1644,9 +1644,14 @@ _SH_PIPED_READER = re.compile(_SH_READER_START + r"(head|sed)(?![\w.+-])((?:[^;&
 _SH_PIPED_GREP = re.compile(_SH_READER_START + r"([ef]?grep)(?![\w.+-])((?:[^;&|)\n\\]|\\\n)*)")
 # What may follow such a reader before `|| true` (or `|| :`) discards the
 # pipeline's status: the commands it pipes into, and the end of a group, of a
-# command substitution or of a quote around one.
-_SH_DISCARDED = re.compile(r"(?:(?:\s|\\\n)*\|(?!\|)&?(?:[^;&|)\n\\]|\\\n)*)*(?:[\s)\"]|;?\s*\}|\\\n)*"
-                           r"\|\|\s*(?:true|:)(?![\w-])")
+# command substitution or of a quote around one. Each blank, brace and line
+# end can be read one way only, so text that ends otherwise fails at once
+# (TJ-6402): a command's words take the blanks before the next `|`, and only
+# a line end starts blanks of their own.
+_SH_BLANKS = r"(?:\s|\\\n)*"
+_SH_NEXT_COMMAND = r"\|(?!\|)&?(?:[^;&|)\n\\]|\\\n)*"
+_SH_DISCARDED = re.compile(rf"(?:{_SH_BLANKS}{_SH_NEXT_COMMAND}(?:(?:\n{_SH_BLANKS})?{_SH_NEXT_COMMAND})*)?"
+                           r"(?:[\s)\"}]|;(?=\s*\})|\\\n)*\|\|\s*(?:true|:)(?![\w-])")
 
 
 def _sed_scripts(args: str):

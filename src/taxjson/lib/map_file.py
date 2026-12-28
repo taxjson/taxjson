@@ -2,7 +2,8 @@
 with its tobase.map overlay, lib/tobase_map; parsed once a process
 while what it reads is unchanged, _PARSED), map_file_problems (the
 lines `tjs run` refuses), load_map_file (the TickerMap, its problems
-said once), _map_rules (the renames of the map a run applied and
+said once), case_spellings (its case-pair lines), _map_rules (the
+renames of the map a run applied and
 ticker.map's DISTINCT pairs, which the loss radars, lib/loss_overrides
 and lib/export_coverage read). Out of lib/ticker_map_rules, whose
 parser lib/tobase_map reads while this reader read tobase_map, and
@@ -104,6 +105,20 @@ def map_file_problems(file_path: Path) -> List[str]:
     refuses a map with any: a dropped TOBASE/GLOBAL/JOURNAL rule
     silently changes ACB pools and the Schedule 3 gain (S009-03)."""
     return parse_map_file(file_path)[1]
+
+
+def case_spellings(root: Path) -> Dict[str, str]:
+    """The project's ticker.map case-pair lines ({an export's spelling:
+    SAME or APART}, `TickerMap.case_spellings`, lib/symbol_case): how a
+    reader of a symbol a broker wrote spells it, as the parse stage does
+    (a positions report read by `tjs opening`, backlog TJ-5073). {} with
+    no map; OSError (InputReadError: not UTF-8) for one that cannot be
+    read, which the caller refuses: read upper case, a class's shares
+    were written under the other class's symbol."""
+    tm = _PL.ticker_map_path(Path(root))
+    if not tm.is_file():
+        return {}
+    return dict(parse_map_file(tm)[0].case_spellings)
 
 
 def load_map_file(file_path: Path) -> "TickerMap":
