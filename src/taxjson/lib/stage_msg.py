@@ -31,7 +31,7 @@ import re
 import sys
 from typing import Dict, Iterable, List, Optional, TextIO, Tuple
 
-from taxjson.lib import out
+from taxjson.lib import empty_pool, out
 from taxjson.lib.out import concise_line, split_message
 
 __all__ = ["say", "message_lines", "console_lines", "emit_line", "reword",
@@ -344,12 +344,26 @@ _CONCISE = [
                 r"has (?P<o>\S+) acquired .*"),
      lambda m: f"Warning: {m['l']} loss on {m['d']}: {m['o']} may replace "
                f"it (warn-only) — `tjs wash-sales --details`"),
+    # A cost row that finds no holding (lib/empty_pool): what it means and
+    # the command first, the dates and the reason in --details (TJ-6541).
+    (re.compile(r"warning: ATTENTION: cost adjustment: \S+ .+ hits an EMPTY pool — .+"),
+     lambda m: empty_pool.concise(m[0]) or out.relabel(m[0])),
     (re.compile(r"(?:[\w./-]+: )?warning: opening-balance lot \(warn-only, "
                 r"numbers unchanged\): (?P<l>\S+) loss \S+ on (?P<d>\S+): "
                 r"the opening balance dates \S+ (?P<o>\S+) as bought .*"),
      lambda m: f"Warning: {m['l']} loss on {m['d']}: {m['o']}, an opening "
                f"lot, may replace it — `tjs wash-sales --details`"),
 ]
+
+
+def _fit(text: str, room: int) -> str:
+    """A one-line form cut to `room` characters: its command, ` — `<cmd>``
+    at the end, is kept whole where at least half the line is left for the
+    words before it (TJ-6541: at 80 columns the command was what went)."""
+    m = re.fullmatch(r"(?P<head>.*)(?P<cmd> — `tjs [^`]+`)", text)
+    if len(text) <= room or not m or len(m["cmd"]) * 2 > room:
+        return out.truncate(text, room)
+    return out.truncate(m["head"], room - len(m["cmd"])) + m["cmd"]
 
 
 def console_lines(line: str, indent: str = "", stream=None,
@@ -386,7 +400,7 @@ def console_lines(line: str, indent: str = "", stream=None,
             for rx, build in _CONCISE:
                 m = rx.fullmatch(p)
                 if m:
-                    return [indent + out.truncate(build(m), w - len(indent))]
+                    return [indent + _fit(build(m), w - len(indent))]
         return [indent + out.truncate(
             concise_line(body, shown[1:], w - len(indent)),
             w - len(indent))]

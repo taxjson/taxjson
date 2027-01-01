@@ -284,7 +284,7 @@ class TestWhatStaysAndWhatGoes(unittest.TestCase):
         left = [y / "reports/margin.sum.0123abcd.part", y / "reports/exports/margin_SA.csv"]
         for p in own + kept + left:
             _w(p)
-        _w(y / "work/compare/.partial-run")
+        _w(y / "work/compare/.partial-run", "margin\n")
         # The comparison's copy of the reports, as `tjs run` takes it.
         _w(y / "work/compare/prev/snapshot.json", json.dumps({CL.COMPARE_COPIES: {}}))
         for p in noted:

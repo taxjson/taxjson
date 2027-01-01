@@ -35,9 +35,15 @@ if TYPE_CHECKING:
 _Holder: TypeAlias = Tuple[str, ...]
 # A row's processing-order key (lib/corporate_timeline.event_sort_key).
 _EvKey: TypeAlias = Tuple[Any, ...]
-# A rename's (the main pass's key of its SPLIT row, the new symbol), by the
-# old symbol (the denial pass's `pas._renames`).
-_Renames: TypeAlias = Dict[str, Tuple[_EvKey, str]]
+# A moment on the main pass's order: a rename's (its SPLIT row's key, its place
+# among the renames), or a row's (its key, `_ROW`: a rename at that very key is
+# not after it).
+_Moment: TypeAlias = Tuple[_EvKey, float]
+_ROW = float('inf')
+# Each old symbol's renames, (moment, the new symbol) in the main pass's order (the
+# denial pass's `pas._renames`): a ticker can be renamed, given to another company
+# and renamed again (backlog TJ-6410).
+_Renames: TypeAlias = Dict[str, List[Tuple[_Moment, str]]]
 
 
 def _sl_holder(run: _CanadaRun, t: TaxTransaction) -> _Holder:
@@ -71,6 +77,32 @@ def _sl_pkey(run: _CanadaRun, pos: Dict[int, int], t: TaxTransaction) -> Tuple[_
     the iteration's rows (`it._pos`, `pas._pos`)."""
     return (_ca_ev_key(run, t), pos.get(id(t), -1))
 
+def _sl_rename_chain(run: _CanadaRun, rows: Iterable[TaxTransaction]) -> _Renames:
+    """The renames among the SPLIT rows `rows` (in the main pass's order), by old symbol."""
+    out: _Renames = {}
+    for i, t in enumerate(rows):
+        new = (t.symbol_new or '').strip()
+        if new and new != t.symbol:
+            out.setdefault(t.symbol, []).append(((_ca_ev_key(run, t), i), new))
+    return out
+
+def _sl_next_rename(renames: _Renames, sym: str, lo: Optional[_Moment],
+                    hi: _Moment) -> Optional[Tuple[_Moment, str]]:
+    """The rename that moves the pool standing under `sym` at `lo` (None: from the
+    start): the first of `sym` after it, when it is by `hi`; a later one is of
+    whatever takes the ticker next (backlog TJ-6410)."""
+    r = next((r for r in renames.get(sym, ()) if lo is None or lo < r[0]), None)
+    return r if r is not None and r[0] <= hi else None
+
+def _sl_pool_asof(renames: _Renames, sym: str, hi: _Moment,
+                  lo: Optional[_Moment]) -> Tuple[str, Optional[_Moment]]:
+    """(the pool that holds at `hi` what stood under `sym` at `lo`, the moment
+    of the last rename that moved it: `lo` when none did). Each step goes on from the
+    rename it took, so the chain follows the order the renames were applied in."""
+    while (r := _sl_next_rename(renames, sym, lo, hi)) is not None:
+        lo, sym = r
+    return sym, lo
+
 def _sl_symbol_asof(renames: _Renames, sym: str, hi_key: _EvKey,
                     lo_key: Optional[_EvKey] = None) -> str:
     """The pool that holds shares booked under `sym` by the
@@ -82,15 +114,8 @@ def _sl_symbol_asof(renames: _Renames, sym: str, hi_key: _EvKey,
     same-day row, so a trigger booked under the old ticker
     on the rename date — never migrated — had its bump
     sent to the empty new pool and lost)."""
-    seen_syms = set()
-    while sym in renames and sym not in seen_syms:
-        r_key, r_new = renames[sym]
-        if (lo_key is None or lo_key < r_key) and r_key <= hi_key:
-            seen_syms.add(sym)
-            sym = r_new
-        else:
-            break
-    return sym
+    return _sl_pool_asof(renames, sym, (hi_key, _ROW),
+                         None if lo_key is None else (lo_key, _ROW))[0]
 
 
 def _sl_opening_qty(pas: _SLPass, t: TaxTransaction) -> float:
@@ -293,6 +318,46 @@ def _ca_walk_date(run: _CanadaRun, it: _CanadaIteration, t: TaxTransaction,
             return ld
     return d
 
+_TAKEN_BACK = 'payments_taken_back'     # (the run's evidence memo: a fact of its rows)
+
+
+def _payments_taken_back(run: _CanadaRun) -> Tuple[Set[RowId], Set[RowId]]:
+    """The compensation payments (a positive ADJUST, CA-ACB-14) that a later negative
+    one of the same account and symbol takes back (TJ-6526), by the rows alone: the
+    ids of each payment taken back whole and of the row that does it, which together
+    are nothing and stay where they were read before; and the ids of the rows that
+    take back a part of what was paid, the short's as the payment is. Whole is within
+    a tenth: converted at two days' rates, the two differ. A negative amount with no
+    such payment before it is neither: a return of capital."""
+    found: Optional[Tuple[Set[RowId], Set[RowId]]] = run._ev_memo.get(_TAKEN_BACK)
+    if found is None:
+        undone: Set[RowId] = set()
+        part: Set[RowId] = set()
+        found = run._ev_memo[_TAKEN_BACK] = (undone, part)
+        paid: Dict[Tuple[str, str], List[Tuple[Decimal, RowId]]] = {}
+        rest: Dict[Tuple[str, str], Decimal] = {}   # (left of payments taken back in part)
+        for t in sorted((t for t in run.all_txs if t.action == 'ADJUST'
+                         and not str(t.id or '').startswith('WASH_')), key=run.get_sort_date):
+            key, amount = (t.account, t.symbol), M.of(t.net_amount)
+            left = paid.setdefault(key, [])
+            if amount > 0:
+                left.append((amount, t.id))
+                continue
+            near = [p for p in left if abs(p[0] + amount) <= p[0] / 10]
+            if near:
+                # (the nearest amount; of equals, the last paid)
+                took = min(reversed(near), key=lambda p: abs(p[0] + amount))
+                left.remove(took)
+                undone.update((took[1], t.id))
+                continue
+            due = rest.get(key, _ZERO) + sum((p[0] for p in left), _ZERO)
+            if due and -amount <= due + due / 10:
+                part.add(t.id)
+                rest[key] = max(_ZERO, due + amount)
+                left.clear()
+    return found
+
+
 def _ca_stock_short_key(run: _CanadaRun, it: _CanadaIteration, t: TaxTransaction) -> str:
     """The pool a share or option row of the walk is keyed under: the symbol's short
     pool for a marked short, or for an option series' written contracts (CA-OPT-12,
@@ -323,15 +388,22 @@ def _ca_stock_short_key(run: _CanadaRun, it: _CanadaIteration, t: TaxTransaction
         # short it lowered the short's proceeds, moving the
         # loss to the cover's year (TJ-2698).
         sk = sym + _SHORT_SFX
+        # Another account's shares do not change that: an amount paid by
+        # an account that is short and holds none of its own is the
+        # short's (TJ-6526); one it received stays the shares' (a return
+        # of capital), as does any amount of an account that holds both.
         sp, mp = it.global_pools.get(sk), it.global_pools.get(sym)
-        if (sp is not None
-                and abs(sp.qty) > pool_qty_eps(sym, sp.qty)
-                and (mp is None or abs(mp.qty)
-                     <= pool_qty_eps(sym, mp.qty))
-                and (t.action == 'DISALLOW'
-                     or it._msr.short.get((sym, t.account), 0.0)
-                     > pool_qty_eps(sym, sp.qty))):
-            return sk
+        if sp is not None and abs(sp.qty) > pool_qty_eps(sym, sp.qty):
+            eps = pool_qty_eps(sym, sp.qty)
+            own = it._msr.short.get((sym, t.account), 0.0) > eps
+            if mp is None or abs(mp.qty) <= pool_qty_eps(sym, mp.qty):
+                if own or t.action == 'DISALLOW':
+                    return sk
+            elif (own and t.action == 'ADJUST'
+                    and it._msr.long.get((sym, t.account), 0.0) <= eps):
+                undone, part = _payments_taken_back(run)
+                if t.id in part or (t.net_amount > 0 and t.id not in undone):
+                    return sk
     return sym
 
 def _ca_tl_after(run: _CanadaRun, it: _CanadaIteration, seq: int, prev: TaxTransaction) -> None:

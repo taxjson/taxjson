@@ -4,13 +4,16 @@ import csv
 import io
 import math
 import re
-from dataclasses import dataclass, field, fields
+from collections import Counter
+from dataclasses import dataclass, field, fields, replace
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import List, Dict, Any, Optional, Tuple, NamedTuple
+from typing import List, Dict, Any, Optional, Set, Tuple, NamedTuple
 
 from taxjson.lib.row_types import STOCK_DIVIDEND
 from taxjson.lib.cross_listings import _BRW_JOURNAL_RE
+from taxjson.lib.questrade_exchanges import (NO_SYMBOL, ExchangePlan, MgrRow, moves,
+                                             plan_exchanges)
 from taxjson.lib.symbol_codes import _get_desc_key
 from taxjson.parsers.protocol import Outcome, Row, builds
 from taxjson.lib.brokerages.base import (BaseBrokerage, BrokerageParseError,
@@ -33,7 +36,9 @@ from taxjson.lib.brokerages.base import (BaseBrokerage, BrokerageParseError,
                                          is_roc_description,
                                          parse_strict_number,
                                          refuse_pasted_overlap,
-                                         shown_name, zero_units_refusal)
+                                         row_content_hash, row_key,
+                                         shown_name, unique_shown_names,
+                                         zero_units_refusal)
 from taxjson.lib.markets_data import known_suffixes
 from taxjson.parsers.toolbox.assets import QTY_ZERO
 from taxjson.parsers.toolbox.money import (RefundPlanRow, fold_commission_refund,
@@ -70,6 +75,13 @@ _QT_COLUMNS = ('Transaction Date', 'Settlement Date', 'Action', 'Symbol',
                'Description', 'Quantity', 'Price', 'Gross Amount',
                'Commission', 'Net Amount', 'Currency', 'Account #',
                'Activity Type', 'Account Type')
+
+
+# The column names a row holds, each as a whole cell, when it is the header of
+# a second export pasted in (`_read_qt_rows`): no row of the export holds them.
+_QT_HEADER_CELLS = 5
+# The columns a row can lack and still be booked, said (`_read_qt_rows`).
+_QT_ACCOUNT_COLUMNS = ('Account #', 'Activity Type', 'Account Type')
 
 
 def missing_columns(cells) -> List[str]:
@@ -139,6 +151,8 @@ _QT_PARENT_RE = re.compile(
 )
 _QT_ON_SHS_RE = re.compile(
     r'\bON\s+(\d{1,3}(?:,\d{3})+(?:\.\d+)?|[\d.]+)\s+SHS\b', re.IGNORECASE)
+# Each date of a payment its words state (`_qt_words_fit`), upper-cased.
+_QT_DATE_SAID_RE = re.compile(r'\b(REC|PAY)\s+(\d{1,2})/(\d{1,2})/(?:\d\d)?(\d\d)\b')
 _QT_REC_PAY_RE = re.compile(
     r'\bREC\s+(\S+)\s+PAY\s+(\S+)', re.IGNORECASE)
 # A BRW listing journal's book value: "... JOURNAL POSITION FROM CAD BOOK
@@ -153,6 +167,15 @@ _BRW_CNV_RE = re.compile(r'\bCNV\s*@\s*' + DESC_NUMBER_RE, re.IGNORECASE)
 _QT_BOOK_COST_RE = re.compile(r'\bADJUSTMENT\s+TO\s+BOOK\s+COST\b', re.I)
 # A dividend Questrade posts NET of non-resident withholding.
 _NONRES_NET_RE = re.compile(r'NON-?RES\w*\.?\s+TAX\s+WITH', re.IGNORECASE)
+
+
+def qt_units_stated(description: str) -> Optional[float]:
+    """The units a row's description states it is of ("ON 1,500 SHS")."""
+    m = _QT_ON_SHS_RE.search(description)
+    try:
+        return float(m.group(1).replace(',', '')) if m else None
+    except ValueError:      # 'ON 1.5.2 SHS'
+        return None
 
 
 def _journal_root(symbol: str) -> str:
@@ -180,7 +203,7 @@ _QT_CASH_MOVE_TYPES = ('Deposits', 'Withdrawals', 'Contributions')
 # known action, not an action the parser has never seen (TJ-5614).
 _QT_KNOWN_CODES = frozenset(('Buy', 'Sell', 'DIV', 'DIS', 'TF6', 'FCH', 'INT',
                              'LFJ', 'CIL', 'REI', 'BRW', 'FXT', 'EXP', 'ASN',
-                             'EX') + _QT_CASH_MOVE_CODES)
+                             'EX', 'MGR') + _QT_CASH_MOVE_CODES)
 # A commission refunded on a trade, posted under a cash Activity Type (the
 # owner's ruling of 2026-12-05, backlog TJ-5689; RBC's twin is its "ADJ -
 # ACCOUNT ADJUSTMENT CAF - TRADE REBATES" row): an adjustment's action code
@@ -213,6 +236,11 @@ _QT_CA_LEG_OK = ("a leg of a spin-off or rights chain with units and no cash "
                  "cannot tell which security the units are "
                  "(lib/corp_actions; the parse's note says so when run "
                  "without it)")
+_QT_EXCHANGE_OK = ("a leg of a share exchange with units and no cash in any "
+                   "money cell: the corporate-action stage of `tjs run` books "
+                   "the exchange (lib/questrade_exchanges, TJ-6644), or the "
+                   "leg and the row that takes it back move nothing between "
+                   "them")
 _QT_JOURNAL_OK = ("a transfer journal of cash alone (no shares moved): a cash "
                   "move the file's cash events hold, no income")
 _QT_FEE_COUNT_OK = ("a fee row with every money cell 0: a Quantity on it is "
@@ -444,20 +472,52 @@ def _qt_refund_amount(row: Dict[str, Any]) -> Optional[float]:
 
 
 def _is_qt_header(row: Dict[str, Any]) -> bool:
-    """The header repeated as a row: two exports concatenated."""
+    """The header repeated as a row: two exports concatenated (each row
+    read through its own part's header, `_read_qt_rows`, so whatever the
+    order of the columns)."""
     return [(row.get(c) or '').strip() for c in _QT_COLUMNS[:5]] == \
         list(_QT_COLUMNS[:5])
+
+
+def _qt_part_header(where: str, cells, columns: List[str]) -> Optional[List[str]]:
+    """The columns of a second export pasted under the first (`columns`, the
+    first header's), where `cells` is its header; None where it is a row. A
+    name in other letters is the first header's. Refused where it lacks a
+    column or names one twice; one that is the first header cut short before
+    the account's columns is that header, and is itself a short row (booked,
+    and said: its rows can have the cells)."""
+    spelled = {c.casefold(): c for c in (*columns, *_QT_COLUMNS)}
+    names = [c if c in columns else spelled.get(c.casefold(), c)
+             for c in (v.strip() for v in cells)]
+    if len(missing_columns(names)) > len(_QT_COLUMNS) - _QT_HEADER_CELLS:
+        return None
+    lacks = [c for c in columns if c and c not in names]
+    twice = [c for c in _QT_COLUMNS if names.count(c) > 1 and columns.count(c) == 1]
+    cut = names == columns[:len(names)] and all(c in _QT_ACCOUNT_COLUMNS for c in lacks)
+    if cut or not (lacks or twice):
+        return names
+    raise BrokerageParseError(
+        f"{where}: the header repeats here (two downloads pasted into one "
+        f"file) {'without' if lacks else 'with'} the column(s) "
+        f"{', '.join(repr(c) for c in lacks or twice)} "
+        f"{'of the first one' if lacks else 'twice'}: the rows under it "
+        f"cannot be read. Export those dates again with the same columns, as "
+        f"a file of their own.")
 
 
 def _read_qt_rows(path: Path, warn: bool = False) -> List[tuple]:
     """(line number, row) for every data row of a Questrade export. The
     header must carry every column in _QT_COLUMNS. Two exports pasted
-    into one file (the header repeated) are read as they are, unless
-    they share rows: refused (refuse_pasted_overlap)."""
+    into one file (the header repeated) are read as they are, each through
+    its own header (`_qt_part_header`) and given back in the first's columns:
+    one whose columns are in another order was read through the first's, 10
+    shares at 20.00 as 20 at 10.00 (backlog TJ-6470). Two that share rows are
+    refused (refuse_pasted_overlap). The corporate-action stage reads its rows
+    here too (lib/corp_actions `parse_questrade_corporate_actions`)."""
     path = Path(path)
     text = decode_broker_text(path.read_bytes(), shown_name(path))
-    reader = csv.DictReader(io.StringIO(text, newline=''))
-    header = [h.strip() if h else h for h in (reader.fieldnames or [])]
+    reader = csv.reader(io.StringIO(text, newline=''))
+    header = columns = [h.strip() for h in next(reader, [])]
     missing = missing_columns(header)
     if missing:
         raise BrokerageParseError(
@@ -466,10 +526,18 @@ def _read_qt_rows(path: Path, warn: bool = False) -> List[tuple]:
             f"refusing to guess (a missing money column read as 0 "
             f"corrupts the return). Export Activity with the "
             f"standard English columns.")
-    reader.fieldnames = header
     rows = []
     cut_meta: List[int] = []
-    for lineno, row in enumerate(reader, 2):
+    for lineno, cells in enumerate((c for c in reader if c), 2):
+        names = _qt_part_header(f"{shown_name(path)} line {lineno}", cells, columns)
+        if names:
+            header, cells = columns if missing_columns(names) else names, names
+        # As csv.DictReader makes a row: the cells past the header under None,
+        # the ones a short row lacks None.
+        row: Dict[Any, Any] = {**dict(zip(header, cells)),
+                               **dict.fromkeys(header[len(cells):])}
+        if len(cells) > len(header):
+            row[None] = cells[len(header):]
         extra = [v for v in (row.get(None) or []) if (v or '').strip()]
         vals = [str(v or '').strip() for k, v in row.items()
                 if k is not None]
@@ -492,8 +560,7 @@ def _read_qt_rows(path: Path, warn: bool = False) -> List[tuple]:
                   "cells; refusing to guess which row they belong to. "
                   "Fix the stray quote/comma in the CSV and re-run.")
         short = [k for k, v in row.items() if k is not None and v is None]
-        _meta = ('Account #', 'Activity Type', 'Account Type')
-        if short and all(k in _meta for k in short):
+        if short and all(k in _QT_ACCOUNT_COLUMNS for k in short):
             # Only the trailing account columns are cut: the money and
             # the Action code are all there. Booked, but said (once per
             # file) — the account check and the Activity Type fallbacks
@@ -517,6 +584,8 @@ def _read_qt_rows(path: Path, warn: bool = False) -> List[tuple]:
                 f"columns (missing: {', '.join(short[:4])}) — a truncated "
                 f"row; refusing to read the missing cells as blank. "
                 f"Re-export the file.")
+        if header != columns:
+            row = {c: row.get(c, None if c else '') for c in columns}
         rows.append((lineno, row))
     segs: List[tuple] = [(2, [])]
     for lineno, row in rows:
@@ -674,6 +743,10 @@ class QtAccountContext:
     # (`_plan_qt_chains`): a split whose side they could change is refused
     # (`chain_doubt`), never read on a guess (TJ-5900).
     unsure_chains: List["QtUnsureChain"] = field(default_factory=list)
+    # The account's share exchanges (`MGR` rows), planned with the positions,
+    # and the listings those rows name (TJ-6644).
+    exchanges: ExchangePlan = field(default_factory=ExchangePlan)
+    mgr_listings: set = field(default_factory=set)
     # Commission refunds (`_qt_refund_amount`, backlog TJ-5689), planned
     # with them (`_plan_qt_refunds`), by (file, line) of every copy of a
     # row: the refunds booked against a trade (-> that trade's file as
@@ -827,6 +900,9 @@ def build_qt_account_context(paths, *, helper=None) -> QtAccountContext:
                     (row.get('Account Type') or '').strip())
                 ctx.plan_files.setdefault(acct, set()).add(k)
             act = (row.get('Activity Type') or '').strip()
+            if _canon_action(row.get('Action')) == 'MGR':
+                ctx.mgr_listings.add(helper.apply_currency_suffix(
+                    (row.get('Symbol') or '').strip().upper(), qt_listing_currency(row)))
             if act not in ('Trades', 'Transfers') or qt_ca_leg(row):
                 # (a chain's leg is no trade of its listing: under Trades or
                 # Transfers it named the child by the parent's company and
@@ -1297,6 +1373,152 @@ def _qt_cell_value(row, col: str) -> float:
     return M.units(v, 9) + 0.0
 
 
+class _QtEvent(NamedTuple):
+    """One broker row of the reversal plan (`_plan_qt_reversals`), an
+    original or a reversal: its day, its clock (`_NO_CLOCK` where the exports
+    give none, '' where its copies do not state the same), its Description's
+    words, and the line of its copy in each file."""
+    day: str
+    clock: str
+    words: str
+    lines: Dict[str, int]
+
+
+def _qt_events(day: str, words: str, per: Dict[str, List[tuple]]) -> List[_QtEvent]:
+    """The broker rows of one content key, from its copies per file
+    ([(clock, line)]): copy i of a row is the i-th in every file that has
+    one. Two downloads that do not hold the same rows of a day pair copies
+    with two clocks, and no clock then moves a reversal (`_qt_reversed_row`)."""
+    out = []
+    for i in range(max(len(at) for at in per.values())):
+        row = {f: at[i] for f, at in per.items() if i < len(at)}
+        said = {clock for clock, _line in row.values()}
+        out.append(_QtEvent(day, said.pop() if len(said) == 1 else '', words,
+                            {f: line for f, (_clock, line) in row.items()}))
+    return out
+
+
+def _qt_days_told(contents: List[tuple], first: Dict[str, str]) -> Set[str]:
+    """The days on which the clocks can send a reversal of one pairing key to
+    an earlier day's row: one export that starts before the day (`first`)
+    holds every row of the key any export has on it, each with a clock. On a
+    day with a clock on some rows alone, or cut between two exports, the row
+    reversed can be one with no clock, or a copy of another: an earlier
+    month's row went for it in silence (backlog TJ-6532)."""
+    held: Dict[str, Dict[str, Counter]] = {}
+    for ck, per in contents:
+        for f, at in per.items():
+            held.setdefault(ck[0], {}).setdefault(f, Counter()).update(
+                (ck, clock) for clock, _ln in at)
+    return {day for day, files in held.items()
+            if any(first[f] < day and all(c != _NO_CLOCK for _ck, c in mine)
+                   and all(other <= mine for other in files.values())
+                   for f, mine in files.items())}
+
+
+def _qt_words_fit(rev: _QtEvent, o: _QtEvent) -> int:
+    """How far the words of reversal `rev` name row `o`: 3, the payment dates
+    both state are the same (a reversal repeats its original's Description,
+    often with a word more); 0, they differ; where they state none, 2 for
+    the same words, else 1."""
+    a, b = ({k: tuple(map(int, d)) for k, *d in _QT_DATE_SAID_RE.findall(e.words)}
+            for e in (rev, o))
+    both = a.keys() & b.keys()
+    if both:
+        return 3 if all(a[k] == b[k] for k in both) else 0
+    return 2 if rev.words == o.words else 1
+
+
+def _qt_came_before(o: _QtEvent, rev: _QtEvent, places) -> int:
+    """Whether row `o` of reversal `rev`'s day was posted before it: 2 yes,
+    -2 no by their clocks; 1 yes, -1 no by the order the files list them in
+    (`places`, `_qt_places`); 0 not told."""
+    if not {o.clock, rev.clock} & {'', _NO_CLOCK} and o.clock != rev.clock:
+        return 2 if o.clock < rev.clock else -2
+    told = {1 if places[f][ln] < places[f][rev.lines[f]] else -1
+            for f, ln in o.lines.items()
+            if ln in places[f] and rev.lines.get(f) in places[f]
+            and places[f][ln][0] == places[f][rev.lines[f]][0]}
+    return told.pop() if len(told) == 1 else 0
+
+
+def _qt_reversed_row(rev: _QtEvent, rows: List[_QtEvent], places,
+                     told: bool, alone: bool, settled: bool = True) -> _QtEvent:
+    """The row `rev` cancels, of `rows`, the open originals of its key up to
+    its day, in order. It is the latest: one of the reversal's own day where
+    there is one. A row of an earlier day is taken in its place only where
+    the export's own cells say so: every row of the day has a later clock (the
+    replacement posted after it was cancelled, and the row reversed stayed
+    booked at its own cost and day: backlog TJ-6532), in an export that shows
+    the whole day (`told`, `_qt_days_told`), or the payment dates the words
+    state are the earlier row's and not the day's, and the file does not
+    list the day's first. The order of the file alone moves nothing: a
+    download can keep a day's rows as posted under days listed newest first,
+    and the same lines then tell the other story. Nor does anything where a
+    row of the day has a clock in one export and none, or another, in the
+    next: the merge would keep both copies of it. Nor where a second broker
+    account holds the same payment (not `alone`): the day would keep one row
+    more, and equal rows are numbered over both accounts
+    (`disambiguate_split_fills`), so a download cut inside the day gave a row
+    another number, and it was booked twice.
+    `settled` False: the other story, for the doubt to say
+    (`_plan_qt_reversals`): the earlier row wherever its words fit better, or
+    as well and nothing puts the day's row before the reversal."""
+    def fit(o: _QtEvent) -> int:
+        return _qt_words_fit(rev, o)
+
+    before = [o for o in rows if o.day < rev.day]
+    own = [(o, _qt_came_before(o, rev, places)) for o in rows if o.day == rev.day]
+    if not own:
+        return before[-1] if settled else max(reversed(before), key=fit)
+    # Which of the day's rows does not matter here (`_qt_as_latest`).
+    hit, came = max(reversed(own), key=lambda x: (x[1] > -2, fit(x[0]) == 3,
+                                                  fit(x[0]) > 0, x[1], fit(x[0])))
+    if not before:
+        return hit
+    best = max(reversed(before), key=fit)
+    moves = alone and all(o.clock for o, _came in own) and (
+        came == -2 and told and fit(best) >= fit(hit)
+        or came < 1 and (fit(best), fit(hit)) == (3, 0))
+    if not settled:
+        moves = came == -2 or fit(best) > fit(hit) or came < 1 and fit(best) == fit(hit)
+    return best if moves else hit
+
+
+def _qt_latest_pairs(ctx: QtAccountContext, contents: List[tuple],
+                     meta: Dict[tuple, tuple]) -> List[Tuple[_QtEvent, _QtEvent]]:
+    """(reversal, the row it cancels) of one pairing key, each the latest row
+    still open up to its day, a day's rows as the files list them
+    (`_qt_as_latest`)."""
+    nth = {f: n for n, f in enumerate(ctx.files)}
+    listed = [(ck, {f: sorted(at, key=lambda x: x[1]) for f, at in per.items()})
+              for ck, per in contents]
+    listed.sort(key=lambda x: min((nth[f], at[0][1]) for f, at in x[1].items()))
+    evs: Tuple[List[_QtEvent], List[_QtEvent]] = ([], [])
+    for ck, per in listed:
+        evs[meta[ck][1]].extend(_qt_events(ck[0], ck[3], per))
+    rows, reversals = (sorted(e, key=lambda e: e.day) for e in evs)
+    out = []
+    for rev in reversals:
+        cands = [o for o in rows if o.day <= rev.day]
+        if cands:
+            rows.remove(cands[-1])
+            out.append((rev, cands[-1]))
+    return out
+
+
+def _qt_as_latest(mine: List[_QtEvent], latest: List[_QtEvent]) -> List[_QtEvent]:
+    """The rows of `mine`, with each day that has as many of them as `latest`
+    has taken from `latest`. Only a reversal sent to another day changes
+    what is booked: which of a day's equal rows goes is the latest row's rule
+    (`_qt_latest_pairs`), as it decides the copies and the fill numbers the
+    merge tells the others by. Another choice booked a payment twice, or lost
+    one, in two downloads that meet inside the day (backlog TJ-6532)."""
+    a, b = (Counter(e.day for e in x) for x in (mine, latest))
+    return ([e for e in latest if a[e.day] == b[e.day]]
+            + [e for e in mine if a[e.day] != b[e.day]])
+
+
 def _plan_qt_reversals(ctx: QtAccountContext, helper) -> None:
     """Pair every CIL / REI / stock-dividend reversal with its original
     across ALL of the account's exports (re-audit A2-0026, A2-0280,
@@ -1306,20 +1528,35 @@ def _plan_qt_reversals(ctx: QtAccountContext, helper) -> None:
     account. A row in two overlapping downloads is ONE broker row (its
     copies are counted per file, as RBC's overlap plan does); a reversal
     cancels the latest original of the same security, quantity and
-    amount on or before its own date (re-audit A2-1063), and every copy
-    of both rows drops out. The original must be in the same broker
-    account (`Account #`) and currency as the reversal: a USD reversal
-    cancelled a CAD reinvestment of the same symbol, units and amount,
-    and one account's reversal another account's (backlog TJ-0517).
+    amount on or before its own date (re-audit A2-1063), or an earlier
+    one the export's cells name (`_qt_reversed_row`, TJ-6532), and every
+    copy of both rows drops out; a pairing they do not settle is said, where
+    the other one leaves other rows booked. The original must be in the same
+    broker account (`Account #`) and currency as the reversal: a USD
+    reversal cancelled a CAD reinvestment of the same symbol, units and
+    amount, and one account's reversal another account's (backlog TJ-0517).
     Copies are matched by the numbers' values, not their spelling: one
     download writing 10 and -100 and another 10.0000 and -100.00 gave
     two originals, and the reversal cancelled one (backlog TJ-0666)."""
-    # content key -> per file: [line numbers]
-    copies: Dict[tuple, Dict[str, List[int]]] = {}
+    # content key -> per file: [(clock, line number)]
+    copies: Dict[tuple, Dict[str, List[Tuple[str, int]]]] = {}
     meta: Dict[tuple, Tuple[tuple, bool, str]] = {}
+    places: Dict[str, Dict[int, Tuple[int, int]]] = {}
+    order: Dict[Tuple[str, int], int] = {}
+    first: Dict[str, str] = {}           # file -> its earliest day
     helper = _quiet_resolver(ctx, helper)
     for k in ctx.files:
-        for lineno, row in _read_qt_rows(Path(k)):
+        rows = _read_qt_rows(Path(k))
+        places[k] = _qt_places(rows)
+        # In the order they happened: a newest-first file's last reversal of
+        # a day took the day's first row, and the first one an earlier day's.
+        for lineno, row in [x for h, b, _says in _qt_segments(rows) for x in h + b]:
+            order[k, lineno] = len(order)
+            posted_at = helper.parse_date(
+                (row.get('Transaction Date') or '').strip(), *_DATE_FMTS)
+            if posted_at is not None:
+                day = posted_at.strftime('%Y-%m-%d')
+                first[k] = min(first.get(k, day), day)
             kind = _qt_reversal_kind(row, helper)
             if kind is None:
                 continue
@@ -1330,31 +1567,74 @@ def _plan_qt_reversals(ctx: QtAccountContext, helper) -> None:
                   ' '.join((row.get('Description') or '').split()).upper(),
                   _qt_cell_value(row, 'Quantity'),
                   _qt_cell_value(row, 'Net Amount'), acct, cur)
-            copies.setdefault(ck, {}).setdefault(k, []).append(lineno)
+            copies.setdefault(ck, {}).setdefault(k, []).append(
+                (_row_clock(posted_at)[1], lineno))
             meta[ck] = (kind[0] + (acct, cur), kind[1], kind[2])
-    # Logical events: copy i of a content key = the i-th occurrence in
-    # every file that has one.
-    events = []           # (date, is_rev, key, ck, i)
+    by_key: Dict[tuple, List[tuple]] = {}
     for ck, per in copies.items():
-        key, is_rev, date = meta[ck]
-        for i in range(max(len(v) for v in per.values())):
-            events.append((date, is_rev, key, ck, i))
-    events.sort(key=lambda e: (e[0], e[1]))
-    open_orig: Dict[tuple, List[tuple]] = {}
-    for date, is_rev, key, ck, i in events:
-        if not is_rev:
-            open_orig.setdefault(key, []).append((date, ck, i))
-            continue
-        cands = [e for e in open_orig.get(key, []) if e[0] <= date]
-        if not cands:
-            continue                     # unpaired: parse_file refuses it
-        hit = cands[-1]
-        open_orig[key].remove(hit)
-        for (ock, oi), bucket in (((hit[1], hit[2]), ctx.rev_drop),
-                                  ((ck, i), ctx.rev_paired)):
-            for f, lines in copies[ock].items():
-                if oi < len(lines):
-                    bucket.setdefault(f, set()).add(lines[oi])
+        by_key.setdefault(meta[ck][0], []).append((ck, per))
+
+    def when(e: _QtEvent) -> tuple:
+        return e.day, e.clock, min(order[at] for at in e.lines.items())
+
+    # The broker accounts that hold one payment: (its key, currency) -> how many.
+    holders = Counter((key[:-2], key[-1]) for key in by_key)
+    for key, contents in by_key.items():
+        alone = holders[key[:-2], key[-1]] == 1
+        told = _qt_days_told(contents, first)
+        posted: Tuple[List[_QtEvent], List[_QtEvent]] = ([], [])
+        for ck, per in contents:
+            posted[meta[ck][1]].extend(_qt_events(ck[0], ck[3], per))
+        rows, reversals = (sorted(evs, key=when) for evs in posted)
+
+        def pairs(settled: bool) -> List[Tuple[_QtEvent, _QtEvent]]:
+            left, out = list(rows), []
+            for rev in reversals:
+                cands = [e for e in left if e.day <= rev.day]
+                if cands:                # (else unpaired: parse_file refuses it)
+                    hit = _qt_reversed_row(rev, cands, places, rev.day in told,
+                                           alone, settled)
+                    left.remove(hit)
+                    out.append((rev, hit))
+            return out
+        booked, latest = pairs(True), _qt_latest_pairs(ctx, contents, meta)
+        gone: List[_QtEvent] = []
+        for n, bucket in enumerate((ctx.rev_paired, ctx.rev_drop)):
+            gone = _qt_as_latest([p[n] for p in booked], [p[n] for p in latest])
+            for ev in gone:
+                for f, line in ev.lines.items():
+                    bucket.setdefault(f, set()).add(line)
+        dropped = {at for ev in gone for at in ev.lines.items()}
+        for (rev, hit), (_rev, other) in zip(booked, pairs(False)):
+            # The row that went for it, where it is another of the same day.
+            went = min((o for o in gone if o.day == hit.day),
+                       key=lambda o: not o.lines.items() & hit.lines.items())
+            gone.remove(went)
+            if other.day != hit.day and not dropped & other.lines.items():
+                _say_reversal_doubt(key, rev, hit._replace(lines=went.lines), other, alone)
+
+
+def _say_reversal_doubt(key: tuple, rev: _QtEvent, hit: _QtEvent,
+                        other: _QtEvent, alone: bool) -> None:
+    """The ATTENTION for a reversal read as cancelling `hit` that could be
+    of `other` (`_qt_reversed_row`)."""
+    def at(ev: _QtEvent) -> str:
+        f, line = next(iter(ev.lines.items()))
+        return f"{shown_name(Path(f))} line {line}"
+    why = ("whose Description fits it better"
+           if _qt_words_fit(rev, other) > _qt_words_fit(rev, hit) else
+           "as its clock is before the other's"
+           if hit.day == rev.day and _NO_CLOCK < rev.clock < hit.clock else
+           "and nothing in the export settles it")
+    emit_line(
+        f"warning: ATTENTION: {at(rev)}: the {key[0]} reversal of {rev.day} may be of "
+        f"{other.day}'s row, not {hit.day}'s ({key[1]} {key[2]:g}). It is read as "
+        f"cancelling the row of {hit.day} ({at(hit)}); it could be of the row of "
+        f"{other.day} ({at(other)}), {why}. The cost and the gain of a sale between "
+        f"them differ. Check the statement. If it reverses the row of {other.day}, "
+        f"delete that row and the reversal from every export that holds them"
+        + ("" if alone else ", with each broker account's rows in a file of their own")
+        + ", then `tjs run`.")
 
 
 def _qt_route(row, h, q: float) -> str:
@@ -1528,6 +1808,92 @@ def _plan_qt_chains(ctx: QtAccountContext, h, legs: List[Dict[str, Any]],
             units=units, desc=' '.join(rows[0]['description'].split())))
 
 
+def _qt_mgr_rows(ctx: QtAccountContext, h) -> List[MgrRow]:
+    """The account's `MGR` rows that no other branch of classify reads
+    (`_qt_route`), for `plan_exchanges`: a row two downloads hold is one, its
+    copies counted per file as the position plan counts them; one of no units
+    and no cash moves nothing. A cell that cannot be read is parse_file's to
+    name."""
+    of: Dict[tuple, MgrRow] = {}
+    at: Dict[tuple, Dict[str, List[int]]] = {}
+    for k in ctx.files:
+        for lineno, row in _read_qt_rows(Path(k)):
+            if (_canon_action(row.get('Action')) != 'MGR'
+                    or (row.get('Activity Type') or '').strip() == 'FX conversion'):
+                continue
+            leg = _qt_leg(row, h)
+            cash = h._money_cell(row) is not None
+            if leg is None or _qt_route(row, h, leg['qty']) or not (leg['qty'] or cash):
+                continue
+            sym = leg['symbol'].upper()
+            words = ' '.join(leg['description'].split()).upper()
+            listing = _qt_booked_listing(row, h) if sym else ''
+            why = '' if listing else NO_SYMBOL
+            try:
+                if h.parse_option_from_description(leg['description']):
+                    why = "an option contract's exchange is not modelled"
+            except BrokerageParseError:
+                why = "its Description reads as an option contract's"
+            # (two downloads spell one listing ZYQ and ZYQ.TO: a trade's
+            # copies join on the listing too)
+            key = (leg['account'], leg['date'], listing or f'?{sym}',
+                   leg['currency'].upper(), leg['qty'], words, cash)
+            of.setdefault(key, MgrRow(leg['account'], leg['date'], listing or '',
+                                      qt_listing_currency(row), sym, leg['qty'], words,
+                                      cash, why=why))
+            at.setdefault(key, {}).setdefault(k, []).append(lineno)
+    return [replace(of[key], places={k: at_[i] for k, at_ in per.items() if i < len(at_)})
+            for key, per in at.items() for i in range(max(map(len, per.values())))]
+
+
+def qt_exchange_plan(paths, symbol_codes=None) -> ExchangePlan:
+    """The share exchanges of one account's exports as the parse plans them
+    (`_plan_qt_positions`), for the stage that books them (lib/corp_actions
+    `_qt_exchange_events`): one plan, so a row the parse leaves to the stage
+    is booked there (TJ-6644)."""
+    ctx = build_qt_account_context(paths)
+    _load_symbol_codes(ctx, symbol_codes)
+    _plan_qt_positions(ctx, QuestradeBrokerage())
+    return ctx.exchanges
+
+
+def qt_row_keys(paths) -> Dict[Tuple[str, int], str]:
+    """The row key of each `MGR` row of an account's exports, by its place
+    (file, line): the one the parse's UNBOOKED line has (base
+    `unbooked_key`), a repeated row numbered after the one before it."""
+    files = list(dict.fromkeys(str(Path(p).resolve()) for p in paths))
+    out: Dict[Tuple[str, int], str] = {}
+    for k, name in unique_shown_names(files).items():
+        seen: Dict[str, int] = {}
+        for lineno, row in _read_qt_rows(Path(k)):
+            if _canon_action(row.get('Action')) == 'MGR':
+                cells = row_content_hash(row)
+                seen[cells] = seen.get(cells, 0) + 1
+                out[(k, lineno)] = row_key(k, lineno, row, seen[cells], name)
+    return out
+
+
+def _load_symbol_codes(ctx: QtAccountContext, symbol_codes) -> None:
+    """The internal codes `tjs run` resolved from the project's other exports
+    (lib/symbol_codes; `symbol_codes` its record, None for none), into `ctx`."""
+    if not symbol_codes:
+        return
+    from taxjson.lib.symbol_codes import read_state
+    st = read_state(Path(symbol_codes))
+    ctx.unresolved = dict(st.get('unresolved') or {})
+    h = QuestradeBrokerage()
+    for code, r in sorted((st.get('resolved') or {}).items()):
+        if not isinstance(r, dict) or not r.get('symbol'):
+            continue
+        # A ticker.map rule naming the code (any rule: a rename,
+        # DELETE, DISTINCT, a dated RENAME) wins over the
+        # inference — the same test `tjs run` records.
+        if any(ticker_map_names(h.apply_currency_suffix(code, c))
+               for c in ('USD', 'CAD', r.get('currency') or 'USD')):
+            continue
+        ctx.inferred[code.upper()] = r
+
+
 def _plan_qt_positions(ctx: QtAccountContext, helper) -> None:
     """Each broker account's signed position per listing, over ALL of
     the account's exports, for _parse_split (a split on a short
@@ -1595,6 +1961,13 @@ def _plan_qt_positions(ctx: QtAccountContext, helper) -> None:
         parents = None                  # parse_file names the row
     _plan_qt_chains(ctx, h, [dict(leg_of[i]) for i, per in leg_copies.items()
                              for _ in range(max(per.values()))], traded, parents)
+    ctx.exchanges = plan_exchanges(
+        _qt_mgr_rows(ctx, h),
+        lambda acct, lst, day: ctx.position_on(lst, day, before=True, account=acct),
+        lambda acct, lst: [day for day, _q in ctx.positions.get((acct, lst), ())])
+    for ex in ctx.exchanges.exchanges:
+        for acct, lst, day, q in moves(ex):
+            ctx.positions.setdefault((acct, lst), []).append((day, q))
     for tl in ctx.positions.values():
         tl.sort(key=lambda e: (e[0], -e[1]))
 
@@ -1699,6 +2072,8 @@ def _detect_qt_ticker_changes(ctx: QtAccountContext, by_name, where) -> None:
                 open_a, low, when, first_b = reach
                 if ticker_map_joins(a, b):
                     continue    # ticker.map already pools them (A2-1056)
+                if {a, b} <= ctx.mgr_listings:
+                    continue    # its own rows say it: an exchange (TJ-6644)
                 declared = declared_rename_where(a, b)
                 if declared:
                     # A .tt RENAME line already books it: a note.
@@ -1793,6 +2168,42 @@ def _credits_before_reinvestments(transactions: List[Dict[str, Any]],
         i += len(credits)
 
 
+def _qt_segments(rows) -> List[Tuple[List[tuple], List[tuple], str]]:
+    """(the header row that opens it, its rows in the order they happened,
+    what its dates say) of each header-delimited segment of `rows`: a
+    'newest' first one is read bottom-up, an 'oldest' first one as it is, and
+    so is one of 'one day' or whose dates go both 'ways'."""
+    segs: List[List[tuple]] = [[]]
+    for item in rows:
+        if _is_qt_header(item[1]):
+            segs.append([item])          # the header opens a segment
+        else:
+            segs[-1].append(item)
+    out = []
+    for seg in segs:
+        head = [x for x in seg[:1] if _is_qt_header(x[1])]
+        body = seg[len(head):]
+        dates = [BaseBrokerage.parse_date(
+            (r.get('Transaction Date') or '')[:10], '%Y-%m-%d')
+            for _, r in body]
+        ds = [d for d in dates if d]
+        newest = BaseBrokerage.newest_first(dates)
+        out.append((head, body[::-1] if newest else body,
+                    'newest' if newest else
+                    'ways' if any(a > b for a, b in zip(ds, ds[1:])) else
+                    'oldest' if len(set(ds)) > 1 else 'one day'))
+    return out
+
+
+def _qt_places(rows) -> Dict[int, Tuple[int, int]]:
+    """{line: (segment, place)} of the rows of each segment that lists the
+    oldest day first (`_qt_segments`): which of two rows of a day came first,
+    where no clock says it (TJ-6532). A newest-first one does not tell: it is
+    read bottom-up, and no export seen shows that a day's rows are too."""
+    return {line: (n, i) for n, (_head, body, says) in enumerate(_qt_segments(rows))
+            if says == 'oldest' for i, (line, _row) in enumerate(body)}
+
+
 def _qt_real_order(path: Path, rows) -> List[tuple]:
     """Rows of one day tie (Questrade stamps 00:00:00) and keep the
     order they are emitted in (CA-DATE-14 / US-DATE-13): a
@@ -1805,35 +2216,12 @@ def _qt_real_order(path: Path, rows) -> List[tuple]:
     events keep that order (`_cash_events_of_rows`; once a second
     reading of the file, which left the "not in date order" note to
     the parse, PLAN step 16 commit 9)."""
-    segs: List[List[tuple]] = [[]]
-    for item in rows:
-        r = item[1]
-        if [(r.get(c) or '').strip() for c in _QT_COLUMNS[:5]] == \
-                list(_QT_COLUMNS[:5]):
-            segs.append([item])          # the header opens a segment
-        else:
-            segs[-1].append(item)
-    out: List[tuple] = []
-    mixed = False
-    for seg in segs:
-        head = [x for x in seg[:1]
-                if [(x[1].get(c) or '').strip()
-                    for c in _QT_COLUMNS[:5]] == list(_QT_COLUMNS[:5])]
-        body = seg[len(head):]
-        dates = [BaseBrokerage.parse_date(
-            (r.get('Transaction Date') or '')[:10], '%Y-%m-%d')
-            for _, r in body]
-        ds = [d for d in dates if d]
-        if BaseBrokerage.newest_first(dates):
-            body = body[::-1]
-        elif not all(a <= b for a, b in zip(ds, ds[1:])):
-            mixed = True
-        out.extend(head + body)
-    if mixed:
+    segs = _qt_segments(rows)
+    if any(says == 'ways' for _head, _body, says in segs):
         emit_line(f"note: {shown_name(path)}: rows are not in date order, "
                   f"so same-day rows keep the file's order (intra-day "
                   f"order unknown) — check a same-day sale and rebuy.")
-    return out
+    return [x for head, body, _says in segs for x in head + body]
 
 
 class _QtShape(NamedTuple):
@@ -1901,7 +2289,15 @@ class _QtParse:
     shown: str                      # the file as the messages name it
     key: str                        # the file's key in the account context (its resolved path)
     ca_legs: List[str] = field(default_factory=list)
+    # The legs of share exchanges left to the same stage, and the rows of an
+    # exchange another row takes back (TJ-6644).
+    mgr_legs: List[str] = field(default_factory=list)
+    mgr_undone: List[str] = field(default_factory=list)
     net_of_tax: List[str] = field(default_factory=list)
+    # (symbol, date, time, currency, net) of each NON-RES TAX WITHHELD row,
+    # and of those that take money out (TJ-6535).
+    net_credits: List[tuple] = field(default_factory=list)
+    tax_debits: List[tuple] = field(default_factory=list)
     no_book_value: List[str] = field(default_factory=list)
     journals: List[str] = field(default_factory=list)
     journal_txs: List[Dict[str, Any]] = field(default_factory=list)
@@ -2027,21 +2423,7 @@ class QuestradeBrokerage(BaseBrokerage):
         codes it resolved from the project's other exports, listed in
         ONE note."""
         ctx = build_qt_account_context(list(paths), helper=cls())
-        if symbol_codes:
-            from taxjson.lib.symbol_codes import read_state
-            st = read_state(Path(symbol_codes))
-            ctx.unresolved = dict(st.get('unresolved') or {})
-            for code, r in sorted((st.get('resolved') or {}).items()):
-                if not isinstance(r, dict) or not r.get('symbol'):
-                    continue
-                # A ticker.map rule naming the code (any rule: a rename,
-                # DELETE, DISTINCT, a dated RENAME) wins over the
-                # inference — the same test `tjs run` records.
-                if any(ticker_map_names(cls().apply_currency_suffix(
-                        code, c)) for c in ('USD', 'CAD',
-                                            r.get('currency') or 'USD')):
-                    continue
-                ctx.inferred[code.upper()] = r
+        _load_symbol_codes(ctx, symbol_codes)
         ctx.add_codes_note()
         ctx.emit()
         return ctx
@@ -2293,8 +2675,12 @@ class QuestradeBrokerage(BaseBrokerage):
                 key = (own, tuple(others))
                 if key not in self._ambiguous_warned:
                     self._ambiguous_warned.add(key)
+                    # On the run's console where the books keep the two
+                    # apart (pipeline/diagnostics `echo_unjoined_listings`,
+                    # which reads this line: TJ-6315): a transfer journal
+                    # can join them after the parse.
                     emit_line(f"warning: {self._qt_name}: {sym!r} is booked "
-                          f"under its own symbol, but the same security "
+                          f"under its own symbol, {own}, but the same security "
                           f"({(row.get('Description') or '')[:50]!r}) "
                           f"trades as {', '.join(others)} — if they are "
                           f"one security and ticker.map does not already "
@@ -2324,7 +2710,12 @@ class QuestradeBrokerage(BaseBrokerage):
                 self._ambiguous_warned.add(key)  # mapped (A2-1056)
             if key not in self._ambiguous_warned:
                 self._ambiguous_warned.add(key)
-                emit_line(f"warning: {self._qt_name}: {sym or '(blank)'!r} "
+                # A code of Questrade's is ATTENTION, on the run console, as
+                # one nothing resolves is (below): both are booked on a pool
+                # of the code's own. A dotted ticker names its own listing.
+                _own = bool(sym) and not _INTERNAL_CODE_RE.match(sym)
+                emit_line(f"warning: {'' if _own else 'ATTENTION: '}{self._qt_name}: "
+                      f"{sym or '(blank)'!r} "
                       f"({(row.get('Description') or '')[:160]!r}) matches "
                       f"several traded symbols "
                       f"({', '.join(s for s, _ in sorted(cands))}) — not "
@@ -2549,6 +2940,8 @@ class QuestradeBrokerage(BaseBrokerage):
             _q = r.q
             if qt_journal_leg(row, _q):
                 return r.build(self._build_journal)
+            if action_raw == 'MGR':
+                return self._classify_mgr(r)
             # Its quantity or its money makes it UNBOOKED (TJ-5614).
             return self._not_booked(
                 r, (f"not a shape of {action_raw} the parser books"
@@ -2608,6 +3001,26 @@ class QuestradeBrokerage(BaseBrokerage):
             f"no one trade: {why} — NOT booked.",
             "commission refund tied to no one trade (see warning)",
             advice=refund_advice(self.country))
+
+    def _classify_mgr(self, r) -> Outcome:
+        """An `MGR` row, as the account's plan has it (`plan_exchanges`,
+        backlog TJ-6644): a leg of an exchange the corporate-action stage
+        books, or a row another takes back, is a non-event the finish says;
+        any other is UNBOOKED with the plan's reason."""
+        row, at = r.cells, (self._qt.key if self._qt is not None else '', r.line)
+        plan = self._ctx.exchanges
+        leg = f"{(row.get('Symbol') or '').strip()} {r.q:+g}"
+        if at in plan.booked:
+            self._qt.mgr_legs.append(leg)
+            # Says an internal code nothing resolves: the exchange is on it.
+            self._resolve_symbol(row, r.currency, r.line)
+            return Outcome.nonevent("MGR share-exchange leg (booked by "
+                                    "taxjson-corp-actions)", money_ok=_QT_EXCHANGE_OK)
+        if at in plan.cancelled:
+            self._qt.mgr_undone.append(leg)
+            return Outcome.nonevent("MGR row and its reversal", money_ok=_QT_EXCHANGE_OK)
+        return self._not_booked(r, plan.refused.get(at, "not a shape of MGR the parser books"),
+                                "action MGR")
 
     def _planned_trade(self, row: Dict[str, Any], lineno: int
                        ) -> Optional[Tuple[Optional[float], str]]:
@@ -2851,11 +3264,19 @@ class QuestradeBrokerage(BaseBrokerage):
         if tx:
             if (_NONRES_NET_RE.search(desc)
                     and tx['action'] in ('DIVIDEND',
-                                         'DIVIDEND_IN_LIEU')
-                    and float(tx['net_amount']) > 0):
-                net_of_tax.append(
-                    f"{tx['symbol']} {tx['date']} "
-                    f"{M.shown(tx['net_amount'], 2):.2f}")
+                                         'DIVIDEND_IN_LIEU')):
+                marked = (tx['symbol'] or '?', tx['date'], tx['time'], currency,
+                          tx['net_amount'])
+                if float(tx['net_amount']) > 0:
+                    st.net_credits.append(marked)
+                    net_of_tax.append(
+                        f"{tx['symbol']} {tx['date']} "
+                        f"{M.shown(tx['net_amount'], 2):.2f}")
+                else:
+                    # The tax as a row of its own, or a net dividend's
+                    # reversal: the row does not say which, so it stays
+                    # the negative dividend it is and is named (TJ-6535).
+                    st.tax_debits.append(marked)
             return [tx]
         elif _QT_BOOK_COST_RE.search(desc):
             # A zero-cash row that STATES a book-cost change
@@ -3209,9 +3630,10 @@ class QuestradeBrokerage(BaseBrokerage):
                 if _rate <= 0:
                     # Booked on the CAD listing at the USD price (TJ-4542).
                     raise BrokerageParseError(
-                        f"{self._where(lineno)}: a CAD-settled trade states "
+                        f"{self._where(lineno)}: a {currency}-settled trade states "
                         f"EXCHANGE RATE {_rtxt} ({desc[:60]!r}) — no "
-                        f"rate converts its USD price; refusing to book it. "
+                        f"rate converts its {'USD ' if currency == 'CAD' else ''}price; "
+                        f"refusing to book it. "
                         f"Correct the rate and the Net Amount from the trade "
                         f"confirmation.")
                 cash_cmp = cash / _rate
@@ -3224,7 +3646,9 @@ class QuestradeBrokerage(BaseBrokerage):
             self._check_trade_money(lineno, desc, qty, price,
                                     gross_signed, comm_signed,
                                     diff, mult, fx_settled,
-                                    cash=cash, rate=_rate)
+                                    cash=cash, rate=_rate, cur=currency)
+            if fx_settled and currency != 'CAD' and _rate != 1:
+                self._check_priced_in_cad(r, _rate, opt)
 
         # CAD-settled US trade (see _FX_SETTLED_RE): the security is
         # the US listing, and the ACB is the CAD the account paid —
@@ -3232,11 +3656,14 @@ class QuestradeBrokerage(BaseBrokerage):
         # (which under-stated a Broadcom buy by the whole exchange
         # rate and filed it as SAMPMF.TO, a CDR-shaped symbol the
         # DISTINCT rule then kept apart from the real pool).
+        # A CAD-priced trade settled in US dollars is the mirror: the cash is
+        # the Net Amount, in USD, at the rate (`_check_priced_in_cad`).
         listing_currency = currency
         fx_m = _FX_SETTLED_RE.search(desc) if carries_cash else None
-        if fx_m and currency.upper() == 'CAD' and float(fx_m.group(1)) > 0:
+        if fx_m and float(fx_m.group(1)) > 0:
             rate = float(fx_m.group(1))
-            listing_currency = 'USD'
+            if currency == 'CAD':
+                listing_currency = 'USD'
             price = M.units(price * rate, 8)
             # SIGNED, like the non-FX branch (audit S014-06): a buy's
             # cost is -Net, a sale's proceeds +Net — abs() turned a
@@ -3257,6 +3684,27 @@ class QuestradeBrokerage(BaseBrokerage):
                 comm = M.units((net - _gross_cad) if qty > 0
                                else (_gross_cad - net), 2)
         return _QtMoney(comm=comm, listing_currency=listing_currency, mult=mult, net=net, price=price, size_basis=size_basis)
+
+    def _check_priced_in_cad(self, r, rate: float, opt) -> None:
+        """Refuse a trade settled in another currency than CAD whose
+        EXCHANGE RATE (not 1) does not say what its price is in. The one
+        shape read is the mirror of a CAD-settled US trade (`_FX_SETTLED_RE`):
+        shares of a Canadian listing priced in CAD, paid in USD at the US
+        dollars a Canadian one buys, under 1. Its gross was booked as US
+        dollars (505.00 USD for 353.50 paid: backlog TJ-6471). No export
+        seen holds a row of this side, so any other is not guessed at."""
+        from taxjson.lib.markets import usd_unit_listing
+        sym = canonical_ca_listing((r.cells.get('Symbol') or '').strip().upper(), r.currency)
+        if (r.currency == 'USD' and rate < 1 and not opt
+                and sym and usd_unit_listing(sym) != sym):
+            return
+        raise BrokerageParseError(
+            f"{self._where(r.line)}: {r.action_raw} {(r.cells.get('Symbol') or '').strip()} "
+            f"settled in {r.currency} states EXCHANGE RATE {rate:g} ({r.desc[:60]!r}): "
+            f"the row does not say which currency its Price and Gross Amount are "
+            f"in, or which listing was traded; refusing to guess. Take both from "
+            f"the trade confirmation: delete the row and enter the trade as a "
+            f".tt line.")
 
     def _trade_listing(self, r, opt, listing_currency: str) -> Tuple[str, str]:
         """(the listing a trade row is booked on, its listing currency): an
@@ -3409,6 +3857,18 @@ class QuestradeBrokerage(BaseBrokerage):
             _tx['contract_size_basis'] = m.size_basis
         return _tx
 
+    def _say_exchange_legs(self) -> None:
+        """The file's `MGR` rows the parse books nothing for (TJ-6644)."""
+        st = self._qt
+        for legs, what in (
+                (st.mgr_legs, "of a share exchange: taxjson-corp-actions books it (`tjs "
+                              "run` does this); check the position if you parse without it"),
+                (st.mgr_undone, "of an exchange that a later row takes back: read as an "
+                                "entry and its reversal, nothing booked")):
+            if legs:
+                emit_line(f"note: {st.shown}: {len(legs)} MGR row(s) "
+                          f"({', '.join(legs[:8])}{', ...' if len(legs) > 8 else ''}) {what}.")
+
     def finish(self, transactions: List[Dict[str, Any]], path: Path
                ) -> List[Dict[str, Any]]:
         """After the loop: the reversals paired with their originals, the
@@ -3434,6 +3894,7 @@ class QuestradeBrokerage(BaseBrokerage):
                   f"booked by the parser — taxjson-corp-actions books "
                   f"spinoff/rights chains (`tjs run` does this); "
                   f"check the position if you parse without it.")
+        self._say_exchange_legs()
         taxable = self._is_taxable()
         if net_of_tax and taxable is not False:
             # ATTENTION (re-audit A2-0276 / A2-0282): income and the
@@ -3450,6 +3911,9 @@ class QuestradeBrokerage(BaseBrokerage):
                   f"{self.law('the T5/NR4 slip', 'the year-end tax statement (Form 1099-DIV / 1042-S, or the NR4 a Canadian payer issues)', 'the year-end tax slip')}"
                   f"."
                   f"{'' if taxable else ' (Account type unknown — ignore in a registered account.)'}")
+        debits = self._debits_undoing_nothing(st)
+        if debits and taxable is not False:
+            self._say_tax_debits(st.shown, debits, taxable)
         if (no_book_value and taxable is not False
                 and not self.transfer_costs_checked_downstream):
             # What actually happens (audit S063-00): a TAXABLE account's
@@ -3689,7 +4153,7 @@ class QuestradeBrokerage(BaseBrokerage):
 
     def _check_trade_money(self, lineno, desc, qty, price, gross, comm,
                            diff, mult, fx_settled, *, cash=None,
-                           rate=1.0) -> None:
+                           rate=1.0, cur='CAD') -> None:
         """Per-row money check that FAILS CLOSED: |Net Amount| must
         differ from |Gross Amount| by exactly |Commission| (`diff`), and
         |Gross| must be |qty| x Price x multiplier (100 per option). A
@@ -3726,8 +4190,8 @@ class QuestradeBrokerage(BaseBrokerage):
             if not any(abs(resid - c) <= tol
                        for c in (abs(comm), abs(comm) * rate)):
                 raise BrokerageParseError(
-                    f"{where}: CAD Net Amount {M.shown(abs(cash), 2):,.2f} is not the USD "
-                    f"Gross {M.shown(abs(gross), 2):,.2f} x EXCHANGE RATE {rate:g} = "
+                    f"{where}: {cur} Net Amount {M.shown(abs(cash), 2):,.2f} is not the "
+                    f"{'USD ' if cur == 'CAD' else ''}Gross {M.shown(abs(gross), 2):,.2f} x EXCHANGE RATE {rate:g} = "
                     f"{M.shown(expected, 2):,.2f} give or take the Commission "
                     f"{M.shown(abs(comm), 2):,.2f} ({desc[:50]!r}) — a wrong or "
                     f"swapped column; refusing to book it. Correct the Net "
@@ -3773,6 +4237,47 @@ class QuestradeBrokerage(BaseBrokerage):
         rev_originals.setdefault(key, []).append(legs)
         self._qt.orig_line[id(legs)] = lineno
         return legs
+
+    @staticmethod
+    def _debits_undoing_nothing(st) -> List[tuple]:
+        """The NON-RES TAX WITHHELD debits but those that take back, to the
+        cent, a net dividend the export booked with the same mark for the
+        security, on that day or before: an ordinary reversal, one to a
+        dividend. (No tax is all of its own dividend.)"""
+        credits = list(st.net_credits)
+        left = []
+        for d in sorted(st.tax_debits, key=lambda d: d[1]):
+            undone = [c for c in credits if c[0] == d[0] and c[3] == d[3] and c[1] <= d[1]
+                      and M.shown(c[4] + d[4], 2) == 0]
+            if undone:
+                credits.remove(max(undone, key=lambda c: c[1]))
+            else:
+                left.append(d)
+        return left
+
+    @staticmethod
+    def _say_tax_debits(shown: str, debits: List[tuple], taxable: Optional[bool]) -> None:
+        """The NON-RES TAX WITHHELD rows that take money out, beside the
+        net dividends' ATTENTION: booked as negative dividends, they were
+        the one such row nothing named (TJ-6535). No fixture shows whether
+        Questrade prints the tax as a row of its own, and a reversal looks
+        the same, so the row is not read as a TAX row: what to check, and
+        the line that books the tax if it is the tax (a ticker.map WITHHOLD
+        line restates only a net grossed up at an assumed rate)."""
+        n = len(debits)
+        named = "; ".join(f"{sym} {day} {M.shown(net, 2):.2f}"
+                          for sym, day, _t, _c, net in debits[:6])
+        sym, day, time, cur, net = debits[0]
+        emit_line(f"warning: ATTENTION: {shown}: {n} row(s) marked NON-RES TAX WITHHELD "
+              f"take money out ({named}{'; ...' if n > 6 else ''}) and are booked as negative "
+              f"dividends: the export does not say whether each is the tax withheld on a "
+              f"dividend or the reversal of an earlier net dividend. Check the statement. A "
+              f"reversal needs nothing. If it is the tax, in a TAXABLE account the income is "
+              f"understated and the foreign tax credit missing: take the row out of every "
+              f"export that holds it and write the tax in a .tt file (`TAX {day} {time} {sym} "
+              f"0 {cur} 0 {M.shown(-net, 2):.2f}` for the first). A ticker.map WITHHOLD line "
+              f"does not reach a Questrade row."
+              f"{'' if taxable else ' (Account type unknown — ignore in a registered account.)'}")
 
     def _pair_reversals(self, transactions, rev_originals, reversals):
         """Each CIL/REI/stock-dividend reversal row cancels one original

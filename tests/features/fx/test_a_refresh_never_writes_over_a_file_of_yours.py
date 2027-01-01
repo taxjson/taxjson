@@ -39,7 +39,7 @@ TRADES = ("BUYSELL 2025-01-06 10:00:00 ZZQ.US 10 USD 100 -1000 0\n"
           "BUYSELL 2025-03-06 10:00:00 ZZQ.US -4 USD 90 360 0\n")
 NOTES = "my own notes\n"
 RATE = "2025-03-06 12:00:00 USD CAD 1.3500 boc"
-MOVED = ("note: moved work/to_base.csv ({why}) to work/kept/to_base.csv; this run writes its "
+MOVED = ("note: moved work/to_base.csv to work/kept/to_base.csv ({why}); this run writes its "
          "own: taxjson reads nothing in work/kept/ and deletes nothing there")
 
 
@@ -153,7 +153,8 @@ class TestTheRunsFileARecordNoLongerHolds(_Project):
 
     def test_a_damaged_record(self):
         self.record.write_text("{not json\n")
-        self.moved("its record is no record taxjson writes", self.written)
+        # (the damaged record is moved first, as the run begins: TJ-6248)
+        self.moved("no record shows taxjson wrote it", self.written)
 
     def test_an_older_taxjsons_record(self):
         rec = json.loads(self.record.read_text())

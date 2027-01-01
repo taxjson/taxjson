@@ -157,6 +157,8 @@ def build_source_index(paths: List[Path]) -> Dict[str, List[Dict[str, Any]]]:
                 except Exception:                   # noqa: BLE001
                     rid = None      # a row the books could not load
             if rid:
+                # (The sort's own, dropped from the books: TJ-1270.)
+                row = {k: v for k, v in row.items() if k != "instant"}
                 if lines.get(rid) is not None:
                     row = dict(row, source_line=lines[rid])
                 index.setdefault(rid, []).append(

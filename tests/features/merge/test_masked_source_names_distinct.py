@@ -91,6 +91,17 @@ class TestMaskedSourceNamesStayDistinct(unittest.TestCase):
             (d / "a.tt").rename(d / "manual_55500001.tt")   # pii-ok
             (d / "manual_55500002.tt").write_text(          # pii-ok
                 _TT_BUY + _TT_SELL)
+            # The first only repeats the second: refused, the two files of
+            # one masked name told apart by their lines (TJ-6282).
+            r = _cli(root, home, "run", "--no-input")
+            both = " ".join((r.stdout + r.stderr).split())
+            self.assertEqual(r.returncode, 1, both[-2000:])
+            self.assertNotIn("5550000", both)
+            self.assertIn("inputs/m/manual_55***.tt (the file of 1 line(s)) only repeats "
+                          "inputs/m/manual_55***.tt (the file of 2 line(s))", both)
+            # With a line of its own both are booked.
+            with open(d / "manual_55500001.tt", "a") as f:  # pii-ok
+                f.write("\nINTEREST 2025-07-02 09:30:00 CAD 1.00\n")
             r = _cli(root, home, "run", "--no-input")
             self.assertEqual(r.returncode, 0, r.stderr[-2000:])
             both = r.stdout + r.stderr

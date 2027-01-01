@@ -42,6 +42,20 @@ def _usd_text(v) -> str:
     return "no USD value in the export" if v is None else f"{M.shown(v, 2):.2f} USD"
 
 
+def refuse_fee_credit(ctx, fee, fee_ccy, type_raw) -> None:
+    """Refuse a ledger row whose fee is negative: coins the exchange gave
+    back. Read by its size it was a second charge, so a withdrawal and its
+    reversal sold the fee twice (TJ-6469); an acquisition at the day's
+    value would keep the first sale's gain, on coins that never left."""
+    if fee <= -QTY_ZERO:
+        raise ValueError(
+            f"Kraken {ctx}: the {type_raw} row has a fee of {fee:.10g} {fee_ccy} — a "
+            f"negative fee is a fee given back, which is not modeled. If the row "
+            f"reverses another row of the export (its amount and fee with the "
+            f"other sign), delete both rows: together they move nothing. If not, "
+            f"enter it via a .tt file{_TT_REMOVE}.")
+
+
 def fee_coin_sale(row, ctx, fee, fee_ccy, type_raw, date, time, txid, *,
                   fee_sym, fiat, account, fee_usd=None) -> List[Dict[str, Any]]:
     """[the sale of the fee coins] when a ledger fee was taken IN A
@@ -55,7 +69,8 @@ def fee_coin_sale(row, ctx, fee, fee_ccy, type_raw, date, time, txid, *,
     cash (see kraken.py's _normalize_asset) and need no row. Valued at 1.00 USD
     for a stablecoin in property mode, else at `fee_usd` / the
     ledger's `feeusd` (the exchange's own figure, S060-22), else
-    price 0 for taxjson-fill-crypto.
+    price 0 for taxjson-fill-crypto. A negative fee is refused
+    (`refuse_fee_credit`).
 
     The basis is the caller's (the parse's): `fee_sym`, the fee's coin
     as its book names it (a stablecoin folded to USD in a cash-mode
@@ -63,6 +78,7 @@ def fee_coin_sale(row, ctx, fee, fee_ccy, type_raw, date, time, txid, *,
     rows' `account` its own."""
     if not fee or fee_sym in fiat:
         return []
+    refuse_fee_credit(ctx, fee, fee_ccy, type_raw)
     _fusd = row.get('feeusd')
     if fee_sym in _STABLECOINS:
         _v = abs(fee)

@@ -64,6 +64,8 @@ from taxjson.lib.futures_prefixes import FUTURES_PREFIXES
 from taxjson.lib import out as _out
 from typing import Any, List, Optional
 from taxjson.lib.json_contract import Said, with_said
+from taxjson.lib.unbooked_rows import (documents as unbooked_documents,
+                                       naming as unbooked_naming, said as unbooked_said)
 
 # The print() calls (PLAN step 15): a message is `_out.put(S[, file=F])`
 # (`_out.put("")` is `print()`); a report line, the op of a live exact
@@ -130,7 +132,7 @@ DETAILS = False
 # the text prints them (`tjs find-missing-history --json`; the checklist's
 # missing-history step reads them, never the text: backlog TJ-5694).
 # `affects`: each row of an AFFECTS heading ({symbol, account, section:
-# "truncated", "cover", "earlier_cover" or "zero_cost", why: "in_kind",
+# "truncated", "cover", "earlier_cover", "zero_cost" or "cost_row", why: "in_kind",
 # "rename" or null}); `remove`, `stale`, `replaced`: the OPENING
 # cost=unknown lines of the REMOVE, STALE and REPLACED headings ({symbol,
 # account, where: the line's file and line, or null}); `held`: the $0-cost
@@ -139,6 +141,9 @@ DETAILS = False
 # which the document has no lists for, so --json refuses it.
 FOUND_KINDS = ("affects", "remove", "stale", "replaced", "held")
 _FOUND: dict = {}
+# The rows the run left UNBOOKED that name a listed symbol (lib/unbooked_rows):
+# said before the fixes, a purchase to add among them, and in --json (TJ-6645).
+_UNBOOKED: list = []
 
 
 def _found(kind: str, **row) -> None:
@@ -278,7 +283,7 @@ def _json_report(args, unchecked) -> None:
     from taxjson.lib.json_out import SORTED, json_out
     doc = {"year": args.year, "accounts": list(args.account) if args.account else None,
            **{k: list(_FOUND.get(k) or []) for k in FOUND_KINDS},
-           "not_checked": list(unchecked)}
+           "unbooked_rows": unbooked_documents(_UNBOOKED), "not_checked": list(unchecked)}
     json_out(doc, schema="find-missing-history", said=said_by(args), form=SORTED)
 
 
@@ -1559,6 +1564,48 @@ def _mh_zero_section(zero_rows, types, country, yr):
                 irr)
 
 
+def _mh_cost_rows(args, txs, types, country) -> int:
+    """The returns of capital and cost adjustments on a security the books
+    never held, or never as many units of as the row names, as the last
+    run's gains passes say them (lib/empty_pool `missing_rows`; backlog
+    TJ-6541): the ones that move the tax year, a registered account's, and the
+    other years'. One of a pair already listed as affecting the year is
+    that row's: the same purchase. Returns how many rows it shows."""
+    from taxjson.lib.country import is_canada
+    from taxjson.lib.empty_pool import missing_rows
+    from taxjson.lib.readiness import PASS_ACROSS_MIRRORS
+    if country is not None and not is_canada(country):
+        return 0
+    names = {t.account for t in txs if t.account and (not args.account or t.account in args.account)}
+    rows = missing_rows(Path(args.files[0]).resolve().parent,
+                        {a: bool((types or {}).get(a)) for a in names}, PASS_ACROSS_MIRRORS)
+    listed = {(r["symbol"], r["account"]) for r in _FOUND.get("affects") or []}
+    rows = [r for r in rows if (r.symbol, r.account) not in listed]
+    yr = args.year
+    reg = [r for r in rows if (types or {}).get(r.account)]
+    mine = [r for r in rows if r not in reg and r.moves(yr)]
+    rest = [r for r in rows if r not in reg and r not in mine]
+    what = "a return of capital or cost adjustment, and no purchase in your files"
+
+    def show(title, part):
+        if part:
+            _P.heading(title)
+            _table(["Symbol", "Account", "Date", "Amount", "Row"],
+                   [[r.symbol, r.account, r.day, r.amount, r.kind] for r in part])
+    show(f"AFFECTS {yr} - {what}; fix before filing:" if yr else f"No purchase - {what}:", mine)
+    for r in mine if yr else ():
+        _found("affects", symbol=r.symbol, account=r.account, section="cost_row", why=None)
+    show(f"SHELTERED - {what}: no reportable gain there:", reg)
+    show(f"NOT relevant to {yr} - {what}, in another year (its return, and a later sale of "
+         f"the same shares):", rest)
+    if mine:
+        _P.gap()
+        _P.para("Add the older export that holds the purchase to inputs/<account>/, or enter it "
+                "as a .tt BUYSELL line with its real date and cost; then `tjs run`. If you never "
+                "held the security, the row's ticker or account is wrong: `tjs audit` shows it.")
+    return len(rows)
+
+
 def _mh_renamed(args, short_rows, zero_rows):
     """The broker's symbols of the rows' consolidated ones, from
     ticker.map (main)."""
@@ -1584,6 +1631,21 @@ def _mh_renamed(args, short_rows, zero_rows):
                                    for t, srcs in sorted(_renamed.items()))
                 + ". Enter a missing buy under the broker's symbol and "
                   "currency, as the account labels it.")
+
+
+def _mh_unbooked(args, short_rows, zero_rows) -> None:
+    """The UNBOOKED rows of the last run that name a listed symbol, before
+    the fixes: the shares may be theirs, no purchase missing (main;
+    TJ-6645). Nothing outside a project."""
+    root = _project_root(args.files[0])
+    if root is None:
+        return
+    pairs = [(r.candidate.account, r.candidate.symbol) for r in short_rows]
+    _UNBOOKED.extend(unbooked_naming(root, pairs + [(r.account, r.symbol) for r in zero_rows]))
+    if _UNBOOKED:
+        _P.gap()
+        for line in unbooked_said(_UNBOOKED, details=DETAILS):
+            _P.line(line)
 
 
 def _mh_open_rows(short_rows, _covered, zero_rows, zero_held):
@@ -1697,9 +1759,9 @@ def _mh_fix_steps(_ik_rows, _late_rows, _short_open, _zero_open, country, _cost)
 @guard_main("taxjson-missing-history")
 def main(argv: Optional[List[str]] = None, *, said: Optional[Said] = None) -> Any:
     args = with_said(_mh_args(argv), said)
-    global _P, DETAILS, _IK_W, _LATE, _FOUND
+    global _P, DETAILS, _IK_W, _LATE, _FOUND, _UNBOOKED
     _P = _Printer(quiet=args.json)
-    _FOUND = {}
+    _FOUND, _UNBOOKED = {}, []
     DETAILS = bool(args.details)
     _IK_W = _in_kind_withdrawals(args.in_kind) if args.in_kind else {}
     _LATE = {}
@@ -1709,8 +1771,7 @@ def main(argv: Optional[List[str]] = None, *, said: Optional[Said] = None) -> An
         _v.sort()
     if args.phantoms_old and not args.missing_history:
         args.missing_history = args.phantoms_old
-    # What the report names the lines by.
-    mh_name = "missing_history.tt"
+    mh_name = "missing_history.tt"      # what the report names the lines by
 
     txs, failed = _load_all(args.files)
     if txs:
@@ -1791,6 +1852,7 @@ def main(argv: Optional[List[str]] = None, *, said: Optional[Said] = None) -> An
                     zero_held, _cost, zero_declared, country=country)
 
     if not short_rows and not zero_rows and not links:
+        _cost_shown = _mh_cost_rows(args, txs, types, country)
         scope = f" ({_accounts_shown(args)})" if args.account else ""
         if zero_held and not DETAILS:
             _P.gap()
@@ -1801,7 +1863,7 @@ def main(argv: Optional[List[str]] = None, *, said: Optional[Said] = None) -> An
             _print_zero_fix(country, _cost)
             _P.gap()
             _P.para(_WALK_THROUGH)
-        if stale or covers or complete or zero_held:
+        if stale or covers or complete or zero_held or _cost_shown:
             return _incomplete(EXIT_OK)
         if unchecked:
             _P.gap()
@@ -1830,8 +1892,9 @@ def main(argv: Optional[List[str]] = None, *, said: Optional[Said] = None) -> An
     _mh_truncated(txs, args, yr, types, short_rows, _walked, _covered, mh_name, country)
 
     _mh_zero_section(zero_rows, types, country, yr)
-
+    _mh_cost_rows(args, txs, types, country)
     _mh_renamed(args, short_rows, zero_rows)
+    _mh_unbooked(args, short_rows, zero_rows)
 
     if (yr and (any((r.affects_year or r.pooled_with) and not _covered(r)
                     for r in short_rows)

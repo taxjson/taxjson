@@ -729,15 +729,22 @@ class TestCashInLieuPaidOnTwoDays(unittest.TestCase):
 
     @rule(R.CA_CORP_05)
     def test_an_unsized_copy_splits_the_fraction_by_the_cash(self):
-        # One account's export does not size its fraction: the days'
-        # shares of what is sold follow the cash (one price a share).
+        # One holding paid on two days, one of the rows with no size: the
+        # days' shares of what is sold follow the cash (one price a share).
+        a, b = self._copies()
+        a.cash_in_lieu = 20.0
+        a.cash_in_lieu_parts = [(DEC_DAY, 0.5, 5.0), (JAN_DAY, 0.0, 15.0)]
+        rows, _ = s861(a, alloc=100.0)
+        self.assertEqual(_sales(rows), [(DEC_DAY, 'ZZS.TO', -0.125, 5.0),
+                                        (JAN_DAY, 'ZZS.TO', -0.375, 15.0)])
+        # Another account's cash with no size is for a fraction of its own:
+        # the stated one is not sold for it (TJ-6429).
         a, b = self._copies()
         b.fraction_in_lieu = 0.0
         b.cash_in_lieu = 15.0
-        (ev,), _err = self._combine((a, b))
-        rows, _ = s861(ev, alloc=100.0)
-        self.assertEqual(_sales(rows), [(DEC_DAY, 'ZZS.TO', -0.125, 5.0),
-                                        (JAN_DAY, 'ZZS.TO', -0.375, 15.0)])
+        evs, _err = self._combine((a, b))
+        self.assertEqual([_sales(s861(ev, alloc=100.0)[0]) for ev in evs],
+                         [[(DEC_DAY, 'ZZS.TO', -0.5, 5.0)], []])
 
     @rule(R.CA_CORP_04)
     def test_merger_rollover_sells_each_days_fraction_on_its_day(self):

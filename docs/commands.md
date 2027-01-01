@@ -1459,9 +1459,9 @@ account's files, such as `work/margin_notes.txt`) stays and is named in one
 `Info:` line ("taxjson did not write"), never counted as removed; so does
 an account's book that no record and no `taxjson.toml` table ties to
 taxjson. So does `work/kept/`, where `tjs run` moves a file named like an
-account's parse that no export makes now and that taxjson cannot vouch it
-wrote as it is (yours, a link, one edited since): delete what is in it
-yourself. No `.tt` file is ever removed, whatever names it, nor a folder
+account's parse that no export makes now, or one at a name the run is about
+to write or remove, that taxjson cannot vouch it wrote as it is (yours, a
+link, one edited since): delete what is in it yourself. No `.tt` file is ever removed, whatever names it, nor a folder
 holding one; a `.tt` a run generates under `inputs/`
 (`inputs/crypto/crypto_sends.tt`) stays too, as `inputs/` is never touched.
 
@@ -2053,6 +2053,14 @@ the carry-back goes to as `losses_carried_back_to` (`{ YEAR: AMOUNT }`), with
 year says them, `"oldest_first"` when they are `tjs carryover`'s proposal and another split
 was open (the text then has a "T1A carry-back by year" line), absent when there was no
 choice; and `carry_back_stated_to`, the earlier years' carry-backs whose years you gave.
+`losses_applied` is what the year applies of the losses carried in, `losses_applicable`
+the most it could, and `losses_applied_from` which of the two it is: `"claimed"` when the
+year's own `[carryover] claimed` entry is below the most, else `"most"`. `claims_met` is
+who met each `[carryover] claimed` amount in reach by the end of the year, which `tjs
+close-year` records for the later years: `{ CLAIMED YEAR: { "claimed": AMOUNT, "earlier":
+AMOUNT, LOSS YEAR: AMOUNT } }`, `earlier` being losses of the years before the claimed
+one, and each loss year its T1A. What they leave of `claimed` waits for a later year's T1A;
+a claim nobody has said who met is not there, and a later year with a loss asks.
 Where the split rests on which `[carryover] claimed` years an earlier year's carry-back
 went to and nothing on record says, the carry-forward is unknown as above. When the
 balance carried in and the `[carryover] carried_back` entries don't add up on the books'
@@ -2496,7 +2504,7 @@ tables; `--verbose` adds its calculation trace.
 `--json` carries a `readiness` record: `complete` (true only when nothing below is open) and `issues`, each with its `kind`, what it is and the command that resolves it — `run-state` (the books are not the clean result of the current inputs), `unknown-cost` (sales left out of the totals), `no-purchase` (sales in no total), `unbacked-cover` (a buy the broker codes as closing a short or a written contract your files do not hold: its gain or loss in no total; both countries report the unbacked part by hand and add no new long), `conservation` (a cost or quantity the engine's conservation check found the books lost track of) `in-kind-not-booked` (an in-kind move to or from a registered account the run could not value: its sale or purchase is not in the books) `unconsumed-premium` (an option assignment whose premium found no stock leg to fold into: it is in no gain) and `compensation-not-settled` (US: dividend compensation paid on a short still open at the last row and inside its 45 days, so this year's income moves if it is covered in time). The figures themselves are the same either way. A conservation problem and an in-kind move not booked are also `! ` lines under the
 tables (`--details`: the `INKIND` line that values the move).
 
-With a `readiness` record, `tjs sum --json` and `tjs estimate --json` carry `advisories` when there is one, each with its `kind`, `detail` and `fix`: `assumed-withholding` (income whose gross and foreign tax were inferred at an assumed withholding rate, one per account) and, in a US project, `unapplied-adjustment` (a basis adjustment the engine did not apply that moves no filing figure: a sheltered account's, or one only an account's own pass left unapplied where the gains pass across accounts, the one filed, applies it; `tjs form-export --json` carries the own-pass kind, a sheltered account's is in `tjs sum --json` and `tjs estimate --json` only, as `tjs form-export` reads the taxable accounts), and, in a Canadian project, `stranded-basis` (a sheltered account's basis left on an empty pool, an ADJUST posted after the sale: in no taxable total; in `tjs sum --json` and `tjs estimate --json` only, for the same reason), and, in a Canadian project, `call-series-reading`: a superficial loss whose call series can be read another way than the books read it. There is one per loss, from the pass across the accounts, or one where the check could not run. Its `detail` is the Warning's first line and its `fix` is what settles it. `tjs form-export --json` carries it too (backlog TJ-6246). A taxable account's row the filed pass leaves unapplied is a `conservation` issue instead (`complete` false; backlog TJ-6125). An advisory leaves `complete` as it is: complete means every row is in a total, not that the inputs or the foreign tax are right. Its `fix` says what checks it in the project's country. Before filing, read the advisories and reconcile the slips (in Canada `tjs slip-audit`). In a Canadian project `tjs sum --json`, `tjs estimate --json`, `tjs form-export --json` and `tjs gains-cra --json` can also carry kind `assignment-reading`: an option assignment whose delivery, read as every trade of its account at its strike from 3 days before to 7 days after, gives another figure than the books; the books' figures are the ones filed, `complete` unchanged (backlog TJ-3223). `tjs sum --json` and `tjs form-export --json` can also carry kind `questrade-split-reading`: a taxable account's Questrade split row under a bare symbol whose rows fit another reading than the one booked, both readings in `tjs run --details`; the books' figures are the ones filed, `complete` unchanged (backlog TJ-5947). In a Canadian or US project `tjs sum --json`, `tjs estimate --json` and `tjs form-export --json` can also carry kind `split-reading` (split rows the books count as several splits where they may be one, or the other way: each account's units on each reading, `compared` false where the check could not read the books back) and kind `pool-gap` (a pool across accounts whose units are not its accounts' sum, the run's own warning); the books' figures are the ones filed, `complete` unchanged (backlog TJ-6145, TJ-6124).
+With a `readiness` record, `tjs sum --json` and `tjs estimate --json` carry `advisories` when there is one, each with its `kind`, `detail` and `fix`: `assumed-withholding` (income whose gross and foreign tax were inferred at an assumed withholding rate, one per account) and, in a US project, `unapplied-adjustment` (a basis adjustment the engine did not apply that moves no filing figure: a sheltered account's, or one only an account's own pass left unapplied where the gains pass across accounts, the one filed, applies it; `tjs form-export --json` carries the own-pass kind, a sheltered account's is in `tjs sum --json` and `tjs estimate --json` only, as `tjs form-export` reads the taxable accounts), and, in a Canadian project, `stranded-basis` (a sheltered account's basis left on an empty pool, an ADJUST posted after the sale: in no taxable total; in `tjs sum --json` and `tjs estimate --json` only, for the same reason), `cost-adjustment` (a return of capital or cost adjustment on a security the files never bought, in no figure filed for the year: another year's row, one only an account's own books find no shares for (its `detail` says "may move its figures" for an earlier year's return of capital on a security the files trade in the year or hold into it: the missing units may be in its cost), or, in `tjs sum --json` and `tjs estimate --json` only, a sheltered account's; one the year's figures hold is a `conservation` issue, `complete` false; backlog TJ-6541), and, in a Canadian project, `call-series-reading`: a superficial loss whose call series can be read another way than the books read it. There is one per loss, from the pass across the accounts, or one where the check could not run. Its `detail` is the Warning's first line and its `fix` is what settles it. `tjs form-export --json` carries it too (backlog TJ-6246). A taxable account's row the filed pass leaves unapplied is a `conservation` issue instead (`complete` false; backlog TJ-6125). An advisory leaves `complete` as it is: complete means every row is in a total, not that the inputs or the foreign tax are right. Its `fix` says what checks it in the project's country. Before filing, read the advisories and reconcile the slips (in Canada `tjs slip-audit`). In a Canadian project `tjs sum --json`, `tjs estimate --json`, `tjs form-export --json` and `tjs gains-cra --json` can also carry kind `assignment-reading`: an option assignment whose delivery, read as every trade of its account at its strike from 3 days before to 7 days after, gives another figure than the books; the books' figures are the ones filed, `complete` unchanged (backlog TJ-3223). `tjs sum --json` and `tjs form-export --json` can also carry kind `questrade-split-reading`: a taxable account's Questrade split row under a bare symbol whose rows fit another reading than the one booked, both readings in `tjs run --details`; the books' figures are the ones filed, `complete` unchanged (backlog TJ-5947). In a Canadian or US project `tjs sum --json`, `tjs estimate --json` and `tjs form-export --json` can also carry kind `split-reading` (split rows the books count as several splits where they may be one, or the other way: each account's units on each reading, `compared` false where the check could not read the books back) and kind `pool-gap` (a pool across accounts whose units are not its accounts' sum, the run's own warning); the books' figures are the ones filed, `complete` unchanged (backlog TJ-6145, TJ-6124).
 
 #### tjs win-rates
 
@@ -3609,9 +3617,12 @@ it (CA-SL-14/15, US-WASH-14/15), never a VIOLATION.
 
 A VIOLATION names who must sell what to rescue the loss, by the last
 trade date on the listing's own calendar (a TSX USD unit trades on TSX
-days); once that date has passed it says the loss is denied, with no
-sell-by date. A LOCKED row states how many of your taxable shares' loss
-a sale today would lose. A rebuy denies the loss only on as many shares
+days). In Canada, shares a registered account moved on are asked of the
+account that has them now, its whole holding; shares sent to an account
+your files do not show, of the account that sent them, every share of
+that transfer (older shares are sold first). Once the last trade date
+has passed it says the loss is denied, with no sell-by date. A LOCKED
+row states how many of your taxable shares' loss a sale today would lose. A rebuy denies the loss only on as many shares
 as it buys (BLOCKED and `buy-check` print the amount per unit). A crypto
 or futures VIOLATION's last day is the settle bound itself or the last
 trading day before it (both settle on their trade date). A short
@@ -4321,7 +4332,12 @@ still counted). A position held only short in the year (a written
 option bought back or left to expire, a short sale covered) is not a
 row: it is an obligation, not property held, so a `! ` line names it
 and its gain stays in `tjs gains` (tax-logic CA-RPT-19; `--json`:
-`short_only_symbols`). A position held long at any time keeps its row. The books must be in the base currency (the converted
+`short_only_symbols`). A position held long at any time keeps its row. A
+security held at no time in the year, with an income in it (a dividend
+paid after the last sale), is named the same way (`not_held_symbols`)
+and stays on the return. After a ticker change one row, under the new
+symbol, holds the year's cost, income and gain; after a merger into
+shares already held each security has its row. The books must be in the base currency (the converted
 `_base.json` files; native-currency rows are refused).
 
 If a filing is required, it prints per-property and per-country tables
@@ -4354,8 +4370,8 @@ so is an account whose books are there without its gains file
 from: they would read 0), and books built for another year are warned
 about. `--json` for machine-readable output.
 
-A Canadian company's shares held at a broker outside Canada are
-foreign property: set the account's custodian country in
+A Canadian company's shares, and options on them, held at a broker
+outside Canada are foreign property: set the account's custodian country in
 taxjson.toml (`custodian_country = "USA"` under its
 `[accounts.NAME]`, docs/settings.md) and its Canadian issuers are
 rows of category 6 under that country, at that account's share of
@@ -4502,7 +4518,7 @@ FROM column (`--json`: each row's `country_source`) says by which
 
 Nothing is looked up on a network: nothing about your holdings leaves
 the machine. A listed option keeps its own listing's country
-(`listing`); a Canadian issuer's shares held abroad take the
+(`listing`); a Canadian issuer's shares and options held abroad take the
 custodian's (`custodian`), an account's cash where it is held (`cash`),
 crypto is `CRYPTO` (`crypto`), and a suffix no market has is `??`
 (`unclassified`).
@@ -4639,19 +4655,32 @@ take their own ISIN, or need their own line (`T1135 PARTNER.US CA`,
 A property counted at an unknown ACB (an `OPENING ... cost=unknown`
 line, shares bought before the files begin) understates the total.
 Below the threshold that is no verdict either: `=> NOT SETTLED: below
-the ... threshold, but the cost of SYMBOL is unknown`, with what gives
-it a cost (its purchase: an older export, or an OPENING line with its
-cost; `tjs find-missing-history` names them), and the checklist's
+... CAD, but the cost of SYMBOL is unknown`. Its purchase gives
+it a cost (an older export, or an OPENING line with its cost;
+`tjs find-missing-history` names them), and the checklist's
 t1135 step needs attention. Over the threshold the filing is required
 whatever the unknown cost is.
+
+A trade the broker marks CLOSE (IB codes C and C;O) with nothing in the
+files to close is named in a `! ` line (a sale whose security is on the
+"unknown ACB" line is named there only; `--details` and `--json` name
+every trade). A purchase so marked is read as
+the cover of a short from before the files and is not counted; where the
+total would be over the threshold with such purchases held, the verdict
+is `=> NOT SETTLED: below ... CAD, but ... with the purchases
+marked CLOSE (below)`, and the t1135 step needs attention.
 
 `--json` says what the verdict line says (`schema_version` 2: against 1, `classification_conflicts` entries carry a `kind` and the kinds of 1, an ISIN against a listing with `lines.as_counted` / `lines.other`, are gone; `canadian_issuer_symbols`, `foreign_issuer_symbols` and `foreign_issuer_countries` are gone: read `country_decisions` and `listing_overruled_symbols`; `deferred_wash_not_in_cost`, always `{}`, and `full_history_wash`, always true, are gone too):
 
 | Key | Meaning |
 |---|---|
 | `over_threshold_as_counted` | `max_total_cost` over `filing_threshold`: the plain comparison, always true or false |
-| `filing_required` | `true` where the text says FILING REQUIRED, `false` where it says "no T1135 required", `null` where it gives no verdict: NOT RESOLVED (either direction), and below the threshold with cash of unknown cost or in transit (`total_settled` false), with a property of unknown ACB (`unknown_acb_symbols`), or in a year still open (`year_complete` false). Over the threshold is `true` in an open year and with a cost unknown: the total only grows |
-| `simplified_method_available` | `null` unless `filing_required` is `true`. Then `true` (Part A) or `false` (Part B), and `null` while the part is open: under the detailed threshold in an open year or with a cost unknown, or when the holdings below could move the maximum across it |
+| `filing_required` | `true` where the text says FILING REQUIRED, `false` where it says "no T1135 required", `null` where it gives no verdict: NOT RESOLVED (either direction), over the threshold only with cash whose cost the books do not give (NOT SETTLED: `max_total_cost_stated` is not over it), and below the threshold with cash of unknown cost or in transit (`total_settled` false), with a property of unknown ACB (`unknown_acb_symbols`), with `max_total_cost_with_closes` over the threshold or `null`, or in a year still open (`year_complete` false). Over the threshold is `true` in an open year and with a property of unknown ACB: the total only grows |
+| `max_total_cost_stated` | the part of `max_total_cost` that rests on costs the books state: cash of unknown cost at what they give of it (a deposit whose cost nothing gives at no cost), and the lowest an open classification allows. The verdict is `true` only when it is over `filing_threshold`. Equal to `max_total_cost` where every cash cost is known |
+| `closes_not_counted` | the trades marked CLOSE that close nothing in the files and bear on the form: `account`, `symbol`, `date`, `action` (`buy`, read as a cover and not counted, or `sell`, of units held until then at an unknown cost), `units`, `cost` (`null` for a sale), `open_close` (the broker's code) and `also_opens` (the code says the fill opened a position too) |
+| `max_total_cost_with_closes` | the maximum total cost with the purchases among them held long; never below `max_total_cost`, equal to it where there is none, `null` where it cannot be worked out, or where, at the pool's average cost, all held together is not the most the total can be: a Canadian issuer's security held outside Canada with two or more such purchases in its pool, or one in an account in Canada beside one of another security |
+| `not_held_symbols` | the foreign securities with an income or a gain in the year that the books hold at no time of it: no row, in no total |
+| `simplified_method_available` | `null` unless `filing_required` is `true`. Then `true` (Part A) or `false` (Part B), and `null` while the part is open: under the detailed threshold in an open year or with a cost unknown, or when the holdings below, or the purchases marked CLOSE that are not counted, could move the maximum across it |
 | `classification_status` | `"resolved"`: no holding of the year is open on being foreign property. `"verdict_holds"`: some are, and the threshold test reads the same either way. `"unresolved"`: some are, and the test depends on them |
 | `classification_unresolved_symbols` | the symbols an `"unresolved"` status waits on (else empty) |
 | `classification_conflicts` | every holding of the year nothing may be picked for: `symbol`; `kind` (`sources_disagree`, `isin_no_country`, `depositary_receipt`: a receipt that is Canadian by its own ISIN, counted as `CAN`; `earlier_holding`: another holding of the ticker carried an ISIN that says otherwise, counted as decided, with `earlier`, those holdings (`account`, `country`, `isin_country_code`, `first` and `last`, the days of their rows); `lines_disagree`: two `T1135` lines of one security; `ticker_reused`: two securities under one ticker in the year; `option`: an option whose listing and share disagree, with its `underlying`); `counted_as` (the country the report counts it under: `??` for a share whose sources disagree, an option's own listing, `CAN` for not foreign); `countries` (what the sources each say, `CAN` or ISO alpha-3); `issuer_country` (an option's share's country, `CAN` or ISO alpha-3, `null` while the share is open; `null` for a share); `isin_country_code` (the ISIN's prefix, where one is the reason); `affects` (`"total"`: counted or not; `"country"`: foreign either way, only its country row); `held_in_year` (false: no row in the year even when counted as foreign, it decides nothing); `lines`, the ticker.map lines that settle it. With `affects` `"total"`: `foreign` and `not_foreign` (`foreign` is `null` with no one country to write), and `symbols`, how each symbol the security had is counted. With `"country"`: `choices`, any one of which settles it (empty when no source names a country) |
@@ -4676,7 +4705,8 @@ that property is (s.233.3(1)), and shares of a corporation resident in
 Canada are not; the contract's US listing and clearing are not read as
 making it property held outside Canada. CRA's T1135 guidance does not
 address listed options; a `T1135` line on the contract's booked symbol
-sets another country.
+sets another country. In an account whose `custodian_country` is outside
+Canada the option is counted, as the shares are.
 
 Symbols with no market suffix (typically exchange-held crypto) are
 bucketed as country `CRYPTO` and counted toward the threshold: crypto
@@ -4904,7 +4934,36 @@ whatever prior-year exports are in `inputs/`) and possibly partial:
 check them against the filed returns. Canada: where the project year's carry-back depends on
 what such a year carried back (T1A) and nothing on record settles it, the carryforward is
 "can't tell" (`--json`: `carry_back_cant_tell`, its years and both readings; answer it with
-`[carryover] carried_back`, docs/settings.md, or that year's lock). A balance you typed
+`[carryover] carried_back`, docs/settings.md, or that year's lock). Where a loss from before
+these books can have met a claim instead, the entry has `before_books` (`year`, `claims`: the
+part of each that loss can have met): with `years` the project year alone, `if_none` is that
+reading and `if_all` its own T1A; else `figures` is that third reading; `earlier` has, for
+each reading, what its line says losses before the claimed years met. What such a loss met,
+once you say so, is `claims_met_elsewhere` (`{ YEAR: AMOUNT }`), and `claims_met` is who met
+each claim, as in `tjs estimate --json`. `claims_grown` (`{ CLAIMED YEAR: { at_close, now,
+carried_back, carried_back_to } }`): a claim above what the project year's own lock recorded, the part added
+read as that year's T1A; a warning gives the line for the other case. `carry_back_cant_tell`'s
+`absent` are those of its years from before these books' first sale, with no lock: the most each can have
+carried back is what is left of the claims, beside what the locks after it carried back there.
+In `claims_met`, `open` is the part of a claim no year is known to have met: a later year asks
+about it; `told` is the `earlier` amount you gave for the claim. `earlier_from_lock`
+(`{ CLAIMED YEAR: AMOUNT }`): such an amount taken from the year's own lock, where your entries have
+none of it now; an Info line says so. `carry_back_kept` (`{ YEAR: AMOUNT or { TARGET YEAR: AMOUNT } }`): the answers about
+earlier years the project year's own lock keeps and still rests on, which its next close writes
+again; not there once an entry says another amount. `claims_read_whole` (`{ CLAIMED YEAR: { claimed,
+applied, could } }`): a claim read as its own return's, though this year's T1A can have made up
+to `could` of it; said, with the entry for that case. `opening_gap` (`{ lock, balance, years:
+{ YEAR: { applied } or { lost } }, unclaimed, whole }`): the years since the lock the balance
+carried in comes
+from, with no lock of their own, whose returns can have used or added to it; the estimate gives
+no carry-forward and `tjs close-year` stops until they are closed or the balance is typed.
+Not in a year whose own lock opened on that balance and has `claims_met`.
+`unclaimed` are those a `claimed` entry of 0 settles where the return applied nothing, `whole`
+those a `carried_back` entry of the whole loss settles, where the claims have room for it. Else `opening_since` (`{ lock, balance,
+unseen, unknown_cost, years, whole }`): the years since with no result here, those of them with
+a sale of unknown cost, and in `years` those whose sales and claims leave the balance as it was.
+`years_read_empty` (`{ YEAR: [CLAIMED YEARS] }`): the years with no lock and no taxable sale here, read as sending no T1A
+to a claim this year's loss meets. A balance you typed
 settles none of it: what it would say on the books' nets is shown beside the question
 (`by_books_nets` in that entry: `years`, `into`, `carried_in`, `books_leave`, `at_least`,
 `at_most`, `ceiling`, and `not_in_nets`, what the nets leave out), and v1.0.0's
@@ -5072,7 +5131,10 @@ else `tjs carryover`'s proposal, the oldest `[carryover] claimed` year first
 (`carried_back_split: "oldest_first"` when another split was open: close-year says so
 and gives the line that names other years). It records your answers about earlier
 years too (`carry_back_stated`, and `carry_back_stated_to` for those given by target
-year). Where the part carried back, or its years, rest on which `claimed` years an
+year), at every close, and who met how much of each `claimed` amount by then (`claims_met`, as in `tjs
+estimate --json`; a claim nobody has said who met is left out). After the close, `tjs
+carryover`, the estimate and a second close read the year's own carry-back from it. Losses applied
+below the most, on the year's own `claimed` entry, have `applied_source`. Where the part carried back, or its years, rest on which `claimed` years an
 earlier year's carry-back went to and no entry or lock says, close-year stops and gives
 the line for each reading. With `--filed-dispositions` (Canada)
 the net capital loss is the filed return's, its gain standing in for
@@ -5850,7 +5912,9 @@ a `type = "taxable"` account that the run does not net away (a zero-net
 pair, or a line an `OPENING` snapshot of the symbol replaces, is
 fine), a symbol opened twice at an unknown cost, known-cost `OPENING`
 snapshots of one symbol in one account with two dates, two `RENAME`
-declarations that disagree, a file name the run refuses, a `row=` that
+declarations that disagree, a file name the run refuses, a file that only
+repeats another of its account (TJ-6282; not looked for while either has
+another error, and not named by the checklist's step), a `row=` that
 is no row key (an 8-digit key from a build before 16-digit keys among
 them), a trade under 1e-9 units at or under its security's own zero
 (any share trade that small). A WARNING is
@@ -5974,6 +6038,11 @@ could not check.
   coverage. So does an account of taxjson.toml with holdings and no
   inputs at all: the Error names its inputs folder (`inputs/NAME/` is
   missing or holds no export), since it has no books to compare.
+- A row the last run left UNBOOKED that is of a security that differs is
+  named before the advice (`--json`: `unbooked_rows`, each with its
+  `account`, `row` key, `symbols` and `text`): book it first, since the
+  difference may be its shares and no purchase missing. `tjs
+  find-missing-history` names them the same way.
 - A relative FILE is looked for from the shell's folder, then from the
   project's (`tjs -C ~/taxes/2024 sanity ib=ib_positions.toml`
   finds the project's copy).
@@ -6015,11 +6084,12 @@ account's native-currency books. Each difference gets a reason:
 `superficial-loss`, `pooled`, `return-of-capital`, `spin-off` (a
 spin-off's election moved part of the parent's cost to the new shares),
 `broker-fx`, `lot-basis` (US: `wash-sale`, `lot-method`) or
-`unexplained`. A dividend
-row that states its share count (`ON 500 SHS`) while the books held
-another number on its record date is listed under **INCOME ON SHARES THE
+`unexplained`. A dividend or a
+return of capital whose words state more shares (`ON 500 SHS`) than the
+books held on its record date is listed under **INCOME ON SHARES THE
 BOOKS DO NOT HOLD** (a check of the books alone: it runs with no
-holdings file too). Both sections are informational: the exit code
+holdings file too; in `--json` its `kind` is `dividend` or `return of
+capital`). Both sections are informational: the exit code
 stays the quantity check's, and `--json` adds `cost`,
 `cost_differences` and `income_share_mismatches`. The holdings formats
 are in [settings.md](settings.md#holdings-toml).
@@ -6246,7 +6316,7 @@ backwards asks first. `beta` is never older than `stable`: promoting
 ("Promote vX.Y.Z to stable and beta"), promoting `beta` never moves
 `stable`, and a `beta` older than `stable` is refused. It commits
 "Promote vX.Y.Z to stable", lands it on
-`main` (`scripts/land.sh`), then tags that commit
+`main` (`house land`), then tags that commit
 `channels-YYYYMMDDTHHMMSSZ` (UTC) and pushes the tag: the fast-lane tag
 that asks the publisher to copy `channels.json` to the public repo on its
 next run. When a fast-lane tag on origin is named after now (a clock

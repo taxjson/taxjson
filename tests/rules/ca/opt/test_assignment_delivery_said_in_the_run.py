@@ -384,8 +384,9 @@ class TestEverythingElseAsWithoutTheCheck(unittest.TestCase):
                 self.assertEqual(sorted(fa), sorted(fb))
                 said = [n for n in fa if fa[n] != fb[n]]
                 for name in said:
-                    if "/.deps/" in name:
-                        # A stage's record of its files' times and hashes: a run's own.
+                    if "/.deps/" in name or name == "work/.files_written":
+                        # A stage's record of its files' times and hashes, the
+                        # list of all their hashes: a run's own.
                         continue
                     self.assertEqual(_without_the_line(name, fa[name]),
                                      _without_the_line(name, fb[name]), name)

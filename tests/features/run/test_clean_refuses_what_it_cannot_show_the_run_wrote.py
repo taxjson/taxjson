@@ -339,7 +339,8 @@ class TestARunsOutputGoesOnlyAsItsRecordSays(_Ran):
         (root / "work/.deps/margin_base.json.json").unlink()
         # A record a run writes holding no hash of the bytes (another
         # module's field alone) vouches for nothing.
-        R.write_record(root / "work/margin_raw.json", {"wash": {"blend": "synthetic"}})
+        R.write_record(root / "work/margin_raw.json",
+                       {"wash": {"blend": "synthetic", "wash": None, "inputs": {}}})
         self.refused(root, {"work/margin_gains.json": "changed since `tjs run` wrote it",
                             "work/margin_base.json": "no record says `tjs run` wrote it",
                             "work/margin_raw.json": "no record says `tjs run` wrote it"})
@@ -460,7 +461,7 @@ class TestTheRecordsFolder(_Ran):
         """Why a run kept an earlier run's rates is a field of its list (lib/
         report_model RATES_KEPT_FIELD, TJ-6184), no record's: in any record,
         the rates' own too, both cleans refuse (exit 2) and keep it, as
-        before, and a run leaves that record's bytes as they are. In the
+        before, and a run moves it to work/kept/. In the
         list as the run writes it (text, beside the instances) the clean
         goes; of another type, or with no instances, it refuses."""
         rates, run = "work/.deps/to_base.csv.json", "work/.deps/run.json"
@@ -493,16 +494,16 @@ class TestTheRecordsFolder(_Ran):
             for args in (("--dry-run", "--json"), ("--json",)):
                 self.refused(root, {rates: bad}, *args)
         with self.subTest("an array beside the rates' record, then a run"):
-            # Its second: the run finds the rates current and leaves the
-            # record as it is, refused.
+            # Its second: refused, and moved to work/kept/ by the next run,
+            # which writes the rates and their record anew (TJ-6248).
             root = self.project()
             plant(root / rates, json.dumps(dict(rec, rates_kept=["my own notes"])) + "\n")
             mine = (root / rates).read_bytes()
             self.refused(root, {rates: bad}, "--dry-run", "--json")
             r = _tjs(root, "run", "--no-input")
             self.assertEqual(r.returncode, 0, r.stdout[-1500:] + r.stderr[-1500:])
-            self.assertEqual((root / rates).read_bytes(), mine)
-            self.refused(root, {rates: bad}, "--json")
+            self.assertEqual((root / "work/kept" / Path(rates).name).read_bytes(), mine)
+            self.assertEqual(R.vouched(root / "work/to_base.csv"), R.OK)
         # In the run's list.
         self.assertNotIn("rates_kept", listed)
         for doc in (dict(listed, rates_kept=["USD: offline"]), dict(listed, rates_kept=None),
@@ -1114,47 +1115,49 @@ class TestARunsOwnFilesNeverRefuse(unittest.TestCase):
 
     def test_a_records_place_is_the_runs(self):
         """work/.deps/ is taxjson's records' folder: a file of yours put at a
-        record's place before a run is written over by its record (a stage's
-        note and its record at the end of a full run), and the clean goes;
-        where the run writes none (the in-kind book's, a run stopped before
-        the note, a name too long for its record) or after the run, it stays
-        and the clean refuses, naming it."""
-        def stays(root: Path, rel: str, notes: str, run: subprocess.CompletedProcess,
+        record's place before a run is moved to work/kept/ as the run begins,
+        named, a run that stops too (TJ-6248), and the clean goes; after the
+        run, it stays and the clean refuses, naming it."""
+        def moved(root: Path, rel: str, notes: str, run: subprocess.CompletedProcess,
                   code: int = 0) -> None:
             self.assertEqual(run.returncode, code, run.stderr[-2000:])
-            self.assertEqual((root / rel).read_text(encoding="utf-8"), notes)
-            self._refuses(root, rel)
+            kept = root / "work/kept" / Path(rel).name
+            self.assertEqual(kept.read_text(encoding="utf-8"), notes)
+            self.assertIn(f"moved {rel} to work/kept/{kept.name} (no record taxjson writes)",
+                          " ".join(run.stdout.split()))
         for notes in self._YOURS:
             with self.subTest(notes=notes, at="in-kind"):
                 root = self._in_kind()
                 rel = "work/.deps/sheltered_base.json.json"
                 plant(root / rel, notes)
-                stays(root, rel, notes, _tjs(root, "run", "--no-input"))
+                moved(root, rel, notes, _tjs(root, "run", "--no-input"))
             with self.subTest(notes=notes, at="a full run"):
                 root = self._project("full", "trades.tt", _FEES)
-                plant(root / "work/.deps/margin_base.json.json", notes)
-                self._ours(root, "work/margin_base.json", _tjs(root, "run", "--no-input"))
+                rel = "work/.deps/margin_base.json.json"
+                plant(root / rel, notes)
+                moved(root, rel, notes, _tjs(root, "run", "--no-input"))
+                self.assertEqual(R.vouched(root / "work/margin_base.json"), R.OK)
+                r = _tjs(root, "clean")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual([p.name for p in (root / "work").iterdir()
+                                  if p.name != ".run.lock"], ["kept"])
         with self.subTest(at="a stop"):
             root = self._project("stopped", "trades.tt", _FEES)
             rel = "work/.deps/margin_base.json.json"
             plant(root / rel, self._YOURS[0])
-            stays(root, rel, self._YOURS[0], self._stopped(root, "margin_base.json"), 130)
+            moved(root, rel, self._YOURS[0], self._stopped(root, "margin_base.json"), 130)
         with self.subTest(at="a long name"):
             root = self._project("long", "Z" * 222 + ".tt", _FEES)
             rel = f"work/.deps/margin_tt_{'Z' * 222}.json.json"
             plant(root / rel, self._YOURS[0])
-            stays(root, rel, self._YOURS[0], _tjs(root, "run", "--no-input"))
+            moved(root, rel, self._YOURS[0], _tjs(root, "run", "--no-input"))
         with self.subTest(at="a record's format with a field of yours"):
-            # The run keeps a record's other fields (another module's), as
-            # it always has: the record holds the bytes, and the field of
-            # yours, so the clean names it.
             root = self._project("field", "trades.tt", _FEES)
-            rel = "work/.deps/margin_base.json.json"
-            plant(root / rel, '{"notes": "my copy", "format": 2}\n')
-            self.assertEqual(_tjs(root, "run", "--no-input").returncode, 0)
+            rel, notes = "work/.deps/margin_base.json.json", '{"notes": "my copy", "format": 2}\n'
+            plant(root / rel, notes)
+            moved(root, rel, notes, _tjs(root, "run", "--no-input"))
             out = root / "work/margin_base.json"
             self.assertEqual(R.read_record(out)["out"], R.sha256_file(out))
-            self._refuses(root, rel)
         with self.subTest(at="after the run"):
             root = self._project("after", "trades.tt", _FEES)
             self.assertEqual(_tjs(root, "run", "--no-input").returncode, 0)
@@ -1287,8 +1290,11 @@ class TestWhatMainKeptStays(unittest.TestCase):
                 else:
                     os.replace(root / "inputs/margin/bad.tt", root / "bad.tt")
                     self._run(root)
-                    self.assertEqual((root / "work/kept/margin_tt_bad.json").read_text(
-                        encoding="utf-8"), '{"notes":"my original notes"}\n')
+                    # (the link at the diagnostic's name went first, as the
+                    # run wrote its own: TJ-6240)
+                    for n in ("margin_tt_bad.json.diag", "margin_tt_bad-2.json"):
+                        self.assertEqual((root / "work/kept" / n).read_text(
+                            encoding="utf-8"), '{"notes":"my original notes"}\n')
 
     def test_notes_beside_a_long_names_conversion_renamed(self):
         """P1 2: a 222-letter input renamed back, or its account renamed:
@@ -1488,8 +1494,8 @@ def _no_stamp(doc):
 
 class TestABookPutBackIsSeen(unittest.TestCase):
     """work/.deps/ is taxjson's records' folder: the run writes a book's
-    record there over whatever is at its place (a file of yours too, as it
-    always has), so the record holds the bytes it wrote, and a book put back
+    record there whatever was at its place (a file of yours is moved to
+    work/kept/ first, TJ-6248), so the record holds the bytes it wrote, and a book put back
     after the run (an earlier copy) reads as replaced: every filing command
     refuses it or gives the rebuilt figure. Declining to write left no
     evidence, and the earlier figure was exported and locked (TJ-4973)."""
@@ -1570,7 +1576,7 @@ class TestABookPutBackIsSeen(unittest.TestCase):
                     self.assertEqual(accounts, closed[1])
 
     def test_json_of_yours_at_the_box_18_splits_record_place(self):
-        """The run writes the split's record over it: the readers read the
+        """The run moves it aside and writes its own: the readers read the
         split as the run wrote it."""
         root, book, form, _edit = self._project("box18")
         plant(root / "work/.deps/box18.json.json", '{"format": 2, "notes": "my copy"}\n')

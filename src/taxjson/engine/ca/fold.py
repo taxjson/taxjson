@@ -73,7 +73,10 @@ class _WalkFold:
     field: the s.86.1 cut and an assignment's retraction write scalars and
     `_void`); each pool's trace as the list and its length (append-only, and
     `taxjson_gains` reads a pool's history by the list's identity, so a restore
-    truncates it in place); the snapshots and the dated lists shallow. The
+    truncates it in place); the snapshots and the dated lists shallow. The router
+    and the premium ledger give every table a walked row writes (`fold_state`): one
+    left out was read as empty by a resumed walk alone (backlog TJ-6411, TJ-6416;
+    `TestEveryCheckpoint` compares every field a resumed iteration starts with). The
     run's `_lot_seq` is restored with the state, so a resumed walk numbers its
     new lots from the checkpoint's counter, not where the old loop's count
     (which ran on across passes) would be: only a lot's order among its pool's

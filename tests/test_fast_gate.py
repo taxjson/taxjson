@@ -120,6 +120,24 @@ class TestPlan(unittest.TestCase):
             parts = R.plan(many, d, times, 25.0, jobs=8)
             self.assertIn("test_slow.B", [p[0] for p in parts])
 
+    def test_the_shards_hold_every_module_once(self):
+        # TJ-6408: by the tree alone, whatever order the collect gave.
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            names = [f"test_m{i:02d}" for i in range(11)]
+            for i, name in enumerate(names):
+                (d / f"{name}.py").write_text("x" * (100 * (i // 2)))     # sizes in pairs
+            collected = {m: {"count": 1, "classes": {}} for m in names}
+            collected["test_none"] = {"count": 0, "classes": {}}
+            turned = dict(reversed(collected.items()))
+            for n in (1, 2, 4, 11):
+                shards = [R.shard_of(collected, d, k, n) for k in range(1, n + 1)]
+                self.assertEqual(sorted(m for s in shards for m in s), names, n)
+                self.assertEqual([sorted(s) for s in shards],
+                                 [sorted(R.shard_of(turned, d, k, n)) for k in range(1, n + 1)])
+                self.assertLessEqual(max(map(len, shards)) - min(map(len, shards)), 1)
+            self.assertEqual(R.shard_of(collected, d, 12, 12), {})
+
     def test_parse_result_takes_the_last_lines(self):
         out = ("a test printed: Ran 99 tests in 1.0s\n.F\n"
                "----------------------------------------------------------------------\n"
@@ -230,6 +248,53 @@ class TestRunner(unittest.TestCase):
         # Only the passing module's time is recorded.
         rec = json.loads(self.durations.read_text())["parts"]
         self.assertEqual(set(rec), {"test_ok"})
+
+    def test_a_failure_is_shown_when_it_happens(self):
+        # TJ-6408: a CI job cancelled at its limit had shown a failed part's
+        # name alone, its output kept for the end.
+        self.write("test_bad", """
+            import unittest
+            class T(unittest.TestCase):
+                def test_wrong(self): self.fail("synthetic failure marker")
+            """)
+        self.write("test_later", """
+            import unittest
+            class T(unittest.TestCase):
+                def test_fine(self): pass
+            """)
+        self.durations.write_text(json.dumps({"parts": {"test_bad": 9.0, "test_later": 1.0}}))
+        r = self.run_it("-j", "1", "-v")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.count("AssertionError: synthetic failure marker"), 1)
+        self.assertLess(r.stdout.index("AssertionError: synthetic failure marker"),
+                        r.stdout.index("test_later (1/1)"))
+        self.assertIn("FAILED (1 of 2 parts): test_bad", r.stdout)
+
+    def test_the_shards_run_the_suite_once(self):
+        for n in ("test_a", "test_b", "test_c"):
+            self.write(n, """
+                import unittest
+                class T(unittest.TestCase):
+                    def test_1(self): pass
+                """)
+        ran = []
+        for k, tests in ((1, 2), (2, 1)):
+            r = self.run_it("--shard", f"{k}/2", "-v")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn(f"shard {k}/2: {tests} tests in {tests} modules", r.stdout)
+            self.assertIn(f"Ran {tests} of {tests} tests", r.stdout)
+            ran += [n for n in ("test_a", "test_b", "test_c") if f"  {n} (1/1)" in r.stdout]
+        self.assertEqual(sorted(ran), ["test_a", "test_b", "test_c"])
+        for args, said in ((("--shard", "4/4"), "no tests in shard 4/4"),
+                           (("--shard", "0/2"), "K from 1 to N"),
+                           (("--shard", "3/2"), "K from 1 to N"),
+                           (("--shard", "half"), "K from 1 to N"),
+                           (("--shard", "1/2", "test_a"), "not with --serial or MODULE"),
+                           (("--shard", "1/2", "--serial"), "not with --serial or MODULE")):
+            with self.subTest(args=args):
+                r = self.run_it(*args)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn(said, r.stdout + r.stderr)
 
     def test_no_bytecode_lands_beside_the_modules(self):
         # TJ-5960: the gate and CI set neither PYTHONDONTWRITEBYTECODE nor

@@ -16,6 +16,7 @@ from taxjson.lib.brokerages.schema import QTY_ZERO
 from taxjson.lib.brokerages._crypto_common import (FIAT_CURRENCIES,
                                                    USD_STABLECOINS, RowIds,
                                                    same_coin_hint,
+                                                   instant_text,
                                                    order_within_seconds,
                                                    strict_money,
                                                    usd_value as _usd_value,
@@ -26,7 +27,8 @@ from taxjson.parsers.toolbox.masking import mask_id
 # The sale of a ledger fee taken in coins, and the wording its refusals
 # share with this parser's (PLAN step 14 moved them to the toolbox).
 from taxjson.parsers.toolbox.fee_coins import (_DUST_USD, _TT_REMOVE, _units,
-                                               _usd_text, fee_coin_sale)
+                                               _usd_text, fee_coin_sale,
+                                               refuse_fee_credit)
 # A reward's DIVIDEND and acquisition, valued from the ledger's USD amounts
 # (PLAN step 14 moved them to the toolbox).
 from taxjson.parsers.toolbox.staking import ledger_reward_legs
@@ -1408,7 +1410,8 @@ def _kr_cash_own(rows: List[tuple], name: str, stable_cash: bool,
     carries the row's txid (`_broker_id`): two deposits alike in day and
     amount that two exports hold are two events, and one row that two
     overlapping exports hold is one (cash_events.dedup_across_files;
-    without it the two deposits were read as one, backlog TJ-5033). The
+    without it the two deposits were read as one, backlog TJ-5033), and its
+    UTC second (`_at`). The
     balance rows: how many rows of cash state a `balance` (each read, a
     cell that is no amount raising); the balances are the account's
     (`_kr_cash_balances`)."""
@@ -1482,8 +1485,9 @@ def _kr_cash_own(rows: List[tuple], name: str, stable_cash: bool,
             groups.setdefault((r.get('refid') or '').strip() or txid,
                               []).append((day, cur, amt, fee, where, bare,
                                           fee_cur, txid))
-        if txid:
-            for ev in out[first:]:
+        for ev in out[first:]:
+            ev['_at'] = instant_text(when)
+            if txid:
                 ev['_broker_id'] = txid
     return out, groups, bal_rows
 
@@ -2257,17 +2261,18 @@ class KrakenBrokerage(BaseBrokerage):
         or a relabel swap the non-event it finds), then the two legs of a
         crypto-to-crypto fill (`_build_pair`) or the fiat-quoted trade."""
         f = self._fill_facts(r)
-        if isinstance(f, Outcome):
+        if not isinstance(f, _KrFill):
             return f
         if f.quote not in self._fiat:
             return self._build_pair(r, f)
         return self._build_fiat_trade(r, f)
 
-    def _fill_facts(self, r) -> "_KrFill | Outcome":
+    def _fill_facts(self, r) -> "_KrFill | List[Dict[str, Any]] | Outcome":
         """A fill's cells read and checked: the time, the price, cost, fee
         and volume, the pair's base and quote (a stablecoin's depeg
         warned), the money checked, a margin fill counted, a forex
-        conversion a non-event, a relabel swap a non-event, the ledger
+        conversion a non-event, a relabel swap a non-event or the sale of
+        its fee's coins, the ledger
         legs that verify the fee's currency when the ledgers export is
         beside the file."""
         st = self._kr
@@ -2355,11 +2360,14 @@ class KrakenBrokerage(BaseBrokerage):
             # ETH2.S/ETH under a ticker.map `GLOBAL ETH2 ETH`).
             # The wrap/unwrap moves nothing but the label —
             # booking it as a sale and rebuy realized a false
-            # gain (S061-11).
-            return Outcome.nonevent(self._same_property_swap(
+            # gain (S061-11). Its fee's coins left the book
+            # all the same (TJ-6468).
+            _swap = self._same_property_swap(
                 abs(vol), abs(cost), base,
                 f"trades {shown_name(path)} line {r.line} "
-                f"({pair})"), money_ok=_RELABEL_OK)
+                f"({pair})")
+            return (self._relabel_fee(r, ctx, base, fee, dt, ledger_idx)
+                    or Outcome.nonevent(_swap, money_ok=_RELABEL_OK))
 
         same_coin_hint(base, quote, vol, cost,
                        f"Kraken trades {shown_name(path)} "
@@ -2560,6 +2568,7 @@ class KrakenBrokerage(BaseBrokerage):
                 f"reward reversal is not modeled; hand-check "
                 f"it, enter the correction via a .tt file"
                 f"{_TT_REMOVE}.")
+        refuse_fee_credit(ctx, fee, fee_ccy, type_raw)
         income_rows = self._income_row(
             row, ctx, asset_name, fee_ccy, amount, fee,
             date, time, txid)
@@ -3156,9 +3165,9 @@ class KrakenBrokerage(BaseBrokerage):
                             asset: str, where: str) -> str:
         """A swap whose two sides fold to the same asset (DOT <-> DOT28.S,
         or a ticker.map GLOBAL fold) is a non-event when the quantities
-        match (its label returned for the caller to count); any
-        other shape (a fee in the coin, a non-1:1 rate) has no modeled
-        booking and raises."""
+        match (its label returned for the caller to count, its fee the
+        caller's to book or refuse); a non-1:1 rate has no modeled booking
+        and raises."""
         if abs(qty_out - qty_in) <= 1e-8 * max(qty_out, qty_in, 1e-12):
             return f"{asset} relabel swap (two codes of the same property)"
         raise ValueError(
@@ -3167,6 +3176,28 @@ class KrakenBrokerage(BaseBrokerage):
             f"({qty_out:.10g} out, {qty_in:.10g} in) — not modeled; enter "
             f"the difference via a .tt file and remove the row.")
 
+
+    def _relabel_fee(self, r, ctx, coin, fee, dt, ledger_idx) -> List[Dict[str, Any]]:
+        """[the sale of the coins] the fee of a relabel fill took, else [].
+        Both sides are the one coin, so the fee is in it whichever balance
+        paid; the ledger's rows of the fill, when it is beside the file, say
+        whether one did (a fee paid with KFEE credits took none)."""
+        txid = (r.row.get('txid') or '').strip()
+        legs = (ledger_idx or {}).get(txid) if txid else None
+        if legs:
+            took = sum(self._num(lg, 'fee', ctx) for lg in legs if self._norm(_fee_ccy(
+                lg, _normalize_asset(lg.get('asset') or '', fold_stable=False))) == coin)
+            kfee = any(self._norm(lg.get('asset') or '') == 'KFEE' for lg in legs)
+            if not (kfee and not took) and abs(took - fee) > max(2e-4, 0.01 * abs(fee)):
+                raise ValueError(
+                    f"Kraken {ctx}: trades fee {fee:.10g} {coin} but the ledger "
+                    f"charged {took:.10g} {coin}. Refusing to guess which is right: "
+                    f"check that the ledger export belongs to this account.")
+            fee = took
+        stem = txid or self.content_stem([v for k, v in r.cells.items() if k is not None], 'kr')
+        return fee_coin_sale(r.row, ctx, fee, coin, 'trade', dt.strftime("%Y-%m-%d"),
+                             dt.strftime("%H:%M:%S"), stem, fee_sym=coin, fiat=self._fiat,
+                             account=self.DEFAULT_ACCOUNT)
 
     def _add_instant_leg(self, instant_trades, row, src, ctx, refid,
                          type_raw, amount, fee, asset, asset_name, fee_ccy,
@@ -3182,6 +3213,8 @@ class KrakenBrokerage(BaseBrokerage):
                 f"leg in {asset_name} with its fee in "
                 f"{fee_ccy} (feecurrency) — not supported; "
                 f"enter this trade via a .tt file{_TT_REMOVE}.")
+        if asset not in self._fiat:
+            refuse_fee_credit(ctx, fee, fee_ccy, type_raw)
         if amount == 0:
             # A leg that moves nothing has no direction: a
             # 0-unit trade the books cannot hold, and never
@@ -3229,7 +3262,7 @@ class KrakenBrokerage(BaseBrokerage):
             # discarded the earlier amount.
             leg = side[asset]
             leg['amount'] += abs(amount)
-            leg['fee'] += abs(fee)
+            leg['fee'] += fee       # signed: cash given back is no charge (TJ-6469)
             leg['rows'][src] = leg['rows'].get(src, 0) + 1
             if read is not None:
                 leg.setdefault('key_rows', []).append(read)
@@ -3240,7 +3273,7 @@ class KrakenBrokerage(BaseBrokerage):
         else:
             side[asset] = {
                 'date': date, 'time': time, 'asset': asset,
-                'amount': abs(amount), 'fee': abs(fee),
+                'amount': abs(amount), 'fee': fee,
                 'usd': usd_v,
                 # The file as messages name it.
                 'src': src,

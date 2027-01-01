@@ -639,5 +639,135 @@
     "trace_jobs": 2,
     "control_jobs": 2,
     "triage": "TJ-5767"
+  },
+  {
+    "parser": "coinbase",
+    "commit": "d4e9bc4d08",
+    "tree": "5d494e00e09fbb7ab29d689eb380c8a8b692e480",
+    "sites": 225,
+    "n": 30,
+    "seed": 0,
+    "sampled": 30,
+    "killed": 16,
+    "timeouts": 0,
+    "cut_misses": 0,
+    "survived": 13,
+    "equivalent": 1,
+    "set_aside": [
+      "features.repo_checks.test_mutation_parser_targets"
+    ],
+    "set_aside_per_mutant": [],
+    "flagged": [],
+    "lost": 0,
+    "unflushed": 5,
+    "torn": 4,
+    "whole_cut": [
+      "features.output.test_command_logs_keep_what_each_command_showed"
+    ],
+    "retraced": [
+      "features.repo_checks.test_mutation_parser_targets"
+    ],
+    "trace": "6c7b4338afa87343b14ee17262d9885b2ed0367beb4e24c99c61f7bd02a68d5c",
+    "trace_jobs": 8,
+    "control_jobs": 8,
+    "triage": "TJ-6608"
+  },
+  {
+    "parser": "coinbase",
+    "commit": "e48ed4a5fa",
+    "tree": "1ec16677fb2b9e4e921f0b0c3f500f0a553179fd",
+    "sites": 296,
+    "n": 30,
+    "seed": 0,
+    "sampled": 30,
+    "killed": 19,
+    "timeouts": 0,
+    "cut_misses": 0,
+    "survived": 9,
+    "equivalent": 2,
+    "set_aside": [
+      "features.repo_checks.test_mutation_parser_targets"
+    ],
+    "set_aside_per_mutant": [],
+    "flagged": [],
+    "lost": 0,
+    "unflushed": 9,
+    "torn": 4,
+    "whole_cut": [
+      "features.output.test_command_logs_keep_what_each_command_showed"
+    ],
+    "retraced": [
+      "features.repo_checks.test_mutation_parser_targets"
+    ],
+    "trace": "e0d8608c1ae9e35e71f270b759df10e8e89c13d08e24bcb34b4dc5f176f86d15",
+    "trace_jobs": 8,
+    "control_jobs": 8,
+    "triage": "TJ-6619"
+  },
+  {
+    "parser": "questrade",
+    "commit": "d4e9bc4d08",
+    "tree": "5d494e00e09fbb7ab29d689eb380c8a8b692e480",
+    "sites": 765,
+    "n": 30,
+    "seed": 0,
+    "sampled": 30,
+    "killed": 24,
+    "timeouts": 0,
+    "cut_misses": 0,
+    "survived": 6,
+    "equivalent": 0,
+    "set_aside": [
+      "features.repo_checks.test_mutation_parser_targets"
+    ],
+    "set_aside_per_mutant": [],
+    "flagged": [],
+    "lost": 0,
+    "unflushed": 5,
+    "torn": 4,
+    "whole_cut": [
+      "features.output.test_command_logs_keep_what_each_command_showed"
+    ],
+    "retraced": [
+      "features.repo_checks.test_mutation_parser_targets"
+    ],
+    "trace": "6c7b4338afa87343b14ee17262d9885b2ed0367beb4e24c99c61f7bd02a68d5c",
+    "trace_jobs": 8,
+    "control_jobs": 12,
+    "triage": "TJ-6609"
+  },
+  {
+    "parser": "questrade",
+    "commit": "40442a0b3c",
+    "tree": "5fea6eaba52312b98ca85f483eee935014335774",
+    "sites": 853,
+    "n": 30,
+    "seed": 0,
+    "sampled": 30,
+    "killed": 23,
+    "timeouts": 0,
+    "cut_misses": 0,
+    "survived": 5,
+    "equivalent": 2,
+    "set_aside": [
+      "features.repo_checks.test_mutation_parser_targets",
+      "test_deck"
+    ],
+    "set_aside_per_mutant": [],
+    "flagged": [],
+    "lost": 0,
+    "unflushed": 9,
+    "torn": 4,
+    "whole_cut": [
+      "features.output.test_command_logs_keep_what_each_command_showed"
+    ],
+    "retraced": [
+      "features.repo_checks.test_mutation_parser_targets",
+      "test_deck"
+    ],
+    "trace": "7794879a933b3e67497f01902631be2c22e6a08018d1b3e0f53ef2441b35e3fc",
+    "trace_jobs": 8,
+    "control_jobs": 8,
+    "triage": "TJ-6756"
   }
 ]

@@ -27,10 +27,12 @@ def _ok(r):
     return r
 
 
-def _build_years(top, claims, sales, close=(), all_locks=False):
+def _build_years(top, claims, sales, close=(), all_locks=False, typed=None, answers=None):
     """Year folders under `top`: `sales` {year: (ticker, proceeds)} on the 500 each
     bought, `claims` {year: the [carryover] claimed text}, each run, those in `close`
-    closed in turn. `all_locks`: each holds the locks before it, not just the prior's."""
+    closed in turn. `all_locks`: each holds the locks before it, not just the prior's.
+    `typed` {year: [estimate] other_losses}, `answers` {year: the [carryover]
+    carried_back text}."""
     (top / "inputs" / "margin").mkdir(parents=True)
     (top / "inputs" / "margin" / "t.tt").write_text(
         "".join(_trades(y, *sale) for y, sale in sorted(sales.items())))
@@ -43,7 +45,9 @@ def _build_years(top, claims, sales, close=(), all_locks=False):
         (d / "taxjson.toml").write_text(
             _TOML.replace("year = 2023", f"year = {year}").replace(
                 "[accounts.margin]", prior + "[accounts.margin]")
-            + (f"\n[carryover]\nclaimed = {{ {claim} }}\n" if claim else ""))
+            + (f"other_losses = {typed[year]}\n" if year in (typed or {}) else "")
+            + (f"\n[carryover]\nclaimed = {{ {claim} }}\n" if claim else "")
+            + (f"carried_back = {{ {answers[year]} }}\n" if year in (answers or {}) else ""))
         if all_locks:
             (d / "filed").mkdir()
             for earlier in range(min(sales), year):
@@ -51,6 +55,25 @@ def _build_years(top, claims, sales, close=(), all_locks=False):
         _ok(_cli(d, "run", "--no-input"))
         if year in close:
             _ok(_cli(d, "close-year", "--yes"))
+
+
+def _one_year(top, year, sales, prior, carry="", typed=None, rows=""):
+    """One project of `year` with an inputs folder of its own, run: the rows of `sales`
+    {year: (ticker, proceeds)}, opening from the lock of `prior` (None: of none), `carry`
+    its [carryover] lines, `typed` its [estimate] other_losses, `rows` more .tt lines.
+    Written again in place when it is there."""
+    d = top / str(year)
+    (d / "inputs" / "margin").mkdir(parents=True, exist_ok=True)
+    (d / "inputs" / "margin" / "t.tt").write_text(
+        "".join(_trades(y, *sale) for y, sale in sorted(sales.items())) + rows)
+    (d / "taxjson.toml").write_text(
+        _TOML.replace("year = 2023", f"year = {year}").replace(
+            'inputs_dir = "../inputs"\n', "" if prior is None else
+            f'prior_year_record = "../{prior}/filed/{prior}.json"\n')
+        + ("" if typed is None else f"other_losses = {typed}\n")
+        + (f"\n[carryover]\n{carry}\n" if carry else ""))
+    _ok(_cli(d, "run", "--no-input"))
+    return d
 
 
 _SALES = {2021: ("ZZQA", 600.0), 2022: ("ZZQB", 450.0), 2023: ("ZZQC", 520.0)}

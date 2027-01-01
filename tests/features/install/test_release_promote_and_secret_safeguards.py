@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import unittest
+from _support.release_house_stand_in import HOUSE_STUB, LAND_WAITS
 from _support.release_repo import (REPO, _NAME, _Sandbox, _ReleaseRepo, _public_api,
                                   LIVE_WORKFLOW, PUBLIC_URL, live_api, public_remote)
 
@@ -153,9 +154,9 @@ class TestReleaseNotes(_ReleaseRepo):
 
     def test_the_cut_needs_gh_before_it_tags(self):
         # Preparing needs no gh (the test origin takes direct pushes).
-        r = self.prepare(path=self.path_without_gh())
+        r = self.prepare(path=self.path_without("gh"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        r = self.release("v0.2.0", path=self.path_without_gh())
+        r = self.release("v0.2.0", path=self.path_without("gh"))
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("gh is not installed", r.stdout)
         self.assertIn("nothing tagged", r.stdout)
@@ -304,12 +305,13 @@ class TestReleaseCutGates(_ReleaseRepo):
 
 class TestReleaseNeedsItsGate(_ReleaseRepo):
     """release.sh refuses a checkout without its pre-push PII gate (or
-    land.sh / github-ci.sh), and the gate runs through bash (a lost
+    the land hook, or github-ci.sh), a checkout with no house.toml, and a
+    machine with no `house` command; and the gate runs through bash (a lost
     executable bit does not skip it)."""
 
     def test_missing_gate_refuses_before_anything(self):
         start = self.origin_version()
-        for f in ("hooks/pre-push", "check-pii.sh", "land.sh", "github-ci.sh",
+        for f in ("hooks/pre-push", "check-pii.sh", "hooks/land", "github-ci.sh",
                   "release-versions.sh"):
             with self.subTest(missing=f):
                 p = self.dev / "scripts" / f
@@ -324,6 +326,20 @@ class TestReleaseNeedsItsGate(_ReleaseRepo):
                 self.assertEqual(self.origin_version(), start)
                 self.assertFalse(self.origin_tags())
                 p.write_bytes(saved)
+
+    def test_no_house_toml_or_no_house_command_refuses_before_anything(self):
+        start = self.origin_version()
+        for args in (("--prepare",), ()):
+            r = self.release("v0.2.0", *args, path=self.path_without("house"))
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("no house command on PATH", r.stdout)
+        (self.dev / "house.toml").unlink()
+        for args in (("--prepare",), ()):
+            r = self.release("v0.2.0", *args)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("house.toml is missing", r.stdout)
+        self.assertEqual(self.origin_version(), start)
+        self.assertFalse(self.origin_tags())
 
     def test_gate_runs_without_its_executable_bit(self):
         hook = self.dev / "scripts" / "hooks" / "pre-push"
@@ -961,8 +977,9 @@ class _PromoteRepo(_Sandbox):
         self.git(self.dev, "symbolic-ref", "HEAD", "refs/heads/main")
         (self.dev / "scripts" / "hooks").mkdir(parents=True)
         for f in ("promote.sh", "check-public.sh", "check-pii.sh",
-                  "hooks/pre-push", "land.sh", "github-ci.sh", "release-versions.sh"):
+                  "hooks/pre-push", "hooks/land", "github-ci.sh", "release-versions.sh"):
             shutil.copy(REPO / "scripts" / f, self.dev / "scripts" / f)
+        shutil.copy(REPO / "house.toml", self.dev / "house.toml")
         wf = self.dev / ".github" / "workflows" / "live-install.yml"
         wf.parent.mkdir(parents=True)
         wf.write_text(LIVE_WORKFLOW)
@@ -1080,7 +1097,7 @@ class TestPromoteGates(_PromoteRepo):
         r = self.promote("v0.3.0")
         self.assertIn("still running", r.stdout)
         self.assertRefused(r, "CI failed on v0.3.0 (failure)", h)
-        self.assertRefused(self.promote("v0.3.0", path=self.path_without_gh()),
+        self.assertRefused(self.promote("v0.3.0", path=self.path_without("gh")),
                            "the gh command is not installed", h)
 
     def test_running_ci_is_waited_for(self):
@@ -1287,7 +1304,7 @@ class TestPromoteNeedsTheLiveInstall(_PromoteRepo):
     def test_no_gh_or_no_answer_refuses_and_no_switch_skips_it(self):
         h = self.head()
         ignore = {"TAXJSON_PROMOTE_IGNORE_CI": "1"}
-        r = self.promote("v0.3.0", path=self.path_without_gh(), **ignore)
+        r = self.promote("v0.3.0", path=self.path_without("gh"), **ignore)
         self.assertRefused(r, "Can't check live-install.yml: the gh command is not installed.", h)
         self.assertIn("has not passed on Linux and macOS", r.stderr)
         self.api(self.ci, live={"actions/workflows/live-install.yml/runs": {"__fail__": 1}})
@@ -1302,7 +1319,7 @@ class TestPromoteNeedsTheLiveInstall(_PromoteRepo):
     def test_a_fast_lane_tag_that_moves_a_channel_forward_is_held_to_it(self):
         """main's channels.json can name a release no promote checked (a
         promote landed before this check existed, a hand edit landed by
-        scripts/land.sh). Run then, promote.sh makes no commit, only the
+        house land). Run then, promote.sh makes no commit, only the
         fast-lane tag, which moves the public channel to a release neither
         public channel serves: it asks the same checks first, and makes no
         tag while one refuses."""
@@ -1457,14 +1474,10 @@ class TestPromoteNeedsTheLiveInstall(_PromoteRepo):
         self.assertEqual(len(self.lane()), 1)
 
     def test_a_promote_whose_pull_request_waited_gets_its_tag_once_merged(self):
-        land = self.dev / "scripts" / "land.sh"
-        real = land.read_text()
-        self.git(self.dev, "update-index", "--assume-unchanged", "scripts/land.sh")
-        land.write_text("#!/usr/bin/env bash\necho '(stand-in land.sh) waits'\nexit 3\n")
+        self._stub("house", LAND_WAITS)
         r = self.promote("v0.3.0")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        land.write_text(real)
-        self.git(self.dev, "update-index", "--no-assume-unchanged", "scripts/land.sh")
+        self._stub("house", HOUSE_STUB)
         self.git(self.dev, "push", "-q", "origin", "main")      # the pull request merged
         self.gh_log.unlink(missing_ok=True)
         r = self.promote("v0.3.0")
@@ -1995,7 +2008,7 @@ class TestCheckPublic(_Sandbox):
         r = self.run_check()
         self.assertEqual(r.returncode, 2)
         self.assertIn("not logged in", r.stderr)
-        env = dict(self.env, PATH=self.path_without_gh())
+        env = dict(self.env, PATH=self.path_without("gh"))
         r = subprocess.run(["bash", str(REPO / "scripts" / "check-public.sh")],
                            capture_output=True, text=True, env=env)
         self.assertEqual(r.returncode, 2)

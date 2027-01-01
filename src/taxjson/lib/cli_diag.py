@@ -183,8 +183,10 @@ def write_text_atomic(path, text: Union[str, bytes], encoding: str = "utf-8") ->
     and a symlink at either name is never written through
     (lib/safe_write)."""
     from pathlib import Path
-    from taxjson.lib.safe_write import write_atomic
+    from taxjson.lib.safe_write import keep_yours, write_atomic
     path = Path(path)
+    if path.is_dir() and not path.is_symlink():
+        keep_yours(path)        # (a folder of yours in a run's work/: moved, TJ-6240)
     if path.is_dir() and not path.is_symlink():
         raise OutputWriteError(f"cannot write {path}: is a directory")
     try:

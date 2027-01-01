@@ -30,10 +30,9 @@ from taxjson.model.evidence import (EvidenceError, commission_refunds_of_tt,
                                     commission_refunds_tt, corp_cash_of_tt, corp_cash_tt,
                                     settle_native_of_tt, settle_native_tt)
 from taxjson.lib.row_types import (CASH_LEG_CASH, CASH_LEG_KINDS, CASH_LEG_NONE,
-                                   CASH_LEG_REWARD, LISTING_JOURNAL_TYPE,
+                                   CASH_LEG_REWARD, CUSTODY_TYPES, LISTING_JOURNAL_TYPE,
                                    LOT_MOVE_TYPE, OWN_MOVE_TYPE, REORG_356_TYPE,
-                                   SPINOFF_355_TYPE, TRANSFER_CUSTODY_TYPE,
-                                   TRANSFER_REWRITE_TYPE)
+                                   SPINOFF_355_TYPE, TRANSFER_REWRITE_TYPE)
 from taxjson.model import money as M
 from taxjson.model.transaction import event_identity
 from taxjson.lib.tt_trade_evidence import (TRADE_EVIDENCE_KEYS, WITHHOLDING_KEY,
@@ -165,8 +164,8 @@ SETTLE_KEY = 'settle'
 #   [record=DATE]` (the spun-off shares; QTY positive) and
 #   `type=reorg_356 [boot=AMOUNT]` (the old shares' sale, with the boot
 #   the engine reads from the row's `gross_amount`, and the new shares'
-#   purchase), each with its `corp=`; `type=transfer_custody` and
-#   `type=transfer_rewrite` (a sheltered account's transfer row in the
+#   purchase), each with its `corp=`; `type=transfer_custody`,
+#   `type=transfer_custody_answered` and `type=transfer_rewrite` (a sheltered account's transfer row in the
 #   loss-rule context);
 # * an ADJUST line: `type=spinoff_355` with its `corp=` (the parent's
 #   basis moved to the spun-off shares);
@@ -176,7 +175,7 @@ SETTLE_KEY = 'settle'
 #   two registered accounts, balance only).
 # A TRANSFER row of type lot_move is paired with its other account's
 # leg by its description, which no line carries: the writer refuses it.
-RUN_TRADE_TYPES = (SPINOFF_355_TYPE, REORG_356_TYPE, TRANSFER_CUSTODY_TYPE,
+RUN_TRADE_TYPES = (SPINOFF_355_TYPE, REORG_356_TYPE, *CUSTODY_TYPES,
                    TRANSFER_REWRITE_TYPE)
 RUN_TRANSFER_TYPES = (LISTING_JOURNAL_TYPE, OWN_MOVE_TYPE)
 BOOT_KEY = 'boot'
@@ -235,6 +234,10 @@ _CASH_LEG_NONE_ACTIONS = ('BUYSELL', 'ASSIGN', 'DIVIDEND', 'DIVIDEND_IN_LIEU',
                           'TAX')
 _CASH_LEG_REWARD_ACTIONS = ('BUYSELL', 'DIVIDEND')
 _REFUND_ACTIONS = ('BUYSELL', 'ASSIGN')
+# The token that writes each of these row fields, for a message that names
+# what one line says and its copy does not (bin/taxjson_sort).
+FACT_TOKENS = {field: key for keys in (_FACT_KEYS, _CORP_KEYS, _CASH_KEYS)
+               for key, field in keys.items()}
 # The tokens parse_tt_line takes off a line for _check_corp.
 _TAIL_KEYS = (*_CORP_KEYS, *_CASH_KEYS, *TRADE_EVIDENCE_KEYS, WITHHOLDING_KEY)
 # Optional `settled=YYYY-MM-DD` at the end of any row line with a time

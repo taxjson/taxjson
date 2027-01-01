@@ -533,8 +533,10 @@ class TestEveryReader(unittest.TestCase):
             doc = _ledger_on_books(y)
             r = _row(doc, 2023)
             self.assertNotIn("balance_from_lock", r)
-            # The whole balance: the close caps it (TJ-1473). As before a close.
-            self.assertEqual((r["carried_back"], r["carryforward_balance"]), (40.0, 0.0))
+            # The year's own 20 first, as its return and its close take it: 30 of the 50
+            # is left to carry back (40 before TJ-6558, which the close then cut).
+            self.assertEqual((r["claimed_applied"], r["carried_back"],
+                              r["carryforward_balance"]), (50.0, 30.0, 0.0))
 
     def test_reading_the_ledger_leaves_the_commands_counted_messages(self):
         """TJ-5639: the ledger a command reads is a function call. It was a nested

@@ -123,17 +123,18 @@ class TestConvertStablecoinLegs(unittest.TestCase):
             _p, evs = _events(td, "a.csv", body)
         self.assertEqual(evs, [])
 
-    def test_a_stablecoin_converted_to_or_from_a_currency_has_no_trade_leg(self):
-        # Review of PLAN step 16 commit 8 (TJ-4384, c25 and c29): the trade
-        # leg is a stablecoin's against a coin; a Convert between a
-        # stablecoin and a currency (either way) gave a FLOW under each.
+    def test_a_stablecoin_converted_to_or_from_a_currency_is_a_conversion(self):
+        # No FLOW of the stablecoin alone (review of PLAN step 16 commit 8,
+        # TJ-4384), and not left out: one currency for another (TJ-6463).
         body = ("CB-1,2025-06-02 16:00:00 UTC,Convert,USDC,100,CAD,1.36,136,136,0,"
                 "Converted 100 USDC to 136 CAD\n"
                 "CB-2,2025-06-03 16:00:00 UTC,Convert,CAD,136,CAD,1,136,136,0,"
                 "Converted 136 CAD to 100 USDC\n")
         with tempfile.TemporaryDirectory() as td:
             _p, evs = _events(td, "a.csv", body)
-        self.assertEqual(evs, [])
+        self.assertEqual([(e["kind"], e["from_ccy"], e["from_amt"], e["to_ccy"], e["to_amt"])
+                          for e in evs], [("FXCONV", "USD", 100.0, "CAD", 136.0),
+                                          ("FXCONV", "CAD", 136.0, "USD", 100.0)])
 
     def test_property_mode_moves_no_cash(self):
         # A US project's stablecoin is property (US-CRYPTO-02).

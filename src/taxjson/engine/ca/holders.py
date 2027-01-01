@@ -12,7 +12,7 @@ from dataclasses import field as _dc_field
 from typing import TYPE_CHECKING, AbstractSet, Any, Callable, Dict, FrozenSet, List, Optional, Set, Tuple
 from datetime import datetime
 
-from taxjson.lib.corporate_timeline import SplitTimeline
+from taxjson.lib.corporate_timeline import Handovers, SplitTimeline
 
 from taxjson.lib.option_symbols import _FUTURES_PREFIX_RE, is_option_symbol, parse_option_right
 from taxjson.model.transaction import TaxTransaction
@@ -100,6 +100,14 @@ class _SLIndexes:
     # not yet; denial `_say_calls_through_merger`).
     mergers: Optional[List[TaxTransaction]] = None
     merger_rows: Optional[List[TaxTransaction]] = None
+    # The rows that sent a loss's replacements outside the files, where its denial
+    # rests on them, by loss row id (day_thirty `note_held_outside`; backlog TJ-6492).
+    away: Dict[RowId, List[RowId]] = _dc_field(default_factory=dict)
+    # The calls bought before a loss's window and open at day 30, by loss row id
+    # (day_thirty `note_older_calls`), and each class's call symbols with their
+    # underlying (None: not yet found; backlog TJ-6504).
+    older_calls: Dict[RowId, List[Dict[str, Any]]] = _dc_field(default_factory=dict)
+    call_symbols: Optional[Dict[str, Set[Tuple[str, str]]]] = None
     # The other reading of a call series (engine/ca/call_reading `OtherReading`,
     # backlog TJ-6246): set by the run whose denial is filed, None elsewhere.
     other: Optional[Any] = None
@@ -108,12 +116,14 @@ class _SLIndexes:
               get_sort_date: Callable[[TaxTransaction], str],
               row_cls: Callable[[TaxTransaction], str],
               short_routed: AbstractSet[RowId] = frozenset(),
-              holders: AbstractSet[str] = frozenset()) -> None:
+              holders: AbstractSet[str] = frozenset(),
+              handovers: Handovers = Handovers()) -> None:
         """`trg`, `sym` and `book_pos` from the book (the first pass).
         `short_routed`: the rows the walk routed to a short pool (the
         run's `_short_routed`, complete once the first walk is done);
         `holders`: the registered and affiliated accounts, whose views of
-        a merger `holder_identity` keeps."""
+        a merger `holder_identity` keeps; `handovers`: the split
+        timeline's."""
         self.pool_rows, self.sold_out, self.ordered = {}, {}, {}
         # Each class's candidate replacements (purchases), dated
         # by the sort date the trigger scan tests. A purchase of an
@@ -148,9 +158,10 @@ class _SLIndexes:
             # The acquired company's OLD shares are not identical to the
             # acquirer's NEW shares. Only actual renames bridge this test.
             self.exchange_identity = SplitTimeline.from_transactions(
-                [t for t in all_txs if not is_share_exchange(t)], date_of=get_sort_date)
+                [t for t in all_txs if not is_share_exchange(t)], date_of=get_sort_date,
+                handovers=handovers)
         from taxjson.engine.ca.share_exchange import holder_rows_at_event, holder_timelines
-        self.holder_identity = holder_timelines(all_txs, get_sort_date, holders)
+        self.holder_identity = holder_timelines(all_txs, get_sort_date, holders, handovers)
         self.at_event = holder_rows_at_event(all_txs, holders)
         # The old shares leaving at a holder's own later moment are the event's
         # old shares too: filed as a reused ticker's row, they never left the
@@ -236,6 +247,9 @@ class _CanadaRun:
     # the blend pools (`pooled_elsewhere`; compute_gains, TJ-5973). A registered account's
     # own book is the one walk of its pool.
     pool_words: bool
+    # A registered account's own book: its gains are in no taxable total, which a cost row's
+    # line on an empty pool says (TJ-6541).
+    registered: bool
     row_cls: Callable[[TaxTransaction], str]
     # The rule of each decision record (engine/rows `RuleTable`): the pass
     # notes its denials' as it makes them, the finish keeps the live ones.

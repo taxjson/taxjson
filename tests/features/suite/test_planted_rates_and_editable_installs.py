@@ -83,7 +83,8 @@ class TestMergeIntoTheCache(unittest.TestCase):
     def test_sources_and_coverage(self):
         text = ("2025-01-02 12:00:00 USD CAD 1.2500 boc\n"
                 "2025-01-03 12:00:00 USD CAD 1.2600 yahoo\n"
-                "2016-06-01 12:00:00 USD CAD 1.3000 yahoo\n"
+                "2016-06-01 12:00:00 USD CAD 1.3000 boc-noon\n"
+                "2007-04-02 12:00:00 USD CAD 1.1500 yahoo\n"
                 "2025-01-02 12:00:00 CAD USD 0.8000 yahoo\n"
                 "2025-01-05 12:00:00 CAD USD 0.8100 yahoo 2025-01-03\n"
                 "not a row\n")
@@ -94,13 +95,15 @@ class TestMergeIntoTheCache(unittest.TestCase):
         self.assertEqual(cache["_boc"]["USDCAD"]["obs"], {
             "2025-01-02": "1.2500", "2025-01-03": "1.2600",
             "2025-01-06": "1.3500"})
-        self.assertEqual(cache["USDCAD-2016-06-01"], 1.3)
+        self.assertEqual(cache["_boc_noon"]["USDCAD"]["obs"], {"2016-06-01": "1.3000"})
+        self.assertEqual(cache["USDCAD-2007-04-02"], 1.15)
         self.assertEqual((cache["CADUSD-2025-01-02"],
                           cache["CADUSD-2025-01-05"]), (0.8, 0.81))
         self.assertEqual(cache["_coverage"], {
             "boc:USDCAD": [["2025-01-02", "2025-01-03"],
                            ["2025-01-06", "2025-01-06"]],
-            "yahoo:USDCAD": [["2016-06-01", "2016-06-01"]],
+            "boc_noon:USDCAD": [["2016-06-01", "2016-06-01"]],
+            "yahoo:USDCAD": [["2007-04-02", "2007-04-02"]],
             "yahoo:CADUSD": [["2025-01-02", "2025-01-02"],
                              ["2025-01-05", "2025-01-05"]]})
 

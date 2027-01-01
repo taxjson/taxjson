@@ -66,7 +66,7 @@ def snapshot(root, whole=False):
             for f in fn:
                 p = Path(dp, f)
                 rel = p.relative_to(root).as_posix()
-                if rel in OWN and not whole:
+                if rel in OWN and not whole or f == ".files_written":   # (hashes alone)
                     continue
                 data = p.read_bytes()
                 try:

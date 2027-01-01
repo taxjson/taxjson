@@ -109,8 +109,10 @@ ALLOWED = (
     ("*work/*.json", "bin/taxjson_corp_actions.py:_spellings_from", "*work/*_corp.json",
      "the parse and corporate-action outputs the run checked (`--spellings-from`), "
      "read only to refuse two spellings of a symbol no ticker.map line decides "
-     "(backlog TJ-4616): a refusal exits 2 and writes no output; the output "
-     "written never holds anything of theirs"),
+     "(backlog TJ-4616) or an exchange booked twice (TJ-6644): a refusal exits "
+     "and writes no output; the output written never holds anything of theirs. "
+     "A Questrade group, whose exchanges they can leave UNBOOKED, declares them "
+     "(the corp row's checked_books)"),
 )
 
 # (file glob, reader, out glob, stamp glob, reason): a read whose lines a stamp

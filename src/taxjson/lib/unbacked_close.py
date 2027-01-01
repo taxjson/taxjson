@@ -180,6 +180,14 @@ class OrderStarts:
         self._last[key] = (sig, prev)
         return prev
 
+    def fold_state(self) -> Dict[Any, Tuple[Any, float]]:
+        """The orders begun so far (the entries are tuples: read, not changed)."""
+        return self._last
+
+    def restore(self, state: Dict[Any, Tuple[Any, float]]) -> None:
+        """Back to a `fold_state`."""
+        self._last = dict(state)
+
 
 class CloseWalk:
     """`close_backing` over a walk's rows in order: per position key (a

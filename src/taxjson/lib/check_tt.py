@@ -39,6 +39,10 @@ KIND_EVENT = "event"
 KIND_BLANK = "blank"
 
 
+# (an account's files, its name, whether it holds shares) -> what the run says.
+Repeats = Callable[[List[Path], str, bool], List[str]]
+
+
 @dataclass
 class Problem:
     severity: str           # ERROR | WARNING
@@ -715,8 +719,8 @@ def _not_own_accounts(reports: List[FileReport], root: Path, acct: str,
 
 def check_project(root: Path, accounts: Dict[str, Any],
                   only: Optional[Iterable[str]] = None,
-                  before_books: Optional[Callable[[Path], None]] = None
-                  ) -> Dict[str, Any]:
+                  before_books: Optional[Callable[[Path], None]] = None,
+                  repeats: Optional[Repeats] = None) -> Dict[str, Any]:
     """The .tt files of the project's accounts (`only`: these accounts),
     as `tjs run` finds them (inputs/<account>/*.tt, the shared
     folder with `inputs_dir`), then the checks across lines the run
@@ -728,16 +732,20 @@ def check_project(root: Path, accounts: Dict[str, Any],
     (_taxable_transfers), and a file name the run refuses.
     `before_books`: called with the project's folder before the first
     read of its books (work/'s transfer rows, `_row_sizes`): the
-    command's check of them (cli/explain `cmd_check_tt`)."""
-    return _doc(*_project_reports(root, accounts, only, before_books))
+    command's check of them (cli/explain `cmd_check_tt`). `repeats`: the
+    run's reader of the files that only repeat another of their account,
+    which the run refuses (the command's: lib reads no taxjson.bin; none
+    without it)."""
+    return _doc(*_project_reports(root, accounts, only, before_books, repeats))
 
 
 def _project_reports(root: Path, accounts: Dict[str, Any],
                      only: Optional[Iterable[str]] = None,
-                     before_books: Optional[Callable[[Path], None]] = None
+                     before_books: Optional[Callable[[Path], None]] = None,
+                     repeats: Optional[Repeats] = None
                      ) -> Tuple[List[FileReport], List[Problem]]:
     """check_project's file reports and its problems of no one file
-    (`before_books`: check_project)."""
+    (`before_books`, `repeats`: check_project)."""
     from taxjson.lib import project_layout as _PL
     from taxjson.lib.brokerages.base import shown_name
     from taxjson.lib.config_check import RESERVED_NAME_SUFFIXES
@@ -800,6 +808,12 @@ def _project_reports(root: Path, accounts: Dict[str, Any],
         _not_own_accounts(mine, root, acct, acfg, accounts or {})
         _dust_of_sends(mine, root, acct)
         _dust_not_booked(mine, country)
+        # A file that only repeats another, in the run's words (a file with
+        # a line the run refuses stops it before that: TJ-6282).
+        whole = [r for r in mine if not r.errors]
+        for msg in repeats([r.path for r in whole], acct, not crypto) if repeats and whole[1:] else ():
+            rep = next((r for r in whole if msg.startswith(f"dedup: {r.file} ")), whole[0])
+            rep.problems.append(Problem(ERROR, rep.file, rep.file, 0, msg))
     # Across lines and files: the run's own up-front readers. A line
     # already refused above is not named twice.
     seen = {p.where for r in reports for p in r.problems
@@ -890,16 +904,17 @@ def _reads(root: Path, acct: str, path: Path) -> bool:
 
 def _as_in_project(root: Path, accounts: Dict[str, Any], acct: str,
                    path: Path, label: str,
-                   before_books: Optional[Callable[[Path], None]] = None
+                   before_books: Optional[Callable[[Path], None]] = None,
+                   repeats: Optional[Repeats] = None
                    ) -> Tuple[FileReport, List[Problem]]:
     """The file as `check_project` checks it in its account — its own
     lines, its name, the checks across its account's lines (a symbol
     opened twice at an unknown cost, two RENAME declarations that
     disagree, a TRANSFER the run does not net) — named `label`; and the
-    problems of the account's other files that name it (`before_books`:
-    check_project)."""
+    problems of the account's other files that name it (`before_books`,
+    `repeats`: check_project)."""
     reports, loose = _project_reports(root, accounts, only=[acct],
-                                      before_books=before_books)
+                                      before_books=before_books, repeats=repeats)
     me = Path(path).resolve()
     rep = next(r for r in reports if r.path.resolve() == me)
     old = rep.file
@@ -917,8 +932,8 @@ def check_paths(paths: Iterable[Path], account: Optional[str] = None,
                 crypto: Optional[bool] = None,
                 shown: Optional[Iterable[str]] = None,
                 root: Optional[Path] = None,
-                before_books: Optional[Callable[[Path], None]] = None
-                ) -> Dict[str, Any]:
+                before_books: Optional[Callable[[Path], None]] = None,
+                repeats: Optional[Repeats] = None) -> Dict[str, Any]:
     """The files named, each read as the account `account` (default: the
     name of the folder it sits in, as inputs/<account>/x.tt names it),
     each named in the report as `shown` gives it (default: its path).
@@ -932,8 +947,8 @@ def check_paths(paths: Iterable[Path], account: Optional[str] = None,
     `account` or `crypto` reads it as another account or kind. A file in
     no project, or of an account the project does not declare, is
     checked as a share account's without the bare-symbol warning (its
-    kind is not known). `before_books`: check_project, for the project
-    whose account a file is read in."""
+    kind is not known). `before_books`, `repeats`: check_project, for the
+    project whose account a file is read in."""
     reports: List[FileReport] = []
     extra: List[Problem] = []
     loose: Dict[str, List[FileReport]] = {}
@@ -958,7 +973,7 @@ def check_paths(paths: Iterable[Path], account: Optional[str] = None,
         if (acfg is not None and is_crypto == _is_crypto(acfg)
                 and acct == p.resolve().parent.name
                 and _reads(proj, acct, p)):
-            rep, more = _as_in_project(proj, accts, acct, p, label, before_books)
+            rep, more = _as_in_project(proj, accts, acct, p, label, before_books, repeats)
             reports.append(rep)
             extra.extend(x for x in more if x not in extra)
             continue

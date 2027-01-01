@@ -39,8 +39,9 @@ from taxjson.engine.rows import _currency_mismatch_advice
 # the memo's record (`SPLITS_GIVEN`), which `compute_gains` takes from here.
 from taxjson.engine.split_word import (
     _hand_row, _listing_root, _same_split, split_dest, split_key, split_on_nothing_text,
-    splits_given as splits_given,
+    SPLITS_GIVEN as SPLITS_GIVEN, splits_given as splits_given,
 )
+from taxjson.engine.ca.empty_pool import _warn_adjust_on_empty_pool
 from taxjson.engine.ca.pools import _pools_copy, pool_is_flat
 from taxjson.engine.ca.run_helpers import (
     _futures_names, _ca_short_lot_open, _ca_open_short_option, _ca_walk_date, _ca_stock_short_key,
@@ -250,47 +251,6 @@ def _trace_name(pkey: str, symbol: str) -> str:
     return f"{symbol} ({'written' if is_option_symbol(symbol) else 'short'})"
 
 
-def _warn_adjust_on_empty_pool(symbol: str, tx: TaxTransaction, empty_roc: bool,
-                               kept: Optional[AcbPool] = None) -> None:
-    """The warning of an ADJUST row that finds no holding (`_adjust_holding`): a return of
-    capital booked as a gain (`empty_roc`), else an amount the next position would take;
-    `kept`, the pool of a holding under the unit tolerance whose cost the row would take."""
-    if kept is not None:
-        cut, cost = -M.of(tx.net_amount), M.of(kept.total_cost)
-        emit_line(f"warning: ATTENTION: {symbol}: the return of capital "
-            f"of {cut:.2f} on {tx.date} would leave no cost on a "
-            f"holding of {abs(kept.qty):g} unit(s), too few to tell "
-            f"from no position once they carry none: booked as a "
-            f"capital gain in that year, and the holding keeps its "
-            f"cost of {cost:.2f} for its sale. The total is right; "
-            f"{min(cut, cost):.2f} of that gain belongs to the "
-            f"sale (the ACB is reduced first, ITA s.53(2)(h)): if "
-            f"the sale falls in another year, move that amount "
-            f"between the two years by hand.")
-    elif empty_roc:
-        emit_line(f"warning: {symbol} return of capital "
-            f"of {-M.of(tx.net_amount):.2f} on "
-            f"{tx.date} hits an EMPTY pool — the "
-            f"position was fully sold before it "
-            f"posted, so there is no ACB to "
-            f"reduce: booked as a capital gain in "
-            f"that year (ITA s.40(3), ACB nil). "
-            f"If it belongs to the sold position, "
-            f"re-date the ADJUST before the final "
-            f"sale instead.")
-    else:
-        emit_line(f"warning: {symbol} ADJUST of "
-            f"{M.of(tx.net_amount):.2f} on {tx.date} "
-            f"hits an EMPTY pool — the position was "
-            f"fully sold before this ADJUST posted, so "
-            f"the amount would leak into the NEXT "
-            f"position's ACB instead of the one that "
-            f"earned it. Re-date the ADJUST before "
-            f"the final sale (adjusting that "
-            f"disposition's gain) or apply it "
-            f"manually.")
-
-
 # The deemed gain's note: of a return of capital that found no holding, and
 # of one on a holding kept under the unit tolerance (`_adjust_holding`).
 _EMPTY_ROC_NOTES = (
@@ -400,23 +360,7 @@ def _walk_adjust(*, is_other_scope: bool, it: _CanadaIteration, pool: AcbPool, r
                     f"return is filed, it needs an "
                     f"adjustment.")
             _empty_roc = False
-        elif (_gone and it.iteration == 0
-                and tx.corp_election == 'rollover_s_86_1'):
-            emit_line(
-                f"warning: {symbol}: the s.86.1 spin-off "
-                f"on {tx.date} reduces the cost of shares "
-                f"sold before it, and taxjson cannot move "
-                f"the reduction to that sale (a loss, a "
-                f"superficial loss, a missing purchase or "
-                f"no taxable sale on these books): booked "
-                f"below as a gain on {tx.date}. Re-date "
-                f"the parent's cost reduction before the "
-                f"sale (a .tt ADJUST) to book it there.")
-        # (an s.86.1 reduction's own line is said above)
-        _s861_said = bool(_s861_recs) or (
-            _gone
-            and tx.corp_election == 'rollover_s_86_1')
-        if (not _s861_said
+        if (not _s861_recs
                 and _flat
                 and not str(tx.id or '').startswith('WASH_')
                 and abs(M.of(tx.net_amount)) > _HALF_CENT
@@ -425,7 +369,8 @@ def _walk_adjust(*, is_other_scope: bool, it: _CanadaIteration, pool: AcbPool, r
             # whole book each pass, so an unconditional
             # warning printed once PER ITERATION — one
             # data problem masqueraded as several.
-            _warn_adjust_on_empty_pool(symbol, tx, _empty_roc, pool if _kept else None)
+            _warn_adjust_on_empty_pool(run, it, pool, symbol, tx, _empty_roc, kept=_kept,
+                                       s861=_gone and tx.corp_election == 'rollover_s_86_1')
         if _s861_recs:
             # Moved to the sales: nothing left for the
             # empty pool (it would reach the next
@@ -612,10 +557,6 @@ def _walk_split(*, is_other_scope: bool, it: _CanadaIteration, pool: AcbPool, qt
 # (root, listing, date, ratio, where it renames to, the person's line or not, its walk position)
 # each; `_same_split_met` reads them.
 _SPLIT_MET = '_split_met'
-# The memo's SPLIT rows of the taxable book as given, before CA-CORP-12 keeps one copy of a
-# split (`splits_given`, recorded by `compute_gains`): which account's export row or line books
-# a split on which listing, whichever copy the walk kept.
-SPLITS_GIVEN = '_splits_given'
 
 
 def _held_under_root(it: _CanadaIteration, symbol: str) -> Dict[str, Set[str]]:
@@ -1007,7 +948,7 @@ def _ca_stock_dividend_owed(run: _CanadaRun, it: _CanadaIteration, pool: AcbPool
                       f"the shares held; the part the short owes the lender is "
                       f"not in it: enter that by hand (.tt), CA-STKDIV-02.")
         return False
-    _rest = units
+    _rest, _cost = units, _ZERO
     if pool.qty > units + eps:
         pool.split((pool.qty - units) / pool.qty)   # the units off, the cost as it was
         _rest = 0.0
@@ -1020,12 +961,12 @@ def _ca_stock_dividend_owed(run: _CanadaRun, it: _CanadaIteration, pool: AcbPool
         _rest, _cost = units - pool.qty, pool.total_cost
         pool.split(0.0)
         if _rest > eps:
-            pool.add_cost(-2 * _cost)
+            pool.add_cost(-_cost)       # (all of it to the short, none left waiting: TJ-6414)
     if _rest > eps:
-        # (`AcbPool.open` with the short's sign and no proceeds: the units
-        # add up exactly, where a ratio's product does not; a value the row
-        # carries is not proceeds.)
-        pool.open(-_rest, _ZERO, date=tx.date, settle=run.get_sort_date(tx))
+        # (`AcbPool.open` with the short's sign and no proceeds but that cost,
+        # against it: the units add up exactly, where a ratio's product does
+        # not; a value the row carries is not proceeds.)
+        pool.open(-_rest, -_cost, date=tx.date, settle=run.get_sort_date(tx))
     if it.iteration == 0 and not isinstance(named, set):
         emit_line(f"warning: ATTENTION: {symbol}: stock dividend of {units:g} "
                   f"share(s) on {tx.date} while {tx.account} is short the "

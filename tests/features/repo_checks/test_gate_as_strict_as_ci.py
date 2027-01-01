@@ -1,5 +1,5 @@
 """Backlog fix round 2026-10-29, group `devtools`: the developer scripts
-(land.sh, release.sh, check-pii.sh, ci.sh, ci_no_extras.sh) and the
+(release.sh, check-pii.sh, ci.sh, ci_no_extras.sh) and the
 checks that keep the local gate as strict as CI.
 
 Every script runs in a throwaway folder: git remotes are local bare
@@ -8,7 +8,6 @@ or the real repository. Every value is synthetic.
 
 Formerly: test_fix_1029_devtools
 """
-import json
 import os
 import re
 import shutil
@@ -18,6 +17,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from _support.release_house_stand_in import HOUSE_STUB, LAND_FAILS
 from _support.release_pii_sandbox import _Sandbox as _PiiSandbox
 from _support.release_repo import _ReleaseRepo
 import _paths
@@ -43,163 +43,6 @@ def _git_env(home):
                 GIT_TERMINAL_PROMPT="0", HOME=str(home))
 
 
-# A gh wrapper around features.repo_checks.test_release_and_ci_hardening's land.sh stub: another
-# commit reaches origin's main, as a pull request merged meanwhile would —
-# on land.sh's first `gh pr view` (LAND_MOVE=view: during the wait) or on
-# its own `gh pr merge` (LAND_MOVE=merge: between its last look and the
-# merge).
-_MOVING_MAIN_GH = r"""#!/usr/bin/env python3
-import os, subprocess, sys, tempfile
-args = sys.argv[1:]
-flag = os.environ["LAND_MOVE_FLAG"]
-when = os.environ.get("LAND_MOVE", "")
-hit = ((when == "view" and args[:2] == ["pr", "view"])
-       or (when == "merge" and args[:2] == ["pr", "merge"] and "--auto" not in args
-           and "--disable-auto" not in args))
-if hit and not os.path.exists(flag):
-    open(flag, "w").close()
-    with tempfile.TemporaryDirectory() as td:
-        run = lambda *a: subprocess.run(["git", *a], cwd=td, check=True, capture_output=True)
-        run("clone", "-q", os.environ["LAND_ORIGIN"], ".")
-        with open(os.path.join(td, "other.txt"), "w") as f:
-            f.write("merged meanwhile\n")
-        run("add", "other.txt")
-        run("commit", "-q", "-m", "another pull request")
-        run("push", "-q", "origin", "main")
-os.execv(sys.executable, [sys.executable, os.environ["LAND_GH_INNER"], *args])
-"""
-
-
-@unittest.skipUnless(_BASH and _GIT, "bash and git required")
-class TestAutoMergeOnlyWhenMainMustBeUpToDate(unittest.TestCase):
-    """TJ-0214: with main's rules requiring checks, land.sh handed the
-    merge to GitHub's auto-merge, which rebases the commits onto whatever
-    main is when the checks pass; a main that moved after land.sh's last
-    look was merged onto, and land.sh called it landed. Auto-merge is now
-    used only when the rules also require a branch up to date with main
-    (GitHub then refuses that merge); else land.sh merges itself, only onto
-    the gated base, and warns when the commits landed on top of others."""
-
-    def setUp(self):
-        from _support.release_land_repo import _LAND_GH
-        self._td = tempfile.TemporaryDirectory()
-        self.d = Path(self._td.name)
-        home = self.d / "home"
-        home.mkdir()
-        deny = self.d / "denylist"
-        deny.write_text("# test denylist\n")
-        self.origin = self.d / "origin.git"
-        self.dev = self.d / "dev"
-        self.env = dict(_git_env(home), TAXJSON_PII_DENYLIST=str(deny),
-                        TMPDIR=str(self.d), TAXJSON_LAND_POLL_SECS="0",
-                        LAND_STATE=str(self.d / "land.json"),
-                        LAND_ORIGIN=str(self.origin), GH_STUB_LOG=str(self.d / "gh.log"),
-                        LAND_MOVE_FLAG=str(self.d / "moved"),
-                        LAND_GH_INNER=str(self.d / "gh-inner"))
-        for k in ("TAXJSON_LAND_DIRECT", "TAXJSON_SLUG", "TAXJSON_PII_AMOUNTS",
-                  "LAND_MOVE"):
-            self.env.pop(k, None)
-        (self.d / "gh-inner").write_text(_LAND_GH)
-        (self.d / "bin").mkdir()
-        gh = self.d / "bin" / "gh"
-        gh.write_text(_MOVING_MAIN_GH)
-        gh.chmod(0o755)
-        self.env["PATH"] = f"{self.d / 'bin'}:{os.environ['PATH']}"
-        self.git(self.d, "init", "-q", "--bare", "-b", "main", str(self.origin))
-        self.git(self.d, "clone", "-q", str(self.origin), str(self.dev))
-        self.git(self.dev, "symbolic-ref", "HEAD", "refs/heads/main")
-        (self.dev / "scripts" / "hooks").mkdir(parents=True)
-        for f in ("land.sh", "check-pii.sh", "hooks/pre-push"):
-            shutil.copy(REPO / "scripts" / f, self.dev / "scripts" / f)
-        (self.dev / "f.txt").write_text("0\n")
-        self.git(self.dev, "add", "-A")
-        self.git(self.dev, "commit", "-q", "-m", "start")
-        self.git(self.dev, "push", "-q", "origin", "main")
-        (self.dev / "f.txt").write_text("a change\n")
-        self.git(self.dev, "commit", "-q", "-am", "a change")
-        self.mine = self.git(self.dev, "rev-parse", "HEAD")
-
-    def tearDown(self):
-        self._td.cleanup()
-
-    def git(self, cwd, *args):
-        r = _run("git", *args, cwd=cwd, env=self.env)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        return r.stdout.strip()
-
-    def state(self, **kw):
-        st = {"checks": "pass", "rules": True, "auto_ok": True,
-              "auto": False, "state": "NONE", "branch": ""}
-        st.update(kw)
-        (self.d / "land.json").write_text(json.dumps(st))
-
-    def land(self, **env):
-        return _run("bash", str(self.dev / "scripts" / "land.sh"), cwd=self.d,
-                    env=dict(self.env, **env))
-
-    def calls(self):
-        log = self.d / "gh.log"
-        return ([json.loads(ln) for ln in log.read_text().splitlines()]
-                if log.exists() else [])
-
-    def origin_log(self):
-        self.git(self.dev, "fetch", "-q", "origin")
-        return self.git(self.dev, "log", "--format=%s", "origin/main").splitlines()
-
-    def test_required_checks_without_up_to_date_rule_merge_here(self):
-        self.state(strict=False)
-        r = self.land(LAND_MOVE="view")
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("main's rules do not require a branch up to date with "
-                      "main", r.stdout)
-        self.assertIn("main moved on while the checks ran", r.stderr)
-        self.assertFalse([c for c in self.calls()
-                          if c[:2] == ["pr", "merge"] and "--auto" in c])
-        self.assertEqual(self.origin_log(), ["another pull request", "start"])
-        self.assertEqual(self.git(self.dev, "rev-parse", "HEAD"), self.mine)
-
-    def test_up_to_date_rule_keeps_auto_merge_and_refuses_a_moved_main(self):
-        self.state(strict=True)
-        r = self.land(LAND_MOVE="view")
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("GitHub merges it (rebase) once its required checks pass",
-                      r.stdout)
-        self.assertIn("main moved on while the checks ran", r.stderr)
-        # Main moved before every check passed: auto-merge was never
-        # turned on (backlog TJ-0942), so nothing could merge later.
-        self.assertFalse([c for c in self.calls()
-                          if c[:2] == ["pr", "merge"] and "--auto" in c])
-        self.assertEqual(self.origin_log(), ["another pull request", "start"])
-
-    def test_an_unmoved_main_lands_either_way(self):
-        for strict in (False, True):
-            with self.subTest(strict=strict):
-                self.state(strict=strict)
-                r = self.land()
-                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-                self.assertNotIn("⚠", r.stderr)
-                self.assertEqual(self.origin_log(), ["a change", "start"])
-                self.git(self.dev, "push", "-q", "-f", "origin",
-                         f"{self.git(self.dev, 'rev-parse', 'HEAD~1')}:refs/heads/main")
-                self.git(self.dev, "reset", "-q", "--hard", self.mine)
-
-    def test_a_merge_onto_a_main_that_moved_at_the_last_moment_is_named(self):
-        self.state(rules=False)
-        r = self.land(LAND_MOVE="merge")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("⚠ main moved between the last look and the merge: the "
-                      "landed commits do not sit on", r.stderr)
-        self.assertIn("run the gate on main now (scripts/ci.sh)", r.stderr)
-        self.assertEqual(self.origin_log(),
-                         ["a change", "another pull request", "start"])
-
-
-_FAILED_LAND = ("#!/usr/bin/env bash\n"
-                "echo '✗ Check(s) failed: CI (https://github.com/taxjson/taxjson/pull/7)"
-                " — the pull request is closed and its branch deleted; the commits"
-                " stay on local main: fix, commit, and land again.' >&2\nexit 1\n")
-
-
 class TestVersionCommitLandsLast(_ReleaseRepo):
     """TJ-0213: a check failed while --prepare landed the version commit;
     the advice was to fix in a new commit and land again, so main got
@@ -209,13 +52,9 @@ class TestVersionCommitLandsLast(_ReleaseRepo):
     refuses a version commit that is not the last commit."""
 
     def fail_landing(self):
-        land = self.dev / "scripts" / "land.sh"
-        real = land.read_text()
-        land.write_text(_FAILED_LAND)
-        self.git(self.dev, "update-index", "--assume-unchanged", "scripts/land.sh")
+        self._stub("house", LAND_FAILS)
         r = self.prepare()
-        land.write_text(real)
-        self.git(self.dev, "update-index", "--no-assume-unchanged", "scripts/land.sh")
+        self._stub("house", HOUSE_STUB)
         return r
 
     def fix(self):

@@ -623,7 +623,7 @@ def spinoff_symbols(rows: Iterable[Dict[str, Any]]) -> Set[str]:
 def fractions_awaiting_cash(rows: Iterable[Dict[str, Any]], day: str
                             ) -> Dict[str, List[Dict[str, Any]]]:
     """{symbol: [{"quantity", "received", "paid"}]}: the fractions of
-    s.86.1 spin-offs the books hold at the end of `day` and the broker
+    spin-offs (an s.86.1 election's, a registered account's: TJ-6482) the books hold at the end of `day` and the broker
     does not — received with the whole shares on the spin-off date and
     sold for their cash in lieu on a later day (lib/corp_actions
     ._allocated_spinoff_selling_fraction, CA-CORP-05). A broker's
@@ -632,6 +632,7 @@ def fractions_awaiting_cash(rows: Iterable[Dict[str, Any]], day: str
     fraction likewise: the exchange (a SPLIT row) gives it, and its sale
     for the cash in lieu is dated when the cash is paid (backlog
     TJ-0866); its entries carry "event": "merger"."""
+    from taxjson.lib.corp_actions import SHELTERED_DEFAULT
     rows = list(rows)
     got: Dict[str, str] = {}
     merged: Dict[str, str] = {}
@@ -651,7 +652,8 @@ def fractions_awaiting_cash(rows: Iterable[Dict[str, Any]], day: str
         if r.get("action") != "BUYSELL" or not -1.0 < q < 0.0 or not eid:
             continue
         paid = str(r.get("date") or "")[:10]
-        if r.get("corp_election") == "rollover_s_86_1":
+        if (r.get("corp_election") in ("rollover_s_86_1", SHELTERED_DEFAULT)
+                and eid in got):
             rec, extra = got.get(eid, ""), {}
         elif eid in merged and r.get("corp_cash"):
             rec, extra = merged[eid], {"event": "merger"}
@@ -784,12 +786,58 @@ def _max_held(rows, sym: str, pay: str, days: int, *,
     return best
 
 
+def _paid_on_shares(rows: List[Dict[str, Any]]) -> Iterable[Tuple[Dict[str, Any], float, str]]:
+    """(row, the shares its words say it was paid on, "dividend" or
+    "return of capital"), the rows that state them ("ON 500 SHS"). A return
+    of capital is an ADJUST row of no quantity, its count in the words alone
+    (TJ-6586); one a reversal of the same amount took back is none."""
+    from taxjson.characterize.income_dating import is_return_of_capital
+    from taxjson.lib.brokerages.base import _parse_div_qty_rate
+    from taxjson.model import money as M
+    back: Dict[Tuple[str, str, str, Any], int] = {}
+
+    def _roc_key(r: Dict[str, Any], net: float) -> Tuple[str, str, str, Any]:
+        return (str(r.get("symbol") or ""), str(r.get("source_account") or ""),
+                str(r.get("currency") or ""), M.shown(abs(net), 2))
+    paid = []
+    for r in rows:
+        action = r.get("action")
+        if action not in ("DIVIDEND", "DIVIDEND_IN_LIEU", "ADJUST"):
+            continue
+        m = _DIV_QTY_ON_SHS_RE.search(str(r.get("description") or ""))
+        try:
+            net = r.get("net_amount") or 0.0
+            if action != "ADJUST":
+                stated = float(r.get("quantity") or 0.0) if m else 0.0
+            elif not is_return_of_capital(r):
+                continue
+            else:
+                if net > 0:
+                    k = _roc_key(r, net)
+                    back[k] = back.get(k, 0) + 1
+                stated = (_parse_div_qty_rate(str(r["description"]), net)[0]
+                          if m and net < 0 else 0.0)
+        except (TypeError, ValueError):
+            continue
+        if stated > 0:
+            paid.append((r, stated, net))
+    for r, stated, net in paid:
+        if r.get("action") != "ADJUST":
+            yield r, stated, "dividend"
+            continue
+        k = _roc_key(r, net)
+        if back.get(k):
+            back[k] -= 1
+        else:
+            yield r, stated, "return of capital"
+
+
 def income_share_mismatches(rows: List[Dict[str, Any]], account: str,
                             tol: float = 1e-4, *,
                             clock: bool = False) -> List[Dict[str, Any]]:
-    """Dividend rows whose description STATES the share count ("ON 500
-    SHS") for more shares than the books held when the payment was
-    earned. Entitlement is fixed at the record date, not the pay date:
+    """Dividend and return-of-capital rows (`_paid_on_shares`; each entry's
+    `kind`) whose description STATES the share count ("ON 500 SHS") for
+    more shares than the books held when the payment was earned. Entitlement is fixed at the record date, not the pay date:
     a sale after it (the dividend paid days or weeks later, the position
     0 by then) is no finding. With the record date (the row's, a .tt
     record=, or the "REC mm/dd/yy" its description prints) the books'
@@ -810,18 +858,7 @@ def income_share_mismatches(rows: List[Dict[str, Any]], account: str,
     # the books' order once (TJ-4981).
     order = _BookOrder()
     mine_of: Dict[str, List[Dict[str, Any]]] = {}
-    for r in rows:
-        if r.get("action") not in ("DIVIDEND", "DIVIDEND_IN_LIEU"):
-            continue
-        m = _DIV_QTY_ON_SHS_RE.search(str(r.get("description") or ""))
-        if not m:
-            continue
-        try:
-            stated = float(r.get("quantity") or 0.0)
-        except (TypeError, ValueError):
-            continue
-        if stated <= 0:
-            continue
+    for r, stated, kind in _paid_on_shares(rows):
         sym = str(r.get("symbol") or "")
         src = str(r.get("source_account") or "")
         mine = mine_of.get(src)
@@ -875,6 +912,7 @@ def income_share_mismatches(rows: List[Dict[str, Any]], account: str,
             if alt is not None and alt + tol >= stated:
                 continue
         out.append({"account": account, "symbol": sym, "date": pay,
+                    "kind": kind,
                     "on": when, "basis": basis, "stated_shares": stated,
                     "books_shares": held,
                     "amount": float(r.get("net_amount") or 0.0),

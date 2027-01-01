@@ -306,6 +306,7 @@
       "running_bal": 0.0,
       "sheltered": true,
       "symbol": "S0.TO",
+      "transfer": true,
       "tx_id": "7674ddac81127340"
      },
      {
@@ -609,6 +610,7 @@
       "running_bal": 0.0,
       "sheltered": true,
       "symbol": "S0.TO",
+      "transfer": true,
       "tx_id": "7674ddac81127340"
      },
      {
@@ -972,6 +974,7 @@
       "running_bal": 0.0,
       "sheltered": true,
       "symbol": "S0.TO",
+      "transfer": true,
       "tx_id": "7674ddac81127340"
      },
      {
@@ -1317,6 +1320,7 @@
       "running_bal": 0.0,
       "sheltered": true,
       "symbol": "S0.TO",
+      "transfer": true,
       "tx_id": "7674ddac81127340"
      },
      {
@@ -1710,6 +1714,7 @@
       "running_bal": 0.0,
       "sheltered": true,
       "symbol": "S0.TO",
+      "transfer": true,
       "tx_id": "7674ddac81127340"
      },
      {
@@ -2020,6 +2025,7 @@
       "running_bal": 0.0,
       "sheltered": true,
       "symbol": "S0.TO",
+      "transfer": true,
       "tx_id": "7674ddac81127340"
      },
      {

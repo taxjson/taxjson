@@ -4,7 +4,8 @@ Shared from: test_carry_back_grid
 """
 import json
 
-from _support.years_carryover_ledger import _CLAIM, _GAIN_2022, _TOML, _cli
+from _support.years_carryover_ledger import (_CLAIM, _GAIN_2022, _TOML, _cli,
+                                            _close_2022)
 
 
 # The books' net for the year, as the sale price that makes it (50 at 10.00).
@@ -23,6 +24,7 @@ class _Year:
         self.top, self.y = top, top / "2023"
         self.y.mkdir()
         (self.y / "taxjson.toml").write_text(_TOML + claim)
+        _close_2022(self.y)
         self.run(self.y, "run", "--no-input")
 
     @staticmethod

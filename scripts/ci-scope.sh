@@ -2,10 +2,10 @@
 # What a CI run must test: the whole suite; or — when the one change
 # against the base is channels.json (a promote, scripts/promote.sh) —
 # only the tests of channels.json; or — on a push whose tree a merged
-# pull request's run already tested (a landing, scripts/land.sh) —
+# pull request's run already tested (a landing, house land) —
 # nothing again. .github/workflows/tests.yml runs it as the first step
 # after the checkout of each suite job (test, test-extras); every job
-# still runs on every pull request, so scripts/land.sh's wait misses none.
+# still runs on every pull request, so house land's wait misses none.
 #
 #   scripts/ci-scope.sh EVENT BASE    # in the checkout: prints code=yes|no|tested
 #   scripts/ci-scope.sh --tests       # the channels.json tests, for unittest
@@ -50,7 +50,7 @@
 # `ci-scope: gh: `.
 #
 # Why `no` is safe: main takes only pull requests landed by
-# scripts/land.sh, merged only onto the base their checks ran on, so the
+# house land, merged only onto the base their checks ran on, so the
 # base's tree passed the whole suite (in its pull request's run; its push
 # to main ran it again unless that push was `tested`); a tree that
 # differs from it in channels.json alone runs the same code.
@@ -59,14 +59,14 @@
 # main is an ancestor of the head, and that is the very tree of HEAD: the
 # push run would test the same files again. It rests on two things this
 # script cannot see:
-#   - main never rewinds (no force-push to it; scripts/land.sh makes
+#   - main never rewinds (no force-push to it; house land makes
 #     none). What is checked is that BASE, main just before this push, is
 #     an ancestor of the head; main as it was at the run is one too only
 #     because main moves forward alone. Were main moved back between the
 #     run and the merge, the run could have tested the head merged with
 #     commits main no longer has: another tree.
 #   - main takes nothing but landings, each merged onto the base its
-#     checks ran on (scripts/land.sh). Then the run and this push compare
+#     checks ran on (house land). Then the run and this push compare
 #     against the same base: a run whose one change was channels.json
 #     (its answer was `no`, the channels tests alone) is a push that says
 #     `no` too, never `tested`. A commit pushed straight to main while a

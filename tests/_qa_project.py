@@ -82,14 +82,13 @@ def tj(root, *args, check=True):
 
 
 def project(tmp, name, files, country="canada", ticker_map=None,
-            extra_accounts=""):
+            extra_accounts="", year=2024):
     root = Path(tmp) / name
     for rel, text in files.items():
         p = root / "inputs" / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text)
-    (root / "taxjson.toml").write_text(toml(country,
-                                            extra_accounts=extra_accounts))
+    (root / "taxjson.toml").write_text(toml(country, year, extra_accounts))
     if ticker_map is not None:
         (root / "ticker.map").write_text(ticker_map)
     return root

@@ -69,6 +69,18 @@ def order_across_exports(rows, instants) -> List[int]:
     return order
 
 
+def instant_text(instant) -> str:
+    """A row's instant (`instant_of_line`: a UTC datetime, or Kraken's
+    (UTC second, fraction)) as its `instant` field: `YYYY-MM-DDTHH:MM:SS`,
+    and the fraction, nine digits, where the export states one; "" for
+    none. Text order is time order within one of the two forms."""
+    second, fraction = instant if isinstance(instant, tuple) else (instant, 0)
+    if second is None:
+        return ""
+    text = second.strftime("%Y-%m-%dT%H:%M:%S")
+    return f"{text}.{int(fraction * 10 ** 9):09d}" if fraction else text
+
+
 def same_coin_hint(a: str, b: str, qty_a: float, qty_b: float,
                    where: str) -> None:
     """A swap between two codes where one is the other plus a suffix
@@ -101,7 +113,7 @@ class RowIds:
     and books one: right for an identical row (two downloads pasted
     together), but a second row with DIFFERENT content was a trade
     dropped from the books with no message (2026-10-25 audit
-    robustness#4). `check` lets an identical repeat through and refuses
+    robustness#4). `check` tells an identical repeat (True) and refuses
     a different one, naming the file, both lines and the id (masked: its
     first 2 characters, the privacy rule for ids)."""
 
@@ -111,17 +123,17 @@ class RowIds:
         self._seen: dict = {}
 
     def check(self, row_id: str, line: int, content: tuple,
-              brief: str) -> None:
+              brief: str) -> bool:
         row_id = (row_id or '').strip()
         if not row_id:
-            return
+            return False
         prev = self._seen.get(row_id)
         if prev is None:
             self._seen[row_id] = (line, content, brief)
-            return
+            return False
         p_line, p_content, p_brief = prev
         if p_content == content:
-            return
+            return True
         raise ValueError(
             f"{self.label} lines {p_line} and {line}: {self.id_name} "
             f"{mask_id(row_id)} is on two rows with DIFFERENT content "

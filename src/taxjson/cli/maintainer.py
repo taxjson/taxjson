@@ -97,7 +97,7 @@ def _run_script(argv: List[str], env: Optional[Dict[str, str]] = None
 def cmd_promote(args: argparse.Namespace) -> None:
     """`tjs promote [TAG] [stable|beta]`: point a channel at a
     release — scripts/promote.sh in the development checkout: it commits
-    channels.json, lands it on main (scripts/land.sh) and pushes a
+    channels.json, lands it on main (house land) and pushes a
     fast-lane tag `channels-<UTC time>` on that commit, which asks the
     publisher to copy channels.json to the public repo. No new release
     tag, no rebuild (backlog TJ-0337). Without TAG: the release this

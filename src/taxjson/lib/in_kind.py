@@ -938,9 +938,58 @@ def taxable_leg_ids(moves: Iterable[Move]) -> set:
     return {m.taxable.ident() for m in moves if m.booked}
 
 
+def _stated_size(row: Dict[str, Any]) -> Dict[str, Any]:
+    """The contract size a row states, as its fields; {} when it states none."""
+    try:
+        m = float(row.get("multiplier") or 0.0)
+    except (TypeError, ValueError):
+        return {}
+    basis = str(row.get("contract_size_basis") or "")
+    if m <= 0 or basis == "assumed":
+        return {}
+    return {"multiplier": m, **({"contract_size_basis": basis} if basis else {})}
+
+
+def _plan_size(m: Move, reg: Optional[Leg], rows: Iterable[Dict[str, Any]]
+               ) -> Dict[str, Any]:
+    """The contract size of a plan row the books lack (`_plan_row`), as its fields: the
+    plan's own leg's, else the taxable leg's, as the taxable side's sale carries it. A
+    contract of 10 contributed to a plan outside the project counted as 100 shares, and
+    the loss was denied for good on all of them (backlog TJ-6497). {} when no leg states
+    one, and for a plan whose own rows of the contract state none: the rows of one
+    holding are read at one size."""
+    from taxjson.lib.option_symbols import is_option_symbol
+    if not is_option_symbol(m.taxable.symbol):
+        return {}
+    own = _stated_size(reg.row) if reg is not None else {}
+    if own:
+        return own
+    if reg is not None and any(
+            str(t.get("account") or "") == reg.account
+            and str(t.get("symbol") or "") in (m.key, reg.symbol) and not _stated_size(t)
+            for t in rows):
+        return {}
+    return _stated_size(m.taxable.row)
+
+
+def _books_splits(books: Sequence[Iterable[Dict[str, Any]]], keyf: Callable[[str], str]) -> Any:
+    """The splits and renames of `books` (the taxable accounts' first), each event once
+    on the day the engine applies it (`split_events_across_books`), by the moves' keys."""
+    from types import SimpleNamespace
+
+    from taxjson.lib.corporate_timeline import SplitTimeline, split_events_across_books
+    _drop, events = split_events_across_books(books)
+    out = [SimpleNamespace(
+        action="SPLIT", date=str(at.get("date") or "")[:10], quantity=kept.get("quantity"),
+        symbol=keyf(str(kept.get("symbol") or "")),
+        symbol_new=(keyf(str(kept["symbol_new"])) if kept.get("symbol_new") else ""))
+        for kept, _copies, at in events]
+    return SplitTimeline.from_transactions(sorted(out, key=lambda t: t.date))
+
+
 def mark_sheltered(rows: List[Dict[str, Any]], moves: Iterable[Move], *,
                    key: Optional[Callable[[str], str]] = None,
-                   currency: str = "") -> int:
+                   currency: str = "", taxable: Iterable[Dict[str, Any]] = ()) -> int:
     """The loss-rule context (the registered accounts' combined book):
     each booked contribution's plan acquisition becomes a PURCHASE
     (BUYSELL of IN_KIND_CONTRIBUTION_TYPE) — the plan's TRANSFER row
@@ -952,7 +1001,9 @@ def mark_sheltered(rows: List[Dict[str, Any]], moves: Iterable[Move], *,
     withdrawal from a plan outside the project, up to the units its
     earlier contributions added (backlog TJ-0828). Returns the
     number of rows changed or added. `currency`: the label of an added
-    row (the book's base currency; an added row carries no money)."""
+    row (the book's base currency; an added row carries no money).
+    `taxable`: the taxable accounts' rows, whose splits (with those of
+    `rows`) scale what a plan outside the project holds (TJ-6498)."""
     keyf = key or (lambda s: str(s or "").upper())
     n = 0
     taken = set()
@@ -986,11 +1037,11 @@ def mark_sheltered(rows: List[Dict[str, Any]], moves: Iterable[Move], *,
                 else:
                     rows.append(_plan_row(m, reg, +qty,
                                           IN_KIND_CONTRIBUTION_TYPE,
-                                          currency, seen))
+                                          currency, seen, _plan_size(m, reg, rows)))
                 n += 1
             elif hit is None and reg is not None:
                 rows.append(_plan_row(m, reg, -qty, IN_KIND_WITHDRAWAL_TYPE,
-                                      currency, seen))
+                                      currency, seen, _plan_size(m, reg, rows)))
                 n += 1
             elif hit is not None:
                 taken.add(hit)
@@ -1000,24 +1051,34 @@ def mark_sheltered(rows: List[Dict[str, Any]], moves: Iterable[Move], *,
     # TJ-0828: the loss was denied for good although the plan gave the
     # shares back before day 30). Never more than it holds: a plan
     # outside the project that never received them is not made short.
-    for m in sorted((m for m in moves if m.booked and m.kind == WITHDRAWAL
-                     and not m.registered_legs),
-                    key=lambda m: (m.date, m.key)):
+    # What it holds is in the withdrawal's units: a split or a rename
+    # since the contribution scaled the plan's shares as every other
+    # account's (backlog TJ-6498: 20 contributed, split 2 for 1 and all
+    # 40 withdrawn left 20 the plan does not hold, and a loss denied for
+    # good on them).
+    back = sorted((m for m in moves if m.booked and m.kind == WITHDRAWAL
+                   and not m.registered_legs),
+                  key=lambda m: (m.date, m.key))
+    splits = _books_splits((list(taxable), rows), keyf) if back else None
+    for m in back:
         acct = f"{m.plan or 'registered'}-outside"
-        held = 0.0
+        held, size = 0.0, {}
         for t in rows:
-            if (str(t.get("account") or "") != acct
-                    or keyf(str(t.get("symbol") or "")) != m.key
-                    or str(t.get("date") or "")[:10] > m.date):
+            sym, day = keyf(str(t.get("symbol") or "")), str(t.get("date") or "")[:10]
+            if (str(t.get("account") or "") != acct or day > m.date
+                    or not (sym == m.key or splits.identical(sym, day, m.key, m.date))):
                 continue
             try:
-                held += float(t.get("quantity") or 0.0)
+                q = float(t.get("quantity") or 0.0)
             except (TypeError, ValueError):
                 continue
+            held += q * splits.lineage_factor(sym, day, m.key, m.date)
+            # (contracts leave at the size they came in at, TJ-6497)
+            size = _stated_size(t)
         qty = min(m.quantity, held)
         if qty > _EPS:
             rows.append(_plan_row(m, None, -qty, IN_KIND_WITHDRAWAL_TYPE,
-                                  currency, seen))
+                                  currency, seen, size))
             n += 1
     return n
 
@@ -1038,7 +1099,7 @@ def _declared_day(m: Move, row: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _plan_row(m: Move, reg: Optional[Leg], qty: float, typ: str,
-              currency: str, seen: Dict[str, int]) -> Dict[str, Any]:
+              currency: str, seen: Dict[str, int], size: Dict[str, Any]) -> Dict[str, Any]:
     acct = reg.account if reg else f"{m.plan or 'registered'}-outside"
     # A declared contribution's plan side is on the line's date
     # (_declared_day, backlog TJ-0925).
@@ -1049,7 +1110,7 @@ def _plan_row(m: Move, reg: Optional[Leg], qty: float, typ: str,
             "date_settle": day, "time": "09:30:00", "symbol": m.key,
             "quantity": float(qty), "currency": currency or m.currency,
             "price": 0.0, "net_amount": 0.0, "fee": 0.0,
-            "account": acct,
+            "account": acct, **size,
             "description": _distinct(
                 f"in-kind {m.kind} {m.pair_text()} (the plan's side, for "
                 f"the loss rule)", (acct, day, float(qty)), seen)}

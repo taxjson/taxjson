@@ -51,7 +51,7 @@
 # channel forward to (`lane_gates`), before the commit and again before the
 # tag, so a release main names that no promote checked never reaches users
 # through it.
-# The commit reaches main through scripts/land.sh (a pull request, merged
+# The commit reaches main through house land (a pull request, merged
 # once its checks pass; the pre-push PII gate first). When it cannot land,
 # the promote commit is taken back off local main. Run again when the
 # channel already names the release: it makes the fast-lane tag unless
@@ -102,9 +102,11 @@ esac
 [ "$(git rev-parse --abbrev-ref HEAD)" = main ] || die "Promote from main."
 # The pre-push PII gate below must run: a checkout without it (or
 # without the scanner it calls) is refused before anything is changed.
-for f in scripts/hooks/pre-push scripts/check-pii.sh scripts/land.sh scripts/github-ci.sh; do
+for f in scripts/hooks/pre-push scripts/check-pii.sh scripts/hooks/land house.toml scripts/github-ci.sh; do
   [ -f "$f" ] || die "$f is missing from this checkout — the pre-push PII gate cannot run, so nothing is promoted."
 done
+command -v house >/dev/null 2>&1 \
+  || die "No house command on PATH: main is published through house land, the maintainer's shared command (docs/releasing.md, \"main takes pull requests only\") — nothing is promoted."
 [ -f channels.json ] || die "No channels.json in this checkout — pull main first."
 [ -z "$(git status --porcelain -- channels.json)" ] || die "channels.json has uncommitted changes."
 git fetch --tags --force --quiet origin || die "Could not fetch from origin — promoting pushes, so it needs the remote."
@@ -269,7 +271,7 @@ lane_guards() {
     done
     [ -z "$missing" ] || way="give main's channels.json a release for $missing"
     [ -z "$extra" ] || way="$way${way:+, and }take $extra out of main's channels.json (the public file names no $extra, and the fast lane copies no file that adds a channel)"
-    die "$2 names a release for $(channel_names "$1" | sed 's/ / and /; s/^$/no channel/'), and the public channels.json for $(channel_names "$PUBF" | sed 's/ / and /'): the publisher's fast lane copies only a file with exactly the public file's channels (its gate's channel_check), so the fast-lane tag would wait for good, never published — $3. To go on: $way, by hand (scripts/land.sh), then promote again."
+    die "$2 names a release for $(channel_names "$1" | sed 's/ / and /; s/^$/no channel/'), and the public channels.json for $(channel_names "$PUBF" | sed 's/ / and /'): the publisher's fast lane copies only a file with exactly the public file's channels (its gate's channel_check), so the fast-lane tag would wait for good, never published — $3. To go on: $way, by hand (house land), then promote again."
   fi
   tags="$(git ls-remote origin 'refs/tags/channels-*' | sed -n 's#^[0-9a-f]*[[:space:]]refs/tags/\(channels-[^^]*\)$#\1#p')" \
     || die "Could not list origin's fast-lane tags — $3."
@@ -517,7 +519,7 @@ lane_push() {   # lane_push NAME MESSAGE
 # forward to on the public repo (FROM: its channels.json once the publisher
 # has taken the tags waiting; NEW: the tag's): main can name a release no
 # promote checked (one landed before a check existed, a hand edit landed by
-# scripts/land.sh), and the fast-lane tag is what moves the public channel.
+# house land), and the fast-lane tag is what moves the public channel.
 # Passed over: a move back (a rollback, held to none of them); beta moving to
 # the release the public file names for stable (a beta that catches up with
 # stable, or is put back to it: stable's users have it); one this run checked
@@ -575,11 +577,11 @@ kit_tripwire() {
     if [ -n "$to" ] && { [ -z "$from" ] || older "$from" "$to"; }; then fwd="$fwd${fwd:+, }$k → $to"; fi
   done
   if [ -z "$fwd" ]; then
-    [ -n "$TRIP_WARNED" ] || echo "⚠ WARNING: the tripwire fired (kit_tripwire, TRIPWIRE_AFTER=$TRIPWIRE_AFTER in scripts/release-versions.sh): the public repo's $s commit (${h:0:9}) changed channels.json against the commit before it, so the publisher ran a publish kit older than kit-v15, whose release publish copies its tag's channels.json over a fast-lane move (B-019; backlog TJ-5666). This promote moves no channel forward on the public repo (a rollback), so it goes on, but a later release's publish could undo it the same way; a forward promote is refused until this is answered. Update the publisher's kit_ref to kit-v15 or later (the publish kit's kit update, its publisher step); then set TRIPWIRE_AFTER=$v in scripts/release-versions.sh, landed with scripts/land.sh." >&2
+    [ -n "$TRIP_WARNED" ] || echo "⚠ WARNING: the tripwire fired (kit_tripwire, TRIPWIRE_AFTER=$TRIPWIRE_AFTER in scripts/release-versions.sh): the public repo's $s commit (${h:0:9}) changed channels.json against the commit before it, so the publisher ran a publish kit older than kit-v15, whose release publish copies its tag's channels.json over a fast-lane move (B-019; backlog TJ-5666). This promote moves no channel forward on the public repo (a rollback), so it goes on, but a later release's publish could undo it the same way; a forward promote is refused until this is answered. Update the publisher's kit_ref to kit-v15 or later (the publish kit's kit update, its publisher step); then set TRIPWIRE_AFTER=$v in scripts/release-versions.sh, landed with house land." >&2
     TRIP_WARNED=1
     return 0
   fi
-  die "The public repo's $s commit (${h:0:9}) changed channels.json against the commit before it: the publisher ran a publish kit older than kit-v15, whose release publish copies its tag's channels.json over a fast-lane move (B-019; backlog TJ-5666), and this promote's move ($fwd) could be undone the same way — ${LEFT:-nothing changed}. Update the publisher's kit_ref to kit-v15 or later (the publish kit's kit update, its publisher step); then set TRIPWIRE_AFTER=$v in scripts/release-versions.sh, landed with scripts/land.sh, so this publish is read as answered, and promote again. (A rollback, which moves no channel forward, still goes on, with a warning.)"
+  die "The public repo's $s commit (${h:0:9}) changed channels.json against the commit before it: the publisher ran a publish kit older than kit-v15, whose release publish copies its tag's channels.json over a fast-lane move (B-019; backlog TJ-5666), and this promote's move ($fwd) could be undone the same way — ${LEFT:-nothing changed}. Update the publisher's kit_ref to kit-v15 or later (the publish kit's kit update, its publisher step); then set TRIPWIRE_AFTER=$v in scripts/release-versions.sh, landed with house land, so this publish is read as answered, and promote again. (A rollback, which moves no channel forward, still goes on, with a warning.)"
 }
 # lane_public NEW-TEXT: PUBC, the public main, fetched now, and the tripwire
 # read on it (kit_tripwire; NEW-TEXT: the channels.json the fast-lane tag will
@@ -876,17 +878,17 @@ undo_promote() {
   echo "✗ Could not take the promote commit back safely — HEAD is $(git rev-parse --short HEAD); drop it by hand (git reset --keep HEAD~1)." >&2
   return 1
 }
-# Published through scripts/land.sh, the one way main is published: the
+# Published through house land, the one way main is published: the
 # pre-push PII gate (commit messages and identities included, run through
 # bash whether or not this clone has the hook installed), then a pull
 # request merged once its checks pass, and local main brought to what
 # landed. Exit 3 is "still waiting": the pull request stays open.
-rc=0; bash scripts/land.sh || rc=$?
+rc=0; house land || rc=$?
 if [ "$rc" = 3 ]; then
   die "$CH → $TAG is waiting on its pull request (above). Once it merges: git pull --rebase, then scripts/promote.sh $TAG $CH again (it asks the publisher for it)."
 elif [ "$rc" != 0 ]; then
-  undo_promote && die "The promote did not land (scripts/land.sh, above: did main move on?) — the promote commit is taken back; nothing changed here or there. Pull, then run it again."
-  die "The promote did not land (scripts/land.sh, above)."
+  undo_promote && die "The promote did not land (house land, above: did main move on?) — the promote commit is taken back; nothing changed here or there. Pull, then run it again."
+  die "The promote did not land (house land, above)."
 fi
 # From here main has moved: a refusal says so.
 LEFT="the promote landed on main, but no fast-lane tag is made, so the public repo does not move yet"

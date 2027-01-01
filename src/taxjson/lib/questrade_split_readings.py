@@ -577,7 +577,8 @@ def write_findings(path: Any, found: Sequence[Dict[str, Any]]) -> None:
     from taxjson.lib.cli_diag import write_text_atomic
     path = Path(path)
     if not found:
-        path.unlink(missing_ok=True)
+        from taxjson.lib.records import remove_written
+        remove_written(path)
         return
     write_text_atomic(path, json.dumps({"kind": FINDINGS_KIND, "findings": list(found)},
                                        indent=1, sort_keys=True) + "\n")

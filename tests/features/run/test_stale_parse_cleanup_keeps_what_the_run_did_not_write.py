@@ -298,15 +298,15 @@ class TheStaleParseCleanup(unittest.TestCase):
                     self.assertIn(f"note: removed stale work/{n} (its input files "
                                   f"are gone)", out)
                 self.assertNotIn("named like a parse", out)
-                # (with no records at all, nothing says an older taxjson wrote
-                # the run summary, which no record vouches for, nor its rates
-                # file: both are moved aside and said, never removed, and the
-                # run writes its own: TJ-6194, TJ-6212)
-                kept = ["run_summary.json", "to_base.csv"] if case == "no records" else []
+                # (with no records at all, nothing vouches for the rates file:
+                # moved aside and said, and the run writes its own, TJ-6212; the
+                # run summary, which reads as one beside a run's reports, is
+                # taken as taxjson's: TJ-6240)
+                kept = ["to_base.csv"] if case == "no records" else []
                 self.assertEqual(sorted(p.name for p in (root / "work/kept").glob("*")), kept)
                 if kept:
-                    self.assertIn("note: moved work/to_base.csv (no record shows taxjson wrote "
-                                  "it) to work/kept/to_base.csv; this run writes its own", out)
+                    self.assertIn("note: moved work/to_base.csv to work/kept/to_base.csv (no "
+                                  "record shows taxjson wrote it); this run writes its own", out)
 
     def test_a_linked_work_folder_is_swept_as_work(self):
         # The review's m4: work/ a link to .w, the Kraken export removed.

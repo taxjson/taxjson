@@ -42,6 +42,18 @@
   "classification_status": "resolved",
   "classification_unknown_cost_symbols": [],
   "classification_unresolved_symbols": [],
+  "closes_not_counted": [
+    {
+      "account": "margin",
+      "action": "sell",
+      "also_opens": false,
+      "cost": null,
+      "date": "2024-04-01",
+      "open_close": "C",
+      "symbol": "OLDCO.US",
+      "units": 50.0
+    }
+  ],
   "country_decisions": [
     {
       "country": "USA",
@@ -150,8 +162,11 @@
   "max_total_cost_high": 90333.5,
   "max_total_cost_high_at_least": 90333.5,
   "max_total_cost_low": 90333.5,
+  "max_total_cost_stated": 90333.5,
+  "max_total_cost_with_closes": 90333.5,
   "max_total_date": "2024-05-02",
   "missing_history_applied": false,
+  "not_held_symbols": [],
   "over_threshold_as_counted": false,
   "properties": [
     {

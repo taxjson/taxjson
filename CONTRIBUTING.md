@@ -267,9 +267,9 @@ commit, mode, result and wall time, so "when was this last green?" has
 an answer.
 
 The suite runs in an empty HOME, offline, as on a GitHub runner: every
-test process gets a synthetic HOME with made-up exchange rates and
-`TAXJSON_OFFLINE=1` (`tests/_hermetic`), so a test never reads your rate
-cache or the network. A test of an online path injects its fetcher, or
+test process gets a synthetic HOME with made-up exchange rates,
+`TAXJSON_OFFLINE=1` and one time zone (`tests/_hermetic`), so a test never
+reads your rate cache, the network or your machine's zone. A test of an online path injects its fetcher, or
 clears `TAXJSON_OFFLINE` itself. GitHub's matrix jobs install no optional
 extras, and run the suite before they install the broker-fetch plugin
 (taxjson-fetch): a test that needs an extra skips without it, a test of
@@ -313,6 +313,9 @@ Every night `.github/workflows/nightly-mutation.yml` runs a part of this on the 
 runner (`scripts/nightly_mutation.py`; `--plan` says which): a sixth of the engine's mutants six
 nights a week, 30 mutants of one importer the seventh. The run's summary lists the survivors not
 seen before. An engine survivor new since that part's first night makes it red; it gates nothing.
+The list of those seen is kept in the Actions cache from one run to the next, and the summary says
+which run's it loaded. A run that finds no list (GitHub drops one nobody read for a week) fails and
+says so; to start a new one, run the workflow by hand with its `first` input ticked.
 
 `scripts/mutation_audit.py --yes` mutates the wash-relevant regions of
 the gains engines one operator at a time: the functions its `TARGET_FUNCS`

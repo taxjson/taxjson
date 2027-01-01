@@ -20,7 +20,8 @@ cycle).
 
 import json
 from pathlib import Path
-from typing import Any, Collection, Dict, FrozenSet, Iterable, Mapping, Optional
+from typing import (Any, Callable, Collection, Dict, FrozenSet, Iterable, Iterator, Mapping,
+                    Optional)
 
 from taxjson.lib.once import said_set
 from taxjson.lib.out import fit_table
@@ -211,6 +212,50 @@ def vouched_gains(cache: Path, name: str, served: Optional[Path]) -> Optional[Pa
         plain = Path(cache) / f"{name}{_PLAIN}"
         return plain if plain.is_file() else None
     return served
+
+
+# The rows of the run's table (pipeline/stage_table ROWS; held to it by
+# tests/test_stage_table.py) that write the other work/ files a filing
+# command or a view reads: the base books, a crypto account's too, the native
+# books, the parses, the registered accounts' merged book and the passes'
+# merged books.
+READ_ROWS = ("base", "crypto_base", "gains", "split", "wash", "raw", "raw_gains",
+             "crypto_filled", "sheltered", "blend_base", "tt", "parse")
+# What a run writes there beside its table's rows and they read too: the
+# captured warnings (what `tjs form-export` says the books miss is read from
+# them), in-kind moves, loss overrides, split findings, skipped accounts and
+# the cross-listings found.
+READ_NOTES = ("*.diag", "in_kind.json", "loss_overrides.json", "*_split_findings.state",
+              "skipped_accounts.json", "cross_listings.state")
+
+
+def replaced_files(cache: Path, said: Collection[str] = ()) -> "list[str]":
+    """The files in `cache` (work/) that the last run left and that are not
+    there as it left them, by its own records (lib/records `vouched`): other
+    bytes, or none. Those the readers read (READ_ROWS in the run's list, and
+    READ_NOTES, each with a record while it stands). A crypto account's base book put back from an older run
+    was read by `tjs t1135` and `tjs carryover` as this run's, its gains file
+    alone checked (TJ-6075). Left out: `said`, the names another problem
+    already gives, a file with no record of a run's (nothing to compare:
+    `written_replaced`), and a damaged book (its readers' errors say it,
+    TJ-0641)."""
+    from taxjson.lib.records import ABSENT, CHANGED, DEPS_DIR, vouched
+    cache = Path(cache)
+    names = {k[len("work/"):] for k, v in (last_listing(cache) or {}).items()
+             if k.startswith("work/") and v is not None and v["row"] in READ_ROWS}
+    names |= {p.name[:-len(".json")] for n in READ_NOTES
+              for p in (cache / DEPS_DIR).glob(f"{n}.json")}
+
+    def moved(name: str) -> bool:
+        p, got = cache / name, vouched(cache / name)
+        if got == ABSENT:
+            return (cache / DEPS_DIR / f"{name}.json").is_file()
+        try:
+            return got == CHANGED and (not name.endswith(".json")
+                                       or isinstance(json.loads(p.read_bytes()), dict))
+        except (OSError, ValueError):
+            return False
+    return sorted(n for n in names - set(said) if moved(n))
 
 
 def vouched_gains_files(cache: Path, account: Optional[str] = None,
@@ -445,56 +490,56 @@ def rates_replaced(cache: Path) -> bool:
 RATES_LATE_FIELD = "rates_late"
 
 
-def rates_late(cache: Path, settings: Any) -> Dict[str, Any]:
-    """{currency: {"to", "published", "day", "rows": [[row, account, year]]}}
-    (`day`: the day the source published the rate `published` holds, a
-    weekend's or a holiday's the day before's: lib/exchange_rates
-    `RateEnds.source`): each
-    row of a base book in `cache` (work/, `account_names`) converted from a
-    currency of work/to_base.csv (its `trade_currency`, a calendar key's too:
-    'CAD+USD') on a day (lib/exchange_rates `rate_date`, the converter's)
-    after the last day whose rate the file holds as the source's own
-    (`rate_ends`: today before the source publishes, a settlement date after
-    today), as "<day> <action> <symbol>", its book's account and the tax
-    year its figure lands in, read as the year filter of the gains reads
-    every row (lib/pipeline `in_year`): income by its income date (lib/
-    income_dating `IncomeRules.income_date`: a Canadian trust's distribution
-    by its record date, a US January RIC dividend on Dec 31), any other row
-    by the date of the project's basis (lib/country `settings_tax_date`:
-    Canada's settlement, the US's trade date); None when no year reads.
-    Such a row converted at the last published rate, a figure a later run
-    moves: the books are not clean for its year until a run's rates hold the
-    day's own (the owner's decision of 2026-12-23, TJ-6213). The rates file
-    and each book read as regular files; one that does not read gives no
-    row (other checks say it). The run's (pipeline/run
-    `_say_rates_after_published`, RATES_LATE_FIELD)."""
+# A field of the last run's list beside it: the rows of the books that run
+# built converted at a rate that stands in for the Bank of Canada's noon rate
+# (`rates_without_noon`), in the shape and for the readers RATES_LATE_FIELD
+# has (TJ-6525).
+RATES_NOT_NOON_FIELD = "rates_not_noon"
+
+
+def _rates_text(cache: Path) -> str:
+    """work/to_base.csv's text, read as a regular file ("" when it is none)."""
+    from taxjson.lib.records import OK, read_regular
+    got = read_regular(cache / RATES_FILE, keep=True)
+    try:
+        return got.data.decode("utf-8") if got.status == OK and got.data else ""
+    except ValueError:
+        return ""
+
+
+def _converted_rows(cache: Path, settings: Any
+                    ) -> "Iterator[tuple[str, str, list[Any]]]":
+    """(currency, day, [row, account, year]) of each row of a base book in
+    `cache` (work/, `account_names`) converted from another currency (its
+    `trade_currency`, a calendar key's too: 'CAD+USD'): the day whose rate
+    converts it (lib/exchange_rates `rate_date`, the converter's), the row as
+    "<day> <action> <symbol>", its book's account and the tax year its figure
+    lands in, read as the year filter of the gains reads every row (lib/
+    pipeline `in_year`): income by its income date (lib/income_dating
+    `IncomeRules.income_date`: a Canadian trust's distribution by its record
+    date, a US January RIC dividend on Dec 31), any other row by the date of
+    the project's basis (lib/country `settings_tax_date`: Canada's
+    settlement, the US's trade date); None when no year reads. Each book read
+    as a regular file; one that does not read gives no row (other checks say
+    it)."""
     from taxjson.lib.country import settings_tax_date
-    from taxjson.lib.exchange_rates import PAID_DATE_ACTIONS, rate_date, rate_ends
+    from taxjson.lib.exchange_rates import PAID_DATE_ACTIONS, rate_date
     from taxjson.lib.income_dating import IncomeRules
     from taxjson.lib.records import OK, read_regular
-    cache = Path(cache)
     key = "date_settle" if settings_tax_date(settings) == "settle" else "date"
     try:
         income_date: Any = IncomeRules.from_settings(settings).income_date
     except ValueError:
         income_date = None          # (no year reads: in every year's scope)
 
-    def doc_of(p: Path) -> str:
-        got = read_regular(p, keep=True)
-        try:
-            return got.data.decode("utf-8") if got.status == OK and got.data else ""
-        except ValueError:
-            return ""
-
     def year(tx: Dict[str, Any]) -> Optional[int]:
         d = str((income_date(tx) if income_date else "") if tx.get("action") in PAID_DATE_ACTIONS
                 else tx.get(key) or tx.get("date") or "")
         return int(d[:4]) if d[:4].isdigit() else None
-    ends = {c: e for c, e in rate_ends(doc_of(cache / RATES_FILE)).items() if e.published}
-    found: Dict[str, Any] = {}
-    for a in account_names(cache, ("_base.json",)) if ends else []:
+    for a in account_names(cache, ("_base.json",)):
+        got = read_regular(cache / f"{a}_base.json", keep=True)
         try:
-            doc = json.loads(doc_of(cache / f"{a}_base.json") or "{}")
+            doc = json.loads(got.data.decode("utf-8") if got.status == OK and got.data else "{}")
         except (ValueError, RecursionError):
             doc = {}
         txs = doc.get("transactions") if isinstance(doc, dict) else None
@@ -503,12 +548,69 @@ def rates_late(cache: Path, settings: Any) -> Dict[str, Any]:
                 continue
             day, own = rate_date(tx)[:10], str(tx.get("currency") or "").upper()
             for cur in {k.strip() for k in str(tx.get("trade_currency") or "").upper().split("+")}:
-                end = ends.get(cur)
-                if end is not None and cur != own and day > str(end.published):
-                    found.setdefault(cur, {"to": end.to_curr, "published": str(end.published),
-                                           "day": str(end.source or end.published),
-                                           "rows": []})["rows"].append(
-                        [f"{day} {tx.get('action')} {tx.get('symbol')}", a, year(tx)])
+                if cur and cur != own:
+                    yield cur, day, [f"{day} {tx.get('action')} {tx.get('symbol')}", a, year(tx)]
+
+
+def rates_late(cache: Path, settings: Any) -> Dict[str, Any]:
+    """{currency: {"to", "published", "day", "rows": [[row, account, year]]}}
+    (`day`: the day the source published the rate `published` holds, a
+    weekend's or a holiday's the day before's: lib/exchange_rates
+    `RateEnds.source`): each converted row of the books (`_converted_rows`)
+    whose day is after the last day whose rate work/to_base.csv holds as the
+    source's own (`rate_ends`: today before the source publishes, a
+    settlement date after today).
+    Such a row converted at the last published rate, a figure a later run
+    moves: the books are not clean for its year until a run's rates hold the
+    day's own (the owner's decision of 2026-12-23, TJ-6213). The run's
+    (pipeline/run `_say_rates_after_published`, RATES_LATE_FIELD)."""
+    from taxjson.lib.exchange_rates import rate_ends
+    cache = Path(cache)
+    ends = {c: e for c, e in rate_ends(_rates_text(cache)).items() if e.published}
+    found: Dict[str, Any] = {}
+    for cur, day, row in _converted_rows(cache, settings) if ends else ():
+        end = ends.get(cur)
+        if end is not None and day > str(end.published):
+            found.setdefault(cur, {"to": end.to_curr, "published": str(end.published),
+                                   "day": str(end.source or end.published),
+                                   "rows": []})["rows"].append(row)
+    for v in found.values():
+        v["rows"].sort(key=lambda r: (r[0], r[1]))
+    return found
+
+
+def rates_not_noon(cache: Path, settings: Any) -> Dict[str, Any]:
+    """{currency: {"to", "rows": [[row, account, year]]}}: each converted row
+    of the books (`_converted_rows`) whose rate in work/to_base.csv (the
+    day's, or the latest of the RATE_LOOKBACK_DAYS before it, the
+    converter's look-back) stands in for the Bank of Canada's noon rate
+    (lib/exchange_rates FOR_NOON): the download of the noon series failed, or
+    the run was offline with none cached. The figure is another source's
+    until a run has the noon rates, and moves then with no change to the
+    inputs: the books are not clean for its year and the ones after (the
+    owner's decision of 2026-12-29, TJ-6525). The run's (pipeline/run
+    `_say_rates_not_noon`, RATES_NOT_NOON_FIELD)."""
+    from datetime import date, timedelta
+    from taxjson.lib.base_rates import RATE_LOOKBACK_DAYS
+    from taxjson.lib.rate_cache import noon_days
+    cache = Path(cache)
+    days, to = noon_days(_rates_text(cache))
+    found: Dict[str, Any] = {}
+    if not any(any(d.values()) for d in days.values()):
+        return found
+
+    def stands_in(cur: str, day: str) -> bool:
+        try:
+            on = date.fromisoformat(day)
+        except ValueError:
+            return False
+        of = days.get(cur) or {}
+        used = next((d for k in range(RATE_LOOKBACK_DAYS + 1)
+                     if (d := (on - timedelta(days=k)).isoformat()) in of), None)
+        return used is not None and of[used]
+    for cur, day, row in _converted_rows(cache, settings):
+        if stands_in(cur, day):
+            found.setdefault(cur, {"to": to[cur], "rows": []})["rows"].append(row)
     for v in found.values():
         v["rows"].sort(key=lambda r: (r[0], r[1]))
     return found
@@ -549,33 +651,63 @@ def rates_after_published(cache: Path, settings: Any, *, later: bool = False,
     reads them; `of_sheltered`: only theirs, of any year, which the run says
     and nothing refuses (TJ-6213, as lib/readiness says a sheltered account's
     unapplied row, TJ-6125)."""
+    return [(cur, v["to"], v["published"], rows, v.get("day") or v["published"])
+            for cur, v, rows in _scoped_rows(cache, settings, RATES_LATE_FIELD, rates_late, late,
+                                             later=later, sheltered=sheltered,
+                                             of_sheltered=of_sheltered)]
+
+
+def rates_without_noon(cache: Path, settings: Any, *, later: bool = False,
+                       found: Optional[Dict[str, Any]] = None,
+                       sheltered: Collection[str] = (), of_sheltered: bool = False
+                       ) -> "list[tuple[str, str, list[str]]]":
+    """[(currency, the currency it converts to, the rows converted at a rate
+    that stands in for the Bank's noon rate)] (`rates_not_noon`; `found`: the
+    run's own, before it writes it), kept, scoped to the project's year and
+    split from the sheltered accounts' as `rates_after_published` does: kind
+    `rates-not-noon` (lib/checklist `gains_problems`, TJ-6525)."""
+    return [(cur, v["to"], rows)
+            for cur, v, rows in _scoped_rows(cache, settings, RATES_NOT_NOON_FIELD, rates_not_noon,
+                                             found, later=later, sheltered=sheltered,
+                                             of_sheltered=of_sheltered)]
+
+
+def _scoped_rows(cache: Path, settings: Any, field: str,
+                 read: "Callable[[Path, Any], Dict[str, Any]]", found: Optional[Dict[str, Any]],
+                 *, later: bool, sheltered: Collection[str], of_sheltered: bool
+                 ) -> "list[tuple[str, Dict[str, Any], list[str]]]":
+    """`rates_after_published`' and `rates_without_noon`'s reading of a run's
+    verdict: (currency, its entry, the rows asked for), a currency with none
+    left out. `field` of the last run's list, or the books read again
+    (`read`) where it is of another shape."""
     from taxjson.project.settings import as_settings
     cache, settings = Path(cache), as_settings(settings)
-    year, stored = settings.year, late is None
-    if late is None:
-        late = _run_doc(cache).get(RATES_LATE_FIELD) or {}
-        if not _late_shape(late):
-            late, stored = rates_late(cache, settings), False
+    year, stored = settings.year, found is None
+    if found is None:
+        found = _run_doc(cache).get(field) or {}
+        if not _late_shape(found, field == RATES_LATE_FIELD):
+            found, stored = read(cache, settings), False
 
     def scoped(y: Optional[int]) -> bool:
         if year is None:
             return not later
         return (y is not None and y > year) if later else (y is None or y <= year)
     out = []
-    for cur, v in sorted(late.items()):
+    for cur, v in sorted(found.items()):
         rows = [f"{r} ({a})" for r, a, y in v["rows"]
                 if ((a in sheltered) if of_sheltered else (a not in sheltered and scoped(y)))
                 and (not stored or (cache / f"{a}_base.json").exists())]
         if rows:
-            out.append((cur, v["to"], v["published"], rows, v.get("day") or v["published"]))
+            out.append((cur, v, rows))
     return out
 
 
-def _late_shape(late: Any) -> bool:
-    """`late` is RATES_LATE_FIELD as `rates_late` makes it."""
+def _late_shape(late: Any, dated: bool = True) -> bool:
+    """`late` is RATES_LATE_FIELD as `rates_late` makes it (`dated`), or
+    RATES_NOT_NOON_FIELD as `rates_not_noon` does."""
     return isinstance(late, dict) and all(
         isinstance(c, str) and isinstance(v, dict) and isinstance(v.get("to"), str)
-        and isinstance(v.get("published"), str) and isinstance(v.get("rows"), list)
+        and (isinstance(v.get("published"), str) or not dated) and isinstance(v.get("rows"), list)
         and isinstance(v.get("day", ""), str)
         and all(isinstance(r, list) and len(r) == 3 and isinstance(r[0], str)
                 and isinstance(r[1], str) and (r[2] is None or type(r[2]) is int)
@@ -600,6 +732,21 @@ def rates_after_published_text(cur: str, to: str, end: str, rows: "list[str]",
     rate = (f"the last published {cur}->{to} rate, converted at it" if day in (None, end)
             else f"converted at the last published {cur}->{to} rate, {day}'s")
     return (f"{n} row{'' if n == 1 else 's'} dated after {end}, {rate}"
+            + ("" if later_than is None else f" (not {later_than}'s)")
+            + (" (sheltered: in no filed figure)" if sheltered else ""))
+
+
+def rates_not_noon_text(cur: str, to: str, rows: "list[str]", *,
+                        later_than: Optional[int] = None, sheltered: bool = False) -> str:
+    """The one line of `rates_without_noon`'s finding for a currency, said
+    where `rates_after_published_text`'s is (kind `rates-not-noon`): the cause
+    first (a narrow terminal cuts the end), then the days of the rows, the
+    first three when they are more."""
+    n, days = len(rows), sorted({r[:10] for r in rows})
+    said = ", ".join(days[:3]) + (f" and {len(days) - 3} more day"
+                                  + ("" if len(days) == 4 else "s") if len(days) > 3 else "")
+    return (f"Bank of Canada noon rate missing: {n} {cur}->{to} row{'' if n == 1 else 's'} "
+            f"converted at another rate, dated {said}"
             + ("" if later_than is None else f" (not {later_than}'s)")
             + (" (sheltered: in no filed figure)" if sheltered else ""))
 

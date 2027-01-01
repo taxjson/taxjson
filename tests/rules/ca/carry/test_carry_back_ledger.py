@@ -19,7 +19,7 @@ from tax_rules import rule
 from taxjson.rules import ids as R
 
 from taxjson.project.settings import Settings
-from _support.years_carryover_ledger import _TOML, _CLAIM, _cli, _GAIN_2022
+from _support.years_carryover_ledger import _TOML, _CLAIM, _cli, _close_2022, _GAIN_2022
 from _support.cli_captured_runs import handed, printed
 
 
@@ -73,6 +73,10 @@ class _Project(unittest.TestCase):
     TRADES = {"margin": _TRADES}
     TOML = _TOML + _CLAIM
     YEAR = 2023
+    # 2022's return is on file and applied nothing to its gain, so the ledger
+    # doesn't ask what met `_CLAIM` (TJ-6557). None where the test's own books
+    # of 2022 and before must reach the fold: the lock's closing replaces them.
+    LOCKED_2022 = True
 
     def setUp(self):
         td = tempfile.TemporaryDirectory()
@@ -84,6 +88,8 @@ class _Project(unittest.TestCase):
         self.y = self.top / str(self.YEAR)
         self.y.mkdir()
         (self.y / "taxjson.toml").write_text(self.TOML)
+        if self.LOCKED_2022 and self.YEAR == 2023 and "claimed" in self.TOML:
+            _close_2022(self.y)
         self.broken = self.engine("broken", _BROKEN_LEDGER)
         self.ok(_cli(self.y, "run", "--no-input"))
 
@@ -381,6 +387,7 @@ class TestAMissingBook(_Project):
     landed on the wrong year's loss. The book's loss covers the claim: 0.00
     carried back with it, 40.00 without. It exits 2 now (owner's ruling,
     TJ-5617), as the estimate refuses."""
+    LOCKED_2022 = False
     TRADES = {"a": ("BUYSELL 2022-02-01 09:30:00 ZZQA.TO 10 CAD 50.00 -500.00 0.00\n"
                     "BUYSELL 2022-08-01 09:30:00 ZZQA.TO -10 CAD 60.00 600.00 0.00\n"
                     "BUYSELL 2023-02-01 09:30:00 ZZQC.TO 10 CAD 50.00 -500.00 0.00\n"
@@ -462,7 +469,8 @@ class TestHandoffWithAFailedLedger(_Project):
         "BUYSELL 2024-08-01 09:30:00 ZZQE.TO -10 CAD 10.00 100.00 0.00\n")}
     YEAR = 2024
     TOML = (_TOML.replace("year = 2023", "year = 2024")
-            + '\n[carryover]\nclaimed = { 2023 = 40.00 }\n')
+            + '\n[carryover]\nclaimed = { 2023 = 40.00 }\n'
+            + "carried_back = { 2024 = 40.00, earlier = { 2023 = 0 } }\n")
 
     def setUp(self):
         super().setUp()
@@ -663,12 +671,15 @@ class TestJunkReachesNoLock(_Project):
 
 _UNKNOWN_SALE = ('OPENING 2020-12-31 ZZQE.TO 50 cost=unknown reason="synthetic"\n'
                  "BUYSELL %s 09:30:00 ZZQE.TO -50 CAD 2.00 100.00 0.00\n")
-# What a lock records of a split locked past that sale in 2021: its year, the
-# sale by date, symbol and account, and the claimed year whose part carried
-# back its result can move, for the next handoff (TJ-1487).
+# What a lock records of a split locked past that sale in 2021: its year and the
+# sale by date, symbol and account, for the next handoff (TJ-1487). No claimed
+# year: `_MET_BY_2023` says who met the claim, and no result of 2021 moves that.
 _LOCKED_2021 = {"years": [2021], "sales": [
-    {"date": "2021-03-01", "symbol": "ZZQE.TO", "account": "margin"}],
-    "claims": {"2022": [2021]}}
+    {"date": "2021-03-01", "symbol": "ZZQE.TO", "account": "margin"}]}
+
+
+# The answer to what met the claim (TJ-6557): this year's T1A, not an older loss.
+_MET_BY_2023 = "carried_back = { 2023 = 40.00, earlier = { 2022 = 0 } }\n"
 
 
 class TestAnIncompleteLedger(_Project):
@@ -678,6 +689,7 @@ class TestAnIncompleteLedger(_Project):
     and says so, so the figures stay; close-year stops, and --force is the way
     past it because the state can be settled."""
     TRADES = {"margin": _GAIN_2022 + _TRADES + _UNKNOWN_SALE % "2021-03-01"}
+    LOCKED_2022, TOML = False, _TOML + _CLAIM + _MET_BY_2023
 
     @rule(R.CA_CARRY_03)
     def test_estimate_json_keeps_the_figures_and_marks_them(self):
@@ -1021,6 +1033,7 @@ class TestAFiledLockInTheEstimate(_Filed):
 
 class TestAFiledNetOverAnEarlierYearsSale(_Filed):
     """TJ-1474's other side: an earlier year's result can still move the fold."""
+    LOCKED_2022, TOML = False, _TOML + _CLAIM + _MET_BY_2023
     TRADES = {"margin": _GAIN_2022 + _TRADES + _UNKNOWN_SALE % "2021-03-01"}
 
     @rule(R.CA_CARRY_03)
@@ -1094,6 +1107,7 @@ class TestAGainYearCanCarryBack(unittest.TestCase):
             y = top / "proj"
             y.mkdir()
             (y / "taxjson.toml").write_text(_TOML)
+            _close_2022(y)
             for args in (("run", "--no-input"), ("close-year", "--yes")):
                 r = _cli(y, *args)
                 self.assertEqual(r.returncode, 0, r.stderr[-2000:])
@@ -1281,6 +1295,7 @@ class TestLeftOutSalesThatAreNotSales(_Project):
 
 class TestAnAcceptedSplit(_Project):
     """TJ-1460, TJ-1461, TJ-1463, TJ-1464, TJ-1465, the owner's decisions."""
+    LOCKED_2022, TOML = False, _TOML + _CLAIM + _MET_BY_2023
     TRADES = {"margin": _GAIN_2022 + _TRADES + _UNKNOWN_SALE % "2021-03-01"}
 
     def _terminal(self, answer):
@@ -1387,6 +1402,7 @@ class TestAnAcceptedSplit(_Project):
 
 class TestTheLinesFitTheWidth(_Project):
     """TJ-1466: a pipe's 120 columns."""
+    LOCKED_2022, TOML = False, _TOML + _CLAIM + _MET_BY_2023
     TRADES = {"margin": _GAIN_2022 + _TRADES + "".join(
         _UNKNOWN_SALE.replace("ZZQE", f"ZZQ{c}").replace("2020-12-31", "2012-12-31")
         % f"{y}-03-01" for c, y in zip("CDEFGHIJ", range(2013, 2021)))}

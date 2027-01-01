@@ -3,12 +3,12 @@ from __future__ import annotations
 
 from typing import Any, Dict, Tuple
 
-from taxjson.lib.row_types import (OPENING_TYPE, REORG_356_TYPE, SPINOFF_355_TYPE,
-    TRANSFER_BOOK_VALUE_TYPE, TRANSFER_CUSTODY_TYPE, is_stock_dividend)
+from taxjson.lib.row_types import (CUSTODY_TYPES, OPENING_TYPE, REORG_356_TYPE, SPINOFF_355_TYPE,
+    TRANSFER_BOOK_VALUE_TYPE, is_stock_dividend)
 from taxjson.lib.unbacked_close import CloseWalk
 from taxjson.lib.futures_prefixes import FUTURES_PREFIXES
 
-_CARRIED_TYPES = (OPENING_TYPE, TRANSFER_BOOK_VALUE_TYPE, TRANSFER_CUSTODY_TYPE,
+_CARRIED_TYPES = (OPENING_TYPE, TRANSFER_BOOK_VALUE_TYPE, *CUSTODY_TYPES,
                   SPINOFF_355_TYPE, REORG_356_TYPE)
 
 

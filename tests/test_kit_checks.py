@@ -90,19 +90,12 @@ class TestScriptAndWorkflow(unittest.TestCase):
 
     def test_the_workflow_runs_it_on_the_dev_repo_only(self):
         wf = WORKFLOW.read_text()
-        self.assertRegex(wf, r"\nname: kit-checks\n")        # land.sh waits for it by this name
+        self.assertRegex(wf, r"\nname: kit-checks\n")        # house land's checks show it by this name
         self.assertIn("\non:\n  pull_request:", wf)
         self.assertIn("\n    if: github.event.repository.private\n", wf)
         self.assertIn("\n    runs-on: taxjson-dev", wf)
         self.assertIn("\n      - run: python3 -I scripts/kit_checks.py\n", wf)
         self.assertNotIn("${{", wf)
-
-    def test_land_waits_for_a_workflow_whose_run_has_not_started(self):
-        land = (REPO / "scripts" / "land.sh").read_text()
-        self.assertIn("expected() {", land)
-        self.assertIn("/^  pull_request:/", land)
-        self.assertIn("paths(-ignore)?:", land)       # a filtered workflow is not waited for
-
 
 if __name__ == "__main__":
     unittest.main()

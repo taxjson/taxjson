@@ -11,16 +11,18 @@ two .tt files share named only the rows whose ids still agreed. Two .tt
 files are separate records, both booked (docs/settings.md "Duplicate rows
 across files"); now a line of one file that is a row of the other as the
 older writer wrote it (its id with the line's one date as both dates) is
-named too, and the older file when every line of it is in the newer: its
-rows, and its other lines (a RENAME, a cash line), which the line names to
-copy over first; otherwise it says to delete the doubled rows' lines alone.
+named too, and the older file when every row of it is in the newer: its
+other lines (a RENAME, a cash line) named to copy over first; otherwise it
+says to delete the doubled rows' lines alone. With no other line to copy the
+file only repeats the newer: refused, not booked (TJ-6282;
+test_a_tt_file_that_only_repeats_another.py).
 All data synthetic.
 """
 import tempfile
 import unittest
 from pathlib import Path
 
-from taxjson.bin.taxjson_sort import plan_dedup, tt_files_of
+from taxjson.bin.taxjson_sort import plan_dedup, repeated_tt_files, tt_files_of
 from taxjson.lib.tt_format import tt_to_json
 from _style import CapturedWidth
 
@@ -54,9 +56,9 @@ def _rows(**files):
     return _converted(files)[0]
 
 
-def _converted(files):
-    """The rows of each .tt file, and `plan_dedup` over them with the
-    files' lines (`tt_files_of`, read while the files are there)."""
+def _converted(files, plan_of=plan_dedup):
+    """The rows of each .tt file, and `plan_of` over them with the files'
+    lines (`tt_files_of`, read while the files are there)."""
     out, metas = [], []
     with tempfile.TemporaryDirectory() as tmp:
         for name, text in sorted(files.items()):
@@ -65,12 +67,17 @@ def _converted(files):
             doc = tt_to_json(p, "margin", True)
             out += [dict(t, source=name) for t in doc["transactions"]]
             metas.append(doc["metadata"])
-        plan = plan_dedup(out, tt_files=tt_files_of(metas))
+        plan = plan_of(out, tt_files=tt_files_of(metas))
     return out, plan
 
 
 def _plan(**files):
     return _converted(files)[1]
+
+
+def _refused(**files):
+    """What a run refuses of these files."""
+    return _converted(files, repeated_tt_files)[1]
 
 
 RENAME = "RENAME 2025-07-02 ZZQ.TO ZZR.TO\n"
@@ -81,17 +88,14 @@ class TestTheOlderFileIsNamed(unittest.TestCase):
 
     def test_every_doubled_row_is_named_and_the_older_file(self):
         plan = _plan(**{"book_new.tt": NEW, "book_old.tt": OLD})
-        self.assertEqual(len(plan.keep), 8)          # both booked, as before
+        self.assertEqual(len(plan.keep), 8)          # (a sort of rows alone books both)
         said = [a for a in plan.attention if "taxjson-convert-tt" in a]
         self.assertEqual(len(said), 1, plan.attention)
         for part in ("dedup: 3 line(s) of book_old.tt (2025-03-05 BUYSELL ZZQ.TO 100; "
                      "2025-06-04 BUYSELL ZZQ.TO -40; 2025-12-31 INTEREST CASH 0) are rows of "
                      "book_new.tt as taxjson-convert-tt wrote them before a row's second date "
                      "was written on its line (`settled=` / `traded=`)",
-                     "both copies are booked: each of those rows twice",
-                     "Every line of book_old.tt is a row of book_new.tt: if each is one trade "
-                     "written in both files, delete book_old.tt, "
-                     "the older conversion."):
+                     "both copies are booked: each of those rows twice"):
             self.assertIn(part, said[0])
         # The dividend, alike in both, keeps its own line.
         same = [a for a in plan.attention if "identical line(s)" in a]
@@ -126,7 +130,8 @@ class TestTheOlderFileIsNamed(unittest.TestCase):
         said = [a for a in plan.attention if "taxjson-convert-tt" in a]
         self.assertEqual(len(said), 1)
         self.assertIn("2 line(s) of b.tt", said[0])
-        self.assertIn("Every line of b.tt is a row of a.tt", said[0])
+        (why,) = _refused(**{"a.tt": fill * 2, "b.tt": old_fill * 2})
+        self.assertIn("/b.tt only repeats inputs/margin/a.tt", why)
 
 
 class TestTheOlderFilesOtherLines(unittest.TestCase):
@@ -138,12 +143,19 @@ class TestTheOlderFilesOtherLines(unittest.TestCase):
             with self.subTest(extra.split()[0]):
                 plan = _plan(**{"book_new.tt": NEW, "book_old.tt": OLD + extra})
                 (said,) = [a for a in plan.attention if "taxjson-convert-tt" in a]
-                self.assertNotIn("Every line of", said)
+                self.assertEqual(_refused(**{"book_new.tt": NEW, "book_old.tt": OLD + extra}), [])
                 self.assertIn(f"Every row of book_old.tt is a row of book_new.tt, and 1 other "
                               f"line(s) of book_old.tt are not in book_new.tt (book_old.tt:5 "
                               f"`{extra.strip()}`): if each row is one trade written in both files, "
                               f"copy those lines to book_new.tt, then delete "
                               f"book_old.tt, the older conversion.", said)
+
+    def test_a_line_written_twice_there_and_once_here(self):
+        # Two moves in kind alike: the newer file has one of them.
+        move = "INKIND 2025-06-10 ZZQ.TO -5 CAD 9.00 plan=tfsa\n"
+        plan = _plan(**{"book_new.tt": NEW + move, "book_old.tt": OLD + move * 2})
+        (said,) = [a for a in plan.attention if "taxjson-convert-tt" in a]
+        self.assertIn(f"1 other line(s) of book_old.tt are not in book_new.tt (book_old.tt:6 `{move.strip()}`)", said)
 
     def test_every_line_to_copy_is_named(self):
         # Five: the first three with their words, the rest by line number.
@@ -156,23 +168,21 @@ class TestTheOlderFilesOtherLines(unittest.TestCase):
                       "`CASHBAL 2025-06-30 USD 400`; and book_old.tt:8-9): if each row", said)
 
     def test_a_line_the_newer_file_holds_too_needs_no_copy(self):
-        plan = _plan(**{"book_new.tt": NEW + RENAME, "book_old.tt": OLD + "  " + RENAME})
-        (said,) = [a for a in plan.attention if "taxjson-convert-tt" in a]
-        self.assertIn("Every line of book_old.tt is a row of book_new.tt: if each is one trade "
-                      "written in both files, delete book_old.tt, the older conversion.", said)
+        (said,) = _refused(**{"book_new.tt": NEW + RENAME, "book_old.tt": OLD + "  " + RENAME})
+        self.assertIn("book_old.tt only repeats inputs/margin/book_new.tt: delete "
+                      "inputs/margin/book_old.tt, then tjs run. All its 5 lines are there too", said)
 
     def test_comments_and_blank_lines_are_no_lines_to_copy(self):
-        plan = _plan(**{"book_new.tt": NEW, "book_old.tt": "# converted\n\n" + OLD})
-        (said,) = [a for a in plan.attention if "taxjson-convert-tt" in a]
-        self.assertIn("Every line of book_old.tt is a row of book_new.tt", said)
+        (said,) = _refused(**{"book_new.tt": NEW, "book_old.tt": "# converted\n\n" + OLD})
+        self.assertIn("book_old.tt only repeats inputs/margin/book_new.tt", said)
 
     def test_two_copies_of_the_older_file_are_each_named(self):
-        plan = _plan(**{"book_new.tt": NEW, "book_old.tt": OLD, "book_old2.tt": OLD})
-        said = sorted(a for a in plan.attention if "taxjson-convert-tt" in a)
+        said = sorted(_refused(**{"book_new.tt": NEW, "book_old.tt": OLD, "book_old2.tt": OLD}))
         self.assertEqual(len(said), 2, said)
         for name, line in zip(("book_old.tt", "book_old2.tt"), said):
-            self.assertIn(f"Every line of {name} is a row of book_new.tt: if each is one trade "
-                          f"written in both files, delete {name}", line)
+            self.assertIn(f"inputs/margin/{name} only repeats inputs/margin/book_new.tt: delete "
+                          f"inputs/margin/{name}", line)
+            self.assertIn("as taxjson-convert-tt wrote them before a row's second date", line)
 
     def test_without_the_files_lines_the_rows_lines_alone(self):
         # (the files' lines not given: a stand-alone sort of rows alone)
@@ -207,10 +217,10 @@ class TestWhatIsNotNamed(unittest.TestCase):
 
 
 class TestTheRunSaysIt(unittest.TestCase):
-    """`tjs run` on an account folder holding both files: the ATTENTION on
-    its console; the rows booked twice, as two .tt files' rows are."""
+    """`tjs run` on an account folder holding both files: it stops and names
+    the older one; with a line of its own, the ATTENTION on its console."""
 
-    def test_the_console_names_the_older_file(self):
+    def test_the_run_stops_and_names_the_older_file(self):
         import os
         from _support.cli_inproc import inproc
         from _support.suite_projects import accounts_files_project
@@ -220,11 +230,9 @@ class TestTheRunSaysIt(unittest.TestCase):
             root = accounts_files_project(Path(tmp), files={"margin/book_new.tt": NEW,
                                                             "margin/book_old.tt": OLD})
             code, out, err = inproc(root, "run", "--no-input")
-        self.assertEqual(code, 0, out[-1000:] + err[-1000:])
-        said = [ln for ln in (out + err).splitlines() if "taxjson-convert-tt" in ln]
-        self.assertTrue(said, out[-2000:] + err[-2000:])
-        self.assertIn("ATTENTION", said[0])
-        self.assertIn("delete book_old.tt, the older conversion", out + err)
+        self.assertEqual(code, 1, out[-1000:] + err[-1000:])
+        self.assertIn("inputs/margin/book_old.tt only repeats inputs/margin/book_new.tt: delete "
+                      "inputs/margin/book_old.tt, then tjs run", " ".join((out + err).split()))
 
     def test_the_console_names_a_rename_line_to_copy(self):
         import os
@@ -239,7 +247,7 @@ class TestTheRunSaysIt(unittest.TestCase):
         self.assertEqual(code, 0, out[-1000:] + err[-1000:])
         text = " ".join((out + err).split())
         self.assertIn("copy those lines to book_new.tt, then delete book_old.tt", text)
-        self.assertNotIn("Every line of book_old.tt", text)
+        self.assertNotIn("only repeats", text)
 
 
 if __name__ == "__main__":

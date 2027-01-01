@@ -37,7 +37,7 @@ from taxjson.lib.row_types import is_stock_dividend
 from taxjson.lib.country import add_country_argument
 from taxjson.lib.corporate_timeline import (SplitTimeline, radar_priority,
                                             account_tie, dedupe_split_events,
-                                            split_seen)
+                                            same_day_handovers, split_seen)
 from taxjson.lib.price_chain import is_crypto_symbol
 from taxjson.lib.ticker_map import is_option_ticker
 from taxjson.model.result import GainRow, gain_before_denial
@@ -45,6 +45,7 @@ from taxjson.model import money as M
 from taxjson.lib import out as _out
 from taxjson.lib.json_contract import Said, said_by, with_said
 from taxjson.lib.json_out import SORTED, json_out
+from taxjson.lib.shares_sent_on import Elsewhere, units_after_transfers
 from taxjson.lib.wash_scope import (advisory_lines, advisory_parts,
                                     scope_lines, scope_more,
                                     scope_note)
@@ -785,7 +786,7 @@ def _prepare_books(transactions: list, args: argparse.Namespace, us_mode: bool,
     # book-value ACB swings that inflated loss estimates (or erased
     # them, for zero-net in-legs), and the in-leg registered as an
     # "acquisition" that turned a pure custody move into a VIOLATION.
-    from taxjson.lib.pipeline import (_drop_self_cancelling_transfers,
+    from taxjson.lib.pipeline import (_answered_inside, _drop_self_cancelling_transfers,
                                       _net_cross_account_transfers)
     # A trade executed BEFORE a split that settles AFTER it: the walk
     # orders by settle date, so the pool splits first and the executed
@@ -835,15 +836,19 @@ def _prepare_books(transactions: list, args: argparse.Namespace, us_mode: bool,
     # TRANSFER rows — dropping both legs left the receiver short and the
     # sender long, so per-account holdings came out wrong.
     _strict_xfer = bool(getattr(args, 'transfers_as_acquisitions', False))
+    _inside: list = []
     _shl_rows, _ = _drop_self_cancelling_transfers(
         _shl_rows, main_transactions=_tax_rows,
-        near_trade_guard=_strict_xfer)
+        near_trade_guard=_strict_xfer, netted_segments=_inside)
     _own_moves: list = []
     _shl_rows = _net_cross_account_transfers(
         _shl_rows, main_transactions=_tax_rows, netted_out=_own_moves,
         near_trade_guard=_strict_xfer)
     for _t in _own_moves:
         _t._own_move = True
+    for _t in _shl_rows:
+        if _t.action == 'TRANSFER':
+            _t._answered = _answered_inside(_t, _inside)
     _shl_rows = _shl_rows + _own_moves
 
     # Missing-history openings (.tt OPENING cost=unknown lines): the SAME
@@ -1112,9 +1117,12 @@ class _Radar:
         # ticker); only the MATCHING is class-level.
         # DATED (A2-0197): an old ticker's row after its rename date
         # is its own security (SplitTimeline.class_at); `date` None = now.
+        # A ticker two companies hold on one day: as the Canadian engine reads
+        # it (backlog TJ-6410).
+        _rows = dedupe_split_events([t for t in transactions if self._booked(t)])
         self._split_tl = SplitTimeline.from_transactions(
-            dedupe_split_events([t for t in transactions if self._booked(t)]),
-            date_of=self._tax_day)
+            _rows, date_of=self._tax_day,
+            handovers=same_day_handovers(() if self.us_mode else _rows))
 
         self.account_pool_qty: Dict[Any, float] = {}  # (symbol, group, account) -> qty
         self.account_pool_acb: Dict[Any, float] = {}  # (symbol, group, account) -> total_cost
@@ -1151,6 +1159,10 @@ class _Radar:
         # window has closed is read from it (CA-SL-02 / CA-SL-08).
         self._bal_tl: Dict[tuple, list] = {}
         self._bal_cum: Dict[tuple, float] = {}
+        # Canada: each class's balance rows as `_with_transfers` reads them, and
+        # the classes a registered account sent shares of to another account.
+        self._bal_rows: Dict[Any, list] = {}
+        self._moved_on: set[Any] = set()
 
     def _listing_key(self, sym: str) -> str:
         s = str(sym or '').strip().upper()
@@ -1431,6 +1443,15 @@ class _Radar:
             tx.symbol, self._tax_day(tx),
             inclusive=(tx.action == 'OPENING_BALANCE'))
         self._bal_tl.setdefault(_k, []).append((tx._epoch, self._bal_cum[_k]))
+        if self.us_mode or self._strict_xfer:
+            return
+        shl = key[1] != 'TAXABLE'
+        self._bal_rows.setdefault(_k[0], []).append(
+            (tx, qty_raw * self._f_end(tx.symbol, self._tax_day(tx),
+                                       inclusive=(tx.action == 'OPENING_BALANCE')),
+             self._tax_day(tx), key[2] if shl else ''))
+        if shl and tx.action == 'TRANSFER' and qty_raw < 0:
+            self._moved_on.add(_k[0])
 
     def _record_loss(self, cls, tx, loss):
         loss.setdefault('tx_obj', id(tx))
@@ -1913,13 +1934,30 @@ class _Radar:
         b = bisect.bisect_right(epochs, hi)
         return [evs[i] for i in sorted(order[a:b])]
 
+    def _with_transfers(self, cls_, hi, cands):
+        """Canada: what of the share acquisitions `cands` is held at the end of
+        the window `hi` closes, and where (lib/shares_sent_on `Kept`), where a
+        registered account sent shares to another of yours, or to an account
+        the files do not show: they are still held (CA-SL-16; backlog
+        TJ-6492). The engine's own walk; None without a transfer in the
+        window."""
+        if cls_ not in self._moved_on:
+            return None
+        return units_after_transfers(
+            self._bal_rows[cls_], {e['tx_obj']: e['qty'] * f for k, e, f in cands
+                                   if k[0] != 'call'},
+            epoch_to_date(hi - self.window_sec))
+
     def _capacity(self, cls_, lo, hi, loss_seq, share_loss, exclude=None):
         """The engine's per-holder test for a loss of class `cls_` whose
         window is [lo, hi] (Canada): each holder backs it with
         min(units it acquired in the window and has not spent on an
         earlier fill of the same sale, its balance at day 30 less the
         units those fills claimed); a long call per (holder, series) at
-        its contract size. Returns (candidates, caps, claimed-out)."""
+        its contract size. Returns (candidates, caps, claimed-out, {holder:
+        where the units of its cap are that are not in its account
+        (lib/shares_sent_on `Elsewhere`)}, None without a transfer in the
+        window)."""
         from taxjson.lib.option_symbols import parse_option_expiry
         end_date = epoch_to_date(hi)
         # The day-30 balance as the books stand: every row in the
@@ -1968,7 +2006,21 @@ class _Radar:
                 claimed[k] = claimed.get(k, 0.0) + min(u, e['qty']) * f
         caps = {k: max(0.0, min(a, bal.get(k, 0.0) - claimed.get(k, 0.0)))
                 for k, a in acq.items()}
-        return cands, caps, claimed
+        elsewhere: Optional[Dict[Any, Elsewhere]] = None
+        moved = self._with_transfers(cls_, hi, cands)
+        if moved is not None:
+            elsewhere = {}
+            # (transfers out alone take nothing from what the balances back)
+            parts = {k: max(0.0, min(acq[k], n - claimed.get(k, 0.0)))
+                     for k, n in moved.held.items() if k in acq}
+            if moved.own_move or (sum(parts.values())
+                            >= sum(n for k, n in caps.items() if k[0] != 'call') - 1e-9):
+                caps.update(parts)
+                for k, away in moved.elsewhere.items():
+                    if parts.get(k, 0.0) > 1e-9:
+                        out = min(parts[k], away.out)
+                        elsewhere[k] = away._replace(out=out, moved=min(parts[k] - out, away.moved))
+        return cands, caps, claimed, elsewhere
 
     def _claim(self, cls_, l):
         """Decide loss `l` the engine's way and record which units it
@@ -1977,11 +2029,17 @@ class _Radar:
         from taxjson.lib.pool_eps import pool_qty_eps
         share_loss = (not l.get('is_option')
                       and l.get('direction', 'LONG') == 'LONG')
-        cands, caps, claimed = self._capacity(
+        cands, caps, claimed, elsewhere = self._capacity(
             cls_, l['epoch'] - self.window_sec, l['epoch'] + self.window_sec,
             l['seq'], share_loss, exclude=l.get('tx_obj'))
         l['claimed'] = claimed
+        l['elsewhere'] = elsewhere or {}
         l['alloc'] = {}
+        # Who must sell to rescue the loss (`_rescue`): the holders it drew on;
+        # beside a transfer, each that could back it in their place too, since
+        # what moved can leave either of two with all of it (backlog TJ-6492).
+        l['backs'] = (l['alloc'] if elsewhere is None
+                      else [k for k, n in caps.items() if n > 1e-9])
         l['denied_end'] = 0.0
         held_sub = sum(caps.values())
         q = float(l.get('qty') or 0.0) * float(l.get('f') or 1.0)
@@ -2405,15 +2463,35 @@ def _v_washed(radar: _Radar, pos: _Pos, vd: _Verdict, _washed: list[Any],
                    f"{safe_d}.")
 
 
+def _elsewhere(out: float, moved: float, of_them: str = "") -> str:
+    """What the views say of units that are not in the account that bought
+    them (`_capacity`), '' for none."""
+    return ((f", {_qfmt(out)}{of_them} sent out with no arrival in your books, "
+             f"taken as still held" if out > 1e-9 else "")
+            + (f", {_qfmt(moved)}{of_them} moved to another of your accounts"
+               if moved > 1e-9 else ""))
+
+
 def _rescue(pos: _Pos, open_v: list[Any], _per_of: Dict[str, Any]
             ) -> tuple[Dict[Any, Any], Dict[Any, Any]]:
     """An open VIOLATION's rescue: each holder's units, and each long
     call, beyond what earlier denials claimed, the most any open loss
-    asks of it (`_v_violation` names them)."""
+    asks of it (`_v_violation` names them). Replacements that were moved
+    are asked of the account that has them now, and ones sent outside the
+    files with every unit their transfer sent: older shares are sold first
+    (backlog TJ-6492)."""
     rescue: Dict[Any, dict] = {}
     rescue_calls: Dict[Any, dict] = {}
+    sent: Dict[int, tuple[Any, float]] = {}
+
+    def _ask(h, acct, claimed):
+        _held = pos.long_held.get(h, 0.0)
+        _need = min(_held, max(0.0, _held - claimed))
+        _prev = rescue.get(h)
+        if _need > 1e-9 and (_prev is None or _need > _prev['held']):
+            rescue[h] = {'held': _need, 'sent': 0.0, 'account': acct}
     for l in open_v:
-        for k in l.get('alloc') or {}:
+        for k in l.get('backs') or l.get('alloc') or {}:
             _acct = (l.get('alloc_last') or {}).get(
                 k, (0, ''))[1]
             _cl = float((l.get('claimed') or {}).get(k, 0.0))
@@ -2430,14 +2508,15 @@ def _rescue(pos: _Pos, open_v: list[Any], _per_of: Dict[str, Any]
                     rescue_calls[_ck] = {'held': _need,
                                          'account': _acct}
             else:
-                _held = pos.long_held.get(k, 0.0)
-                _need = min(_held, max(0.0, _held - _cl))
-                _prev = rescue.get(k)
-                if _need > 1e-9 and (
-                        _prev is None
-                        or _need > _prev['held']):
-                    rescue[k] = {'held': _need,
-                                 'account': _acct}
+                _away = (l.get('elsewhere') or {}).get(k)
+                for h in (k,) if _away is None else _away.at:
+                    _ask(h, _acct if h == k else h[1],
+                         float((l.get('claimed') or {}).get(h, 0.0)))
+                sent.update(_away.sent if _away else {})
+    for h, n in sent.values():
+        b = rescue.setdefault(h, {'held': 0.0, 'sent': 0.0, 'account': h[1]})
+        b['held'] += n
+        b['sent'] += n
     return rescue, rescue_calls
 
 
@@ -2532,6 +2611,7 @@ def _v_violation(radar: _Radar, pos: _Pos, vd: _Verdict, today_epoch: float,
                 else "Sell")
         share_units = sum(b['held'] for b in rescue.values())
         parts = [f"{pos._who(h, b['account'])} {_qfmt(b['held'])}"
+                 + _elsewhere(b['sent'], 0.0, " of them")
                  for h, b in sorted(rescue.items())]
         _what = (f"{share_units:.4f} {unit_word} "
                  f"({', '.join(parts)})" if rescue else "")
@@ -2550,7 +2630,8 @@ def _v_violation(radar: _Radar, pos: _Pos, vd: _Verdict, today_epoch: float,
                          else 'sheltered'),
               "account": ('' if h[0] == 'TAXABLE'
                           else (b['account'] or h[1])),
-              "symbol": pos.ticker, "qty": b['held']}
+              "symbol": pos.ticker, "qty": b['held'],
+              **({"sent_out": M.units(b['sent'], 6)} if b['sent'] else {})}
              for h, b in sorted(rescue.items())]
             + [{"holder": ('taxable' if k[0][0] == 'TAXABLE'
                            else 'sheltered'),
@@ -2723,7 +2804,7 @@ def _v_forward_backing(radar: _Radar, pos: _Pos, window_sec: int
                    and e['dir'] == crit and e['epoch'] >= lo
                    and radar._ev_backs(e, pos.ticker, tax_long)]
     else:
-        _cands, _caps, _cl = radar._capacity(
+        _cands, _caps, _cl, _away = radar._capacity(
             pos.cls, lo, sale_ep + window_sec, float('inf'),
             share_loss=not is_option_ticker(pos.ticker))
         for k, e, f in _cands:
@@ -2748,7 +2829,7 @@ def _v_forward_backing(radar: _Radar, pos: _Pos, window_sec: int
                 if _caps.get(k, 0.0) <= 1e-6:
                     continue
                 d = shl_back.setdefault(k, {
-                    'units': _caps[k],
+                    'units': _caps[k], 'away': _away[k][:2] if _away and k in _away else (0.0, 0.0),
                     'held': pos.long_held.get(k, 0.0),
                     'last': e['epoch'], 'account': e['account'],
                     'last_date': _bought_on(e)})
@@ -2811,7 +2892,8 @@ def _v_forward(radar: _Radar, pos: _Pos, vd: _Verdict, window_sec: int, _sl: str
                  if radar.us_mode else
                  (f"'{b['account'] or h[1] or 'unknown'}' bought "
                   f"{b['last_date']} and still holds "
-                  f"{_qfmt(b['units'])} of those shares")
+                  f"{_qfmt(b['units'])} of those shares"
+                  + _elsewhere(*b['away']))
                  for h, b in sorted(shl_back.items())]
                 + [f"'{c['account'] or k[0][1] or 'unknown'}' bought "
                    f"{_qfmt(c['contracts'])} {k[1]} call(s) on "
@@ -3172,17 +3254,20 @@ def _recent_buy(radar: _Radar, pos: _Pos, window_sec: int
     """The latest purchase of the class in a loss sale today's window
     ({account, date}), or None."""
     # The latest purchase of the class inside the window of a loss
-    # sale today (Canada: still held by its buyer; US: any), in any
-    # account — what a look-alike's SIMILAR caveat in sell-check
+    # sale today (Canada: still held by its buyer, or moved to another
+    # account; US: any), in any account — what a look-alike's SIMILAR caveat in sell-check
     # names. The category says it only for LOCKED / EXITABLE /
     # CAUTION: a VIOLATION's replacement bought 9 days ago went
     # unnamed, plain SAFE (backlog TJ-0449).
     recent_buy_j = None
     if not is_option_ticker(pos.ticker) and radar.acq_events.get(pos.cls):
         _rb_lo = radar._sale_epoch(pos.ticker) - window_sec
+        _away = ({} if pos.cls not in radar._moved_on else radar._capacity(
+            pos.cls, _rb_lo, _rb_lo + 2 * window_sec, float('inf'), share_loss=False)[3] or {})
         _rb = [e for e in radar.acq_events.get(pos.cls, [])
                if e['dir'] == 'LONG' and e['epoch'] >= _rb_lo
-               and (radar.us_mode or pos.long_held.get(e['holder'], 0.0) > 1e-6)]
+               and (radar.us_mode or pos.long_held.get(e['holder'], 0.0) > 1e-6
+                    or e['holder'] in _away)]
         if _rb:
             _e = max(_rb, key=lambda e: (e['epoch'], e['seq']))
             recent_buy_j = {

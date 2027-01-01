@@ -129,6 +129,8 @@ _CLEAN_READS = {
                                 "be read: whether it can be (hashed only)"),
     "lib/records.py:read_strict:": (r"work/\.deps/(reports/)?[^/]+",
                                     "a file of the records' folder, read as a record"),
+    "lib/records.py:files_written:": (r"work/\.files_written",
+                                      "the list of the files taxjson wrote: hashes alone"),
 }
 
 
@@ -322,7 +324,8 @@ class TestCleansReads(unittest.TestCase):
                 ev("reports/fees.rpt", rr, "lib/clean.py:_unproven:915"),
                 ev("work/.deps/reports/fees.rpt.json", rr, "lib/records.py:read_strict:201"),
                 ev("work/.deps/notes.txt", rr, "lib/records.py:read_strict:201"),
-                ev("work/.deps/run.json", rr, "lib/records.py:read_strict:201")]
+                ev("work/.deps/run.json", rr, "lib/records.py:read_strict:201"),
+                ev("work/.files_written", rr, "lib/records.py:files_written:74")]
         for e in held:
             self.assertTrue(_a_clean_read("clean", top, e), e)
         refused = [
@@ -334,6 +337,7 @@ class TestCleansReads(unittest.TestCase):
             # A record's reader reading a book or a report.
             ev("work/margin_gains.json", rr, "lib/records.py:read_strict:201"),
             ev("reports/margin.sum", rr, "lib/records.py:read_strict:201"),
+            ev("work/margin_gains.json", rr, "lib/records.py:files_written:74"),
             # A hash of a file deeper than the reader's place.
             ev("work/sub/margin_gains.json", rr, "lib/records.py:vouched:248"),
             # Another reader of lib/clean's.

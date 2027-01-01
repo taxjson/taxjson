@@ -31,7 +31,9 @@ _Pools: TypeAlias = "Mapping[str, AcbPool]"
 # One written option lot (_ca_short_lot_open): 'tx_id', 'seq', 'units'
 # (float), 'per_unit' and 'fee_per_unit' (Decimal: the net premium and the
 # commission and fee netted in it, per unit), 'rec', 'rec_ref' and 'loss_ref' (the
-# grant's gain and loss records), 'date', 'year', 'account'.
+# grant's gain and loss records), 'per_written' (float: the units one unit as
+# written has become through the splits since, 1.0 at the write; the grant's
+# records stay in the units written), 'date', 'year', 'account'.
 _Lot: TypeAlias = Dict[str, Any]
 # {id(pool): (the pool's state key, its per-account lots)} (_account_lots).
 _LotsCache: TypeAlias = Dict[int, Tuple[Tuple[Any, ...], Dict[str, Dict[str, Any]]]]
@@ -77,12 +79,21 @@ def _warn_stranded_basis(pools: _Pools) -> None:
     is deliberately NOT asserted: reproducing the engine's premium
     apportioning, taint gating, and crossing-zero proportional cost
     would be a second implementation of the pooling itself — the
-    residue check is the honest subset."""
+    residue check is the honest subset.
+
+    A pool left short holds none of that cost: what an ADJUST left on it
+    while it was flat waits beside the short (`AcbPool.set_cost_aside`,
+    TJ-6414), in no ACB, and is said alike."""
     seen_objs = set()
     for sym, pool in pools.items():
         if id(pool) in seen_objs:
             continue                    # rename aliases share one object
         seen_objs.add(id(pool))
+        if abs(M.of(pool.pending_cost)) > _TWO_CENTS:
+            emit_line(f"warning: conservation: {sym} pool is SHORT and carries "
+                f"{M.of(pool.pending_cost):.2f} of stranded basis — an ADJUST posted "
+                f"while nothing was held still waits for the next purchase, and no "
+                f"ACB holds it: re-date it before the sale it belongs to.")
         if (pool_is_flat(sym, pool.qty, pool.total_cost)
                 and abs(M.of(pool.total_cost)) > _TWO_CENTS):
             emit_line(f"warning: conservation: {sym} pool is EMPTY but carries "

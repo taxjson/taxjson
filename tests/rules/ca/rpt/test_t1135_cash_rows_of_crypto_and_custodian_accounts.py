@@ -479,7 +479,7 @@ class TestTJ0454CashInTheTest(unittest.TestCase):
         self.assertEqual(rep["cash_unknown_cost"], ["USD cash (crypto)"])
         text = T.render_brief(rep)
         brief = " ".join(text.split())
-        self.assertIn("=> NOT SETTLED: below the 100,000.00 CAD threshold, "
+        self.assertIn("=> NOT SETTLED: below 100,000.00 CAD, "
                       "but some cash's cost is unknown — tjs fx-cash "
                       "--ledger v2", brief)
         self.assertNotIn("unknown ACB", brief)

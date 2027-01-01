@@ -392,6 +392,7 @@
             "symbol_new": "",
             "time": "10:00:00",
             "trade_currency": "USD",
+            "trade_rate": 1.35,
             "type": ""
           }
         },
@@ -419,6 +420,7 @@
             "symbol_new": "",
             "time": "09:30:00",
             "trade_currency": "USD",
+            "trade_rate": 1.35,
             "type": ""
           }
         }
@@ -872,6 +874,7 @@
             "symbol_new": "",
             "time": "11:00:00",
             "trade_currency": "USD",
+            "trade_rate": 1.35,
             "type": ""
           }
         }

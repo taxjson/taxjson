@@ -415,7 +415,16 @@ TEST_CMDS = [
      "features.listings.test_fees_view_counts_fee_rows.TestFeesIncludesFeeRows", "features.parsers.test_ib_dividend_reversal_and_refund_signs.TestIbReversalSigns",
      "features.planning.test_radar_across_clock_change.TestWashRadarDst",
      "rules.ca.plan.test_radar_violation_window.TestWashRadarViolationWindow", "rules.ca.corp.test_split_rows_shared_by_taxable_and_sheltered.TestSplitDedup",
-     "features.missing_history.test_incomplete_history_openings"],
+     "features.missing_history.test_incomplete_history_openings",
+     # They catch planted changes the sets above let pass (TJ-6617).
+     "features.transfers.test_journal_candidate_date_window.TestJournalCandidateDateWindow",
+     "features.transfers.test_sheltered_transfer_moves_net_around_trades.TestTheDropper",
+     "test_model_money_switch.TestTheBoundary",
+     "rules.ca.rpt.test_t1135_cost_walk_and_report_columns.TestWalkSplitAndRename",
+     "test_marked_short_denial.TestTheWaitingRowBesideAMarkedShort",
+     "rules.us.wash.test_acquisition_identity_and_loss_priority.TestAcquisitionIdentity",
+     "rules.us.wash.test_acquisition_identity_and_loss_priority.TestUntimedLossPriority",
+     "rules.us.rpt.test_settle_year_end_and_allowed_loss_reasons.TestUSSettleYearEnd"],
     [PY, "-m", "unittest", "-q", "test_engine_solver",
      "test_golden_ledgers.TestGoldenLedgers"],
 ]

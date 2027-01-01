@@ -3,7 +3,7 @@
 # hit fails the job unless kit-checks.toml excepts it. scripts/kit_checks.py is an unchanged copy
 # of the kit's checks/kit_checks.py (kit doctor compares the two). Run it locally with
 # `python3 -I scripts/kit_checks.py` (docs/releasing.md, "Dependency and code checks").
-# scripts/land.sh waits for this job as for every pull-request check.
+# house land waits for this job as for every pull-request check.
 name: kit-checks
 on:
   pull_request:                  # dev CI runs on PRs (SPEC.md S5); kit preflight covers the tag

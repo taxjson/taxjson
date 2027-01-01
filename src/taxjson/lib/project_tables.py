@@ -48,6 +48,7 @@ CARRYOVER_KEYS = ("claimed",)
 # (Canada): accepted, documented in docs/settings.md, but no part of the
 # template `tjs init` writes; it is refused where the ledger can tell.
 STATED_BACK_KEY = "carried_back"
+EARLIER_KEY = "earlier"
 CARRYOVER_ANSWER_KEYS = (STATED_BACK_KEY,)
 DISTRIBUTION_KEYS = ("symbol", "record_date", "per_share")
 
@@ -264,6 +265,7 @@ def carried_back_entries(cfg: Dict[str, Any]) -> Tuple[
     if not isinstance(v, dict):
         totals, problems = _by_year(v, where, STATED_BACK_KEY)
         return totals, {}, problems
+    v = {k: a for k, a in v.items() if k != EARLIER_KEY}
     # The years, read as `claimed`'s are (a tax year, once), then each amount.
     years, problems = _by_year({k: 0 for k in v}, where, STATED_BACK_KEY)
     claimed = _by_year(tbl.get(CLAIMED_KEY), "", CLAIMED_KEY)[0]
@@ -301,12 +303,34 @@ def carried_back_entries(cfg: Dict[str, Any]) -> Tuple[
     return totals, to, problems
 
 
+def earlier_losses(cfg: Dict[str, Any]) -> Tuple[Dict[int, float], List[str]]:
+    """({claimed year: amount}, problems) of `earlier` in [carryover] carried_back:
+    what the losses of the years before it, carried forward, met of that year's
+    `claimed` amount, the person's answer beside the T1As' (backlog TJ-6557)."""
+    tbl = _carry_table(cfg)[0]
+    v = tbl.get(STATED_BACK_KEY)
+    if not isinstance(v, dict) or EARLIER_KEY not in v:
+        return {}, []
+    where = f"[{CARRY_TABLE}] {STATED_BACK_KEY}: {EARLIER_KEY}"
+    out, problems = _by_year(v[EARLIER_KEY], where, EARLIER_KEY)
+    claimed = _by_year(tbl.get(CLAIMED_KEY), "", CLAIMED_KEY)[0]
+    for y, amt in sorted(out.items()):
+        have = claimed.get(y, 0.0)
+        if amt > have + 0.005:
+            problems.append(
+                f"{where}: {amt:,.2f} under {y}, but [{CARRY_TABLE}] {CLAIMED_KEY} has "
+                + ("no amount" if have <= 0.005 else f"{have:,.2f}") + f" under {y}: it is "
+                f"the part of that amount that losses of the years before {y} met; "
+                f"correct the year or the amount, or `{CLAIMED_KEY}`")
+    return out, problems
+
+
 def carried_back_stated(cfg: Dict[str, Any]) -> Tuple[Dict[int, float], List[str]]:
     """({year: amount}, problems) of [carryover] carried_back: each year's
     total, a by-target entry's being the sum of its amounts
     (`carried_back_entries`)."""
     totals, _to, problems = carried_back_entries(cfg)
-    return totals, problems
+    return totals, problems + earlier_losses(cfg)[1]
 
 
 # ------------------------------------------------------------ all checks

@@ -572,7 +572,7 @@ def cmd_init(args: argparse.Namespace) -> None:
         doc.line(f"  1. Edit {_yrel}taxjson.toml: "
                  + ("your accounts" if years else "the year, your accounts")
                  + " and currencies"
-                 + (", and, for a crypto account, [settings] local_timezone"
+                 + (", and local_timezone for crypto"
                     if _systz() is None else "") + ".")
         doc.line("  2. Save the broker exports in inputs/<account>/"
                  + (" and positions snapshots in holdings/ (every year)."

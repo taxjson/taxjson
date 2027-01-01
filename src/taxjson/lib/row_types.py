@@ -113,6 +113,17 @@ TRANSFER_BOOK_VALUE_TYPE = 'transfer_book_value'
 # wash-sale window. `[settings] transfers_as_acquisitions = true` books
 # such rows as 'transfer_rewrite' instead (CA-SL-17 / US-WASH-24).
 TRANSFER_CUSTODY_TYPE = 'transfer_custody'
+# The same row, a transfer OUT, where as many shares arrived in another registered
+# account about then and were netted with a transfer out of that account's own
+# (lib/pipeline `_answered_inside`): they may be these, so Canada does not take these
+# as held outside the files (TJ-6492). Everywhere else it is a custody move.
+TRANSFER_ANSWERED_TYPE = 'transfer_custody_answered'
+CUSTODY_TYPES = (TRANSFER_CUSTODY_TYPE, TRANSFER_ANSWERED_TYPE)
+# The Canadian engine result's key for such transfers OUT whose units a denied
+# loss counts as held outside the files at day 30 (engine/ca/day_thirty
+# `held_outside`); lib/pipeline lists them with the run's one transfer warning
+# (`transfers_in_loss_windows`, kind "out") and drops the key (TJ-6492).
+HELD_OUTSIDE = 'transfers_held_outside'
 # (lib/pipeline writes the literal; engine/us/wash reads it)
 TRANSFER_REWRITE_TYPE = 'transfer_rewrite'
 

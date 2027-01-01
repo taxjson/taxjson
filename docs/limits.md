@@ -93,6 +93,15 @@ coin (tax-logic US-CRYPTO-02).
 reads Kraken's and Coinbase's fiat movements.
 **Code:** `src/taxjson/lib/brokerages/kraken.py` — `_fill_facts`, `_build_instant_trade`, `_kr_cash_of`
 
+#### Kraken: a wallet whose export is missing is not known to be missing
+
+A Kraken ledger export does not list the account's wallets. A wallet with no export in the folder is known
+only from a move row that names it (an Earn allocation, a staking transfer). One funded another way, by a
+deposit straight into it or by rewards alone, is in no figure, and nothing says so.
+**Instead:** export the whole ledger, every wallet, and check the units held with `tjs sanity` against a
+holdings snapshot.
+**Code:** `src/taxjson/lib/brokerages/kraken.py` — `_kr_uncovered`, `_kr_is_move`
+
 #### IB `Trades / Forex` conversions are not in the position books
 
 An Interactive Brokers currency conversion (asset category `Forex`, such as `USD.CAD`) is counted as a
@@ -130,9 +139,13 @@ slip-audit` checks the year's totals against the slip, in the boxes the books us
 
 Questrade's export gives neither the gross nor the tax of a dividend marked NON-RES TAX WITHHELD, so it is
 booked net: income understated, no foreign tax credit. In a taxable account the parse prints an ATTENTION
-line listing those dividends. (Interest rows are booked as interest.)
-**Instead:** take the gross and the withholding from the T5 or NR4 slip.
-**Code:** `src/taxjson/lib/brokerages/questrade.py` — `TAX WITHHELD`
+line listing those dividends. (Interest rows are booked as interest.) A row with that mark that takes money
+out is booked as a negative dividend and named in a line of its own: the export does not say whether it is the
+tax or the reversal of a net dividend. One that takes back, to the cent, a net dividend of the same export is
+a reversal and is not named.
+**Instead:** take the gross and the withholding from the T5 or NR4 slip. If a row that takes money out is the
+tax, take it out of the export and write the `.tt` TAX line the message gives.
+**Code:** `src/taxjson/lib/brokerages/questrade.py` — `TAX WITHHELD`, `_say_tax_debits`
 
 #### Questrade rows carry `commission`, the others `fee`
 
@@ -232,8 +245,9 @@ Canadian s.86.1 rollover sells the fraction for the cash, tax-logic CA-CORP-05.)
 A few row shapes were written from the broker's documentation or a made-up row, because no real export
 holding them was available: IB's cash-in-lieu row (a Corporate Actions row containing `cash in lieu` with
 a negative quantity: booked as a sale of the fraction for its Proceeds and folded into the nearest split
-within a week, in this or another statement of the account), IB's `Stock Dividend` row, and a Questrade
-reversal (a CIL, REI or stock dividend cancelled in a later export), and an RBC spin-off's cash-in-lieu
+within a week, in this or another statement of the account), IB's `Stock Dividend` row, a Questrade
+reversal (a CIL, REI or stock dividend cancelled later, in the same or another export), a Questrade
+trade priced in Canadian dollars and settled in US dollars, and an RBC spin-off's cash-in-lieu
 row that states its fraction (`CASH IN LIEU OF 0.5 SHS`, or the fraction in Quantity). If a broker words the row
 differently, an IB row falls into the unhandled corporate actions (warned at the end of the parse) and an
 unpaired Questrade reversal stops the parse; nothing is booked silently.
@@ -386,16 +400,22 @@ A cost carry-over (Canada's s. 85.1 rollover, the US §368(a) reorganization, a 
 is booked as a rename of the whole position. It has no limit for the quantity exchanged, so when the broker
 exchanged only part of what the account held, the shares kept are booked as the new security too: both
 positions and the later gains are wrong. `tjs run` warns ("moves all 20 shares held, but only 10 were exchanged")
-and `tjs sanity` shows the two positions off. A merger of everything held is not affected.
-**Instead:** elect the event `ignore` and book the exchange by hand in a `.tt` file, at the cost of the
-shares exchanged (20 held at 200, 10 exchanged for 5 NEW):
+and `tjs sanity` shows the two positions off. A Questrade exchange (`MGR` rows) of part of a holding is left
+UNBOOKED instead; so is one (Canada) while another taxable account keeps old shares, or on a day the old
+ticker was traded: the carry-over would move those shares too. Where a `.tt` SPLIT of the old ticker, a transfer
+of it or an earlier exchange into it is in the files, how many are held is not counted, and the rows stay
+UNBOOKED, whole holding or not: the message names what it was. A merger of everything held is not affected.
+**Instead:** elect the event `ignore` (not where its rows are UNBOOKED) and book the exchange by hand in a
+`.tt` file, at the cost of the shares exchanged (20 held at 200, 10 exchanged for 5 NEW):
 ```
 BUYSELL 2025-06-02 10:00:00 OLD.TO -10 CAD 10 100 0
 BUYSELL 2025-06-02 10:01:00 NEW.TO 5 CAD 20 100 0
 ```
+Lines that book UNBOOKED rows end with the rows' `row=` keys, in a `.tt` file of the account whose export has them,
+and need no `ignore`.
 The sale shows on the gains report with no gain, and the shares kept keep their cost. In the US a purchase
 booked this way starts a new holding period: the old purchase dates are not carried over.
-**Code:** `src/taxjson/pipeline/inputs.py` — `_warn_partial_carryovers`; `src/taxjson/lib/corp_actions.py` — `_emit_basis_carryover_rename`
+**Code:** `src/taxjson/pipeline/inputs.py` — `_warn_partial_carryovers`; `src/taxjson/lib/corp_actions.py` — `_emit_basis_carryover_rename`; `src/taxjson/lib/exchanges_by_hand.py` — `_kept`, `_trade_on_the_day`, `_kept_elsewhere`
 
 #### Share exchanges and the superficial-loss rule
 
@@ -839,13 +859,20 @@ has ended. Its cost amounts are the books' ACB: a transferred-in position with n
 The category (CAT) is taken from the instrument: 2 for a listed security is right for a corporation's shares,
 not always for a fund's or a trust's units, and only the units and funds the interlisted master knows are named.
 A position held only short in the year (a written option, a short sale) is named, not listed: taxjson reads it as an
-obligation, not property held (tax-logic CA-RPT-19). A Canadian issuer's shares held with a custodian outside Canada
+obligation, not property held (tax-logic CA-RPT-19). So is a security held at no time in the year with an income in it (a
+dividend paid after the last sale): the income is on the return, not the form. A purchase the broker marks CLOSE with no
+short in the files is read as a cover and not counted; the form names it, and says NOT SETTLED where the total would be over
+the threshold with it. That total is worked out with all such purchases held together. For a Canadian
+issuer's shares or options held abroad, at the pool's average cost, that is not always the most it can be, so with two or
+more such purchases in the pool (or one in an account in Canada beside one of another security) the form says NOT SETTLED
+whatever their size. A merger into shares held for a week or less
+is read as a ticker change (one row). A Canadian issuer's shares and options held with a custodian outside Canada
 (`custodian_country`) are counted at that account's share of the ACB pooled over every taxable account, by its units at
 the end of each day: inside one day, the order of its trades and another account's is not followed.
 The cash an account in the books holds outside Canada (a crypto account's, or one whose `custodian_country` is
 outside Canada) is counted at its cost (tax-logic CA-RPT-20) only as far as the books give it: a foreign currency's
 cost is the FX-on-cash ledger v2's, so where that ledger refuses the row's cost is unknown and the verdict is
-NOT SETTLED until `tjs fx-cash --ledger v2` computes; Canadian dollars need an opening (a `CASHOPEN` line or a
+NOT SETTLED until `tjs fx-cash --ledger v2` computes, unless the costs the books do state are over the threshold alone; Canadian dollars need an opening (a `CASHOPEN` line or a
 statement balance) and the year's statement balances, else the account's cash is named as not counted, to add
 by hand. The cash is read at the end of each day, a fall before the day's trades and a rise after them: money
 that left and came back within one day is not seen. Interest credited on the cash is its row's income; a negative
@@ -890,7 +917,7 @@ The figures go on real returns, so correctness is checked in layers, not by test
   ACB or FIFO and the superficial-loss / wash-sale decision, and ties each figure to the pipeline's
   saved gains; any disagreement exits 1. The other filing commands (`sum`, `carryover`, `form-export`,
   `t1135`) are checked against it.
-- **21,000+ tests** (`scripts/ci.sh` prints the exact count): every fix lands with a regression test that
+- **22,000+ tests** (`scripts/ci.sh` prints the exact count): every fix lands with a regression test that
   failed before it. This figure is the one the deck and the website quote (`tests/test_deck.py`).
 - **Property fuzzers.** Seeded generators build thousands of random books per run and check
   conservation, determinism and ordering laws (the engine, custody transfers, settlement-lag and split

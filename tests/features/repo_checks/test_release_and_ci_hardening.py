@@ -1,11 +1,9 @@
 """Release and CI hardening (v0.28.3, owner-approved 2026-10-10).
 
-- scripts/land.sh: main is published through a pull request, rebase-merged
-  once its checks pass (stub gh; the "GitHub" here is a local bare repo).
 - Every workflow pins its actions by SHA and its runners by image; only
   release.yml's job may write (the GitHub release, on the public repo).
 - Every tests.yml job that runs on a pull request runs on every one
-  (land.sh waits for every check).
+  (house land waits for every check).
 - gitleaks: no word-list allowlist; scripts/gitleaks-regression.sh proves
   ordinary secrets are reported whatever they are called.
 - The daily privacy watch (read-only) and check-public.sh --days.
@@ -24,7 +22,9 @@ import unittest
 from pathlib import Path
 
 from _support.release_repo import _Sandbox, _public_api
-from _support.release_land_repo import REPO, _LandRepo
+import _paths
+
+REPO = _paths.REPO
 
 WORKFLOWS = sorted((REPO / ".github" / "workflows").glob("*.yml"))
 _GITHUB_ACTIONS_APP = 15368
@@ -156,15 +156,29 @@ class TestRunners(unittest.TestCase):
         self.assertIn("\n        os: [ubuntu-24.04]\n", wf)
 
     def test_the_hosted_suite_jobs_have_room(self):
-        """Backlog TJ-5869: the suite takes about an hour on GitHub's 4-core
-        runners and its jobs' limit was 60 minutes: the public repo's run
-        was cancelled or failed at the limit on every push and night. The
-        suite jobs allow 120 minutes there; the dev repo's runner, 60."""
+        """Backlog TJ-5869, TJ-6408: the suite takes one to more than two
+        hours on GitHub's 4-core runners, and the public repo's suite jobs
+        were cancelled at a limit of 60 minutes, then of 120. There each is
+        split into shards, every one of them run; the dev repo's runner
+        runs it whole, its job's name without a part."""
         wf = (REPO / ".github" / "workflows" / "tests.yml").read_text()
         jobs = _jobs(wf)
         for job in ("test", "test-extras"):
             with self.subTest(job=job):
                 self.assertIn("\n    timeout-minutes: ${{ github.repository == 'taxjson/taxjson' && 120 || 60 }}\n",
+                              jobs[job])
+                m = re.search(r"\n        shard: \$\{\{ fromJSON\(github\.repository == 'taxjson/taxjson' "
+                              r"&& '(\[.*?\])' \|\| '(\[.*?\])'\) \}\}\n", jobs[job])
+                self.assertIsNotNone(m, job)
+                hosted, dev = json.loads(m.group(1)), json.loads(m.group(2))
+                self.assertEqual(dev, ["1/1"])
+                self.assertGreaterEqual(len(hosted), 4)
+                self.assertEqual(hosted, [f"{k}/{len(hosted)}" for k in range(1, len(hosted) + 1)])
+                self.assertIn("\n      fail-fast: false\n", jobs[job])
+                self.assertRegex(jobs[job], r"\n    name: .*\$\{\{ matrix\.shard != '1/1' && "
+                                            r"format\(' / part \{0\}', matrix\.shard\) \|\| '' \}\}\n")
+                self.assertIn("\n          SHARD: ${{ matrix.shard }}\n"
+                              '        run: python scripts/run_tests_parallel.py --shard "$SHARD"\n',
                               jobs[job])
 
     def test_public_only_workflows_use_hosted_runners(self):
@@ -186,7 +200,7 @@ class TestRunners(unittest.TestCase):
 
 
 class TestEveryPullRequestCheck(unittest.TestCase):
-    """scripts/land.sh merges once every check of the pull request has
+    """house land merges once every check of the pull request has
     passed: each tests.yml job that runs on a pull request runs on every
     one (no path filter, no `if:` that skips one), so a check that should
     have run is never simply missing."""
@@ -756,162 +770,6 @@ class TestCheckPublicDays(_Sandbox):
         self.env["GH_TOKEN"] = "stub"
         r = self.run_check("--days", "1")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-
-
-class TestLand(_LandRepo):
-    def test_without_required_checks_it_waits_and_merges_itself(self):
-        self.set_state()
-        mine = self.commit()
-        r = self.land()
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("merging it (rebase) here once every check has passed",
-                      r.stdout)
-        self.assertFalse([c for c in self.calls("pr", "merge")
-                          if "--auto" in c])
-        landed = self.origin_main()
-        self.assertNotEqual(landed, mine, "a rebase merge: a new id")
-        self.assertEqual(self.git(self.dev, "rev-parse", "HEAD"), landed)
-        self.assertEqual(self.git(self.dev, "log", "-1", "--format=%s"),
-                         "a change")
-        self.assertEqual(self.origin_branches(), ["refs/heads/main"])
-        create = self.calls("pr", "create")[0]
-        self.assertEqual(create[create.index("--base") + 1], "main")
-        self.assertEqual(create[create.index("--title") + 1], "a change")
-        self.assertIn(f"✓ landed 1 commit(s) on main as {landed[:9]}",
-                      r.stdout)
-
-    def test_required_checks_use_auto_merge(self):
-        self.set_state(rules=True, strict=True, auto_ok=True)
-        self.commit("one")
-        self.commit("two")
-        r = self.land()
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("GitHub merges it (rebase) once its required checks "
-                      "pass", r.stdout)
-        auto = [c for c in self.calls("pr", "merge") if "--auto" in c]
-        self.assertEqual(len(auto), 1)
-        self.assertIn("--rebase", auto[0])
-        create = self.calls("pr", "create")[0]
-        self.assertEqual(create[create.index("--title") + 1], "one (+1 more)")
-        self.assertEqual(self.git(self.dev, "rev-parse", "HEAD"),
-                         self.origin_main())
-
-    def test_an_earlier_pull_requests_checks_are_not_this_ones(self):
-        # The same commit landed again: GitHub still shows the failed check
-        # of the last pull request's run; only this branch's run counts.
-        self.set_state(stale=True, runs="2")
-        self.commit()
-        r = self.land()
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(self.git(self.dev, "rev-parse", "HEAD"),
-                         self.origin_main())
-        create = self.calls("pr", "create")[0]
-        branch = create[create.index("--head") + 1]
-        runs = [c for c in self.calls("api") if "/actions/runs?" in c[1]]
-        self.assertTrue(runs and all(f"branch={branch}&" in c[1] for c in runs), runs)
-        self.assertFalse(self.calls("pr", "checks"))
-
-    def test_a_failed_check_closes_the_pull_request(self):
-        self.set_state(rules=True, strict=True, auto_ok=True, checks="fail")
-        mine = self.commit()
-        start = self.origin_main()
-        r = self.land()
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("Check(s) failed: ruff (critical tier), pii / new "
-                      "commits", r.stderr)
-        self.assertIn("the pull request is closed", r.stderr)
-        # Auto-merge is turned on only once every check passed (backlog
-        # TJ-0942): never here, so nothing to turn off.
-        self.assertFalse([c for c in self.calls("pr", "merge")
-                          if "--auto" in c or "--disable-auto" in c])
-        close = self.calls("pr", "close")
-        self.assertEqual(len(close), 1)
-        self.assertIn("--delete-branch", close[0])
-        self.assertEqual(self.origin_main(), start)
-        self.assertEqual(self.git(self.dev, "rev-parse", "HEAD"), mine)
-
-    def test_timeout_leaves_it_open(self):
-        self.set_state(checks="pending")
-        self.commit()
-        r = self.land("--timeout", "0")
-        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
-        self.assertIn("merge it (gh pr merge https://github.com/taxjson/"
-                      "taxjson/pull/7 --rebase --delete-branch)", r.stderr)
-        self.assertFalse(self.calls("pr", "close"))
-
-    def test_a_pull_request_workflow_with_no_run_yet_is_pending(self):
-        # kit-checks.yml beside tests.yml: a poll that sees only the runs
-        # GitHub has created so far (the stub answers with the CI run
-        # alone) must not call the other workflow passed and merge.
-        self.workflow("CI")
-        self.workflow("kit-checks")
-        self.workflow("nightly", pull_request=False)   # not a check of a pull request
-        self.workflow("watch", paths=True)             # of a few pull requests only
-        self.git(self.dev, "add", "-A")
-        self.set_state()
-        self.commit("with workflows")
-        start = self.origin_main()
-        r = self.land("--timeout", "0")
-        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
-        self.assertEqual(self.origin_main(), start)
-        self.assertFalse(self.calls("pr", "close"))
-        # Every pull-request workflow has its run: it merges.
-        (self.dev / ".github" / "workflows" / "kit-checks.yml").unlink()
-        self.git(self.dev, "add", "-A")
-        self.set_state()
-        self.commit("one workflow")
-        r = self.land("--timeout", "0")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(self.git(self.dev, "rev-parse", "HEAD"),
-                         self.origin_main())
-
-    def test_refusals_push_nothing(self):
-        self.set_state()
-        r = self.land()
-        self.assertEqual(r.returncode, 0)
-        self.assertIn("Nothing to land", r.stdout)
-        # The PII gate refuses: nothing pushed, no pull request.
-        hook = self.dev / "scripts" / "hooks" / "pre-push"
-        hook.write_text("echo 'stub gate ran' >&2\nexit 1\n")
-        hook.chmod(0o644)
-        self.commit()
-        r = self.land()
-        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-        self.assertIn("stub gate ran", r.stderr)
-        self.assertIn("pre-push gate refused — nothing pushed", r.stderr)
-        self.assertEqual(self.origin_branches(), ["refs/heads/main"])
-        self.assertFalse(self.calls("pr"))
-        # Behind origin/main.
-        other = self.d / "other"
-        self.git(self.d, "clone", "-q", str(self.origin), str(other))
-        (other / "g.txt").write_text("x\n")
-        self.git(other, "add", "g.txt")
-        self.git(other, "commit", "-q", "-m", "elsewhere")
-        self.git(other, "push", "-q", "origin", "main")
-        r = self.land()
-        self.assertEqual(r.returncode, 2)
-        self.assertIn("main moved on by 1 commit(s)", r.stderr)
-        # Off main.
-        self.git(self.dev, "checkout", "-q", "-b", "side")
-        r = self.land()
-        self.assertEqual(r.returncode, 2)
-        self.assertIn("Land from main", r.stderr)
-
-    def test_direct_escape_hatch(self):
-        self.set_state()
-        mine = self.commit()
-        r = self.land(TAXJSON_LAND_DIRECT="1")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("direct push, TAXJSON_LAND_DIRECT=1", r.stdout)
-        self.assertEqual(self.origin_main(), mine)
-        self.assertFalse(self.calls("pr"))
-
-    def test_never_no_verify(self):
-        for f in ("land.sh", "release.sh", "promote.sh"):
-            text = (REPO / "scripts" / f).read_text()
-            code = "\n".join(ln for ln in text.splitlines()
-                             if not ln.lstrip().startswith("#"))
-            self.assertNotIn("--no-verify", code, f)
 
 
 if __name__ == "__main__":

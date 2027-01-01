@@ -20,6 +20,7 @@ import unittest
 from pathlib import Path
 
 from taxjson.lib.dispatch import python_module_argv
+from _support.years_carryover_ledger import _close_2022
 import _paths
 
 REPO_ROOT = _paths.REPO
@@ -75,7 +76,8 @@ BUYSELL 2023-09-01 09:30:00 ZZQK.TO -5 CAD 12.00 60.00 0.00
 class CarryoverClaimProject(unittest.TestCase):
     """The project, run once for the class; a test that writes works on
     its own copy (`self.copy()`). A 2023 year folder (_TOML: settlement
-    dates, Ontario, other income for the estimate, a claim for 2022)
+    dates, Ontario, other income for the estimate, a claim for 2022, whose
+    lock applied none of it)
     reading ../inputs, where the taxable accounts `margin` and `cash` keep
     their .tt books (_MARGIN, _CASH): `cls.top` the project, `cls.y` the
     year."""
@@ -89,6 +91,7 @@ class CarryoverClaimProject(unittest.TestCase):
             (top / "inputs" / acct / "trades.tt").write_text(text)
         (top / "2023").mkdir()
         (top / "2023" / "taxjson.toml").write_text(_TOML)
+        _close_2022(top / "2023")
         r = _cli(top / "2023", "run", "--no-input")
         assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
         cls.top, cls.y = top, top / "2023"

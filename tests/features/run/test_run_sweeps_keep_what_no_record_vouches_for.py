@@ -17,13 +17,12 @@ name, nor by the record of the output it sits beside.
   out: moved aside, named.
 
 All data synthetic."""
-import json
 import os
 import unittest
 from pathlib import Path
 
 import _paths
-from _support.cli_clean_files import plant
+from _support.cli_clean_files import as_an_older_work, plant
 from _support.cli_command_runs import _tjs
 from _support.suite_projects import accounts_files_project, taxable_tt_project
 from _tmpfiles import private_dir
@@ -128,8 +127,8 @@ class TestReportsTheRunDoesNotWrite(unittest.TestCase):
         said = _run(self, root)
         self.assertFalse((root / "reports/fx_cash.rpt").exists())
         self.assertEqual((root / "work/kept/fx_cash.rpt").read_text(), "my fx notes\n")
-        self.assertIn("moved reports/fx_cash.rpt (no record shows taxjson wrote it) to "
-                      "work/kept/fx_cash.rpt, a report this run does not write", said)
+        self.assertIn("moved reports/fx_cash.rpt to work/kept/fx_cash.rpt (no record shows "
+                      "taxjson wrote it), a report this run does not write", said)
         self.assertNotIn("removed reports/fx_cash.rpt", said)
 
     def test_a_summary_of_yours_moved_aside_then_written(self):
@@ -139,8 +138,8 @@ class TestReportsTheRunDoesNotWrite(unittest.TestCase):
         said = _run(self, root)
         self.assertEqual((root / "work/kept/run_summary.json").read_text(),
                          '{"my": "summary"}\n')
-        self.assertIn("moved reports/run_summary.json (no record shows taxjson wrote it) "
-                      "to work/kept/run_summary.json; this run writes its own", said)
+        self.assertIn("moved reports/run_summary.json to work/kept/run_summary.json (no record "
+                      "shows taxjson wrote it); this run writes its own", said)
         self.assertEqual(R.vouched(root / "reports/run_summary.json"), R.OK)
 
     def test_an_older_taxjsons_summary_replaced(self):
@@ -148,9 +147,7 @@ class TestReportsTheRunDoesNotWrite(unittest.TestCase):
         its name, as that taxjson's runs did; nothing is moved aside."""
         root = taxable_tt_project(Path(private_dir()) / "p", tt=_TRADES)
         _run(self, root)
-        for rp in (root / "work/.deps").rglob("*.json"):
-            if set(json.loads(rp.read_text())) <= {"format", R.PENDING}:
-                rp.unlink()             # (a note alone: none in an older work/)
+        as_an_older_work(root)
         said = _run(self, root)
         self.assertNotIn("run_summary.json", said)
         self.assertFalse((root / "work/kept").exists())
@@ -167,8 +164,8 @@ class TestReportsTheRunDoesNotWrite(unittest.TestCase):
         _yours(root / "reports/run_summary.json", kept)
         said = _run(self, root)
         self.assertEqual((root / "work/kept/run_summary.json").read_text(), kept)
-        self.assertIn("moved reports/run_summary.json (no record shows taxjson wrote it) "
-                      "to work/kept/run_summary.json; this run writes its own", said)
+        self.assertIn("moved reports/run_summary.json to work/kept/run_summary.json (no record "
+                      "shows taxjson wrote it); this run writes its own", said)
         self.assertEqual(R.vouched(root / "reports/run_summary.json"), R.OK)
 
     def test_a_file_of_yours_in_an_older_work_moved_aside(self):
@@ -177,15 +174,13 @@ class TestReportsTheRunDoesNotWrite(unittest.TestCase):
         `reads_as_summary`); one of yours there is moved aside."""
         root = taxable_tt_project(Path(private_dir()) / "p", tt=_TRADES)
         _run(self, root)
-        for rp in (root / "work/.deps").rglob("*.json"):
-            if set(json.loads(rp.read_text())) <= {"format", R.PENDING}:
-                rp.unlink()             # (a note alone: none in an older work/)
+        as_an_older_work(root)
         _yours(root / "reports/run_summary.json", '{"my": "summary"}\n')
         said = _run(self, root)
         self.assertEqual((root / "work/kept/run_summary.json").read_text(),
                          '{"my": "summary"}\n')
-        self.assertIn("moved reports/run_summary.json (no record shows taxjson wrote it) "
-                      "to work/kept/run_summary.json; this run writes its own", said)
+        self.assertIn("moved reports/run_summary.json to work/kept/run_summary.json (no record "
+                      "shows taxjson wrote it); this run writes its own", said)
 
     def test_a_retired_watchlist_moved_aside(self):
         root = taxable_tt_project(Path(private_dir()) / "p", tt=_TRADES)

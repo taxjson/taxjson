@@ -145,8 +145,11 @@ class TestT1135(unittest.TestCase):
         # The crypto account's US dollars are a cash row (tax-logic
         # CA-RPT-20) whose cost the FX-on-cash ledger v2 cannot give
         # (no CASHOPEN line): below the threshold, not settled.
-        self.assertIn("=> NOT SETTLED: below the 100,000.00 CAD threshold",
-                      r.stdout)
+        self.assertIn("=> NOT SETTLED: below 100,000.00 CAD, but some cash's cost is "
+                      "unknown — tjs fx-cash --ledger v2\n", r.stdout)
+        # The sale of unknown cost is said once; --details names the trade.
+        self.assertEqual([ln for ln in r.stdout.splitlines() if ln.startswith("! OLDCO.US")],
+                         ["! OLDCO.US: unknown ACB, cost understated — tjs t1135 --details"])
         self.assertIn("! BTC, ETH, USD cash (crypto): crypto, check where "
                       "held", r.stdout)
         d = _run("canada", "t1135", "--details")
@@ -154,6 +157,7 @@ class TestT1135(unittest.TestCase):
         self.assertIn("Registered accounts (RRSP/TFSA/...) are excluded",
                       flat)
         self.assertIn("month-end FAIR MARKET VALUE", flat)
+        self.assertIn("OLDCO.US (margin) 2024-04-01: 50 sold are coded C", flat)
 
 
 class TestFxCash(unittest.TestCase):

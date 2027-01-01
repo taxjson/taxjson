@@ -193,7 +193,7 @@ class _Box(unittest.TestCase):
                 [str(tjs), "init", "--demo", str(d / "demo")],
                 capture_output=True, text=True, stdin=subprocess.DEVNULL,
                 cwd=d, env={"HOME": str(home), "PATH": SYSTEM_PATH,
-                            "LANG": "C.UTF-8", "TAXJSON_OFFLINE": "1",
+                            "LANG": "C.UTF-8", "TAXJSON_OFFLINE": "1", "TZ": _hermetic.ZONE,
                             "TAXJSON_WIDTH": "0", "TAXJSON_LAYOUTS": ""})
             assert r.returncode == 0, r.stdout + r.stderr
             _Box._demo = d / "demo"
@@ -225,8 +225,10 @@ class _Box(unittest.TestCase):
         (self.project / "logs" / "run.log").write_text("old\n")
 
     def env(self, **extra):
-        """The command's whole environment, made here."""
+        """The command's whole environment, made here (the suite's zone too:
+        a test compares the clock it prints with this process's)."""
         e = {"HOME": str(self.home), "LANG": "C.UTF-8", "TAXJSON_WIDTH": "0",
+             "TZ": _hermetic.ZONE,
              "TAXJSON_OFFLINE": "1", "TAXJSON_LAYOUTS": "",
              "TMPDIR": str(self.tmp), "SHELL": "/bin/bash",
              "PATH": f"{self.bin}:{SYSTEM_PATH}"}

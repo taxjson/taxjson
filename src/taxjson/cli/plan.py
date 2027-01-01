@@ -2265,8 +2265,8 @@ def _sell_check_row_verdict(t: str, r: Any, cat: str, adv: str, verdict: str,
             verdict = "UNSAFE"
             lines.append(
                 f"{t}: {adv} Registered holder(s) "
-                f"{', '.join(_shl_accts)} bought inside the "
-                f"window: unless they also sell by that trade "
+                f"{', '.join(_shl_accts)} hold what was bought inside "
+                f"the window: unless they also sell by that trade "
                 f"date" + (f" ({_cd})" if _cd else "")
                 + f", the registered-matched portion is "
                 f"permanently denied.")

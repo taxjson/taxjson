@@ -244,6 +244,7 @@ ATTENTION_TOPICS = {
     "opening": "Opening snapshot",
     "crypto id": "Crypto id",
     "split": "Split",
+    "duplicate split": "Duplicate split",
     "own-account move": "Move between your accounts",
     "more assignments than writes": "More assignments than writes",
     "generic importer": "Generic importer",
@@ -260,6 +261,8 @@ ATTENTION_TOPICS = {
     "same-day order": "Same-day trade order",
     "assignment delivery": "Assignment delivery",
     "call series": "Call series",
+    "cost adjustment": "Cost adjustment",
+    "two renames": "Two renames",
 }
 _TOPIC_RE = re.compile(r"(?P<topic>[a-z][a-z -]*?): ")
 

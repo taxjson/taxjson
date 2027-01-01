@@ -835,6 +835,11 @@ class TestTheTable(unittest.TestCase):
                     self.assertEqual(ST.derived(Path("work"), {"row": row, "account": "m"}),
                                      Path(os.path.abspath(f"work/m{suf}")))
 
+    def test_the_rows_a_filing_command_reads(self):
+        # lib/report_model `READ_ROWS`: each a row of the table.
+        from taxjson.lib.report_model import READ_ROWS
+        self.assertEqual(set(READ_ROWS) - {st.name for st in ST.ROWS}, set())
+
     def test_the_native_books_run_after_raw(self):
         # Their `when` reads what the raw row's every_run found (`raw_mixed`):
         # the native books and the holdings handoff made from them.

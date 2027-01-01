@@ -155,15 +155,19 @@ def _copy(name: str, *, stale: bool, base: str = "root") -> Path:
 
 
 def _years() -> Path:
-    """The per-year project (built once): 2023 run and closed, 2024 run."""
+    """The per-year project (built once): 2023 run and closed, 2024 run, naming
+    2023's record: it says what 2023's return applied, so the ledger doesn't ask
+    what met the claim (TJ-6557)."""
     if "years" not in _BASE:
         root = Path(private_dir(prefix="taxjson-books-state-")) / "years"
         (root / "inputs" / "margin").mkdir(parents=True)
         (root / "inputs" / "margin" / "trades.tt").write_text(_YEAR_TRADES, encoding="utf-8")
         for year, extra in ((2023, ""), (2024, _CLAIM)):
             (root / str(year)).mkdir()
-            (root / str(year) / "taxjson.toml").write_text(
-                _YEAR_TOML.format(year=year) + extra, encoding="utf-8")
+            toml = _YEAR_TOML.format(year=year) + extra
+            (root / str(year) / "taxjson.toml").write_text(toml if year == 2023 else toml.replace(
+                "[accounts.margin]", f'prior_year_record = "../{_PRIOR}"\n\n[accounts.margin]'),
+                encoding="utf-8")
         for year, argv in ((2023, ("run", "--no-input")), (2023, ("close-year", "--yes")),
                            (2024, ("run", "--no-input"))):
             r = _tjs(root / str(year), *argv)

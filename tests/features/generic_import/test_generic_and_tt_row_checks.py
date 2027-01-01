@@ -197,6 +197,16 @@ class TestGenericFutures(unittest.TestCase):
         self.assertEqual(txs[0]["net_amount"], 80572.50)
         self.assertEqual(txs[1]["net_amount"], 1241.00)
 
+    def test_a_futures_buy_with_fee_and_amount_swapped_is_refused(self):
+        # 500.00 paid, 2.50 of it commission, the two columns the wrong way
+        # round and no price to tell by: a fee larger than the whole amount
+        # is no buy, whatever large fees the mapping allows.
+        with self.assertRaises(ValueError) as cm:
+            _parse(_HDR + "2025-01-15,BUY,F:ESM25,1,,-2.50,500.00,USD\n",
+                   _TOML + "[options]\nallow_large_fees=true\n")
+        self.assertIn("fee 500.00 is not less than the buy's whole amount 2.50",
+                      str(cm.exception))
+
 
 # ------------------------------------------------------------ S057-08
 class TestGenericSwallowedRow(unittest.TestCase):

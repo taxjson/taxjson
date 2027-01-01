@@ -630,8 +630,8 @@ def _sl_calls_moved(held: Dict[Any, float], rows: Dict[Any, List[TaxTransaction]
         ts.sort(key=lambda t: pas._sl_book_pos.get(id(t), 0))
         moved = _own_move_held(rec.loss_date, rec.end_window_date, [(t, units(t, t.quantity)) for t in ts],
                                [t for t in kept if _sl_series(runs, run, t) == s], set(),
-                               lambda t: False, units, pas=pas, run=run)
-        for h, n in (moved or {}).items():
+                               lambda t: False, units, pas=pas, run=run, outside=False)
+        for h, n in (moved[0] if moved is not None else {}).items():
             v = max(0.0, n - rec._grp_claim.get(('call', h, s), 0.0))
             if abs(v - held.get(('call', h, s), 0.0)) > eps and s not in changed:
                 changed.append(s)

@@ -15,6 +15,11 @@ call. A test now never sees the developer's HOME:
     constant made-up rate per currency pair, every weekday from
     2000-01-01 to a week past today, recorded as the Bank of Canada /
     Yahoo coverage taxjson-to-base-curr reads. No rate in it is real.
+  * TZ is one zone (ZONE), whatever the machine's or the caller's: a GitHub
+    runner is on UTC, which taxjson does not take for a person's own zone,
+    so a project with a crypto account passed on the maintainer's machine
+    and was refused there (TJ-6407). A test of another zone, or of none,
+    sets TZ or patches `system_timezone` itself.
   * TAXJSON_WIDTH=0 unless set (full messages, as the gate runs them).
   * TAXJSON_OFFLINE=1, so no stage downloads anything: rates, prices
     and crypto prices come from the caches only. A test of an online
@@ -45,8 +50,10 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 
 MARK = "TAXJSON_TEST_HOME"
+ZONE = "America/Toronto"
 
 # Synthetic constant rates (made up; units of the second currency per
 # unit of the first). The Bank of Canada pairs are the ones a CAD base
@@ -67,6 +74,7 @@ RATE_SETS = {
             "CADUSD": "0.7431", "EURUSD": "1.1087", "GBPUSD": "1.2641"},
 }
 BOC_START = "2017-01-03"       # lib/rate_cache.BOC_START
+NOON = ("2007-05-01", "2017-02-28")   # lib/rate_cache NOON_START, the day before NOON_BEFORE
 FIRST = "2000-01-01"           # to_base_curr.DEFAULT_START
 
 
@@ -82,19 +90,23 @@ def rate_cache(today=None, rates=None) -> dict:
     """The synthetic ~/.currency_price_cache.json: every pair of `rates`
     (SYNTHETIC_RATES by default) on every weekday FIRST..today+7, as
     observations the cache's coverage says were asked for. CAD targets:
-    Bank of Canada rows from BOC_START, Yahoo rows before; other
-    targets: Yahoo rows throughout."""
+    Bank of Canada rows from BOC_START, its noon rows over NOON (as every
+    online run caches them), Yahoo rows before; other targets: Yahoo rows
+    throughout."""
     rates = SYNTHETIC_RATES if rates is None else rates
     today = today or datetime.date.today()
     lo = datetime.date.fromisoformat(FIRST)
     hi = today + datetime.timedelta(days=7)
     boc_lo = datetime.date.fromisoformat(BOC_START)
-    cache = {"_coverage": {}, "_boc": {}}
+    cache = {"_coverage": {}, "_boc": {}, "_boc_noon": {}}
     for pair, rate in rates.items():
         if pair.endswith("CAD"):
             cache["_boc"][pair] = {"obs": {d: rate for d in
                                            _weekdays(boc_lo, hi)}}
             cache["_coverage"][f"boc:{pair}"] = [[BOC_START, hi.isoformat()]]
+            cache["_boc_noon"][pair] = {"obs": {d: rate for d in _weekdays(
+                *(datetime.date.fromisoformat(x) for x in NOON))}}
+            cache["_coverage"][f"boc_noon:{pair}"] = [list(NOON)]
             y_hi = boc_lo - datetime.timedelta(days=1)
         else:
             y_hi = hi
@@ -146,6 +158,9 @@ def install() -> str:
     home = os.environ.get(MARK)
     if home and os.path.isdir(home) and os.environ.get("HOME") == home:
         return home
+    os.environ["TZ"] = ZONE
+    if hasattr(time, "tzset"):          # not on Windows
+        time.tzset()
     home = tempfile.mkdtemp(prefix="taxjson-home-")
     atexit.register(shutil.rmtree, home, True)
     os.environ.update(home_env(home))

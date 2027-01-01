@@ -646,12 +646,15 @@ class TestNativeAmountsThroughTheRun(unittest.TestCase):
         old = self._year(_tmp(self), 2025, "42.50")
         tj(old, "run", "--no-input")
         (old / "work" / "a_raw.json").unlink()
-        r = tj(old, "close-year", "--yes", "--force", check=False)
-        self.assertNotEqual(r.returncode, 0, r.stdout)
-        self.assertFalse((old / "filed" / "2025.json").exists())
-        said = " ".join((r.stdout + r.stderr).split())
-        self.assertIn("work/a_raw.json is missing", said)
-        self.assertIn("re-run `tjs run`", said)
+        # (by the run's record of the file, TJ-6075, then with none)
+        for why in ("is not as the last `tjs run` left it", "is missing"):
+            r = tj(old, "close-year", "--yes", "--force", check=False)
+            self.assertNotEqual(r.returncode, 0, r.stdout)
+            self.assertFalse((old / "filed" / "2025.json").exists())
+            said = " ".join((r.stdout + r.stderr).split())
+            self.assertIn(f"work/a_raw.json {why}", said)
+            self.assertIn("re-run `tjs run`", said)
+            (old / "work" / ".deps" / "a_raw.json.json").unlink(missing_ok=True)
 
     @rule(R.CA_RPT_08)
     def test_same_day_tax_rows_through_the_run(self):

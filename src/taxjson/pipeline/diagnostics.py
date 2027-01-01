@@ -9,7 +9,7 @@ from taxjson.project.settings import settings_of
 from taxjson.project.toml_io import TOML_ERRORS, read_toml
 from taxjson.lib.report_fmt import fmt_qty6 as _fmt_qty
 from taxjson.lib.out import unmarked
-from taxjson.lib import out as _out
+from taxjson.lib import empty_pool as EP, out as _out
 from taxjson.lib.sum_lines import empty_exports
 
 from taxjson.parsers.protocol import UNBOOKED_PREFIX as UNBOOKED_PREFIX
@@ -104,7 +104,8 @@ def build_holdings_toml(name: str, export_cmd: List[str], cache: Path,
     elif prev_holdings.exists():
         # Stale snapshot from a prior run whose output was wiped;
         # discard so we don't diff against an out-of-date baseline.
-        prev_holdings.unlink()
+        from taxjson.lib.records import remove_written
+        remove_written(prev_holdings)
     run_to_file(export_cmd, holdings_toml, capture_diag=False)
 
 
@@ -508,6 +509,162 @@ def echo_attention_lines(out_path: Path, prefix: Union[str, Tuple[str, ...]] = "
                    and not (unless is not None and unless(line)))
         if echoing:
             _echo_captured(line, once=once)
+
+
+# A Questrade row kept on its own listing while its company name trades under
+# others (lib/brokerages/questrade `_resolve_symbol`).
+_OWN_SYMBOL_RE = re.compile(
+    r"^warning: .*? is booked under its own symbol, (?P<own>\S+), but the same "
+    r"security \((?P<name>.*)\) trades as (?P<others>\S+(?:, \S+)*) — ")
+
+
+def _map_pairs(ticker_map: Optional[Path]) -> Tuple[Dict[str, str], set]:
+    """(the renames, the pairs said to be two securities or one after the
+    other) of the map an account's books are merged by."""
+    from taxjson.lib.map_file import parse_map_file
+    from taxjson.lib.ticker_map_rules import map_symbol, merge_renames
+    if ticker_map is None or not Path(ticker_map).is_file():
+        return {}, set()
+    tmap = parse_map_file(Path(ticker_map))[0]
+    renames = merge_renames(tmap, True)
+    return renames, set(tmap.distinct) | {
+        frozenset((map_symbol(d.old, renames), map_symbol(d.new, renames)))
+        for d in tmap.dated}
+
+
+def echo_unjoined_listings(account: str, parse: Path,
+                           ticker_map: Optional[Path], base_currency: str) -> set:
+    """Say on the console, on every run, each pair of listings the parse
+    found under one company name (`_OWN_SYMBOL_RE`) that the books keep as
+    two securities: no rule of the map the books are merged by (`ticker_map`,
+    the joins `tjs run` made in it) joins them or says they are two. A
+    payment on the one lowers its cost alone; the line that says so, and
+    asks for the ticker.map rule, reached work/*.diag only (TJ-6315).
+    Returns the pairs said, each as the books name it."""
+    from taxjson.lib.cross_listings import listing_root, tobase_direction
+    from taxjson.lib.ticker_map_rules import map_symbol
+    renames, apart = _map_pairs(ticker_map)
+    said: set = set()
+    for line in _diag_lines(parse):
+        m = _OWN_SYMBOL_RE.match(line)
+        for other in m.group("others").split(", ") if m else ():
+            own = m.group("own")
+            pair = frozenset(map_symbol(s, renames) for s in (own, other))
+            if len(pair) == 1 or pair in said or {pair, frozenset((own, other))} & apart:
+                continue
+            said.add(pair)
+            a, b = tobase_direction(own, other, base_currency)
+            join = (f"`TOBASE {a} {b}`" if listing_root(own) == listing_root(other) else
+                    "a rule that joins them (docs/settings.md)")
+            _echo_captured(
+                f"{ATTENTION_PREFIX} {account}: {own} and {other} may be one security: if so, "
+                f"add {join} to ticker.map. They are booked as two, each with a cost of its "
+                f"own, and the Questrade export gives both one name ({m.group('name')}): if "
+                f"they are one, a payment, a purchase or a sale can count on the wrong one. "
+                f"If they are two, `DISTINCT {own} {other}` there says so. Then `tjs run`.")
+    return said
+
+
+def _units_before(rows: List[dict], day: str) -> Tuple[Dict[str, float], Dict[str, List[float]]]:
+    """({symbol: units}, {symbol: each number of units it held}) of a book's
+    rows (in book order) before `day`."""
+    pos: Dict[str, float] = {}
+    ever: Dict[str, List[float]] = {}
+    for t in rows:
+        if str(t.get("date") or "") >= day:
+            break
+        sym, qty = str(t.get("symbol") or ""), float(t.get("quantity") or 0.0)
+        if t.get("action") in ("BUYSELL", "TRANSFER"):
+            pos[sym] = pos.get(sym, 0.0) + qty
+        elif t.get("action") == "SPLIT":
+            new = str(t.get("symbol_new") or "") or sym
+            moved = pos.pop(sym, 0.0) * qty
+            pos[new] = pos.get(new, 0.0) + moved
+            sym = new
+        else:
+            continue
+        ever.setdefault(sym, []).append(pos[sym])
+    return pos, ever
+
+
+def echo_payments_on_another_line(account: str, parse: Path, base_json: Path,
+                                  ticker_map: Optional[Path], base_currency: str,
+                                  said: set) -> None:
+    """Say on the console, on every run, the Questrade payments (dividend,
+    return of capital, stock dividend) booked on one listing where the row
+    itself points to another the account holds: its "ON N SHS" is what that
+    line held, and the books never had the booked one hold as many. A bare
+    symbol books on the one listing the exports trade it in
+    (`_listing_currency`), whatever line holds the units: units held from a
+    .tt file are not in the parse's sight. Said, never moved: every rule
+    tried moved a payment that was right (TJ-6302). Nothing is said by the
+    currency paid (an account pays a US listing in CAD), of units sold since
+    the record date, or of a listing whose units a .tt `OPENING ...
+    cost=unknown` line gives: the books' rows do not hold them. `said`: the
+    pairs `echo_unjoined_listings` named."""
+    import json as _json
+    from taxjson.lib.brokerages.questrade import qt_units_stated
+    from taxjson.lib.cross_listings import listing_root, tobase_direction
+    from taxjson.lib.missing_history import load_missing_history
+    from taxjson.lib.ticker_map_rules import map_symbol
+    try:
+        paid, book = (_json.loads(p.read_text(encoding="utf-8")).get("transactions") or []
+                      for p in (parse, base_json))
+        renames, apart = _map_pairs(ticker_map)
+        unknown = {map_symbol(sym, renames) for sym, acct in
+                   load_missing_history(base_json.parent.parent) if acct == account}
+    except (OSError, ValueError, AttributeError):
+        return          # the stages that read them say so
+    files = {t.get("source") for t in paid}
+    lines: Dict[str, List[dict]] = {}
+    for b in book:
+        lines.setdefault(listing_root(b.get("symbol")), []).append(b)
+    lines = {root: rows for root, rows in lines.items()
+             if len({b.get("symbol") for b in rows}) > 1}
+    found: Dict[Tuple[str, str], List[str]] = {}
+    for t in paid:
+        own, day = map_symbol(t["symbol"], renames), t["date"]
+        rows = lines.get(listing_root(own)) or []
+        shs = qt_units_stated(t.get("description") or "")
+        if not (rows and shs) or own in unknown or not (
+                t.get("action") in ("DIVIDEND", "ADJUST") or t.get("type") == "stock_dividend"):
+            continue
+        # The units this broker account holds, and the user's .tt lines; for
+        # the booked line, those of the whole account and of its exports too.
+        acct = t.get("source_account")
+        export = [b for b in rows if b.get("source") in files
+                  and (not acct or b.get("source_account") in ("", None, acct))]
+        ours = {id(b) for b in export}
+        mine = [b for b in rows
+                if id(b) in ours or str(b.get("source") or "").endswith(".tt")]
+        if any(abs(shs - had) < 1e-6 for r in (rows, mine, export)
+               for had in _units_before(r, day)[1].get(own, ())):
+            continue
+        for other, held in sorted(_units_before(mine, day)[0].items()):
+            if other != own and abs(shs - held) < 1e-6 and frozenset((own, other)) not in said:
+                found.setdefault((own, other), []).append(
+                    f"{day}, {t.get('source')}: it is paid on {shs:g} units, what {other} "
+                    f"held; {own} never held as many")
+    for (own, other), whys in found.items():
+        a, b = tobase_direction(own, other, base_currency)
+        _echo_captured(
+            f"{ATTENTION_PREFIX} {account}: {_count_noun(len(whys), 'payment')} booked on {own} "
+            f"may be {other}'s: check the broker's statement. The first: "
+            f"{whys[0]}. On the wrong line, a dividend can be counted as the other "
+            f"country's, and a return of capital lowers the wrong cost."
+            + ("" if frozenset((own, other)) in apart else
+               f" If the two are one security, `TOBASE {a} {b}` in ticker.map gives them "
+               f"one cost."))
+
+
+def echo_own_cost_rows(gains_json: Path, filed: Optional[List[EP.Row]]) -> None:
+    """Show what an account's own gains pass says of a cost row on an empty
+    pool that the pass across accounts (`filed`, its rows; None: it did not
+    run, `tjs run --account`) leaves unsaid (lib/empty_pool
+    `own_lines_to_show`; TJ-6541)."""
+    for line in EP.own_lines_to_show(
+            EP.rows_of(gains_json.with_name(gains_json.name + ".diag")), filed):
+        _echo_captured(line, once=True)
 
 
 def _diag_lines(out_path: Path) -> List[str]:

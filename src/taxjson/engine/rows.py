@@ -17,7 +17,7 @@ from datetime import datetime
 from taxjson.lib.corporate_timeline import account_tie, delivered_moment, held_before_own_row
 from decimal import Decimal
 
-from taxjson.lib.row_types import OPENING_TYPE, TRANSFER_BOOK_VALUE_TYPE, TRANSFER_CUSTODY_TYPE
+from taxjson.lib.row_types import CUSTODY_TYPES, OPENING_TYPE, TRANSFER_BOOK_VALUE_TYPE
 from taxjson.lib.tx_load import DATE_FIELDS, canonical_date
 
 from taxjson.engine.assign import _MARKED_LEG_MAX_LAG_DAYS
@@ -425,4 +425,4 @@ def not_a_purchase(tx: Union[Dict[str, Any], TaxTransaction]) -> bool:
     a = tx.get('action') if isinstance(tx, dict) else getattr(tx, 'action', '')
     return a == 'BUYSELL' and (t or '') in (OPENING_TYPE,
                                              TRANSFER_BOOK_VALUE_TYPE,
-                                             TRANSFER_CUSTODY_TYPE)
+                                             *CUSTODY_TYPES)

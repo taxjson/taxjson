@@ -1,0 +1,20 @@
+# The house standards this repository follows: one set of rules and command names for all
+# of the maintainer's repositories. Each rule under [skip] is not met yet, and says why.
+standard = "v0.9.0"   # the release of the standards it follows; .github/workflows/house.yml pins its commit
+tier = "full"
+backlog = "TJ"        # the prefix of its backlog ids
+
+[commands]
+quick = "scripts/ci.sh --quick"
+nightly = "scripts/ci.sh --nightly"   # the deep fuzz; the mutation check is [nightly]'s
+
+[nightly]
+mutation = "nightly-mutation.yml"   # `house doctor` reads how old its newest run on main is
+
+[hooks]
+land = "bash scripts/hooks/land"   # the pre-push PII gate, before house land pushes anything
+
+[skip]
+gate = "tests and lint run on every change, but there is no format check (TJ-6403)"
+backlog = "the backlog has status forms of its own and one file for open and closed items (TJ-6404)"
+releases = "releases and promotions use this repository's own scripts (TJ-6406)"

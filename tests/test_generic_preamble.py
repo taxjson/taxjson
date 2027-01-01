@@ -178,11 +178,33 @@ class TestHeaderWithin(_Folder):
         # no row of data.
         self.assertEqual(len(self.parse(self.export(PREAMBLE + HEADER + ROWS))), 2)
 
+    def test_a_row_of_three_cells_above_the_header_is_data(self):
+        # A deposit of the older export (a date, a type, an amount; the
+        # rest blank) is a row that would be lost: refused. Two cells, one
+        # of them a date, are the export's own date line.
+        old = HEADER.replace(",Account", "")
+        msg = str(self.refused(old + "2025-01-06,DEPOSIT,,,,500.00,\n" + HEADER + ROWS))
+        self.assertIn("activity.csv line 2: a row above the header (line 3) "
+                      "reads as data (3 cells, the date '2025-01-06')", msg)
+        dated = self.parse(self.export("Report date,2025-12-31\n" + HEADER + ROWS))
+        self.assertEqual(len(dated), 2)
+
     def test_a_second_exports_title_is_named(self):
         # Two such exports pasted into one file: the second's title is
         # read as a row, and the refusal says what it may be.
         msg = str(self.refused(PREAMBLE + HEADER + ROWS + PREAMBLE + HEADER + ROWS))
         self.assertIn("a title or account line of a second export", msg)
+
+    def test_a_second_exports_account_line_is_named(self):
+        # Its first line two cells, a label and a number: named as such. A
+        # row cut after three cells is a cut-off row, and is not.
+        hint = "a title or account line of a second export"
+        msg = str(self.refused(HEADER + ROWS + "Account Number,99900099\n" + HEADER + ROWS))
+        self.assertIn("line 4: 2 cell(s), fewer cells than the header's 8", msg)
+        self.assertIn(hint, msg)
+        msg = str(self.refused(HEADER + ROWS + "2025-04-01,BUY,ZZQ\n"))
+        self.assertIn("line 4: 3 cell(s), fewer cells than the header's 8", msg)
+        self.assertNotIn(hint, msg)
 
     def test_a_signature_naming_a_brokers_columns_is_ambiguous(self):
         # The documented rule, wherever the header sits: Webull's header

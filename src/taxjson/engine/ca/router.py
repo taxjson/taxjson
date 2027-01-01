@@ -38,8 +38,10 @@ _Positions: TypeAlias = Dict[Tuple[str, str], float]
 # The units each move of shares took past its sender's long, by position:
 # [(units, the move's date)], one entry a move (the router's `owed`).
 _Owed: TypeAlias = Dict[Tuple[str, str], List[Tuple[float, str]]]
-# (short, long, owed): what the re-fold's checkpoint copies (fold_state).
-_RouterState: TypeAlias = Tuple[_Positions, _Positions, _Owed]
+# (short, long, owed, the orders begun, excess): what the re-fold's checkpoint
+# copies (fold_state).
+_RouterState: TypeAlias = Tuple[_Positions, _Positions, _Owed, Dict[Any, Tuple[Any, float]],
+                                Dict["RowId", float]]
 # A move's reading (move_pair): (kind, sender, receiver, units, note).
 _Reading: TypeAlias = Tuple[str, str, str, float, str]
 # A pending move leg (_drain_move_legs): (key, order, item), the item a leg
@@ -266,6 +268,18 @@ class _MarkedShortRouter:
             units = self.long.get(k, 0.0)
             return units if eps < units and -q > units + eps else None
         return None
+
+    def order_of(self, k: Tuple[str, str]) -> Any:
+        """The last order read at position `k` and what it began from (`OrderStarts`)."""
+        return self._orders.fold_state().get(k)
+
+    def only_opens(self, t: TaxTransaction) -> bool:
+        """A trade coded C;O with nothing left for it to close."""
+        q = float(t.quantity or 0.0)
+        k = (t.symbol, t.account)
+        held = (self.long if q < 0 else self.short).get(k, 0.0)
+        return (bool(q) and self._is_trade(t) and self.routes(t) and self._both_coded(t)
+                and held <= pool_qty_eps(t.symbol, q))
 
     def walk(self, t: TaxTransaction) -> bool:
         """Book a row; True when it belongs to the short pool. A marked
@@ -530,19 +544,27 @@ class _MarkedShortRouter:
                 self.owed[ka] = moved
 
     def fold_state(self) -> _RouterState:
-        """The two positions and what moves took past the longs (the
-        Canadian re-fold's checkpoint copies them)."""
-        return (self.short, self.long, self.owed)
+        """Every table a walked row writes (the Canadian re-fold's checkpoint
+        copies them): the two positions, what moves took past the longs, the
+        position each order began from (`_orders`: a pass resumed between the
+        rows of a C;O order read it as beginning there, and its second row
+        sold another account's shares; backlog TJ-6411) and the close rows'
+        excess. `_fallback` and `late_covers` are `note`'s, which only the cut
+        before the walk calls (`_split_crossing_marked_rows`)."""
+        return (self.short, self.long, self.owed, self._orders.fold_state(), self.excess)
 
     def restore(self, state: _RouterState) -> None:
         """Back to a `fold_state`, in place (the shorts recorder reads `short`)."""
-        short, long, owed = state
+        short, long, owed, orders, excess = state
         for dst, src in ((self.short, short), (self.long, long)):
             dst.clear()
             for k, units in src.items():        # item by item: `short` keeps its index
                 dst[k] = units
         self.owed.clear()
         self.owed.update((k, list(v)) for k, v in owed.items())
+        self._orders.restore(orders)
+        self.excess.clear()
+        self.excess.update(excess)
 
 
 def _as_row(row: Any) -> TaxTransaction:
@@ -955,6 +977,48 @@ def _option_crossing_possible(transactions: List[TaxTransaction], moves: Sequenc
     return False
 
 
+def _cut_rows(router: _MarkedShortRouter, rows: Sequence[TaxTransaction], sort_key: _SortKey,
+              pending: List[_PendingLeg]) -> Dict[int, Tuple[TaxTransaction, ...]]:
+    """`rows` (in the walk's order) walked on `router`, each row that is booked as other
+    rows cut (`_split_crossing_marked_rows`): {id(row): its parts}. `pending`: the moves'
+    legs, by their keys."""
+    parts: Dict[int, Tuple[TaxTransaction, ...]] = {}
+    # The order each position's last cut row was a fill of (`OrderStarts`).
+    crossed: Dict[Tuple[str, str], Any] = {}
+    for t in rows:
+        _drain_move_legs(router, pending, sort_key(t), limit_date=t.date)
+        if t.action == 'SPLIT':
+            router.split(t.symbol, (t.symbol_new or '').strip() or t.symbol,
+                         float(t.quantity or 0.0), t)
+            continue
+        router.note(t)
+        cut = _unbacked_parts(router, t)
+        if cut is not None:
+            for part in cut:
+                router.walk(part)
+            parts[id(t)] = cut
+            continue
+        k = (t.symbol, t.account)
+        units = router.crossing_units(t)
+        if units is not None:
+            first = _row_part(t, units, 'C', t.id)
+            cut = (first, _row_part(t, abs(float(t.quantity)) - units, 'O',
+                                    f"{t.id}#2", rest_of=first))
+            crossed[k] = router.order_of(k)
+        elif router.only_opens(t) and crossed.get(k) is not None \
+                and crossed[k] == router.order_of(k):
+            # A later fill of an order whose earlier fill was cut: the walk reads the
+            # parts' own letters, so it no longer sees that the order began with
+            # something to close, and took this fill for a close of a position opened
+            # before the files (backlog TJ-6591).
+            cut = (replace(t, open_close='O'),)
+        for part in cut or (t,):
+            router.walk(part)
+        if cut is not None:
+            parts[id(t)] = cut
+    return parts
+
+
 def _split_crossing_marked_rows(transactions: List['TaxTransaction'],
                                 sort_key: _SortKey, moves: Sequence[TaxTransaction] = (),
                                 move_key: Optional[_SortKey] = None) -> List['TaxTransaction']:
@@ -980,35 +1044,12 @@ def _split_crossing_marked_rows(transactions: List['TaxTransaction'],
                 for t in transactions)
             or _option_crossing_possible(transactions, moves, sort_key, move_key)):
         return transactions             # no marked short, no option trade past a position
-    parts: Dict[int, Tuple[TaxTransaction, ...]] = {}
     pending: List[_PendingLeg] = []
     if moves:
         assert move_key is not None, "moves come with their key (CanadaTaxRules._prepare)"
         pending = sorted(((move_key(m), i, m) for i, m in enumerate(moves)),
                          key=lambda e: e[:2])
-    for t in sorted(transactions, key=sort_key):
-        _drain_move_legs(router, pending, sort_key(t), limit_date=t.date)
-        if t.action == 'SPLIT':
-            router.split(t.symbol, (t.symbol_new or '').strip() or t.symbol,
-                         float(t.quantity or 0.0), t)
-            continue
-        router.note(t)
-        cut = _unbacked_parts(router, t)
-        if cut is not None:
-            for part in cut:
-                router.walk(part)
-            parts[id(t)] = cut
-            continue
-        units = router.crossing_units(t)
-        if units is None:
-            router.walk(t)
-            continue
-        first = _row_part(t, units, 'C', t.id)
-        rest = _row_part(t, abs(float(t.quantity)) - units, 'O',
-                         f"{t.id}#2", rest_of=first)
-        router.walk(first)
-        router.walk(rest)
-        parts[id(t)] = (first, rest)
+    parts = _cut_rows(router, sorted(transactions, key=sort_key), sort_key, pending)
     _say_late_covers(router.late_covers)
     _say_both_open(router.both_open())
     if not parts:

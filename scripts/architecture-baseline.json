@@ -719,10 +719,10 @@
    152
   ],
   "src/taxjson/bin/taxjson_t1135.py::build_report": [
-   359
+   342
   ],
   "src/taxjson/bin/taxjson_t1135.py::walk_costs": [
-   318
+   315
   ],
   "src/taxjson/bin/taxjson_validate.py::validate_transactions": [
    214
@@ -740,19 +740,19 @@
    260
   ],
   "src/taxjson/engine/ca/denial.py::_sl_allocate": [
-   248
+   231
   ],
   "src/taxjson/engine/ca/solve.py::_ca_solve": [
    332
   ],
   "src/taxjson/engine/ca/taxrules.py::CanadaTaxRules._finish": [
-   405
+   404
   ],
   "src/taxjson/engine/ca/taxrules.py::CanadaTaxRules._prepare": [
    241
   ],
   "src/taxjson/engine/ca/walk.py::_walk_adjust": [
-   233
+   218
   ],
   "src/taxjson/engine/ca/walk.py::_walk_rows": [
    282
@@ -788,7 +788,7 @@
    193
   ],
   "src/taxjson/lib/brokerages/coinbase.py::CoinbaseBrokerage._build_convert": [
-   190
+   165
   ],
   "src/taxjson/lib/brokerages/ib_extractor.py::IbBrokerage.prepare_files": [
    167
@@ -833,7 +833,7 @@
    337
   ],
   "src/taxjson/lib/corp_actions.py::parse_questrade_corporate_actions": [
-   330
+   325
   ],
   "src/taxjson/lib/corp_views.py::spinoffs": [
    201
@@ -995,10 +995,10 @@
    393
   ],
   "src/taxjson/lib/tax_logic.py::_canada": [
-   2812
+   2848
   ],
   "src/taxjson/lib/tax_logic.py::_usa": [
-   2088
+   2086
   ],
   "src/taxjson/lib/ticker_map_rules.py::_parse_map_text": [
    243
@@ -1236,7 +1236,7 @@
    "src/taxjson": 1
   },
   "tolerances": {
-   "src/taxjson/engine": 110
+   "src/taxjson/engine": 109
   },
   "us_lot_writes": {
    "src/taxjson/engine/us": 74

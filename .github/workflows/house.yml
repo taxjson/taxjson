@@ -1,0 +1,24 @@
+# The house standards' own check (house.toml): `house doctor` compares this repository with its
+# tier and fails on a rule that is neither met nor named under [skip]. The gate itself runs in
+# tests.yml's jobs, so this runs doctor and not `house check`, which would run the gate again.
+# The action puts the maintainer's `house` command on the job's PATH; its commit is the release
+# that house.toml's `standard` names, and the two change together (docs/releasing.md, "Checks on
+# GitHub besides the suite"). house land waits for this job as for every pull-request check.
+name: house
+on:
+  pull_request:                  # as kit-checks.yml
+permissions:
+  contents: read
+jobs:
+  doctor:
+    # Dev repo only: the action is a private repository's, which the
+    # published copy of this file could not fetch.
+    if: github.event.repository.private
+    runs-on: taxjson-dev
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cksci/house-standards-dev@3b8afde84820eb33618a123a0e361722a7a0f49b   # v0.9.0
+      - run: house doctor

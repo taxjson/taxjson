@@ -13,6 +13,8 @@ import re
 from datetime import date, datetime, timedelta
 from typing import Dict, List, Optional, Tuple
 
+from taxjson.lib.exchange_rates import FOR_NOON, parse_rate_line
+
 
 CACHE_FILE = os.path.expanduser("~/.currency_price_cache.json")
 
@@ -20,7 +22,23 @@ CACHE_FILE = os.path.expanduser("~/.currency_price_cache.json")
 BOC_START = "2017-01-03"            # first observation of the Valet FX series
 
 
+# Folio S5-F4-C1 para 1.4: a date before March 1, 2017 uses the Bank of
+# Canada NOON rate. Valet still serves the legacy noon series from
+# 2007-05-01 (audit R1-146 — those dates used Yahoo closes).
+NOON_START = "2007-05-01"
 NOON_BEFORE = "2017-03-01"
+# Valet legacy noon series (group legacy_noon_rates) per currency.
+NOON_SERIES = {
+    "USD": "IEXE0101", "EUR": "EUROCAE01", "GBP": "IEXE1201",
+    "AUD": "IEXE1601", "JPY": "IEXE0701", "CHF": "IEXE1101",
+    "HKD": "IEXE1401", "NZD": "IEXE1901", "MXN": "IEXE2001",
+    "RUB": "IEXE2101", "CNY": "IEXE2201", "PLN": "IEXE2401",
+    "IDR": "IEXE2601", "BRL": "IEXE2801", "INR": "IEXE3001",
+    "KRW": "IEXE3101", "MYR": "IEXE3201", "ZAR": "IEXE3401",
+    "TWD": "IEXE3501", "THB": "IEXE3601", "SGD": "IEXE3701",
+    "PEN": "IEXE5201", "TRY": "IEXE5802", "VND": "IEXE6503",
+    "NOK": "IEXE0901", "SEK": "IEXE1001",
+}
 
 
 MAX_FILL_DAYS = 7                   # longest weekend/holiday forward-fill
@@ -186,7 +204,13 @@ def resolve_rows(cache: dict, from_curr: str, to_curr: str, start: str,
     ago does not smear its last rate over the month. `with_obs`: a
     fourth item, the date the rate was published (the Bank's; Yahoo's
     cache keeps no publication date: the date itself, and today the cached
-    day it is filled from, TJ-6213) — backlog TJ-0462."""
+    day it is filled from, TJ-6213) — backlog TJ-0462. A date the Bank's
+    noon rate is the rate of, whose noon series the cache was not given
+    (its download failed, or offline with none): another source's rate, its
+    source marked FOR_NOON (`yahoo-for-noon`, `boc-for-noon`), so the books
+    that convert a row at it are not clean (lib/report_model
+    `rates_without_noon`, TJ-6525); a hole in the series the Bank answered
+    is no missing download: the other source's, unmarked."""
     pair = f"{from_curr}{to_curr}"
     use_boc = to_curr == "CAD" and from_curr in BOC_CURRENCIES
     boc_obs: Dict[str, str] = {}
@@ -209,6 +233,7 @@ def resolve_rows(cache: dict, from_curr: str, to_curr: str, start: str,
             "obs") or {}
         noon_cov = _coverage(cache, f"boc_noon:{pair}")
     noon_dates = sorted(noon_obs)
+    has_noon = to_curr == "CAD" and from_curr in NOON_SERIES
     y_obs = _yahoo_obs(cache, pair)
     y_dates = sorted(y_obs)
     y_cov = _yahoo_coverage(cache, pair)
@@ -258,6 +283,41 @@ def resolve_rows(cache: dict, from_curr: str, to_curr: str, start: str,
                 val, src = f"{y_obs[p]:.6g}", "yahoo"
                 obs = p if d == today else d
         if val is not None:
+            if has_noon and NOON_START <= d < NOON_BEFORE \
+                    and not _reaches(noon_cov, d, today):
+                src = f"{src}{FOR_NOON}"
             rows.append((d, val, src) + ((obs,) if with_obs else ()))
         d = _shift(d, 1)
     return rows
+
+
+def noon_days(text: str) -> "Tuple[Dict[str, Dict[str, bool]], Dict[str, str]]":
+    """({currency: {date: whether its rate stands in for the noon rate}},
+    {currency: the currency it converts to}) of a rates file's text, the
+    first row of each currency and date (the one load_exchange_rates takes)
+    with a rate parse_rate_line reads: every date the file prices, so a
+    reader finds the row its look-back takes (TJ-6525). A release before the
+    mark wrote such a rate as `yahoo` or `boc`, and a run with less to give
+    keeps its file: one dated after the last noon rate the file has of the
+    currency (or with none there) stands in too. Every noon series runs to
+    the end of its years, so a hole the Bank answered has one after it."""
+    unmarked: Dict[str, List[str]] = {}
+    noon: Dict[str, str] = {}           # {currency: its last noon rate's day}
+    days: Dict[str, Dict[str, bool]] = {}
+    to: Dict[str, str] = {}
+    for line in text.splitlines():
+        problem, row = parse_rate_line(line)
+        if problem or row is None:
+            continue
+        of = days.setdefault(row.from_curr, {})
+        if row.date not in of and row.to_curr == "CAD" and row.from_curr in NOON_SERIES \
+                and NOON_START <= row.date < NOON_BEFORE:
+            if row.source == "boc-noon":
+                noon[row.from_curr] = max(noon.get(row.from_curr, ""), row.date)
+            elif row.source in ("yahoo", "boc"):
+                unmarked.setdefault(row.from_curr, []).append(row.date)
+        of.setdefault(row.date, row.source.endswith(FOR_NOON))
+        to.setdefault(row.from_curr, row.to_curr)
+    for cur, dates in unmarked.items():
+        days[cur].update((d, True) for d in dates if d > noon.get(cur, ""))
+    return days, to

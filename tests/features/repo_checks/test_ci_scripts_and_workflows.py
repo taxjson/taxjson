@@ -1,4 +1,4 @@
-"""Backlog group `devtools`: the developer scripts (ci.sh, land.sh,
+"""Backlog group `devtools`: the developer scripts (ci.sh,
 release.sh, check-pii.sh, github-ci.sh, dev-setup.sh) and their docs.
 
 Every script runs in a throwaway folder: git remotes are local bare
@@ -7,12 +7,12 @@ network or the real repository. Every value is synthetic.
 
 Formerly: test_fix_backlog_devtools
 """
-import json
 import os
 import re
 import shutil
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 import _paths
@@ -236,7 +236,6 @@ class TestHelpShowsTheCommentBlock(unittest.TestCase):
 
     def test_every_line_is_the_comment(self):
         for script, args, rc in (("ci.sh", ("--help",), 0),
-                                 ("land.sh", ("--help",), 0),
                                  ("gate-record.sh", (), 2)):
             r, lines = self.help_of(script, *args)
             self.assertEqual(r.returncode, rc, script + r.stderr)
@@ -379,117 +378,13 @@ class TestCiWaitIsBounded(unittest.TestCase):
         self.assertIn("TAXJSON_CI_WAIT_MINS takes whole minutes", r.stderr)
 
 
-# A gh wrapper around features.repo_checks.test_release_and_ci_hardening's land.sh stub: the first
-# `gh pr view` (land.sh's first poll) first pushes another commit onto
-# origin's main, as a pull request merged meanwhile would.
-_MOVING_MAIN_GH = r"""#!/usr/bin/env python3
-import os, subprocess, sys, tempfile
-args = sys.argv[1:]
-flag = os.environ["LAND_MOVE_FLAG"]
-if args[:2] == ["pr", "view"] and os.environ.get("LAND_MOVE") and not os.path.exists(flag):
-    open(flag, "w").close()
-    with tempfile.TemporaryDirectory() as td:
-        run = lambda *a: subprocess.run(["git", *a], cwd=td, check=True, capture_output=True)
-        run("clone", "-q", os.environ["LAND_ORIGIN"], ".")
-        with open(os.path.join(td, "other.txt"), "w") as f:
-            f.write("merged meanwhile\n")
-        run("add", "other.txt")
-        run("commit", "-q", "-m", "another pull request")
-        run("push", "-q", "origin", "main")
-os.execv(sys.executable, [sys.executable, os.environ["LAND_GH_INNER"], *args])
-"""
-
-
-@unittest.skipUnless(_BASH and _GIT, "bash and git required")
-class TestLandOnlyOntoTheGatedBase(unittest.TestCase):
-    """TJ-0132: land.sh checked that main had not moved only before it
-    pushed; a pull request merged during its wait made GitHub's rebase
-    merge replay the commits onto a base no gate ran on."""
-
-    def setUp(self):
-        from _support.release_land_repo import _LAND_GH
-        self._td = tempfile.TemporaryDirectory()
-        self.d = Path(self._td.name)
-        home = self.d / "home"
-        home.mkdir()
-        deny = self.d / "denylist"
-        deny.write_text("# test denylist\n")
-        self.origin = self.d / "origin.git"
-        self.dev = self.d / "dev"
-        self.env = dict(_git_env(home), TAXJSON_PII_DENYLIST=str(deny),
-                        TMPDIR=str(self.d), TAXJSON_LAND_POLL_SECS="0",
-                        LAND_STATE=str(self.d / "land.json"),
-                        LAND_ORIGIN=str(self.origin), GH_STUB_LOG=str(self.d / "gh.log"),
-                        LAND_MOVE_FLAG=str(self.d / "moved"),
-                        LAND_GH_INNER=str(self.d / "gh-inner"))
-        for k in ("TAXJSON_LAND_DIRECT", "TAXJSON_SLUG", "TAXJSON_PII_AMOUNTS"):
-            self.env.pop(k, None)
-        (self.d / "gh-inner").write_text(_LAND_GH)
-        (self.d / "bin").mkdir()
-        gh = self.d / "bin" / "gh"
-        gh.write_text(_MOVING_MAIN_GH)
-        gh.chmod(0o755)
-        self.env["PATH"] = f"{self.d / 'bin'}:{os.environ['PATH']}"
-        self.git(self.d, "init", "-q", "--bare", "-b", "main", str(self.origin))
-        self.git(self.d, "clone", "-q", str(self.origin), str(self.dev))
-        self.git(self.dev, "symbolic-ref", "HEAD", "refs/heads/main")
-        (self.dev / "scripts" / "hooks").mkdir(parents=True)
-        for f in ("land.sh", "check-pii.sh", "hooks/pre-push"):
-            shutil.copy(REPO / "scripts" / f, self.dev / "scripts" / f)
-        (self.dev / "f.txt").write_text("0\n")
-        self.git(self.dev, "add", "-A")
-        self.git(self.dev, "commit", "-q", "-m", "start")
-        self.git(self.dev, "push", "-q", "origin", "main")
-        (self.d / "land.json").write_text(
-            '{"checks": "pass", "rules": false, "auto_ok": false, '
-            '"auto": false, "state": "NONE", "branch": ""}')
-        (self.dev / "f.txt").write_text("a change\n")
-        self.git(self.dev, "commit", "-q", "-am", "a change")
-        self.mine = self.git(self.dev, "rev-parse", "HEAD")
-
-    def tearDown(self):
-        self._td.cleanup()
-
-    def git(self, cwd, *args):
-        r = _run("git", *args, cwd=cwd, env=self.env)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        return r.stdout.strip()
-
-    def land(self, **env):
-        return _run("bash", str(self.dev / "scripts" / "land.sh"), cwd=self.d,
-                    env=dict(self.env, **env))
-
-    def origin_log(self):
-        return self.git(self.dev, "log", "--format=%s", "origin/main")
-
-    def test_a_main_that_moved_meanwhile_is_not_merged_onto(self):
-        r = self.land(LAND_MOVE="1")
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("main moved on while the checks ran", r.stderr)
-        self.assertIn("the pull request is closed and its branch deleted; the "
-                      "commits stay on local main: git pull --rebase, run the "
-                      "gate again, and land again", r.stderr)
-        self.git(self.dev, "fetch", "-q", "origin")
-        self.assertEqual(self.origin_log().splitlines(),
-                         ["another pull request", "start"])
-        calls = [json.loads(ln) for ln in (self.d / "gh.log").read_text().splitlines()]
-        self.assertFalse([c for c in calls if c[:2] == ["pr", "merge"]], calls)
-        close = [c for c in calls if c[:2] == ["pr", "close"]]
-        self.assertEqual(len(close), 1, calls)
-        self.assertIn("--delete-branch", close[0])
-        self.assertEqual(self.git(self.dev, "rev-parse", "HEAD"), self.mine)
-
-    def test_an_unmoved_main_still_lands(self):
-        r = self.land()
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(self.origin_log().splitlines(), ["a change", "start"])
-
+class TestWhyARebaseMerge(unittest.TestCase):
     def test_releasing_md_says_why_it_rebase_merges(self):
         """TJ-0002: the reasons, the dev side's against the public side's
         squash, and the base check that makes the first one true."""
         text = (REPO / "docs" / "releasing.md").read_text()
         why = text[text.index("**Why a rebase merge**"):]
-        why = why[:why.index("\nNothing enforces this")]
+        why = why[:why.index("\nGitHub holds the dev repo to this")]
         for part in ("merges only while it still has not",
                      "CI on the version commit itself",
                      '`mode = "squash"` in `publish.toml`',
@@ -503,31 +398,51 @@ class TestLandOnlyOntoTheGatedBase(unittest.TestCase):
 class TestPrepareLeavesTheKitChecksToItsPullRequest(unittest.TestCase):
     """TJ-0001 (decided: not wired in): release.sh --prepare runs no
     scripts/kit_checks.py because it lands the version commit through
-    land.sh, which waits for the kit-checks job on that pull request.
+    house land, which waits for the kit-checks job on that pull request.
     These hold the premises of that decision."""
 
-    def test_land_sh_waits_for_the_kit_checks_job(self):
-        # land.sh's own `expected` list: every workflow each pull request
-        # triggers. kit-checks must be in it (no paths filter). It reads
-        # the workflows of the commit it lands (HEAD_SHA; TJ-0702).
-        land = (REPO / "scripts" / "land.sh").read_text()
-        body = land[land.index("expected() {"):]
-        body = body[:body.index("\n}\n") + 3]
-        r = _run("bash", "-c", body + '\nHEAD_SHA="$(git rev-parse HEAD)"'
-                 "\nexpected", cwd=REPO)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("kit-checks", r.stdout.splitlines())
+    def test_every_pull_request_starts_the_kit_checks_job(self):
+        # house land waits for each workflow that every pull request into
+        # main starts: kit-checks.yml is one while nothing filters it.
+        wf = (REPO / ".github" / "workflows" / "kit-checks.yml").read_text()
+        on = re.search(r"\non:\n((?:[ #].*\n|\n)+)", wf).group(1)
+        self.assertRegex(on, r"(?m)^  pull_request:")
+        self.assertNotRegex(on, r"(?m)^\s+(paths|branches|types)(-ignore)?:")
 
-    def test_prepare_publishes_through_land_sh_and_waits(self):
+    def test_prepare_publishes_through_house_land_and_waits(self):
         release = (REPO / "scripts" / "release.sh").read_text()
         fn = release[release.index("publish_main() {"):]
         fn = fn[:fn.index("\n}\n")]
-        self.assertIn("bash scripts/land.sh", fn)
-        self.assertNotIn("--no-wait", fn)
+        self.assertEqual(fn.splitlines()[1:], ["  house land"])       # (no --no-wait: it waits)
         self.assertNotIn("kit_checks.py", fn)
         doc = (REPO / "docs" / "releasing.md").read_text()
         self.assertIn("`scripts/release.sh --prepare` does not run `kit_checks.py` "
                       "itself", doc.replace("\n", " "))
+
+
+class TestTheHouseStandardsJob(unittest.TestCase):
+    """house.yml runs `house doctor` on every pull request of the dev repo,
+    by the release of the standards house.toml says it follows."""
+
+    WF = REPO / ".github" / "workflows" / "house.yml"
+
+    def test_it_runs_doctor_on_every_pull_request_of_the_dev_repo(self):
+        wf = self.WF.read_text(encoding="utf-8")
+        self.assertRegex(wf, r"\nname: house\n")
+        on = re.search(r"\non:\n((?:[ #].*\n|\n)+)", wf).group(1)
+        self.assertEqual(re.findall(r"(?m)^  (\w+):", on), ["pull_request"])
+        self.assertNotRegex(on, r"(?m)^\s+(paths|branches|types)(-ignore)?:")
+        self.assertIn("\njobs:\n  doctor:\n", wf)
+        self.assertIn("\n    if: github.event.repository.private\n", wf)
+        # The gate is tests.yml's jobs': `house check` would run it again.
+        self.assertEqual(re.findall(r"(?m)^\s+- run: (.*)$", wf), ["house doctor"])
+
+    def test_its_pin_is_the_release_house_toml_names(self):
+        wf = self.WF.read_text(encoding="utf-8")
+        pins = re.findall(r"uses: cksci/house-standards-dev@[0-9a-f]{40} +# (v\S+)\n", wf)
+        standard = tomllib.loads((REPO / "house.toml").read_text(encoding="utf-8"))["standard"]
+        self.assertEqual(pins, [standard],
+                         "change `standard` in house.toml and the pin in house.yml together")
 
 
 # ---- TJ-0150: check-pii.sh shows where a hit is, never what -------------

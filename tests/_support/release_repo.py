@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from _support.release_house_stand_in import HOUSE_STUB
 import _paths
 
 
@@ -241,9 +242,7 @@ class _Sandbox(unittest.TestCase):
                   "TAXJSON_PUBLIC_REMOTE", "TAXJSON_PUBLIC_SLUG",
                   "TAXJSON_CI_WAIT_MINS", "CI_STUB_LOG", "CI_STUB_FAIL", "CI_STUB_THEN"):
             self.env.pop(k, None)
-        # The throwaway origins take direct pushes (scripts/land.sh's
-        # escape hatch for tests), and a missing CI run is not waited for.
-        self.env["TAXJSON_LAND_DIRECT"] = "1"
+        # A missing CI run is not waited for.
         self.env["TAXJSON_CI_APPEAR_SECS"] = "0"
         self.env["TAXJSON_CI_POLL_SECS"] = "0"
         self.bin = self.d / "bin"
@@ -252,6 +251,9 @@ class _Sandbox(unittest.TestCase):
         self.env["GH_STUB_LOG"] = str(self.gh_log)
         self.env["PATH"] = f"{self.bin}:{os.environ['PATH']}"
         self._stub("gh", _GH_STUB)
+        # main lands on the throwaway origins by the stand-in, never by a
+        # `house` this machine may have.
+        self._stub("house", HOUSE_STUB)
 
     def tearDown(self):
         self._td.cleanup()
@@ -274,15 +276,19 @@ class _Sandbox(unittest.TestCase):
             return []
         return [json.loads(x) for x in self.gh_log.read_text().splitlines()]
 
-    def path_without_gh(self):
-        """A PATH with every tool of the real one except gh."""
-        farm = self.d / "nogh"
+    def path_without(self, gone):
+        """A PATH with every tool of the real one except `gone` ("gh" or
+        "house"), and the stand-in of the other."""
+        farm = self.d / f"no{gone}"
         farm.mkdir(exist_ok=True)
+        for name in {"gh", "house"} - {gone}:
+            if not (farm / name).exists():
+                os.symlink(self.bin / name, farm / name)
         for d in os.environ["PATH"].split(os.pathsep):
             if not os.path.isdir(d):
                 continue
             for name in os.listdir(d):
-                if name == "gh" or (farm / name).exists():
+                if name == gone or (farm / name).exists():
                     continue
                 src = os.path.join(d, name)
                 if os.path.isfile(src) and os.access(src, os.X_OK):
@@ -307,11 +313,11 @@ class _ReleaseRepo(_Sandbox):
         self.git(self.dev, "symbolic-ref", "HEAD", "refs/heads/main")
         s = self.dev / "scripts"
         (s / "hooks").mkdir(parents=True)
-        for f in ("release.sh", "check-pii.sh", "land.sh", "github-ci.sh",
-                  "release-notes.sh", "release-versions.sh"):
+        for f in ("release.sh", "check-pii.sh", "github-ci.sh",
+                  "release-notes.sh", "release-versions.sh",
+                  "hooks/pre-push", "hooks/land"):
             shutil.copy(REPO / "scripts" / f, s / f)
-        shutil.copy(REPO / "scripts" / "hooks" / "pre-push",
-                    s / "hooks" / "pre-push")
+        shutil.copy(REPO / "house.toml", self.dev / "house.toml")
         self._stub("ci.sh", _CI_STUB, where=s)
         # Never the real live check: it needs the network.
         self._stub("live_install_check.sh", _LIVE_STUB, where=s)

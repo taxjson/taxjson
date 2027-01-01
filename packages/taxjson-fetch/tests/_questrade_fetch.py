@@ -17,6 +17,7 @@ import contextlib
 import io
 import json
 import tempfile
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -82,7 +83,8 @@ def _live(positions, book, *, sizes=None, lookup=None, ticker_map=""):
         if ticker_map:
             (root / "ticker.map").write_text(ticker_map)
             markets.use_ticker_map(root / "ticker.map")
-        cfg = {"settings": {"year": 2026},
+        # (an older year's project would be told that the positions are today's)
+        cfg = {"settings": {"year": date.today().year},
                "accounts": {"margin": {"brokerage": "questrade",
                                        "account": NUMBER}}}
         try:

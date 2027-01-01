@@ -17,7 +17,7 @@ from pathlib import Path
 
 from tax_rules import rule
 from taxjson.rules import ids as R
-from _support.years_carryover_ledger import _TOML, _cli, _ledger_on_books
+from _support.years_carryover_ledger import _TOML, _cli, _close_2022, _ledger_on_books
 from _support.years_carryover_folders import (_build_years, _nets, _ok, _row, _SALES,
                                               _trades)
 
@@ -32,7 +32,8 @@ def _prior_only(nets, claimed, lock2023, opening=50.0):
 
 
 def _asked(nets, claimed, lock2023=None, opening=None, stated=None, year=2024, locks=None,
-           carried_in=None, typed_in=False, typed=None, lock_stated=None, lock_to=None):
+           carried_in=None, typed_in=False, typed=None, lock_stated=None, lock_to=None,
+           none_before=()):
     """The ledger `tjs carryover` builds for project `year`, with what it can't
     tell: `locks` {year: (back, applied, closing)}, 2023's alone by default;
     `opening`: 2023's, when taken from the record before it ({year: opening} with
@@ -42,7 +43,10 @@ def _asked(nets, claimed, lock2023=None, opening=None, stated=None, year=2024, l
     `lock_stated`: {year: (the answer a lock recorded for it, that lock's year)};
     `lock_to`: ({year: (the split a lock recorded as the answer for it, that lock's
     year)}, {locked year: its own carry-back by target year}). A `stated` key
-    "YEAR:TARGET" is one amount of a by-target entry."""
+    "YEAR:TARGET" is one amount of a by-target entry ("earlier:2021": what the losses
+    before 2021 met of its claim). `none_before`: the claimed
+    years a lock before them stands behind, so no loss before the books can have met
+    any part and nothing asks (TJ-6557: test_claims_met_before_the_books has that question)."""
     import argparse
     from taxjson.bin.taxjson_carryover import _canada_ledger
     locks = locks if locks is not None else ({2023: lock2023} if lock2023 else {})
@@ -55,7 +59,9 @@ def _asked(nets, claimed, lock2023=None, opening=None, stated=None, year=2024, l
                           {y: k[0] for y, k in locks.items()},
                           {y: k[1] for y, k in locks.items()}, None, opening, typed,
                           **({"lock_stated": lock_stated} if lock_stated else {}),
-                          **({"lock_to": lock_to} if lock_to else {}))
+                          **({"lock_to": lock_to} if lock_to else {}),
+                          **({"locks": {min(none_before) - 1: {"carried": 0.0}}}
+                             if none_before else {}))
 
 
 def _split(led, year=2024):
@@ -246,8 +252,9 @@ class TestWhatTheOpeningCantTell(unittest.TestCase):
                                   locked_opening={2024: 50.0})
         r = _row(led, 2023)
         self.assertEqual((r["carryforward_balance"], r["available_to_apply"]), (50.0, 20.0))
+        # (offered: the 30 of that loss 2024's lock leaves; TJ-6565)
         self.assertEqual(_row(led, 2022)["carryback_candidates"],
-                         [{"year": 2021, "amount": 50.0}])
+                         [{"year": 2021, "amount": 30.0}])
 
     @rule(R.CA_CARRY_04)
     def test_a_rebuilt_row_s_own_entry_isn_t_capped(self):
@@ -352,15 +359,22 @@ class TestTheSecondReview(unittest.TestCase):
 
     @rule(R.CA_CARRY_04)
     def test_a_capped_row_s_room_is_used_by_what_was_taken(self):
-        """TJ-1588: two closed years' entries, each held to the later loss of 10,
-        in a row allowed 25: the first's cap of 10 leaves room for the second."""
+        """TJ-1588: two closed years' entries, held to the later loss, in a row
+        allowed 25: a loss of 10 meets the first claim alone (each dollar of a loss
+        once: TJ-6562; it met both), one of 20 leaves room for the second."""
         nets = _nets(y2019=-30.0, y2020=100.0, y2021=100.0, y2022=-10.0)
         led = build_canada_ledger(nets, {2020: 50.0, 2021: 20.0},
                                   {2020: 30.0, 2021: 30.0}, {2020: 0.0, 2021: 0.0},
                                   {2020: 0.0, 2021: 0.0}, back_caps={2022: 25.0})
+        self.assertEqual(_row(led, 2022)["carried_back_to"], {"2020": 10.0})
+        self.assertEqual(_row(led, 2022)["carryforward_balance"], 30.0)
+        nets = _nets(y2019=-30.0, y2020=100.0, y2021=100.0, y2022=-60.0)
+        led = build_canada_ledger(nets, {2020: 50.0, 2021: 20.0},
+                                  {2020: 30.0, 2021: 30.0}, {2020: 0.0, 2021: 0.0},
+                                  {2020: 0.0, 2021: 0.0}, back_caps={2022: 65.0})
         r = _row(led, 2022)
-        self.assertEqual(r["carried_back"], 20.0)
-        self.assertEqual(r["carried_back_to"], {"2020": 10.0, "2021": 10.0})
+        self.assertEqual(r["carried_back"], 60.0)
+        self.assertEqual(r["carried_back_to"], {"2020": 50.0, "2021": 10.0})
 
 
 class TestTheRenderedLines(unittest.TestCase):
@@ -383,13 +397,22 @@ class TestTheRenderedLines(unittest.TestCase):
         led = _asked(nets, {2021: 40.0}, (0.0, 0.0, 50.0), opening=50.0)
         for details in (False, True):
             text = self._render(led, details)
+            early = " if a loss from before these books met the claims)"
             self.assertIn("carryforward after 2024: can't tell (80.00 if 2022 carried "
-                          "back what these books show, 40.00 if nothing)", text)
+                          "back what these books show, 50.00 if nothing, 80.00" + early, text)
             self.assertIn("T1A carry-back of 2024's loss: can't tell (0.00 if 2022 carried "
-                          "back what these books show, 40.00 if nothing)", text)
-        self.assertIn("add `carried_back = { 2022 = 40.00 }` if it did, as the books read "
-                      "(this year then carries back 0.00), or `carried_back = { 2022 = 0 }` "
-                      "if not (then 40.00); or put its close-year lock in filed/", text)
+                          "back what these books show, 30.00 if nothing, 0.00" + early, text)
+        self.assertIn("add `carried_back = { 2022 = 40.00, 2024 = 0, earlier = { 2021 = 0 } }` "
+                      "if it did, as the books read, and 2021's return, as first filed, applied "
+                      "none of earlier years' losses (this year then carries back 0.00), or "
+                      "`carried_back = { 2022 = 0, 2024 = 30.00, earlier = { 2021 = 10.00 } }` if "
+                      "not, and 2021's return, as first filed, applied 10.00 of earlier years' "
+                      "losses (then 30.00); or `carried_back = { 2022 = 0, 2024 = 0, earlier = { "
+                      "2021 = 40.00 } }` if no T1A did, and 2021's return, as first filed, "
+                      "applied 40.00 of earlier years' losses (then 0.00). `earlier` is what "
+                      "the claimed year's own return, as first filed, applied of losses from "
+                      "the years before it, no T1A's part in it: change the amounts to your "
+                      "returns'; or put its close-year lock in filed/", text)
         self.assertIn("its folder made again (its year, prior_year_record and the shared "
                       "inputs)", text)
         self.assertIn("! can't tell what 2022 carried back (T1A): set [carryover] "
@@ -575,7 +598,14 @@ class TestWhatTheLedgerCantTell(unittest.TestCase):
             self.assertEqual((ct["if_none"]["carried_back"], ct["if_all"]["carried_back"]),
                              (30.0, 0.0))
             self.assertEqual(ct["if_none"]["carried_back_to"], {"2021": 30.0})
-            none = _asked(_nets(**self.STD), {2021: 30.0}, lock, stated={2022: 0.0})
+            # (the line gives 2024's own part too: a loss from before these books can
+            # have met the claim, and nothing of it says so; TJ-6557)
+            none = _asked(_nets(**self.STD), {2021: 30.0}, lock,
+                          stated={2022: 0.0, 2024: 30.0, "earlier:2021": 0.0})
+            early = _asked(_nets(**self.STD), {2021: 30.0}, lock,
+                           stated={2022: 0.0, 2024: 0.0, "earlier:2021": 30.0})
+            self.assertNotIn("carry_back_cant_tell", early)
+            self.assertEqual(_split(early)[0], 0.0)
             every = _asked(_nets(**self.STD), {2021: 30.0}, lock, stated={2022: 30.0})
             for answered, side in ((none, "if_none"), (every, "if_all")):
                 self.assertNotIn("carry_back_cant_tell", answered)
@@ -589,13 +619,14 @@ class TestWhatTheLedgerCantTell(unittest.TestCase):
     @rule(R.CA_CARRY_04)
     def test_a_lock_that_opened_above_the_rebuilt_rows(self):
         """TJ-1574's own shape, answered both ways; 40 said of a loss of which the
-        books hold 25 is still 40 met, as a lock's carry-back is."""
+        books hold 25 is still 40 met, as a lock's carry-back is. 2024 lost 30, and its
+        T1A carries back no more (TJ-6557)."""
         nets = _nets(y2021=100.0, y2022=-50.0, y2023=0.0, y2024=-30.0)
         lock = (0.0, 0.0, 50.0)
         led = _asked(nets, {2021: 40.0}, lock, opening=50.0)
         self.assertEqual(led["carry_back_cant_tell"]["years"], [2022])
         self.assertEqual(_split(_asked(nets, {2021: 40.0}, lock, 50.0, {2022: 0.0})),
-                         (40.0, 40.0))
+                         (30.0, 50.0))
         met = _asked(nets, {2021: 40.0}, lock, 50.0, {2022: 40.0})
         self.assertEqual(_split(met), (0.0, 80.0))
         self.assertNotIn("claims_given_back", _row(met, 2023))
@@ -629,8 +660,8 @@ class TestWhatTheLedgerCantTell(unittest.TestCase):
         close with nothing asked rested on it; a T3 box 21 gain of 30 on 2023's
         return (in no net) makes it 10, and 2024's own carry-back 10 instead of
         0. So the figure is a hint beside the question, and the person answers:
-        asked where the year has a loss left (2024: 10 of the 60; 2025 with a
-        loss), not where it has none (2025 with a gain of 30 on 10 carried in)."""
+        asked where the year has a loss of its own (2024 -10, or 2025 -30), not
+        where it has a gain (2025, on 10 carried in): its T1A carries back nothing."""
         from taxjson.bin.taxjson_carryover import render, render_brief
         from taxjson.lib.carry_back import cant_tell_text
         nets = _nets(y2022=100.0, y2023=-100.0, y2024=50.0, y2025=30.0)
@@ -641,9 +672,10 @@ class TestWhatTheLedgerCantTell(unittest.TestCase):
                 "not_in_nets": ["t3_box_21", "t5_box_18_unnamed", "fx_on_cash"]}
         # (the books, the case, the project year's carry-back if 2023 carried
         # back nothing / what the books show)
-        cases = ((nets, dict(year=2024, carried_in=60.0, typed_in=True), (10.0, 0.0)),
+        cases = (({**nets, **_nets(y2024=-10.0)},
+                  dict(year=2024, carried_in=60.0, typed_in=True), (10.0, 0.0)),
                  (lost, dict(year=2025, locks=lock, typed={2024: 60.0}, carried_in=10.0),
-                  (40.0, 0.0)))
+                  (30.0, 0.0)))
         for books, case, (if_none, if_all) in cases:
             with self.subTest(case=case):
                 led = _asked(books, {2022: 40.0}, **case)
@@ -690,7 +722,8 @@ class TestWhatTheLedgerCantTell(unittest.TestCase):
         case = dict(carried_in=60.0, typed_in=True)
         ct = _asked(nets, {2022: 40.0}, **case)["carry_back_cant_tell"]
         self.assertEqual((ct["years"], ct["by_books_nets"][0]["at_least"]), ([2023], 40.0))
-        code, led, said = self._said(nets, {2022: 40.0}, stated={2023: 10.0}, **case)
+        code, led, said = self._said(nets, {2022: 40.0},
+                                     stated={2023: 10.0, 2024: 30.0, "earlier:2022": 0.0}, **case)
         self.assertIsNone(code, said)
         self.assertNotIn("carry_back_cant_tell", led)
         self.assertEqual((_row(led, 2023)["carried_back"], _row(led, 2023)[
@@ -792,20 +825,25 @@ class TestWhatTheLedgerCantTell(unittest.TestCase):
         the hint beside the question and no reading: `least` is 0 whatever is typed.
         An entry that leaves less than the balance is taken, the rest being from
         before the books; one that leaves more is taken too, and what it needs
-        (a gain the nets don't hold) is said."""
+        (a gain the nets don't hold) is said. A gain year is not asked: its T1A
+        carries back nothing, whoever met the claim (TJ-6557)."""
         from taxjson.bin.taxjson_carryover import render_brief
-        nets = _nets(y2022=100.0, y2023=-100.0, y2024=80.0)
+        gain = _asked(_nets(y2022=100.0, y2023=-100.0, y2024=80.0), {2022: 40.0},
+                      carried_in=100.0, typed_in=True)
+        self.assertNotIn("carry_back_cant_tell", gain)
+        self.assertEqual(_row(gain, 2024)["carried_back"], 0.0)
+        nets = _nets(y2022=100.0, y2023=-100.0, y2024=-20.0)
         ask = _asked(nets, {2022: 40.0}, carried_in=100.0, typed_in=True)
         ct = ask["carry_back_cant_tell"]
         self.assertEqual((ct["years"], ct["least"], ct["books"]),
                          ([2023], {"2023": 0.0}, {"2023": 40.0}))
         self.assertEqual((ct["if_none"]["carried_back"], ct["if_all"]["carried_back"],
-                          ct["if_none"]["loss_left"]), (20.0, 0.0, 20.0))
+                          ct["if_none"]["loss_left"]), (20.0, 0.0, 120.0))
         self.assertNotIn("by_books_nets", ct)       # (at least 0, at most the claim)
         none = _asked(nets, {2022: 40.0}, carried_in=100.0, typed_in=True,
                       stated={2023: 0.0})
         self.assertNotIn("carried_in_before_books", none)
-        self.assertEqual(_row(none, 2024)["carried_back"], 40.0)    # (20 left: 20 back)
+        self.assertEqual(_row(none, 2024)["carried_back"], 20.0)
         took = _asked(nets, {2022: 40.0}, carried_in=100.0, typed_in=True,
                       stated={2023: 40.0})
         self.assertNotIn("carry_back_cant_tell", took)
@@ -830,7 +868,7 @@ class TestWhatTheLedgerCantTell(unittest.TestCase):
                       cant_tell_text({"carry_back_cant_tell": ct}))
         # Under the nets' floor: refused until TJ-4886, now taken and said.
         code, led, said = self._said(nets, {2021: 40.0}, carried_in=30.0, typed_in=True,
-                                     stated={2023: 10.0})
+                                     stated={2023: 10.0, 2024: 30.0, "earlier:2021": 0.0})
         self.assertIsNone(code, said)
         self.assertEqual(led["carried_in_not_in_nets"][0]["gain_not_in_nets"], 10.0)
         self.assertEqual((_row(led, 2023)["carried_back"], _row(led, 2024)["carried_back"]),
@@ -907,10 +945,10 @@ class TestWhatTheLedgerCantTell(unittest.TestCase):
         self.assertEqual((ct["if_all"]["carried_back"], ct["if_none"]["carried_back"]),
                          (0.0, 30.0))
         self.assertNotIn("by_books_nets", ct)
-        g2 = _nets(y2021=100.0, y2022=-50.0, y2023=20.0, y2024=20.0)
+        g2 = _nets(y2021=100.0, y2022=-50.0, y2023=20.0, y2024=-10.0)
         ct = _asked(g2, {2021: 30.0}, carried_in=30.0, typed_in=True)["carry_back_cant_tell"]
         self.assertEqual((ct["if_all"]["carried_back"], ct["if_none"]["carried_back"],
-                          ct["if_none"]["loss_left"]), (0.0, 10.0, 10.0))
+                          ct["if_none"]["loss_left"]), (0.0, 10.0, 40.0))
         said = _asked(_nets(**self.STD), {2021: 30.0}, carried_in=30.0, typed_in=True,
                       stated={2022: 30.0, 2023: 0.0})
         self.assertNotIn("carry_back_cant_tell", said)
@@ -977,8 +1015,9 @@ class TestWhatTheLedgerCantTell(unittest.TestCase):
             text = " ".join(text.split())
             self.assertIn("Net-capital-loss carryforward after 2024: 50.00 T1A carry-back "
                           "of 2024's loss: can't tell (0.00 if 2022 and 2023 carried back "
-                          "what these books show, 30.00 if nothing)", text)
-            self.assertNotRegex(text, r"can't tell \((\d[\d,.]*) if [^()]*, \1 if nothing\)")
+                          "what these books show, 30.00 if nothing, 0.00 if a loss from "
+                          "before these books met the claims)", text)
+            self.assertNotRegex(text, r"can't tell \((\d[\d,.]*) if [^()]*, \1 if nothing")
 
     @rule(R.CA_CARRY_04)
     def test_a_claim_out_of_the_year_s_reach_asks_nothing(self):
@@ -1010,14 +1049,17 @@ class TestWhatTheLedgerCantTell(unittest.TestCase):
         self.assertEqual((ct["if_none"]["carried_back"], ct["if_all"]["carried_back"]),
                          (30.0, 0.0))
         from taxjson.lib.carry_back import cant_tell_text
-        self.assertIn("add `carried_back = { 2022 = 30.00, 2023 = 0 }` if they did",
+        self.assertIn("add `carried_back = { 2022 = 30.00, 2023 = 0, 2024 = 0, earlier = "
+                      "{ 2021 = 0 } }` if they did",
                       cant_tell_text(led))
         one = _asked(_nets(**self.STD), {2021: 30.0}, stated={2022: 0.0})
         self.assertEqual(one["carry_back_cant_tell"]["years"], [2023])
         self.assertEqual(one["carry_back_cant_tell"]["answered"], {"2022": 0.0})
-        self.assertIn("`carried_back = { 2022 = 0.00, 2023 = 0 }` if not (then 30.00)",
-                      cant_tell_text(one))
-        both = _asked(_nets(**self.STD), {2021: 30.0}, stated={2022: 0.0, 2023: 0.0})
+        self.assertIn("`carried_back = { 2022 = 0.00, 2023 = 0, 2024 = 30.00, earlier = { "
+                      "2021 = 0 } }` if not, and 2021's return, as first filed, applied none "
+                      "of earlier years' losses (then 30.00)", cant_tell_text(one))
+        both = _asked(_nets(**self.STD), {2021: 30.0},
+                      stated={2022: 0.0, 2023: 0.0, 2024: 30.0, "earlier:2021": 0.0})
         self.assertNotIn("carry_back_cant_tell", both)
         self.assertEqual(_row(both, 2024)["carried_back"], 30.0)
 
@@ -1033,10 +1075,17 @@ class TestWhatTheLedgerCantTell(unittest.TestCase):
             cant_tell_text(led),
             "these books can't tell whether the return of 2023 carried a loss back "
             "(T1A) to the [carryover] claimed amounts, or this year's does. Under "
-            "[carryover] in taxjson.toml add `carried_back = { 2023 = 40.00 }` if it "
-            "did, as the books read (this year then carries back 0.00), or "
-            "`carried_back = { 2023 = 0 }` if not (then 40.00); or put its close-year "
-            "lock in filed/")
+            "[carryover] in taxjson.toml add `carried_back = { 2023 = 40.00, 2024 = 0, "
+            "earlier = { 2021 = 0 } }` if it did, as the books read, and 2021's return, "
+            "as first filed, applied none of earlier years' losses (this year then "
+            "carries back 0.00), or `carried_back = { 2023 = 0, 2024 = 30.00, earlier = { "
+            "2021 = 10.00 } }` if not, and 2021's return, as first filed, applied 10.00 of "
+            "earlier years' losses (then 30.00); or `carried_back = { 2023 = 0, 2024 = 0, "
+            "earlier = { 2021 = 40.00 } }` if no T1A did, and 2021's return, as first "
+            "filed, applied 40.00 of earlier years' losses (then 0.00). `earlier` is what "
+            "the claimed year's own return, as first filed, applied of losses from the "
+            "years before it, no T1A's part in it: change the amounts to your returns'; "
+            "or put its close-year lock in filed/")
         told = _asked(nets, {2021: 40.0}, stated={2023: 40.0})
         self.assertNotIn("carry_back_cant_tell", told)
         self.assertEqual((_split(told, 2023), _split(told)), ((40.0, 10.0), (0.0, 40.0)))
@@ -1095,8 +1144,10 @@ class TestWhatTheLedgerCantTell(unittest.TestCase):
              "says 2022 carried back 0.00, but the books and the lock after it show 40.00"),
             (dict(lock2023=(0.0, 0.0, 50.0), opening=50.0, stated={2023: 5.0}),
              "says 2023 carried back 5.00, but 2023's close-year lock records 0.00"),
-            (dict(lock2023=(0.0, 0.0, 50.0), opening=50.0, stated={2024: 3.0}),
-             "names 2024, not a year before the project year"),
+            (dict(lock2023=(0.0, 0.0, 50.0), opening=50.0, stated={2024: 70.0}),
+             "says 2024 carries back 70.00, but 2024 carries back between 0.00 and 30.00"),
+            (dict(lock2023=(0.0, 0.0, 50.0), opening=50.0, stated={2025: 3.0}),
+             "names 2025, a year after the project year"),
             # Round 2's P3: more than the claims that year could meet
             (dict(lock2023=(0.0, 0.0, 50.0), opening=50.0, stated={2022: 500.0}),
              "says 2022 carried back 500.00, more than the 40.00 of [carryover] claimed "
@@ -1107,7 +1158,8 @@ class TestWhatTheLedgerCantTell(unittest.TestCase):
                 code, _led, said = self._said(nets, {2021: 40.0}, **case)
                 self.assertEqual(code, 1, said)
                 self.assertIn("[carryover] carried_back " + why, said)
-                self.assertIn("entry in taxjson.toml" if "more than" in why
+                self.assertIn("0.00 and 30.00 in taxjson.toml" if "between" in why
+                              else "entry in taxjson.toml" if "more than" in why
                               else "remove that entry from taxjson.toml", said)
 
     def test_the_ledger_s_entry_is_read_whole_or_not_at_all(self):
@@ -1184,28 +1236,18 @@ class TestAChainStartedAfterALossYear(unittest.TestCase):
 
     @rule(R.CA_CARRY_04)
     def test_a_typed_balance_is_asked_about_once_and_gain_years_close(self):
-        """With nothing typed a gain year has nothing left to split and closes
-        unasked. With 60 typed, 2024 (+50) has 10 left: whether it goes back
-        depends on what 2023 carried back, which the 60 says only on the books'
-        nets (TJ-4886; it closed unasked on that figure). Asked once, the nets'
-        figure beside the question; answered, 2024 closes and records the answer,
-        and 2025, a gain year, closes unasked."""
+        """With 60 typed, 2024 (+50) has 10 left. What 2023 carried back is open
+        (TJ-4886), but 2024's own T1A carries back nothing, a gain year's (TJ-6557):
+        10 goes on whatever 2023's did, unasked, as with nothing typed. An answer
+        given is kept in the lock all the same, and 2025, a gain year, closes
+        unasked."""
         for other_losses, into_2025 in ((60, 10.0), (None, 0.0)):
             with self.subTest(other_losses=other_losses), \
                     tempfile.TemporaryDirectory() as td:
                 d24, d25 = self._years(Path(td), 530.0, other_losses)
                 _ok(_cli(d24, "run", "--no-input"))
-                asked = self._says(d24)
-                self.assertEqual(asked, other_losses == 60)
-                if asked:
-                    closed = _cli(d24, "close-year", "--yes")
-                    self.assertEqual(closed.returncode, 1, closed.stdout + closed.stderr)
-                    said = " ".join((closed.stdout + closed.stderr).split())
-                    self.assertIn("add `carried_back = { 2023 = 40.00 }` if it did", said)
-                    self.assertIn("On these books' nets alone, the 60.00 you carried "
-                                  "into 2024 ([estimate] other_losses) would mean 2023 "
-                                  "carried back 40.00", said)
-                    self.assertFalse((d24 / "filed" / "2024.json").exists())
+                self.assertFalse(self._says(d24))
+                if other_losses:
                     toml = d24 / "taxjson.toml"
                     toml.write_text(toml.read_text().replace(
                         "claimed =", "carried_back = { 2023 = 40.00 }\nclaimed ="))
@@ -1215,7 +1257,7 @@ class TestAChainStartedAfterALossYear(unittest.TestCase):
                 self.assertEqual((ncl.get("carried_back", 0.0), ncl["closing"]),
                                  (0.0, into_2025))
                 self.assertEqual(ncl.get("carry_back_stated"),
-                                 {"2023": 40.0} if asked else None)
+                                 {"2023": 40.0} if other_losses else None)
                 _ok(_cli(d25, "run", "--no-input"))
                 self.assertFalse(self._says(d25))
                 _ok(_cli(d25, "handoff"))
@@ -1268,7 +1310,8 @@ class TestAChainStartedAfterALossYear(unittest.TestCase):
             self.assertTrue(self._says(d25))
             closed = _cli(d25, "close-year", "--yes")
             self.assertEqual(closed.returncode, 1, closed.stdout + closed.stderr)
-            self.assertIn("add `carried_back = { 2023 = 40.00 }` if it did",
+            self.assertIn("add `carried_back = { 2023 = 40.00, 2025 = 0, earlier = "
+                          "{ 2022 = 0 } }` if it did",
                           " ".join((closed.stdout + closed.stderr).split()))
             toml = d25 / "taxjson.toml"
             toml.write_text(toml.read_text().replace(
@@ -1344,27 +1387,42 @@ class TestAGainYearWithALossLeft(unittest.TestCase):
         rests on what 2023 carried back. On the nets the 100 says nothing (one
         folder), or at least nothing (year folders); neither is taken (TJ-4886:
         one folder closed at 20 / 0 unasked): asked, and said to be nothing, 20
-        goes back. Nothing typed, or 60, leaves nothing to split: not asked."""
+        goes back. 60 typed leaves nothing to split: not asked. Nothing typed, the
+        lock's 0 is no opening for 2024 where 2023 lost 100 (TJ-6610): the close stops. In
+        year folders no lock settles 2022's claim, a gain year's own T1A carries
+        back nothing, and 2024 closes on 20 unasked (TJ-6557)."""
         # other_losses: (2023's carry-back, the lock's applied / carried back / closing)
         want = {None: (40.0, (0.0, 0.0, 0.0)), 100: (0.0, (80.0, 20.0, 0.0)),
                 60: (40.0, (60.0, 0.0, 0.0))}
+        unasked = (40.0, (80.0, 0.0, 20.0))
         for single in (False, True):
             for other_losses, (back23, lock) in want.items():
                 with self.subTest(single=single, other_losses=other_losses), \
                         tempfile.TemporaryDirectory() as td:
                     d = self._project(Path(td), single, other_losses)
+                    if single and other_losses is None:
+                        led = json.loads(_ok(_cli(d, "carryover", "--json")).stdout)
+                        self.assertEqual(led["opening_gap"], {
+                            "lock": 2022, "balance": 0.0, "years": {"2023": {"lost": 100.0}}})
+                        self.assertEqual(_cli(d, "close-year", "--yes").returncode, 1)
+                        self.assertFalse((d / "filed" / "2024.json").exists())
+                        continue
                     asked, est, led = self._agree(d)
-                    self.assertEqual(asked, other_losses == 100)
+                    self.assertEqual(asked, single and other_losses == 100)
+                    if other_losses == 100 and not single:
+                        back23, lock = unasked
                     if asked:
-                        self.assertEqual(
-                            "by_books_nets" in led["carry_back_cant_tell"], single)
+                        self.assertIn("by_books_nets", led["carry_back_cant_tell"])
                         closed = _cli(d, "close-year", "--yes")
                         self.assertEqual(closed.returncode, 1, closed.stdout + closed.stderr)
                         self.assertIn("add `carried_back = { 2023 = 40.00 }` if it did",
                                       " ".join((closed.stdout + closed.stderr).split()))
+                        answer = "2023 = 0"
+                        self.assertIn(f"`carried_back = {{ {answer} }}` if not",
+                                      " ".join((closed.stdout + closed.stderr).split()))
                         toml = d / "taxjson.toml"
                         toml.write_text(toml.read_text().replace(
-                            "claimed =", "carried_back = { 2023 = 0 }\nclaimed ="))
+                            "claimed =", f"carried_back = {{ {answer} }}\nclaimed ="))
                         asked, est, led = self._agree(d)
                         self.assertFalse(asked)
                     self.assertEqual(_row(led, 2023)["carried_back"], back23)
@@ -1448,26 +1506,31 @@ class TestAGainYearWithALossLeft(unittest.TestCase):
     @rule(R.CA_CARRY_04)
     def test_no_lock_and_a_gain_smaller_than_the_balance(self):
         """The check's G2: +100, -50, +20, +20, other_losses = 30, a claim of 30
-        under 2021. It closed at 0 / 10 with no word. 2022 carried back anything
-        from nothing to the claim, and the 10 the estimate has left is carried back
-        or not: asked by all three; said to be nothing, 10 / 0."""
+        under 2021. 2022 carried back anything from nothing to the claim, but 2024
+        gained, so its own T1A carries back nothing (TJ-6557) and the 10 the
+        estimate has left is carried forward: 0 / 10, unasked, and an entry that
+        says 10 went back is refused."""
         sales = {2021: ("ZZQA", 600.0), 2022: ("ZZQB", 450.0), 2023: ("ZZQC", 520.0),
                  2024: ("ZZQD", 520.0)}
         with tempfile.TemporaryDirectory() as td:
             d = self._project(Path(td), False, 30, sales, "2021 = 30.00", first=None)
             asked, est, _led = self._agree(d)
-            self.assertTrue(asked)
-            toml = d / "taxjson.toml"
-            toml.write_text(toml.read_text().replace(
-                "claimed =", "carried_back = { 2022 = 0, 2023 = 0 }\nclaimed ="))
-            asked, est, _led = self._agree(d)
             self.assertFalse(asked)
             self.assertEqual((est["losses_carried_back"], est["losses_carried_forward"]),
-                             (10.0, 0.0))
+                             (0.0, 10.0))
+            toml = d / "taxjson.toml"
+            kept = toml.read_text()
+            toml.write_text(kept.replace("claimed =", "carried_back = { 2022 = 0, 2023 = 0, "
+                                         "2024 = 10 }\nclaimed ="))
+            said = _cli(d, "carryover")
+            self.assertEqual(said.returncode, 1, said.stdout)
+            self.assertIn("says 2024 carries back 10.00, but 2024 carries back 0.00",
+                          " ".join(said.stderr.split()))
+            toml.write_text(kept)
             _ok(_cli(d, "close-year", "--yes"))
             ncl = self._ncl(d)
-            self.assertEqual((ncl["applied"], ncl["carried_back"], ncl["closing"]),
-                             (20.0, 10.0, 0.0))
+            self.assertEqual((ncl["applied"], ncl.get("carried_back", 0.0), ncl["closing"]),
+                             (20.0, 0.0, 10.0))
 
     @rule(R.CA_CARRY_04)
     def test_a_t5_gain_that_turns_a_books_loss_into_a_gain(self):
@@ -1518,6 +1581,7 @@ class TestWhichClaimedYearACarryBackWentTo(unittest.TestCase):
 
     def _led(self, stated=None, nets=None, claims=None, **case):
         case.setdefault("carried_in", 0.0)
+        case.setdefault("none_before", list(claims or self.CLAIMS))
         return _asked(_nets(**(nets or self.NETS)), claims or self.CLAIMS,
                       stated=stated, **case)
 
@@ -1641,7 +1705,7 @@ class TestWhichClaimedYearACarryBackWentTo(unittest.TestCase):
         self.assertEqual(
             _stated_backs(argparse.Namespace(carried_back_year=[
                 "2022:2020=10.0", "2022:2021=30.0", "2023=0.0"])),
-            ({2022: 40.0, 2023: 0.0}, {2022: {2020: 10.0, 2021: 30.0}}))
+            ({2022: 40.0, 2023: 0.0}, {2022: {2020: 10.0, 2021: 30.0}}, {}))
         for bad in (["2022:2018=5.0"], ["2022:2022=5.0"], ["2022:2021=-1.0"],
                     ["2022:2021=nan"], ["2022:2021=5.0", "2022:2021=5.0"],
                     ["2022=5.0", "2022:2021=5.0"], ["2022:2021=5.0", "2022=5.0"],
@@ -1813,7 +1877,7 @@ class TestWhichClaimedYearACarryBackWentTo(unittest.TestCase):
         """2024 loses 60 with 40 claimed under each of 2021 and 2022: the ledger
         proposes the oldest first (40 and 20) and says it is a proposal. A
         by-target entry for the project year says another split of the same 60;
-        one that adds up to another amount, or a plain total, is refused."""
+        one that adds up to another amount is refused."""
         from taxjson.bin.taxjson_carryover import render, render_brief
         nets = dict(y2021=100.0, y2022=100.0, y2024=-60.0)
         claims = {2021: 40.0, 2022: 40.0}
@@ -1827,8 +1891,9 @@ class TestWhichClaimedYearACarryBackWentTo(unittest.TestCase):
         self.assertIn("- 2024: its carry-back is split between the --claimed years in "
                       "reach oldest first (2021 40.00, 2022 20.00), the ledger's "
                       "proposal for its T1A, which `tjs close-year` records. If the "
-                      "T1A names other years, say so: `carried_back = { 2024 = { YEAR "
-                      "= AMOUNT } }` under [carryover].",
+                      "T1A names other years, say so, under [carryover], with its years "
+                      "and amounts in `carried_back = { 2024 = { 2021 = 40.00, 2022 = "
+                      "20.00 } }`.",
                       " ".join(render(led, "CAD", None, True).split()))
         mine = self._led({"2024:2021": 20.0, "2024:2022": 40.0}, nets=nets, claims=claims)
         row = _row(mine, 2024)
@@ -1846,12 +1911,16 @@ class TestWhichClaimedYearACarryBackWentTo(unittest.TestCase):
             "to: make its amounts add up to 60.00 in taxjson.toml",
             self._refused({"2024:2021": 10.0, "2024:2022": 40.0}, nets=nets,
                           claims=claims))
-        self.assertIn("names 2024, not a year before the project year",
-                      self._refused({2024: 60.0}, nets=nets, claims=claims))
-        self.assertIn("names 2025, not a year before the project year",
+        # A plain total for it: the amount the ledger finds, or refused (TJ-6557).
+        self.assertEqual(self._figures(self._led({2024: 60.0}, nets=nets, claims=claims)),
+                         (60.0, 0.0))
+        self.assertIn("says 2024 carries back 50.00, but 2024 carries back 60.00",
+                      self._refused({2024: 50.0}, nets=nets, claims=claims))
+        self.assertIn("names 2025, a year after the project year",
                       self._refused({"2025:2022": 5.0}, nets=nets, claims=claims))
         # The estimate's loss left caps it: 30 carried in less a gain of 10 leaves 20.
-        gain = dict(nets=dict(y2021=100.0, y2022=100.0, y2024=10.0), claims=claims,
+        gain = dict(nets=dict(y2021=100.0, y2022=100.0, y2023=-30.0, y2024=10.0),
+                    claims=claims,
                     carried_in=30.0, locks={2023: (0.0, 0.0, 30.0)})
         self.assertIn("but 2024 carries back 20.00",
                       self._refused({"2024:2021": 30.0}, **gain))
@@ -2189,7 +2258,12 @@ class TestWhichClaimedYearACarryBackWentTo(unittest.TestCase):
                          ({2021: 30.0, 2022: 10.0}, {2022: {2021: 40.0}}))
         self.assertEqual(_recorded_splits({2024: info}, 2025),
                          ({2022: ({2021: 40.0}, 2024)}, {2024: {2021: 30.0, 2022: 10.0}}))
-        self.assertEqual(_recorded_splits({2024: info}, 2024), ({}, {}))
+        # Its own project after the close: the answers it recorded, but for the years
+        # the project says itself (TJ-6557).
+        self.assertEqual(_recorded_splits({2024: info}, 2024),
+                         ({2022: ({2021: 40.0}, 2024)}, {}))
+        self.assertEqual(_recorded_splits({2024: info}, 2024, {2022: 40.0}), ({}, {}))
+        self.assertEqual(_recorded_splits({2024: info}, 2023), ({}, {}))
         before = lock()
         self.assertFalse({"back_to", "stated_to"} & set(before))    # (read as before)
         for bad in (dict(carried_back_to="x"), dict(carried_back_to={"2021": "x"}),
@@ -2317,8 +2391,8 @@ class TestWhichClaimedYearACarryBackWentTo(unittest.TestCase):
             "[carryover] claimed 2023 was compared taking 20.00 of this project's "
             "loss as carried back to 2023: `tjs carryover`'s proposal for this year's "
             "T1A, the oldest [carryover] claimed year first (2022 40.00, 2023 20.00). "
-            "If the T1A names other years, say so: `carried_back = { 2024 = { YEAR = "
-            "AMOUNT } }` under [carryover].",))
+            "If the T1A names other years, say so under [carryover], with its years "
+            "and amounts in `carried_back = { 2024 = { 2022 = 40.00, 2023 = 20.00 } }`.",))
         ncl.update(carried_back=30.0, carried_back_to={"2021": 20.0, "2022": 10.0},
                    carried_back_split="oldest_first")
         res = handoff_issues(Path("."), cfg, record,
@@ -2329,8 +2403,8 @@ class TestWhichClaimedYearACarryBackWentTo(unittest.TestCase):
             "10.00): no "
             "[carryover] carried_back entry gave the years. This project's ledger "
             "reads that split. If 2023's T1A named other years, say so in the 2023 "
-            "project (`carried_back = { 2023 = { YEAR = AMOUNT } }`) and re-close it "
-            "with --force.",))
+            "project, with its years and amounts in `carried_back = { 2023 = { 2021 = "
+            "20.00, 2022 = 10.00 } }`, and re-close it with --force.",))
         del ncl["carried_back_split"]                 # (the person gave the years)
         self.assertEqual(handoff_issues(Path("."), cfg, record, LedgerCarryBack(
             amounts={2023: 20.0})).order_notes, ())
@@ -2376,6 +2450,7 @@ class TestWhichClaimedYearACarryBackWentTo(unittest.TestCase):
             d = TestAGainYearWithALossLeft._project(
                 self, Path(td), False, None, sales, "2020 = 40.00, 2021 = 40.00",
                 first=None)
+            _close_2022(d, 0.0, year=2019)      # (no loss from before the books: TJ-6557)
             asked, _est = self._says(d)
             self.assertEqual(asked["readings"], [self.OLDEST, self.LATEST])
             closed = _cli(d, "close-year", "--yes")
@@ -2414,6 +2489,7 @@ class TestWhichClaimedYearACarryBackWentTo(unittest.TestCase):
             d = TestAGainYearWithALossLeft._project(
                 self, Path(td), False, None, sales, "2020 = 40.00, 2021 = 40.00",
                 first=None, extra="carried_back = { 2022 = { 2020 = 40.00 } }\n")
+            _close_2022(d, 0.0, year=2019)
             asked, est = self._says(d)
             self.assertIsNone(asked)
             self.assertEqual((est["losses_carried_back"], est["losses_carried_forward"],
@@ -2460,6 +2536,7 @@ class TestWhichClaimedYearACarryBackWentTo(unittest.TestCase):
         is refused, naming both."""
         with tempfile.TemporaryDirectory() as td:
             d24, d25 = self._chain(Path(td))
+            _close_2022(d24, 0.0, year=2020)    # (no loss from before the books: TJ-6557)
             _ok(_cli(d24, "run", "--no-input"))
             asked, _est = self._says(d24)
             self.assertEqual(
@@ -2530,6 +2607,7 @@ class TestWhichClaimedYearACarryBackWentTo(unittest.TestCase):
                 (d / "taxjson.toml").write_text(
                     toml + "\n[carryover]\nclaimed = { 2022 = 40.00, 2023 = 40.00 }\n")
             d24, d25 = top / "2024", top / "2025"
+            _close_2022(d24, 0.0, year=2021)       # (no loss from before 2022: TJ-6557)
             _ok(_cli(d24, "run", "--no-input"))
             asked, est = self._says(d24)
             self.assertIsNone(asked)
@@ -2766,18 +2844,25 @@ class TestTheRecordBehindTheLock(unittest.TestCase):
             self.assertEqual(ct["years"], [2022])
             self.assertEqual((ct["if_none"]["carried_back"], ct["if_none"]["carryforward"],
                               ct["if_all"]["carried_back"], ct["if_all"]["carryforward"]),
-                             (40.0, 20.0, 0.0, 60.0))
+                             (30.0, 30.0, 0.0, 60.0))
             self.assertEqual(_row(led, 2023)["claims_given_back"], 40.0)
             for flags in ((), ("--details",)):
                 report = " ".join(_ok(_cli(y, "carryover", *flags)).stdout.split())
                 self.assertIn("carryforward after 2024: can't tell (60.00 if 2022", report)
-            self.assertIn("add `carried_back = { 2022 = 40.00 }` if it did", report)
+            told = "add `carried_back = { 2022 = 40.00, 2024 = 0, earlier = { 2021 = 0 } }` if it did"
+            self.assertIn(told, report)
             res = _ok(_cli(y, "estimate", "--json"))
             est = json.loads(res.stdout)["estimate"]
             self.assertIn("can't tell whether the return of 2022 carried a loss back",
                           est["carry_back_unknown"])
-            self.assertIn("`carried_back = { 2022 = 0 }` if not (then 40.00)",
-                          est["carry_back_unknown"])
+            # (2021's record is behind the one that is gone, so a loss from before
+            # the books can have met the 40 too: TJ-6557)
+            self.assertIn("`carried_back = { 2022 = 0, 2024 = 30.00, earlier = { 2021 = 10.00 } }` "
+                          "if not, and 2021's return, as first filed, applied 10.00 of "
+                          "earlier years' losses (then 30.00); or `carried_back = { 2022 = 0, "
+                          "2024 = 0, earlier = { 2021 = 40.00 } }` if no T1A did, and 2021's "
+                          "return, as first filed, applied 40.00 of earlier years' losses "
+                          "(then 0.00)", est["carry_back_unknown"])
             self.assertNotIn("losses_carried_back", est)
             self.assertNotIn("losses_carried_forward", est)
             self.assertIn("the carry-forward is unknown",
@@ -2785,7 +2870,7 @@ class TestTheRecordBehindTheLock(unittest.TestCase):
             closed = _cli(y, "close-year", "--yes")
             self.assertEqual(closed.returncode, 1, closed.stdout + closed.stderr)
             said = " ".join((closed.stdout + closed.stderr).split())
-            self.assertIn("add `carried_back = { 2022 = 40.00 }` if it did", said)
+            self.assertIn(told, said)
             self.assertIn("put its close-year lock in filed/", said)
             self.assertIn("Nothing was written", said)
             self.assertFalse((y / "filed" / "2024.json").exists())
@@ -2844,7 +2929,7 @@ class TestTheRecordBehindTheLock(unittest.TestCase):
         50; a claim of 30 under 2021 added in 2024. It closed at back 0, 60 forward
         with no word. The 50 typed in may hold a loss from before the books, so it
         settles nothing here (TJ-4885): asked; said that 2022's return carried back
-        nothing, 30 / 30."""
+        nothing and 2024's carries 30, 30 / 30."""
         with tempfile.TemporaryDirectory() as td:
             top = Path(td)
             _build_years(top, {}, {2023: _SALES[2023], 2024: ("ZZQD", 470.0)})
@@ -2865,7 +2950,8 @@ class TestTheRecordBehindTheLock(unittest.TestCase):
             closed = _cli(y, "close-year", "--yes")
             self.assertEqual(closed.returncode, 1, closed.stdout + closed.stderr)
             toml.write_text(toml.read_text().replace(
-                "claimed =", "carried_back = { 2022 = 0 }\nclaimed ="))
+                "claimed =", "carried_back = { 2022 = 0, 2024 = 30, earlier = { 2021 = 0 } }\n"
+                "claimed ="))
             _ok(_cli(y, "close-year", "--yes"))
             ncl = self._lock(y)
             self.assertEqual((ncl["carried_back"], ncl["closing"]), (30.0, 30.0))
@@ -2874,8 +2960,9 @@ class TestTheRecordBehindTheLock(unittest.TestCase):
     @rule(R.CA_CARRY_04)
     def test_a_damaged_record_behind_is_left_out_not_a_stop(self):
         """The review's scenario B: 2021's lock, a file 2024 never names, has no
-        `totals` (or is no JSON). The ledger doesn't read it, and 2024 closes as
-        it did: 40 / 20."""
+        `totals` (or is no JSON). The ledger doesn't read it, so nothing says a
+        loss from before 2021 didn't meet that year's claim: asked (TJ-6557), and
+        with the line it prints for this year's loss 2024 closes: 30 / 30."""
         for damage in ("totals", "json"):
             with self.subTest(damage=damage), tempfile.TemporaryDirectory() as td:
                 top = Path(td)
@@ -2887,10 +2974,21 @@ class TestTheRecordBehindTheLock(unittest.TestCase):
                 led = json.loads(_ok(_cli(y, "carryover", "--json")).stdout)
                 self.assertNotIn("balance_from_lock", _row(led, 2021))
                 self.assertTrue(_row(led, 2022)["balance_from_lock"])
-                self.assertNotIn("carry_back_cant_tell", led)
+                self.assertEqual(led["carry_back_cant_tell"]["before_books"],
+                                 {"by_target": False, "claims": {"2021": 40.0}, "year": 2024,
+                                  "earlier": {"if_none": {"2021": 40.0}, "if_all": {"2021": 10.0},
+                                              "figures": {"2021": 40.0}}})
+                closed = _cli(y, "close-year", "--yes")
+                self.assertEqual(closed.returncode, 1, closed.stdout + closed.stderr)
+                # (its T1A carries back no more than the 30 it lost)
+                self.assertIn("`carried_back = { 2024 = 30.00, earlier = { 2021 = 10.00 } }`",
+                              " ".join((closed.stdout + closed.stderr).split()))
+                toml = y / "taxjson.toml"
+                toml.write_text(toml.read_text().replace(
+                    "claimed =", "carried_back = { 2024 = 30.00, earlier = { 2021 = 10.00 } }\nclaimed ="))
                 _ok(_cli(y, "close-year", "--yes"))
                 ncl = self._lock(y)
-                self.assertEqual((ncl["carried_back"], ncl["closing"]), (40.0, 20.0))
+                self.assertEqual((ncl["carried_back"], ncl["closing"]), (30.0, 30.0))
 
     def test_which_records_are_read(self):
         from taxjson.lib.filed_locks import records_behind

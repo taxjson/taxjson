@@ -44,6 +44,7 @@ COUNTRY_READERS = {
     "taxjson.bin.taxjson_t1135": {"ca"},
     "taxjson.bin.taxjson_wash_radar": {"us"},
     "taxjson.lib.edge_cases": {"ca"},
+    "taxjson.lib.shares_sent_on": {"ca"},
     "taxjson.lib.stock_dividend_cover": {"ca", "us"},
     "taxjson.lib.trade_stats": {"us"},
 }

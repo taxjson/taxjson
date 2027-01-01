@@ -101,6 +101,7 @@ _MAKERS = {
     ('code-unknown', 'which taxjson built the '),
     ('empty-parse', '{join()}'),
     # (one maker of a changed input for run-clean and the refusals: TJ-5874)
+    ('files-replaced', '{join()}'),
     ('inputs-changed', 'inputs changed since the'),
     ('inputs-unreadable', 'the inputs cannot be rea'),
     ('no-activity-input', 'no activity export or .t'),
@@ -111,6 +112,7 @@ _MAKERS = {
     ('other-country', 'the books in work/ were '),
     ('pending-elections', 'pending elections (`tjs '),
     ('rates-changed', 'work/to_base.csv '),
+    ('rates-not-noon', 'rates_not_noon_text()'),
     ('rates-not-refreshed', 'work/to_base.csv '),
     ('rates-not-published', 'rates_after_published_text()'),
     ('record-unreadable', 'work/'),

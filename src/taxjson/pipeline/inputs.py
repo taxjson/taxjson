@@ -4,10 +4,11 @@ import math
 import sys
 from datetime import date as date_cls, datetime
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from taxjson.project.settings import Settings
 from taxjson.lib import project_layout as _PL
+from taxjson.lib.records import remove_written
 from taxjson.lib.safe_write import write_atomic as _write_atomic
 
 from taxjson.pipeline import run_state
@@ -209,7 +210,7 @@ def _warn_zero_value_spinoffs(name: str, is_taxable: bool,
         for ln in lines:
             _echo_captured(ln, file=sys.stderr)
     else:
-        diag.unlink(missing_ok=True)
+        remove_written(diag)
     for n in notes:
         _say_once(("declared-zero", name, n), "note", n, indent="  ",
                   file=sys.stdout)
@@ -271,7 +272,7 @@ def _warn_partial_carryovers(name: str, corp_files: List[Path],
         for ln in lines:
             _echo_captured(ln, file=sys.stderr)
     else:
-        diag.unlink(missing_ok=True)
+        remove_written(diag)
 
 
 def _warn_expired_open_options(name: str, gains_json: Path, cache: Path,
@@ -392,7 +393,7 @@ def _warn_expired_open_options(name: str, gains_json: Path, cache: Path,
         for ln in lines:
             _echo_captured(ln, file=sys.stderr)
     else:
-        diag.unlink(missing_ok=True)
+        remove_written(diag)
 
 
 def _held_cost(h: Dict[str, Any]) -> Optional[float]:
@@ -605,7 +606,7 @@ def _read_dated_events(root: Path, accounts: Dict[str, Any],
     # here or in any later stage — never leaves the last one's record
     # describing books it did not build.
     try:
-        (root / "work" / DE.STATE).unlink()
+        remove_written(root / "work" / DE.STATE)
     except OSError:
         pass
     try:
@@ -974,13 +975,17 @@ def _raw_align_adjust_currency(raw_json: Path, rates_path: Path,
     pools one currency per symbol and used to stop the whole run at
     "raw gains" with advice a project user cannot act on (audit
     A2-0055/0191/0204). The amount is converted through the base
-    currency at the row's date (the same Bank of Canada / base rates the
-    filing books use); the converted, tax-authoritative books are
+    currency at the rate of the day the filing books convert the row at (lib/
+    exchange_rates `rate_date`: a trade's settlement date; at its trade date a
+    USD reinvestment settling a day later gave the holdings export, and a
+    project opened from it, another cost than the filed one: TJ-6431); the
+    converted, tax-authoritative books are
     untouched — they convert every row anyway. A row with no rate is
     left as is (the raw view is then skipped with a note). Returns one
     line per restated row for the console."""
     import json as _json
     from decimal import Decimal as _D
+    from taxjson.lib.exchange_rates import rate_date
     try:
         doc = _json.loads(raw_json.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -1039,7 +1044,7 @@ def _raw_align_adjust_currency(raw_json: Path, rates_path: Path,
     notes = []
     for t in todo:
         src, dst = t["currency"], next(iter(pool_cur[t["symbol"]]))
-        day = t.get("date") or ""
+        day = rate_date(t)
         r_src, r_dst = _rate(src, day), _rate(dst, day)
         if not r_src or not r_dst:
             continue
@@ -1256,13 +1261,17 @@ def _rates_coverage_stale(rates_path: Path, today: Optional[date_cls] = None,
     None: today). `asked` (`_rates_asked`): a currency whose source
     answered within RATES_ASK_AGAIN seconds of `now` is not asked again
     for it (TJ-6213: the run asked on every run before the source
-    published, all day on a holiday, every weekday for a Yahoo pair)."""
+    published, all day on a holiday, every weekday for a Yahoo pair).
+    Stale too while a rate there stands in for the Bank's noon rate (its
+    source marked FOR_NOON): the answer that gave it was no answer for the
+    noon series, so the hour does not hold it back (TJ-6525)."""
     import time
-    from taxjson.lib.exchange_rates import published_end
+    from taxjson.lib.exchange_rates import FOR_NOON, published_end
     today = today or date_cls.today()
     clock = time.time() if now is None else now
     days: Dict[str, Dict[str, None]] = {}
     filled: Dict[str, Dict[str, str]] = {}
+    no_noon: Set[str] = set()
     try:
         with rates_path.open("r", encoding="utf-8") as f:
             for line in f:
@@ -1273,6 +1282,8 @@ def _rates_coverage_stale(rates_path: Path, today: Optional[date_cls] = None,
                 cur = parts[2].upper() if len(parts) > 2 else ""
                 for key in (cur, "*"):
                     days.setdefault(key, {})[d] = None
+                    if len(parts) > 5 and parts[5].endswith(FOR_NOON):
+                        no_noon.add(key)
                     if len(parts) > 6:       # a filled row: its rate's day
                         datetime.strptime(parts[6], "%Y-%m-%d")
                         filled.setdefault(key, {})[d] = parts[6]
@@ -1285,7 +1296,8 @@ def _rates_coverage_stale(rates_path: Path, today: Optional[date_cls] = None,
 
     def recent(k: str) -> bool:
         return k in (asked or {}) and 0 <= clock - (asked or {})[k] < RATES_ASK_AGAIN
-    return any((published_end(days, k, filled) or "") < end and not recent(k) for k in keys)
+    return any(k in no_noon or ((published_end(days, k, filled) or "") < end and not recent(k))
+               for k in keys)
 
 
 def _inputs_fingerprint(paths: List[Path]) -> str:

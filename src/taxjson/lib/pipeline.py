@@ -34,9 +34,10 @@ from typing import Mapping, Any, Callable, Dict, List, NamedTuple, NoReturn, Opt
 from taxjson.project.settings import as_settings
 from taxjson.engine.by_country import get_tax_rules
 from taxjson.model.transaction import TaxTransaction
-from taxjson.lib.row_types import OWN_MOVE_TYPE, is_stock_dividend
+from taxjson.lib.row_types import HELD_OUTSIDE, OWN_MOVE_TYPE, is_stock_dividend
 from taxjson.lib.transfer_windows import (_ATTEST_BLESS_PAD_DAYS,
                                           _JOURNAL_CANDIDATE_PAD_DAYS,
+                                          _NETTED_ARRIVAL_DAYS,
                                           _RESTATEMENT_CHAIN_PAD_DAYS,
                                           _RESTATEMENT_EVENT_MAX_SPAN_DAYS,
                                           _RESTATEMENT_MIN_SYMBOLS,
@@ -947,6 +948,27 @@ def _book_words(country: Optional[str]) -> Dict[str, str]:
     return _BOOK_WORDS.get(country, _BOOK_WORDS[None])
 
 
+def _answered_inside(out, netted) -> bool:
+    """Whether the unmatched transfer out `out` may be what an arrival netted
+    inside another registered account was: as many shares, a few days apart.
+    One account's own transfers out and in are netted first
+    (_drop_self_cancelling_transfers: `netted`, its segments), whichever
+    account the arrival came from, so such a transfer is not taken as held
+    outside the files (backlog TJ-6492)."""
+    from datetime import date
+    if out.quantity >= 0:
+        return False
+    day = date.fromisoformat(out.date)
+    for seg in netted:
+        came = [i.quantity for i in seg
+                if i.quantity > 0 and i.symbol == out.symbol and i.account != out.account
+                and abs((date.fromisoformat(i.date) - day).days) <= _NETTED_ARRIVAL_DAYS]
+        # (one arrival, or all of them: it may have come in parts)
+        if any(abs(n + out.quantity) <= 1e-9 * max(1.0, n) for n in (*came, sum(came))):
+            return True
+    return False
+
+
 def _handle_transfers(transactions, sheltered_transactions, *, taxable,
                       base_currency=None, country=None,
                       transfers_as_acquisitions=False,
@@ -1034,13 +1056,14 @@ def _handle_transfers(transactions, sheltered_transactions, *, taxable,
     # TransferValidationError hard-error path instead).
     # Default policy (CA-SL-16 / US-WASH-23): no near-trade refusal —
     # a transfer is a custody move whatever trades sit near it.
-    _moves = (moves_out if moves_out is not None
-              and not transfers_as_acquisitions else None)
+    _moves: list = (moves_out if moves_out is not None
+                    and not transfers_as_acquisitions else [])
     sheltered_transactions, _sh_pairs = _drop_self_cancelling_transfers(
         sheltered_transactions, main_transactions=transactions,
         base_currency=base_currency,
         near_trade_guard=transfers_as_acquisitions,
         netted_segments=_moves)
+    _inside = [] if transfers_as_acquisitions else list(_moves)
     _own_moves: list = []
     # The main book always reaches the netter: its SPLIT guard holds in
     # both policies; only the near-trade refusal is the strict one's.
@@ -1049,20 +1072,19 @@ def _handle_transfers(transactions, sheltered_transactions, *, taxable,
         netted_out=_own_moves,
         near_trade_guard=transfers_as_acquisitions,
         netted_segments=_moves)
-    from taxjson.lib.row_types import TRANSFER_CUSTODY_TYPE
+    from taxjson.lib.row_types import TRANSFER_ANSWERED_TYPE, TRANSFER_CUSTODY_TYPE
     # type='transfer_rewrite' (strict): the engine refuses to use the
     # row as a wash TRIGGER (its date may be a custody-arrival date,
     # not an acquisition date) while still counting it in still-held
     # balances, which are date-insensitive. TRANSFER_CUSTODY_TYPE
     # (default): held, never a trigger (engine/rows.not_a_purchase).
-    _sh_type = ('transfer_rewrite' if transfers_as_acquisitions
-                else TRANSFER_CUSTODY_TYPE)
+    _sh_type = 'transfer_rewrite' if transfers_as_acquisitions else TRANSFER_CUSTODY_TYPE
     n_sh_rewritten = 0
     _sh_out = []
     for t in sheltered_transactions:
         if t.action == 'TRANSFER':
-            t = TaxTransaction(**{**t.to_dict(), 'action': 'BUYSELL',
-                                  'type': _sh_type})
+            t = TaxTransaction(**{**t.to_dict(), 'action': 'BUYSELL', 'type': (
+                TRANSFER_ANSWERED_TYPE if _answered_inside(t, _inside) else _sh_type)})
             n_sh_rewritten += 1
         _sh_out.append(t)
     # Netted own-account moves stay as balance-only TRANSFER rows: the
@@ -2824,7 +2846,7 @@ def run_gains(transactions, sheltered_transactions=(),
     # in-kind contribution or a purchase after all.
     if _loss_rule:
         _ctx = list(transactions) + list(sheltered_transactions) + list(affiliated_transactions or [])
-        _xw = transfers_in_loss_windows(clean_txs, _ctx, req.country, moves=_netted_moves)
+        _xw = transfers_in_loss_windows(clean_txs, _ctx, req.country, moves=_netted_moves, engine=results)
         if _xw:
             results['transfers_in_loss_windows'] = _xw
             _h, _det, _leg = transfer_window_message(_xw, req.country)
@@ -2865,7 +2887,7 @@ TRANSFER_WINDOW_HEAD = "warning: transfer-in inside a loss window: "
 
 def transfers_in_loss_windows(losses, rows, country: str,
                               window_days: int = 30, *,
-                              moves=()) -> List[Dict[str, Any]]:
+                              moves=(), engine=None) -> List[Dict[str, Any]]:
     """Each transfer-in the books hold but never count as a purchase
     (row_types.TRANSFER_CUSTODY_TYPE: a sheltered account's custody move;
     row_types.TRANSFER_BOOK_VALUE_TYPE: a taxable arrival at the broker's
@@ -2881,7 +2903,15 @@ def transfers_in_loss_windows(losses, rows, country: str,
     rows each. A cluster with a leg inside a loss's window is one record
     too, kind "move": {kind, account ("rrsp→tfsa"), from_accounts,
     to_accounts, symbol, qty (the shares moved), date, date_end,
-    loss_date, loss_account} — one leg may have been a contribution."""
+    loss_date, loss_account} — one leg may have been a contribution.
+
+    `engine`: the engine's result, whose HELD_OUTSIDE key is taken out
+    here: the transfers out of a registered account whose units it counts
+    as still held at day 30 of a loss it denies (engine/ca/day_thirty
+    `held_outside`: CA-SL-16), listed for the losses given: one record for
+    each transfer and loss, since each loss has its own day 30, kind "out":
+    {kind, account, symbol, qty, date, loss_date, loss_account, day_30} — a
+    sale at the other broker would change the denial (backlog TJ-6492)."""
     from datetime import datetime as _dt
     from taxjson.lib.row_types import TRANSFER_BOOK_VALUE_TYPE, TRANSFER_CUSTODY_TYPE
     from taxjson.lib.missing_history import loss_window_date
@@ -2967,8 +2997,23 @@ def transfers_in_loss_windows(losses, rows, country: str,
                     'qty': qty, 'date': dates[0], 'date_end': dates[-1],
                     'loss_date': e.get('date'),
                     'loss_account': e.get('account')})
+    outside = (engine or {}).pop(HELD_OUTSIDE, ())
+    ids = {e.get('id') for e in losses or ()} if outside else set()
+    for x in outside:
+        key = transfer_window_key(x)
+        if x['loss_id'] in ids and key not in seen:
+            seen.add(key)
+            out.append({k: v for k, v in x.items() if k != 'loss_id'})
     out.sort(key=lambda r: (r['date'], r['account'], r['symbol']))
     return out
+
+
+def transfer_window_key(x: Mapping[str, Any]) -> Tuple[Any, ...]:
+    """What makes a record of transfers_in_loss_windows one: the transfer; for
+    one sent out, each loss it stands behind too (its day 30 is its own)."""
+    key = (x.get('account'), x.get('symbol'), x.get('date'), x.get('qty'))
+    return (*key, 'out', x.get('loss_date'), x.get('loss_account'),
+            x.get('day_30')) if x.get('kind') == 'out' else key
 
 
 def _date_span(a: str, b: str) -> str:
@@ -2989,7 +3034,9 @@ def transfer_window_message(items, country: Optional[str]
     transfers_in_loss_windows `items`: captured as a `warning:` marker
     line and indented detail lines (the .diag and the .sum DIAGNOSTICS
     keep them), shown as `Warning:` with two-space continuations."""
-    n = len(items)
+    # (a transfer behind two losses is one, on a line for each)
+    outs = len({transfer_window_key(x)[:4] for x in items if x.get('kind') == 'out'})
+    n = outs + sum(x.get('kind') != 'out' for x in items)
     rule = ("the loss may be superficial (s.54)" if country == 'canada'
             else "the loss may be a wash sale (§1091)" if country == 'usa'
             else "the loss may be denied")
@@ -2997,10 +3044,20 @@ def transfer_window_message(items, country: Optional[str]
             f"as an account move, not a purchase" if n == 1 else
             f"{n} transfers in a taxable loss's 30-day window counted "
             f"as account moves, not purchases")
+    if outs == n:
+        head = (f"{n} transfer out of a registered account in a taxable loss's "
+                f"30-day window: its shares are taken as still held" if n == 1 else
+                f"{n} transfers out of registered accounts in a taxable loss's "
+                f"30-day window: their shares are taken as still held")
 
     def _row(x):
         where = (f" in {x['loss_account']}" if x.get('loss_account')
                  else '')
+        if x.get('kind') == 'out':
+            return (f"- {x['account']}: {x['symbol']} -{x['qty']:g} on "
+                    f"{x['date']}, with no matching transfer-in in your books: taken as "
+                    f"still held on {x['day_30']}, so the {x['loss_date']} "
+                    f"loss{where} is denied for good against them")
         if x.get('kind') == 'move':
             return (f"- {x['symbol']} {float(x.get('qty') or 0):g} moved "
                     f"{x['account']} "
@@ -3015,9 +3072,16 @@ def transfer_window_message(items, country: Optional[str]
             f"the day it was acquired to have it counted "
             f"([settings] transfers_as_acquisitions = true counts every "
             f"transfer).")
+    tails = [tail] if outs < n else []
+    if outs:
+        tails.append("Shares sold at the other broker by the day a line gives are not "
+                     "held: that part of its loss would not be lost for good. Add that "
+                     "account to the project with transfers = true, and its export or a "
+                     ".tt file with a TRANSFER line in and a BUYSELL line for the sale. "
+                     "If it is in the project already, set transfers = true on it.")
     legacy = "\n".join([TRANSFER_WINDOW_HEAD + head]
-                       + ["  " + r for r in rows] + ["  " + tail])
-    return head, rows + [tail], legacy
+                       + ["  " + r for r in rows + tails])
+    return head, rows + tails, legacy
 
 
 def tt_json_path(cache: Path, account: str, tt_name: str) -> Path:

@@ -25,9 +25,10 @@ PASS_FIELDS = sorted([
     "permanent_by_loss", "row_cls", "rules", "sheltered_ids", "taxable_ids",
     "split_timeline", "wash_place", "wash_windows"])
 WALK_FIELDS = sorted([
-    "_assign_underlying", "_grant_mode", "_lot_seq", "_move_notes", "_short_routed", "affiliated_ids",
+    "_assign_underlying", "_ev_memo", "_grant_mode", "_lot_seq", "_move_notes", "_short_routed", "affiliated_ids",
     "cost_timeline", "final_virtual_txs", "get_sort_date", "grant_on_trade",
-    "option_buyback_loss_superficial", "option_grant_since", "pool_words", "sheltered_ids",
+    "option_buyback_loss_superficial", "option_grant_since", "pool_words", "registered",
+    "sheltered_ids",
     "taxable_ids", "taxable_stock_symbols", "trace", "year_end", "year_end_basis"])
 # The run's module helpers (step 4r, TJ-1964): each takes `run` first and reads its
 # inputs from it; a stage that calls one reads those fields through it.
@@ -36,6 +37,8 @@ RUN_HELPERS = ("_ca_ev_key", "_ca_write_year", "_ca_grant_applies", "_ca_short_l
                "_ca_walk_date", "_ca_stock_short_key", "_ca_tl_after",
                "_walk_move_legs", "_walk_year_end_legs", "_conserved_rows",
                "_acquisition", "replacement_balances", "place_acquisition_facts",
+               # a cost row on an empty pool: what was held, and the line (TJ-6541)
+               "_held_before", "_hops", "_warn_adjust_on_empty_pool",
                "acquisition_scope", "_replacement_trigger")
 # The iteration's helpers (step 4r, slice 2): `run` then `it` first.
 ITERATION_HELPERS = ("_ca_walk_date", "_ca_stock_short_key", "_ca_tl_after",
@@ -109,10 +112,10 @@ UNIT_HELPERS = ("_sl_pre_exists", "_sl_row_loss_units", "_sl_call_units", "_sl_a
 # The allocation's helpers (TJ-2711, TJ-2720, TJ-2756, TJ-2761): a trigger's
 # holder keys, a pool's rows in the window and whether a trigger's position is
 # sold out, the sale's allocation over its triggers, the row the addition is
-# placed after and its ADJUST row; over the loss's objects and the run, like
-# the parts.
+# placed after and its ADJUST row, an earlier pass's denial brought to this one's
+# (TJ-6409); over the loss's objects and the run, like the parts.
 ALLOCATION_HELPERS = ("_sl_trigger_holder", "_sl_pool_rows", "_sl_sold_out",
-                      "_sl_sale_alloc", "_sl_landing_row", "_sl_mk_adjust")
+                      "_sl_sale_alloc", "_sl_landing_row", "_sl_mk_adjust", "_sl_restate_denial")
 # The US engine's helpers since step 4r (TJ-1983): module functions taking `run` first.
 US_RUN_HELPERS = ("_us_ikey_on", "_us_rkey_on", "_us_allot_sold_shares", "_us_apply_other_stkdivs", "_us_apply_sold_replacement", "_us_book_journal",
                   "_us_carry_lots", "_us_draw_long_lots", "_us_find_replacements_in_window", "_us_flag_futures_loss",
@@ -385,11 +388,13 @@ class TestCanadaRun(unittest.TestCase):
                 "_sl_avail_native": ["pas", "rec"],
                 "_sl_gone_by_end": ["rec"],
                 "_sl_trigger_holder": ["pas", "rec", "run"],
-                "_sl_pool_rows": ["account", "pas", "rec", "run", "symbol"],
+                "_sl_pool_rows": ["account", "pas", "rec", "run", "since", "symbol"],
                 "_sl_sold_out": ["pas", "rec", "run"],
                 "_sl_sale_alloc": ["held", "loss_pkey", "pas", "rec", "run"],
                 "_sl_landing_row": ["pas", "rec", "run", "start", "symbol"],
-                "_sl_mk_adjust": ["land", "loss_key", "loss_pkey", "pas", "rec", "run"]}
+                "_sl_mk_adjust": ["land", "loss_key", "loss_pkey", "pas", "rec", "run"],
+                "_sl_restate_denial": ["allocations", "disallowed_amt", "disallowed_qty", "held", "mk_adjust",
+                                       "pas", "perm_amt", "rec", "run", "trg_was"]}
         for k, params in want.items():
             self.assertEqual([a.arg for a in self.parts[k].args.kwonlyargs], params, k)
 

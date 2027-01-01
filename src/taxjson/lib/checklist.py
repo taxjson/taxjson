@@ -90,7 +90,7 @@ from taxjson.lib.fingerprint_record import (BUILT_BY_OTHER_CODE, FINGERPRINT_FIL
                                             recorded_booked_twice, recorded_fingerprint,
                                             solver_not_converged)
 from taxjson.lib.json_contract import SCHEMAS
-from taxjson.lib.readiness import FILED_PASS_ONLY, UNAPPLIED_SAID
+from taxjson.lib.readiness import COST_ROW_SAID, FILED_PASS_ONLY, UNAPPLIED_SAID
 # A row that is a tax event the run could not book (its `warning: UNBOOKED:`
 # line, the protocol's one spelling), counted by its row key (TJ-5663).
 from taxjson.lib.brokerages.base import count_unbooked
@@ -1294,6 +1294,8 @@ def gains_problems(root: Path, cfg: Dict[str, Any], *, skip: Sequence[str] = ()
       neither removes nor vouches for it, and the filing commands served it
       as clean books (TJ-6185). A crypto account's plain gains with no list
       are this problem alone, not `stale-gains`;
+    - `files-replaced`: any other file of work/ they read, not as the last
+      run left it (`_files_replaced`, TJ-6075);
     - `rates-changed`: work/to_base.csv is not the file the last run that
       completed wrote, nor the one its books' records name (report_model
       `rates_replaced`: edited, replaced or removed since, or put back with
@@ -1305,8 +1307,8 @@ def gains_problems(root: Path, cfg: Dict[str, Any], *, skip: Sequence[str] = ()
       rates may end before a date the books needed, where the converter
       takes a rate of up to five days before; a run that refreshes them
       cures it (TJ-6184);
-    - `rates-not-published`: rows dated after their currency's last
-      published rate, converted at it (`_rates_problems`, TJ-6213).
+    - `rates-not-published` and `rates-not-noon` (`_rates_problems`): rows at
+      their currency's last published rate (TJ-6213), or not at the noon rate (TJ-6525).
     `skip`:accounts whose plain gains another problem says (run-clean's
     `unblended`: no wash file); a missing or replaced file is still said.
     A wash file stale only for the books of an account said missing is that
@@ -1326,6 +1328,7 @@ def gains_problems(root: Path, cfg: Dict[str, Any], *, skip: Sequence[str] = ()
     missing: List[str] = []
     stale: List[str] = []
     plain: List[str] = []
+    said: set = set()           # (names in work/ a problem gives already)
     unknown: List[str] = []     # (of `plain`: crypto, no record of the run)
     replaced: List[Path] = []
     found: Dict[str, Tuple[Any, Optional[Path]]] = {}
@@ -1342,12 +1345,14 @@ def gains_problems(root: Path, cfg: Dict[str, Any], *, skip: Sequence[str] = ()
     gone = tuple(f"{m}_" for m in missing)
     for n, (a, p) in found.items():
         washed = p is not None and p.name.endswith("_gains_wash.json")
+        said |= {f"{n}_gains.json", f"{n}_gains_wash.json"}
         if p is None or (washed and missing and not wash_replaced(p) and all(
                 f.startswith(gone) for f in stale_wash_inputs(p))):
             continue
         if washed and p.name in unlisted.get(n, ()) and no_stage_writes(cache, n, p.name):
             continue        # a wash file no stage writes: unlisted-books' alone
         if why := stale_gains_text(p):
+            said |= set(stale_wash_inputs(p)) if washed else set()
             stale.append(f"{n} ({why})")
             # (a plain file is stale only when it is not the run's)
             if not washed or wash_replaced(p):
@@ -1378,6 +1383,7 @@ def gains_problems(root: Path, cfg: Dict[str, Any], *, skip: Sequence[str] = ()
     if unlisted:
         probs.append(RunProblem("unlisted-books",
                                 unlisted_books_text(root, unlisted, configured)))
+    probs += _files_replaced(cache, said, [*missing, *no_input, *unlisted])
     rate_probs, rate_why = _rates_problems(cache, settings_of(cfg), (cfg or {}).get("accounts"))
     probs += rate_probs
     kind =("A wash file" if all(p.name.endswith("_gains_wash.json") for p in replaced)
@@ -1397,6 +1403,25 @@ def gains_problems(root: Path, cfg: Dict[str, Any], *, skip: Sequence[str] = ()
     return GainsProblems(probs, why, missing, no_input, unlisted)
 
 
+def _files_replaced(cache: Path, said: Collection[str], accounts: Iterable[str]
+                    ) -> List[RunProblem]:
+    """`gains_problems`' problem of the other files of work/ that are not as
+    the last run left them (`files-replaced`: report_model `replaced_files`),
+    but for `said`, the names its other problems give, and the books of
+    `accounts`, whose problem is another (none built, or none listed): a
+    crypto account's base book, which no wash file's record names, the native
+    books, a registered account's gains, the captured warnings (TJ-6075)."""
+    from taxjson.lib.cg_dividends import NATIVE_SUFFIXES
+    from taxjson.lib.report_model import replaced_files
+    theirs = {f"{n}{s}" for n in accounts for s in ("_base.json", *NATIVE_SUFFIXES, "_raw_gains.json")}
+    other = replaced_files(cache, {*said, *theirs})
+    one = len(other) == 1
+    return [RunProblem("files-replaced",
+                       f"{', '.join(f'work/{f}' for f in other)} {'is' if one else 'are'} not as "
+                       f"the last `tjs run` left {'it' if one else 'them'} (replaced, restored or "
+                       f"removed since)")] if other else []
+
+
 def _rates_problems(cache: Path, settings: Settings, accounts: Any = None
                     ) -> Tuple[List[RunProblem], str]:
     """`gains_problems`' problems of work/to_base.csv, the rates the books
@@ -1407,24 +1432,31 @@ def _rates_problems(cache: Path, settings: Settings, accounts: Any = None
     rate, converted at it, whose figures land in the project's year or
     before; the run's warning says the same line, TJ-6213), none of a
     sheltered account's (`accounts`, report_model `sheltered_books`: in no
-    filed figure, the run says them)."""
+    filed figure, the run says them); `rates-not-noon` in the same scope
+    (`rates_without_noon`, TJ-6525)."""
     from taxjson.lib.report_model import (
         RATES_KEPT, RATES_REPLACED, rates_after_published, rates_after_published_text,
-        rates_not_refreshed, rates_replaced, sheltered_books)
+        rates_not_noon_text, rates_not_refreshed, rates_replaced, rates_without_noon,
+        sheltered_books)
     probs: List[RunProblem] = []
     if (rates := rates_replaced(cache)):
         probs.append(RunProblem("rates-changed", f"work/to_base.csv {RATES_REPLACED}"))
     if (kept := rates_not_refreshed(cache)):
         probs.append(RunProblem("rates-not-refreshed", f"work/to_base.csv {RATES_KEPT}"))
-    late = rates_after_published(cache, settings, sheltered=sheltered_books(accounts))
+    aside = sheltered_books(accounts)
+    late = rates_after_published(cache, settings, sheltered=aside)
     probs += [RunProblem("rates-not-published", rates_after_published_text(*c)) for c in late]
+    noon = rates_without_noon(cache, settings, sheltered=aside)
+    probs += [RunProblem("rates-not-noon", rates_not_noon_text(*c)) for c in noon]
     return probs, (
         ("The rates file was edited, replaced or removed since the run wrote it. "
          if rates else "")
         + ("Run it online, so that it refreshes the rates. " if kept else "")
         + ("A row of the books is dated after the last rate published for it: once the "
            "source publishes the day's rate (the Bank of Canada about 16:30 Toronto time), a "
-           "run online converts the row at it. " if late else ""))
+           "run online converts the row at it. " if late else "")
+        + ("Run it online: once it has the Bank of Canada's noon rates (the rates before March "
+           "2017), it converts those rows at them. " if noon else ""))
 
 
 def _hand_built_book(p: Path) -> bool:
@@ -2566,13 +2598,12 @@ def record_input_fingerprint(root: Path, cfg: Dict[str, Any], *,
     # The earlier record this run set aside (pipeline/run _drop_run_records)
     # is no longer the last full run's, and the run's mark that it began
     # (RUN_STARTED_FILE) is this record's now: removed after it is written.
-    from taxjson.lib.records import drop_note
+    from taxjson.lib.records import remove_written
     for name in (SET_ASIDE_FILE, RUN_STARTED_FILE):
         try:
-            (work / name).unlink()
+            remove_written(work / name)
         except OSError:
             pass
-        drop_note(work / name)          # (its writer's note goes with it: TJ-6186)
     return edited
 
 
@@ -4442,6 +4473,7 @@ def d_form_export(ctx: Ctx) -> Result:
         # issue's own fix.
         fix = (str(cons[0].get("fix") or "")
                if FILED_PASS_ONLY in first or UNAPPLIED_SAID in first
+               or COST_ROW_SAID in first
                else "`tjs audit`; check the account's rows for the symbol")
         problems.append(
             f"the books lost track of a cost or a quantity "
@@ -4517,6 +4549,8 @@ _T1135_KEYS: Dict[str, Any] = {
     "classification_unresolved_symbols": (list, _Absent),
     "over_threshold_as_counted": (bool, _Absent), "assumed_symbols": (list, _Absent),
     "cash_unknown_cost": (list, _Absent), "cash_ledger_status": (str, type(None), _Absent),
+    "max_total_cost_with_closes": (int, float, type(None), _Absent),
+    "filing_threshold": ((int, float), _Absent),
     "as_of": (str, type(None), _Absent)}
 
 
@@ -4593,6 +4627,17 @@ def d_t1135(ctx: Ctx) -> Result:
                       f"its purchase (an older export, or an OPENING line "
                       f"with its cost), then `tjs run`",
                       cmd="tjs find-missing-history")
+    # A purchase marked CLOSE with no short in the files, left out of the
+    # cost: over the threshold with it, below is no verdict (TJ-6520).
+    _with = rep.get("max_total_cost_with_closes", 0)
+    if _with is None or _with > rep.get("filing_threshold", _with):
+        return Result("t1135", "attention",
+                      "below the CAD 100,000 threshold as counted, but "
+                      + ("maybe not" if _with is None else "over it")
+                      + " with the purchases marked CLOSE that close nothing "
+                      "in the files: add the shorts they close, or "
+                      "correct their codes",
+                      cmd="tjs t1135 --details")
     if rep.get("year_complete") is False or ctx.today <= date(ctx.year, 12, 31):
         # ITA 233.3 counts cost at any time up to Dec 31: below the
         # threshold mid-year is not a verdict (S051-22, S052-15).

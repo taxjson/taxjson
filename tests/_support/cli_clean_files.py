@@ -4,6 +4,7 @@ wrote, as a run that completed records it (pipeline/freshness: the output's
 hash with what it was built from) or as a run's note of what its stage wrote.
 `tjs clean` removes a stage's output only when its record holds the bytes
 there now (lib/records `vouched`, backlog TJ-4973). All data synthetic."""
+import json
 import os
 import stat
 from pathlib import Path
@@ -31,13 +32,23 @@ def written(p: Path, text: str = "synthetic\n", *, pending: bool = False) -> Pat
     return p
 
 
+def as_an_older_work(root: Path) -> None:
+    """work/.deps/ as an older taxjson left it: no note of a file its stages
+    recorded nothing of, no list of what it wrote (lib/records LIST_FILE,
+    TJ-6240)."""
+    (root / "work" / R.LIST_FILE).unlink(missing_ok=True)
+    for rp in (root / "work/.deps").rglob("*.json"):
+        doc = json.loads(rp.read_text(encoding="utf-8"))
+        if set(doc) <= {"format", R.PENDING}:
+            rp.unlink()
+
+
 def exported(folder: Path, year: int, copies: Dict[str, str]) -> Path:
     """The export of `year`'s run in `folder` as `tjs run` leaves it: each
     copy of `copies` ({name: text}) and the export's record naming them
     with the hash of each (pipeline/run `_write_exports`; `tjs clean`
     removes a copy only while it holds those bytes, TJ-6186)."""
     import hashlib
-    import json
     from taxjson.lib import project_layout as PL
     digests = {}
     for name, text in copies.items():

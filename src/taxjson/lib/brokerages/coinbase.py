@@ -14,15 +14,19 @@ from taxjson.parsers.toolbox.money import money_close
 # the toolbox).
 from taxjson.parsers.toolbox.staking import reward_value, valued_reward_legs
 from taxjson.model import money as M
-from taxjson.lib.brokerages.base import (BaseBrokerage, carried_text,
+from taxjson.lib.brokerages.base import (BaseBrokerage, BrokerageParseError,
+                                         carried_text,
                                          instant_span, read_broker_text,
-                                         shown_name, unbooked_text,
+                                         row_token, shown_name, unbooked_text,
                                          zero_units_refusal)
 from taxjson.lib.brokerages._crypto_common import (FIAT_CURRENCIES,
                                                    USD_STABLECOINS, RowIds,
                                                    same_coin_hint,
+                                                   instant_text,
                                                    order_within_seconds,
-                                                   strict_money, warn_depeg)
+                                                   strict_money, usd_value,
+                                                   warn_depeg)
+from taxjson.lib.export_rows import ExportRow, one_identity
 from taxjson.lib.timezones import utc_to_local
 
 
@@ -83,7 +87,16 @@ _CONVERT_NOTES_RE = re.compile(
     r'([\d,]+(?:\.\d+)?)\s+([A-Z0-9]{2,10})',
     re.IGNORECASE,
 )
-# `price currency` is optional (defaults to USD) and `id` is absent in
+# A Receive whose Notes say the coins came from a Coinbase program ("Received
+# 3 ZYQ from Coinbase Earn"), not from a wallet (TJ-6544).
+_EARNED_NOTES_RE = re.compile(r'\bfrom\s+coinbase\s+(earn|rewards?|referrals?)\b', re.IGNORECASE)
+# The money a Buy's or a Sell's Notes name ("Bought 1 ZYQ for 101 CAD"), and
+# the currency marks `strict_money` takes off a cell (a bare `$` names none).
+_NOTES_MONEY_RE = re.compile(r'\bfor\s+\D{0,3}([\d,]*\.?\d+)\s+([A-Z]{3})\b', re.IGNORECASE)
+_MONEY_MARKS = {'CA$': 'CAD', 'C$': 'CAD', 'A$': 'AUD', 'US$': 'USD', '€': 'EUR', '£': 'GBP'}
+_MONEY_MARK_RE = re.compile(r'CA\$|US\$|(?<![A-Z])[CA]\$|€|£')
+# `price currency` is optional (defaults to USD: `_check_unnamed_currency`)
+# and `id` is absent in
 # older exports or blank on a row (handled via disambiguate_split_fills
 # below).
 _REQUIRED_FIELDS = ('timestamp', 'transaction type', 'asset',
@@ -137,6 +150,10 @@ _FIAT_MOVE_OK = ("fiat (or cash-coin) funding, a withdrawal or a subscription "
                  "paid in cash: a cash move the file's cash events hold, no "
                  "income and no disposition")
 _RELABEL_OK = "a relabel of one property: the quantities agree, nothing is disposed of"
+# The skip label of a Receive from Coinbase itself (`_earned_receive`).
+_EARNED_SKIP = "Receive from Coinbase"
+_REPEATED_OK = ("the same ID and content as a row read above, which is the one "
+                "booked; the file's note counts the repeats")
 _CASH_CONVERSION_OK = ("cash to cash (a stablecoin booked as US-dollar cash): "
                        "a currency conversion the file's cash events hold")
 
@@ -215,6 +232,11 @@ def _record_starts(reader):
         prev = reader.line_num
 
 
+def _lines_text(lines: List[int]) -> str:
+    """`line 4, 7, 9` of a file's rows, the first eight."""
+    return f"line {', '.join(str(n) for n in lines[:8])}{', ...' if len(lines) > 8 else ''}"
+
+
 class _CbRow(Row):
     """A record of the export as `read` yields it: its cells, the line it
     starts on and the line it ends on, its place among the file's records
@@ -263,6 +285,20 @@ class _CbParse:
     row_start: Optional[int] = None         # the row being built, for `_ts`
     blank_totals: int = 0
     unbooked: List[tuple] = dc_field(default_factory=list)
+    # (line, fee, currency) of each Convert whose stablecoin side the row
+    # does not tell from its fee (`_stable_side`).
+    fee_unclear: List[tuple] = dc_field(default_factory=list)
+    # The lines of the Converts whose Total gives no fee (`_unstated_fee`),
+    # (line, whether it has a coin) of those whose money in the Notes the
+    # row's amounts do not give (`_cash_convert`), and of the rows repeating an ID.
+    fee_unstated: List[int] = dc_field(default_factory=list)
+    money_unclear: List[tuple] = dc_field(default_factory=list)
+    repeated: List[int] = dc_field(default_factory=list)
+    # A layout with no Price Currency column: its other columns named after
+    # a currency, whether a row names the US dollar, the rows naming none.
+    currency_cols: List[int] = dc_field(default_factory=list)
+    names_usd: bool = False
+    unnamed: List[int] = dc_field(default_factory=list)
 
 
 class CoinbaseBrokerage(BaseBrokerage):
@@ -295,6 +331,10 @@ class CoinbaseBrokerage(BaseBrokerage):
         self.lint_findings: List[str] = []
         self._stems: Dict[str, int] = {}
         self.instant_of_line: Dict[int, datetime] = {}
+        # Each row's facts and its cash events by its line: what the pass
+        # over the account's exports pairs copies by (`reconcile_files`).
+        self.row_facts: Dict[int, Dict[str, Any]] = {}
+        self.cash_of_line: Dict[int, List[Dict[str, Any]]] = {}
         shown = shown_name(path)
         self._cb = _CbParse(path, shown, RowIds(f"Coinbase CSV {shown}", "ID"),
                             cash_or_fiat=_FIAT | self._cash_coins)
@@ -323,6 +363,8 @@ class CoinbaseBrokerage(BaseBrokerage):
                             f"Coinbase export variant, add its "
                             f"column names to _HEADER_SYNONYMS."
                         )
+                    if 'price currency' not in st.header_map:
+                        st.currency_cols = [i for i, c in enumerate(row) if 'currency' in c.lower()]
                 continue
             if not row or not any(c.strip() for c in row):
                 continue
@@ -374,17 +416,27 @@ class CoinbaseBrokerage(BaseBrokerage):
                 f"the row has {len(row)} cells but the header has "
                 f"{len(header)} — misaligned columns (an unquoted "
                 f"comma?); refusing to read it.")
-        ids.check(
-            self._col(row, header_map, 'id'), r.line,
-            tuple(c.strip() for c in row[:len(header)]),
-            " ".join(self._col(row, header_map, k).strip() for k in
-                     ('timestamp', 'transaction type',
-                      'quantity transacted', 'asset')))
+        if ids.check(
+                self._col(row, header_map, 'id'), r.line,
+                tuple(c.strip() for c in row[:len(header)]),
+                " ".join(self._col(row, header_map, k).strip() for k in
+                         ('timestamp', 'transaction type',
+                          'quantity transacted', 'asset'))):
+            # Read once here, whatever it is: the rows of the books with one
+            # id were one after the dedup, but a Receive stayed twice in the
+            # transfer evidence and matched two sends (TJ-6533).
+            st.repeated.append(r.line)
+            return Outcome.nonevent("repeated row", money_ok=_REPEATED_OK)
+        if 'price currency' not in header_map:
+            self._check_unnamed_currency(r)
         type_raw = r.type_raw = self._col(row, header_map, 'transaction type')
         is_buy = r.is_buy = bool(_BUY_RE.search(type_raw))
         is_sell = r.is_sell = bool(_SELL_RE.search(type_raw))
         is_staking = r.is_staking = bool(_STAKING_RE.search(type_raw))
         _asset_u = _cb_symbol(self._col(row, header_map, 'asset'))
+        if type_raw.strip().lower() == 'receive' and _EARNED_NOTES_RE.search(
+                self._col(row, header_map, 'notes') or ''):
+            return self._earned_receive(r, _asset_u)
         if type_raw.strip() and _asset_u and (
                 _asset_u in st.cash_or_fiat or ('convert' in type_raw.lower()
                                                 and not (is_buy or is_sell or is_staking))):
@@ -421,9 +473,154 @@ class CoinbaseBrokerage(BaseBrokerage):
             return Outcome.skip(f"type {type_raw.strip() or '?'!s}")
         return r.build(self._build_row)
 
+    def _check_unnamed_currency(self, r) -> None:
+        """A layout with no Price Currency column is read as US dollars (the
+        older US export). A row that names another currency (a column named
+        after a currency under a header the parser does not know, a `CA$`
+        cell, Notes whose money is the row's Total) is refused: it was booked
+        in US dollars, and converted once more, with nothing said (TJ-6474).
+        The rows that name none are noted for the finish."""
+        st = self._cb
+        row, header_map = r.cells, st.header_map
+        if _cb_symbol(self._col(row, header_map, 'asset')) in _FIAT:
+            return                      # its currency is its asset
+        money = [self._col(row, header_map, k).strip() for k in
+                 ('price at transaction', 'subtotal', 'total', 'fees')]
+        named = {row[i].strip().upper() for i in st.currency_cols if i < len(row)}
+        named |= {_MONEY_MARKS[m.group()] for c in money
+                  for m in [_MONEY_MARK_RE.search(c.upper())] if m}
+        said = _NOTES_MONEY_RE.search(self._col(row, header_map, 'notes') or '')
+        if said:
+            # (a pair's quote, "for 90 EUR on ZYQ-EUR", need not be the
+            # currency the row is valued in: the amount says whether it is)
+            total = abs(self._num(row, header_map, 'total'))
+            amount = float(said.group(1).replace(',', ''))
+            if total and abs(amount - total) <= min(0.011, 0.001 * total):
+                named.add(said.group(2).upper())
+        named &= _FIAT
+        if named - {'USD'}:
+            raise ValueError(
+                f"Coinbase CSV {st.shown} line {r.line}: the row names "
+                f"{', '.join(sorted(named))}, and the export has no `Price Currency` "
+                f"column, without which its amounts are read as US dollars. If a "
+                f"column gives the currency of the amounts under another name, name "
+                f"it `Price Currency`; if none does, add that column, with the "
+                f"currency on every row.")
+        st.names_usd = st.names_usd or bool(named)
+        if not named and any(money):
+            st.unnamed.append(r.line)
+
+    def _earned_receive(self, r, asset: str) -> Outcome:
+        """A Receive from Coinbase Earn (or its rewards): UNBOOKED, with the
+        lines that book it. It was kept as a move between wallets: no income,
+        no coins, nothing said (TJ-6544). The parser does not book it itself:
+        whether the label is a reward's in every export is not known, and a
+        line entered by hand for it would be the same income twice."""
+        st = self._cb
+        row, header_map = r.cells, st.header_map
+        key = self.unbooked_key(st.path, r.line, row)
+        qty, price, sub, total = (abs(self._num(row, header_map, k)) for k in (
+            'quantity transacted', 'price at transaction', 'subtotal', 'total'))
+        value = sub or qty * price or total
+        worth = f"{M.shown(value, 2):.2f}" if value >= 0.01 else f"{value:.10g}"     # (never 0.00)
+        cells = (f"{asset} {qty:.10g} {self._currency(row, header_map)} "
+                 + (f"{price or value / qty:.10g} {worth}" if value and qty
+                    else "<price> <value>"))
+        at = self._ts(row, header_map, 'Receive').strftime("%Y-%m-%d %H:%M:%S")
+        buy = ("" if asset in st.cash_or_fiat else
+               f", and the coins at that cost: `BUYSELL {at} {cells} 0 cash_leg=reward`")
+        emit_line(unbooked_text(key, (
+            f"{at[:10]} Receive {qty:g} {asset or '?'}: its Notes say the coins came from "
+            f"Coinbase, not from a wallet — NOT in the books"
+            f"{'' if value else ', and the row states no value'}. A reward is income: "
+            f"`DIVIDEND {at} {cells} cash_leg=reward {row_token(key)}`{buy}. If a .tt line "
+            f"has it already, add the `row=` part to that line alone. If the coins were "
+            f"yours already, make the row's Transaction Type `Retail Unstaking Transfer`.")))
+        self.lint_findings.append(
+            f"Coinbase {st.shown} line {r.line}: a Receive from Coinbase itself (a "
+            f"reward?) is NOT in the books (its UNBOOKED line).")
+        return Outcome.reported(_EARNED_SKIP)
+
     def build(self, r) -> "List[Dict[str, Any]] | Outcome":
-        """The builder classify chose, run."""
-        return r.builder(r)
+        """The builder classify chose, run; what a row that books says of
+        its event kept for the account's pass (`_note_facts`)."""
+        built = r.builder(r)
+        if not isinstance(built, Outcome):
+            self._note_facts(r, built)
+        return built
+
+    def _note_facts(self, r, legs: List[Dict[str, Any]]) -> None:
+        """What the row states of its event, whatever the layout: its ID,
+        its kind, the coins and quantities (a Convert's two from the Notes:
+        its stablecoin side is no leg), the money of its legs (None for a
+        coin move, whose price is no money of it, and for a row with no
+        value). A Convert's money is its value and its fee, which every
+        layout gives (the fee as its column or as the Total's gap): its
+        legs read them by the layout. `reconcile_files` pairs the copies
+        of two exports by it."""
+        st = self._cb
+        row, header_map = r.cells, st.header_map
+        typ = r.type_raw.strip().lower()
+        m = None
+        if r.is_staking:
+            kind = 'reward'
+        elif r.is_buy or r.is_sell:
+            kind = 'Sell' if r.is_sell else 'Buy'
+        elif typ in ('send', 'receive'):
+            kind = typ.capitalize()
+        else:
+            kind = 'Convert'
+            m = _CONVERT_NOTES_RE.search(self._col(row, header_map, 'notes') or '')
+        if m:
+            sides = tuple((_cb_symbol(m.group(i + 1)),
+                           sign * strict_money(m.group(i), 'Convert quantity', st.shown))
+                          for i, sign in ((1, -1.0), (3, 1.0)))
+        else:
+            sides = tuple((t['symbol'], t['quantity']) for t in legs)
+        moves = kind in ('Send', 'Receive')
+        money = tuple((t['currency'], t['net_amount']) for t in legs)
+        if moves or not any(n for _c, n in money):
+            money = None
+        elif kind == 'Convert':
+            sub, tot, fee = (abs(self._num(row, header_map, c))
+                             for c in ('subtotal', 'total', 'fees'))
+            fee = fee or (max(tot - sub, 0.0) if sub and tot else 0.0)
+            money = (((money[0][0], sub or tot - fee), (f"{money[0][0]} fee", fee))
+                     if sub or tot or fee else None)    # (the Notes' money alone)
+        self.row_facts[r.line] = {
+            'row_id': self._col(row, header_map, 'id').strip(), 'kind': kind, 'sides': sides,
+            'money': money, 'states_fee': 'fees' in header_map,
+            'cash_move': moves and sides[0][0] in st.cash_or_fiat,
+        }
+
+    @classmethod
+    def reconcile_files(cls, parsed) -> None:
+        """One event in two of the account's exports gets one id and one
+        content, whatever their layouts: a row with no ID is the copy of
+        the row of another export that states the same event
+        (lib/export_rows; TJ-6376, TJ-6462). A pair that agrees in all but
+        an amount is refused, naming both rows."""
+        if len(parsed) < 2:
+            return
+        rows: List[ExportRow] = []
+        spans: Dict[str, tuple] = {}
+        for path, ex, txs in parsed:
+            name = ex.key_names.get(str(path)) or shown_name(path)
+            legs: Dict[int, List[Dict[str, Any]]] = {}
+            for t in txs:
+                legs.setdefault(ex.row_line(t) or 0, []).append(t)
+            instants = sorted(d for d in ex.instant_of_line.values() if d is not None)
+            if instants:
+                spans[name] = (instants[0], instants[-1])
+            rows += [ExportRow(name, line, instant=ex.instant_of_line[line],
+                               legs=legs.get(line, []), cash=ex.cash_of_line.get(line, []),
+                               **facts)
+                     for line, facts in ex.row_facts.items() if line in ex.instant_of_line]
+        refused, said = one_identity("Coinbase", rows, spans)
+        if refused:
+            raise BrokerageParseError(refused)
+        for text in said:
+            emit_line(f"warning: ATTENTION: {text}")
 
     def money_of(self, r) -> str:
         """What the row carries (the template's money rule, TJ-5668): the
@@ -826,7 +1023,7 @@ class CoinbaseBrokerage(BaseBrokerage):
         types the parser does not book warned about (a lint finding), the
         file's cash events built from the rows classify noted
         (`_cash_events_of_rows`; a cash cell that cannot be read the
-        file's `cash_problem`, `_cash_events_from`)."""
+        file's `cash_problem`, `_cash_events_from`), and why it books nothing."""
         st = self._cb
         unbooked = st.unbooked
         if st.blank_totals:
@@ -835,6 +1032,18 @@ class CoinbaseBrokerage(BaseBrokerage):
                   f"Subtotal ± fee (or quantity × price ± fee when "
                   f"Subtotal is blank too). Check them against the "
                   f"Coinbase statement.")
+        self._say_fee_unclear(st)
+        self._say_convert_doubts(st)
+        if st.repeated:
+            emit_line(f"note: Coinbase {st.shown}: {len(st.repeated)} row(s) repeat an ID with "
+                      f"the same content ({_lines_text(st.repeated)}): read once.")
+        if st.unnamed and not st.names_usd:
+            emit_line(
+                f"warning: ATTENTION: Coinbase {st.shown}: the export has no `Price Currency` "
+                f"column and no row names the currency of its amounts ({len(st.unnamed)} row(s) "
+                f"with amounts): they are read as US dollars, as in Coinbase's older US layout. "
+                f"If they are in Canadian dollars, every figure of the file is off by the "
+                f"exchange rate: add a `Price Currency` column with CAD on each row.")
         if unbooked:
             kinds: Dict[str, int] = {}
             for k, _d, _a, _q, _ln, _key in unbooked:
@@ -862,6 +1071,13 @@ class CoinbaseBrokerage(BaseBrokerage):
                 f"; {dates[0]}..{dates[-1]}; assets "
                 f"{', '.join(assets[:8])}) move coins or cash: NOT in the "
                 f"books (each its UNBOOKED line).")
+        known, reported, rest = self.skip_classes()
+        # A file of such Receives and moves alone was read whole: no "parsed
+        # to 0 transactions" warning, which would stay once they are booked.
+        self.zero_tx_reason = (
+            f"its {reported[_EARNED_SKIP]} Receive row(s) from Coinbase are each named on a "
+            f"line, the other {sum(known.values())} recognized non-events"
+            if not transactions and set(reported) == {_EARNED_SKIP} and not rest else None)
         # The rows' instants are the build's: `_ts` records none for the
         # cash rows read again here. The first and last of them and of the
         # cash rows: the time the file's cash events cover (TJ-5226).
@@ -870,6 +1086,54 @@ class CoinbaseBrokerage(BaseBrokerage):
                                        *self._cash_row_instants()])
         self._cash_events_from(self._cash_events_of_rows)
         return transactions
+
+    @staticmethod
+    def _say_fee_unclear(st: _CbParse) -> None:
+        """Once a file: the Converts whose row does not tell the stablecoin
+        side from the fee (`_stable_side`), how they are booked and what
+        rests on it (TJ-6461)."""
+        rows = sorted(set(st.fee_unclear))
+        if not rows:
+            return
+        by: Dict[str, float] = {}
+        for _ln, fee, cur in rows:
+            by[cur] = by.get(cur, 0.0) + fee
+        lines = ", ".join(str(ln) for ln, _f, _c in rows[:8])
+        emit_line(
+            f"warning: ATTENTION: Coinbase {st.shown}: {len(rows)} Convert row(s) with a "
+            f"stablecoin (line {lines}{', ...' if len(rows) > 8 else ''}) do not show whether "
+            f"the stablecoins in the Notes are before or after the fee "
+            f"({', '.join(f'{M.shown(v, 2):,.2f} {c}' for c, v in sorted(by.items()))} in all). "
+            f"Booked: a coin sold at the Subtotal less the fee, a coin bought at the Subtotal "
+            f"plus the fee (at the Subtotal in an export with no fee column). If that is not "
+            f"what you received or spent, the gain is off by the fee: compare the row with its "
+            f"Coinbase receipt.")
+
+    @staticmethod
+    def _say_convert_doubts(st: _CbParse) -> None:
+        """Once a file each: the Converts whose Total does not tell their
+        unstated fee (TJ-6464), and those whose money in the Notes the
+        row's amounts do not give (TJ-6463), with how they are booked."""
+        if st.fee_unstated:
+            emit_line(
+                f"warning: ATTENTION: Coinbase {st.shown}: {len(st.fee_unstated)} Convert "
+                f"row(s) ({_lines_text(st.fee_unstated)}) state no fee, and their Total and "
+                f"price do not tell it. Booked at the Subtotal with no fee (at the Total where "
+                f"the Subtotal is blank). If Coinbase charged a fee, the cost of the coin "
+                f"received (or the proceeds of one sold for a stablecoin) is off by it: compare "
+                f"the row with its Coinbase receipt and fill in its fee.")
+        for coin, booked in ((True, "Booked: a coin sold at the Subtotal, a coin bought at the "
+                                    "Subtotal plus the fee the row states; the cash"),
+                             (False, "Booked: the cash")):
+            lines = [ln for ln, has_coin in st.money_unclear if has_coin is coin]
+            if lines:
+                emit_line(
+                    f"warning: ATTENTION: Coinbase {st.shown}: {len(lines)} Convert row(s) "
+                    f"({_lines_text(lines)}) into or out of a currency name an amount of it in "
+                    f"the Notes that the row's own amounts do not give: money received is the "
+                    f"Subtotal, or the Subtotal less the fee; money spent, the Subtotal or the "
+                    f"Total. {booked} at the amount in the Notes. Compare the "
+                    f"row with its Coinbase receipt and correct the one that is wrong.")
 
     def after_marks(self, transactions: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """The rows of one second in the order their instants give, after
@@ -1043,21 +1307,11 @@ class CoinbaseBrokerage(BaseBrokerage):
                 self._check_qp(where, 'Subtotal' if _sub else 'Total',
                                _sub or _tot, row_qty, _price)
         from_asset, to_asset = _cb_symbol(from_raw), _cb_symbol(to_raw)
-        same_coin_hint(from_asset, to_asset, from_qty, to_qty,
-                       f"Coinbase Convert {from_raw}->{to_raw}")
+        if not {from_asset, to_asset} & _FIAT:
+            same_coin_hint(from_asset, to_asset, from_qty, to_qty,
+                           f"Coinbase Convert {from_raw}->{to_raw}")
         if from_asset == to_asset:
-            # ETH -> ETH2 under `GLOBAL ETH2 ETH`: two spellings of one
-            # property (R1-110). A relabel, not a disposition — unless
-            # the quantities differ, which has no modeled booking.
-            if abs(from_qty - to_qty) > 1e-8 * max(from_qty, to_qty):
-                raise ValueError(
-                    f"Coinbase Convert {notes!r}: {from_raw} and {to_raw} "
-                    f"are the same property ({from_asset}) but the "
-                    f"quantities differ ({from_qty:g} vs {to_qty:g}) — "
-                    f"not modeled; enter the difference via a .tt file "
-                    f"and remove the row.")
-            return Outcome.nonevent(f"{from_raw}->{to_raw} convert (same "
-                                f"property {from_asset})", money_ok=_RELABEL_OK)
+            return self._relabel_convert(notes, from_asset, from_raw, to_raw, from_qty, to_qty)
         if not subtotal and not _tot and fee:
             # Only the fee is given: the value fill-crypto finds is in US
             # dollars and the fee in the row's currency, so the fee was
@@ -1077,6 +1331,11 @@ class CoinbaseBrokerage(BaseBrokerage):
         date_str = dt.strftime("%Y-%m-%d")
         time_str = dt.strftime("%H:%M:%S")
         currency = self._currency(row, header_map)
+        side_fee = fee
+        if _tot and not fee_given:
+            subtotal, fee, side_fee = self._unstated_fee(
+                subtotal, _tot, row_qty * _price, (from_asset, from_qty), (to_asset, to_qty),
+                currency, date_str)
         # Coinbase states pre-fee FMV and Total = Subtotal + Fees.
         # The neutral parse keeps its acquisition-side allocation and
         # marks both property legs below. Characterisation applies the
@@ -1120,37 +1379,185 @@ class CoinbaseBrokerage(BaseBrokerage):
         if cb_id:
             sell['id'] = f'{cb_id}-sell'
             buy['id'] = f'{cb_id}-buy'
-        if subtotal and currency in FIAT_CURRENCIES:
-            # A USD-valued convert spending or receiving a stablecoin
-            # gives its implied price: off the peg the cash
-            # approximation drops a gain or loss (A2-1003).
-            for _sym, _q in ((from_asset, from_qty), (to_asset, to_qty)):
-                if _sym in self._cash_coins:
-                    warn_depeg(_sym, subtotal / _q, _q, date_str,
-                               "Coinbase Convert", currency=currency)
         # Stablecoin legs are USD cash (see _STABLECOINS): converting
         # USDC into ETH is a cash purchase of ETH, ETH into USDC a cash
-        # sale. The fee then lands on the one crypto leg — capitalized
-        # into a purchase, netted from a sale's proceeds.
-        cash = self._cash_coins
-        if from_asset in cash and to_asset in cash:
-            return Outcome.nonevent("stablecoin <-> stablecoin convert "
-                                "(USD cash)", money_ok=_CASH_CONVERSION_OK)
-        if from_asset in cash:
-            return [buy]
-        if to_asset in cash:
-            if subtotal:
-                # A fee above the value (a dust convert with a minimum
-                # fee) nets NEGATIVE proceeds — the schema and engine
-                # take a negative sale; clamping at 0 dropped the
-                # excess fee from the loss silently (S056-18).
-                sell['net_amount'] = subtotal - fee
-                sell['fee'] = fee
-            return [sell]
+        # sale. The fee then lands on the one crypto leg. A currency's leg
+        # is cash in every book: it was booked as a security named CAD
+        # (TJ-6463).
+        if {from_asset, to_asset} & (_FIAT | self._cash_coins):
+            return self._cash_convert(row, header_map, sell, buy, subtotal, side_fee)
         if fee and subtotal and currency in FIAT_CURRENCIES:
             sell[CONVERSION_FEE_KEY] = fee
             buy[CONVERSION_FEE_KEY] = fee
         return [sell, buy]
+
+    @staticmethod
+    def _relabel_convert(notes: str, coin: str, from_raw: str, to_raw: str,
+                         from_qty: float, to_qty: float) -> Outcome:
+        """ETH -> ETH2 under `GLOBAL ETH2 ETH`: two spellings of one
+        property (R1-110). A relabel, not a disposition — unless the
+        quantities differ, which has no modeled booking."""
+        if abs(from_qty - to_qty) > 1e-8 * max(from_qty, to_qty):
+            raise ValueError(
+                f"Coinbase Convert {notes!r}: {from_raw} and {to_raw} "
+                f"are the same property ({coin}) but the "
+                f"quantities differ ({from_qty:g} vs {to_qty:g}) — "
+                f"not modeled; enter the difference via a .tt file "
+                f"and remove the row.")
+        return Outcome.nonevent(f"{from_raw}->{to_raw} convert (same "
+                                f"property {coin})", money_ok=_RELABEL_OK)
+
+    def _unstated_fee(self, subtotal: float, total: float, own: float, paid: tuple,
+                      got: tuple, currency: str, date: str) -> tuple:
+        """(value, fee, fee for the cash side) of a Convert whose fee cell is
+        blank or whose layout has no fee column: the Total was not read
+        (TJ-6464). `paid` and `got` are its (asset, quantity) each way. The
+        gap between the Total and the Subtotal is the fee, as on a Buy, where
+        it is of fee size and the row's own quantity x price (`own`) makes
+        the Subtotal. With a side in cash the gap is only a fee that
+        `_cash_convert` may find in that side: one of fee size, or one of any
+        size where that side is worth what it leaves (paid, the Total;
+        received, the Subtotal less it). Any other gap is no fee, here and
+        there: the Subtotal is booked and the row said. A row with no
+        Subtotal is worth its Total, said where nothing confirms it."""
+        cash = _FIAT | self._cash_coins
+        spent, received = (self._side_worth(*side, currency, date) if side[0] in cash else None
+                           for side in (paid, got))
+        side = spent or received
+        worth, slack = side or (own, _QP_TOL_ABS)
+        gap = M.units(total - subtotal, 8) if subtotal else 0.0
+        fits = worth > 0 and abs(
+            worth - (total if spent or not subtotal else subtotal - gap)) <= slack
+        fee_size = 0 < gap <= 3.0 + _QP_TOL_REL * subtotal
+        if side and (fee_size or (fits and gap > 0)):
+            return subtotal, 0.0, gap
+        if not side and fee_size and gap > _QP_TOL_ABS and abs(own - subtotal) < gap / 2:
+            return subtotal, gap, gap
+        told = abs(gap) <= _QP_TOL_ABS if subtotal else fits
+        if not told and not (spent and received) and self._cb is not None:
+            self._cb.fee_unstated.append(self._cb.row_start)
+        return subtotal or total, 0.0, 0.0
+
+    @staticmethod
+    def _side_worth(asset: str, units: float, currency: str, date: str) -> tuple:
+        """(the worth of a Convert's cash side in the row's currency, how far
+        from it an amount of the row can be and still be it): a stablecoin at
+        a US dollar each at the day's rate, the row's own currency as it is.
+        (0, 0) where neither the row nor the rates tell."""
+        if asset in _FIAT:
+            return (units, _QP_TOL_ABS) if asset == currency else (0.0, 0.0)
+        usd = usd_value(1.0, currency, date)
+        if not usd:
+            return 0.0, 0.0
+        return units / usd, 0.0051 + (0.001 if currency == 'USD' else 0.005) * units / usd
+
+    def _cash_convert(self, row, header_map, sell, buy, subtotal: float,
+                      fee: float) -> "List[Dict[str, Any]] | Outcome":
+        """A Convert with a stablecoin side in a book that counts it as US
+        dollars: the coin's leg alone, at what the stablecoin side was
+        worth (none for one stablecoin into another). The sale, the peg
+        test and the cash event read the row one way (TJ-6461): the
+        stablecoin quantity in the Notes is what was received or spent,
+        and `_stable_side` finds which of the row's amounts it is. A
+        currency's quantity is that money itself (TJ-6463): the coin's price
+        where it is one of the two amounts of its direction (`_stable_side`'s)
+        to the cent, or where the row states no value; if not, the row keeps
+        its own figure (the Subtotal, a purchase with the fee it states) and
+        is said."""
+        cash = _FIAT | self._cash_coins
+        spent, got = sell['symbol'] in cash, buy['symbol'] in cash
+        currency = sell['currency']
+        sides = {}
+        if subtotal and currency in FIAT_CURRENCIES:
+            for leg, is_spent in ((sell, True), (buy, False)):
+                if leg['symbol'] in self._cash_coins:
+                    value, _told = sides[is_spent] = self._stable_side(
+                        row, header_map, leg, is_spent, subtotal, fee)
+                    # A USD-valued convert spending or receiving a stablecoin
+                    # gives its implied price: off the peg the cash
+                    # approximation drops a gain or loss (A2-1003).
+                    warn_depeg(leg['symbol'], value / abs(leg['quantity']),
+                               abs(leg['quantity']), leg['date'],
+                               "Coinbase Convert", currency=currency)
+        total = abs(self._num(row, header_map, 'total'))
+        paid = total if total > subtotal else subtotal + fee
+        for leg, is_spent in ((sell, True), (buy, False)):
+            if leg['symbol'] not in _FIAT or (spent and got and leg['symbol'] != currency):
+                continue
+            money = abs(leg['quantity'])
+            if not subtotal:
+                (sell if got else buy).update(
+                    currency=leg['symbol'], net_amount=money, gross_amount=money,
+                    price=money / abs((sell if got else buy)['quantity']))
+            elif leg['symbol'] == currency and any(abs(money - amt) <= _QP_TOL_ABS for amt in (
+                    subtotal, paid if is_spent else subtotal - fee)):
+                sides[is_spent] = (money, True)
+            else:
+                sides[is_spent] = (buy['net_amount'] if is_spent else subtotal, True)
+                if self._cb is not None:
+                    self._cb.money_unclear.append((self._cb.row_start, not (spent and got)))
+        if spent and got:
+            return Outcome.nonevent(
+                f"{sell['symbol']}->{buy['symbol']} convert (cash to cash)"
+                if {sell['symbol'], buy['symbol']} & _FIAT else
+                "stablecoin <-> stablecoin convert (USD cash)", money_ok=_CASH_CONVERSION_OK)
+        coin = buy if spent else sell
+        if got and subtotal:
+            # The fee netted from the proceeds. One above the value (a dust
+            # convert with a minimum fee) nets NEGATIVE proceeds — the
+            # schema and engine take a negative sale; clamping at 0 dropped
+            # the excess fee from the loss silently (S056-18).
+            sell['net_amount'] = subtotal - buy['fee']
+            sell['fee'] = buy['fee']
+        value, told = sides.get(spent, (0.0, None))
+        if told and abs(value - coin['net_amount']) > 0.005:
+            # The other amount of the row is what changed hands in
+            # stablecoins: the coin's net, its gross the fee apart.
+            gross = value - fee if spent else value + fee
+            coin.update(price=gross / abs(coin['quantity']), gross_amount=gross,
+                        net_amount=value, fee=fee)
+        elif told is False and self._cb is not None:
+            self._cb.fee_unclear.append((self._cb.row_start, fee, currency))
+        return [coin]
+
+    def _stable_side(self, row, header_map, leg, spent: bool, subtotal: float,
+                     fee: float) -> tuple:
+        """(the value of a Convert's stablecoin side in the row's currency,
+        whether the row tells it: None where the fee makes no second
+        amount). Coinbase prints a Subtotal, a fee and their Total, and
+        which one the stablecoin side is worth depends on the export:
+        received, the Subtotal or the Subtotal less the fee; spent, the
+        Total or the Subtotal. The row tells one where the units at a US
+        dollar each (in another currency at the day's rate) fit it alone and
+        the row's own quantity x price is nearest to it too. Neither is
+        enough by itself: a price that makes the Subtotal reads the same
+        whether the Notes are before or after the fee, and a rate or a peg
+        off by about the fee fits the wrong amount. Where the row does not
+        tell, the amount nearest to the peg is given for the peg test: the
+        fee is never a de-peg."""
+        other = subtotal + fee if spent else subtotal - fee
+        if fee <= 0.01 or other <= 0:
+            # One amount, to the cent; or a dust convert, whose fee is more
+            # than it brought in.
+            return subtotal, None
+        units = abs(leg['quantity'])
+        worth, slack = self._side_worth(leg['symbol'], units, leg['currency'], leg['date'])
+        par = worth or units
+        near, far = sorted((subtotal, other), key=lambda c: abs(c - par))
+        own = self._stated_side(row, header_map, leg, spent, fee)
+        told = (bool(worth and own) and abs(near - par) <= slack < abs(far - par)
+                and abs(near - own) < abs(far - own))
+        return near, told
+
+    def _stated_side(self, row, header_map, leg, spent: bool, fee: float) -> float:
+        """What the row's own quantity x price makes a Convert's stablecoin
+        side worth: the stablecoin's, or the coin's less the fee when it was
+        sold, with it when it was bought. 0 for a row with no price."""
+        value = abs(self._num(row, header_map, 'quantity transacted')
+                    * self._num(row, header_map, 'price at transaction'))
+        if value and _cb_symbol(self._col(row, header_map, 'asset')) != leg['symbol']:
+            value += fee if spent else -fee
+        return value
 
     def _derive_blank_total(self, row, header_map, type_raw, is_sell, qty,
                             price, fee, where='') -> float:
@@ -1287,12 +1694,13 @@ class CoinbaseBrokerage(BaseBrokerage):
         Withdrawal of a currency, and (cash-mode book: a USD stablecoin is
         US-dollar cash, CA-CRYPTO-02) per Send / Receive of a stablecoin;
         an FXCONV per Buy / Sell of a stablecoin for another currency
-        ("Bought 3495.67 USDC for 5000 CAD"); a FLOW per Subscription paid
-        in a currency (or a stablecoin), and per stablecoin leg of a
-        Convert with a coin ("Converted 100 USDC to 1 ETH": the parser
+        ("Bought 3495.67 USDC for 5000 CAD") and per Convert of one
+        currency into another; a FLOW per Subscription paid
+        in a currency (or a stablecoin), and per stablecoin or currency leg
+        of a Convert with a coin ("Converted 100 USDC to 1 ETH": the parser
         books the coin alone, as bought or sold for US dollars). Each
-        event carries the row's ID (`_broker_id`, left out of every
-        output): two exports' rows alike in every other way are two events
+        event carries the row's ID and its UTC instant (`_broker_id`, `_at`,
+        left out of every output): two exports' rows alike in every other way are two events
         when their IDs differ (cash_events.dedup_across_files). The export
         has no balance: a CASHBAL .tt line gives the ledger one. The
         stablecoin basis is the parse's (`stablecoins_as_cash`, the
@@ -1302,8 +1710,11 @@ class CoinbaseBrokerage(BaseBrokerage):
         export a second time (PLAN step 16 commit 8)."""
         cash_coins = set(self._cash_coins)
         out: List[Dict[str, Any]] = []
-        for r in self._cash_rows:
-            out.extend(self._cash_events_of_row(r, cash_coins))
+        for r, at in zip(self._cash_rows, self._cash_row_instants()):
+            evs = self.cash_of_line[r.line] = self._cash_events_of_row(r, cash_coins)
+            for ev in evs if at is not None else ():
+                ev['_at'] = instant_text(at)
+            out.extend(evs)
         return out
 
     def _cash_row_instants(self) -> List[Optional[datetime]]:
@@ -1415,32 +1826,37 @@ class CoinbaseBrokerage(BaseBrokerage):
 
     def _convert_cash_leg(self, row, header_map, cash_coins, where: str
                           ) -> Optional[Dict[str, Any]]:
-        """The US-dollar FLOW of a Convert between a stablecoin (cash,
-        CA-CRYPTO-02) and a coin: - the stablecoin units spent, + those
-        received, at the day's rate (lib/fx_cash_v2). None for a Convert
-        with no such leg (coin for coin, stablecoin for stablecoin, a
-        property-mode book) or whose Notes the parser refuses."""
-        if not cash_coins:
-            return None
+        """The cash event of a Convert with a side in cash (a currency, or
+        a stablecoin as US dollars, CA-CRYPTO-02): against a coin a FLOW,
+        - the units spent, + those received, at the day's rate
+        (lib/fx_cash_v2); one currency for another an FXCONV, a stablecoin
+        for US dollars its spread alone, as a Buy of it (TJ-6463). None for
+        coin for coin, stablecoin for stablecoin, or Notes the parser
+        refuses."""
         notes = self._col(row, header_map, 'notes') or ''
         m = _CONVERT_NOTES_RE.search(notes)
         if not m:
             return None             # the parser refuses the row
         fa, ta = _cb_symbol(m.group(2)), _cb_symbol(m.group(4))
-        cash_or_fiat = set(cash_coins) | set(_FIAT)
+        spent, got = fa in _FIAT or fa in cash_coins, ta in _FIAT or ta in cash_coins
+        if not (spent or got) or (fa in cash_coins and ta in cash_coins):
+            return None
         ctx = f"Coinbase {where} Notes {notes!r}"
-        if fa in cash_coins and ta not in cash_or_fiat:
-            amt = -strict_money(m.group(1), 'Convert quantity', ctx)
-        elif ta in cash_coins and fa not in cash_or_fiat:
-            amt = strict_money(m.group(3), 'Convert quantity', ctx)
-        else:
-            return None
-        if abs(amt) < 1e-9:
-            return None
+        gave = strict_money(m.group(1), 'Convert quantity', ctx)
+        took = strict_money(m.group(3), 'Convert quantity', ctx)
         from taxjson.lib import cash_lines as CL
         day = self._ts(row, header_map, 'Convert').date().isoformat()
-        ev = CL.flow(day, 'USD', amt, where=where,
-                     desc=f"Coinbase convert {fa} to {ta}")
+        desc = f"Coinbase convert {fa} to {ta}"
+        frm, to = ('USD' if a in cash_coins else a for a in (fa, ta))
+        if spent and got:
+            if frm != to:
+                return CL.conv(day, frm, gave, to, took, where=where, desc=desc)
+            return (CL.flow(day, to, took - gave, where=where, desc=f"{desc} spread")
+                    if abs(took - gave) > 0.005 else None)
+        amt = took if got else -gave
+        if abs(amt) < 1e-9:
+            return None
+        ev = CL.flow(day, to if got else frm, amt, where=where, desc=desc)
         ev['leg'] = 'trade'
         return ev
 

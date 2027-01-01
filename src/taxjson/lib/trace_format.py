@@ -165,6 +165,7 @@ _ROLE_TAGS = {
               "cover: closes a short — acquires nothing (not a trigger)"),
     'other_sell': ("other sell in window (may produce its own loss)",
                    "other sell", "other sell: may produce its own loss"),
+    'transfer_out': ("transfer out in window (not a sale)", "transfer out", None),
     'other_buy': ("other buy in window", "other buy", None),
 }
 
@@ -174,6 +175,8 @@ def _wash_window_rows(txs) -> List[tuple]:
     qty, price, pool_bal, acb/sh, long role tag, short role label, role
     key) — the first nine are the trace table's columns."""
     def disp_action(t):
+        if t.get('transfer'):
+            return 'TRANSFER'
         if t['action'] == 'BUYSELL':
             return 'BUY' if t['qty'] > 0 else 'SELL'
         return t['action']
@@ -194,6 +197,8 @@ def _wash_window_rows(txs) -> List[tuple]:
         key = role
         if role == 'trigger' and (t.get('sheltered') or t.get('affiliated')):
             key = 'trigger_perm'
+        elif t.get('transfer') and role == 'other_sell':
+            key = 'transfer_out'
         tag, short, _ = _ROLE_TAGS.get(key, (role, role, None))
         tag += sheltered
         short += sheltered
@@ -231,6 +236,14 @@ def _settled_cells(txs) -> Optional[List[str]]:
     if any(c != str(t.get('date') or '') for c, t in zip(cells, txs)):
         return cells
     return None
+
+
+def _outside_note(ww: Dict[str, Any]) -> str:
+    """The units the denial counts that the files' own balance does not show
+    ('' for none): sent out with no matching arrival (CA-SL-16; TJ-6492)."""
+    n = float(ww.get('held_outside', 0.0) or 0.0)
+    return (f"{n:.4f} units sent out with no matching transfer-in are taken as "
+            f"still held at T+30 (CA-SL-16)") if n > 0 else ""
 
 
 def _loss_when(ww: Dict[str, Any]) -> str:
@@ -288,6 +301,8 @@ def _render_wash_window(g: Dict[str, Any]) -> List[str]:
         "or affiliated account on its own)"
     )
     out.append(f"#     all-account qty at T+30 = {bal:+.4f}   (context only)")
+    if _outside_note(ww):
+        out.append(f"#     {_outside_note(ww)}")
     # Relative test (audit S078-06): an absolute 0.001-unit tolerance
     # called 0.0006 of 0.0015 BTC a "full" disallowance.
     def _q(x: float) -> str:
@@ -900,6 +915,7 @@ def _report_window_lines(g: Dict[str, Any], width_: Optional[int],
                  "affiliated account on its own)"),
         ("context", f"all-account quantity at T+30 = {bal:+.4f} (does not "
                     f"decide the result)"),
+        *([("sent out", _outside_note(ww))] if _outside_note(ww) else []),
         ("result", result),
     ], indent + "  ", width_)
     txs = list(ww.get('transactions') or [])

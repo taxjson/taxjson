@@ -38,12 +38,13 @@ from typing import Any, Optional
 from taxjson.lib.cli_diag import guard_main
 from taxjson.lib import sum_lines as SL
 from taxjson.lib.tx_load import coerce_transaction_row, strip_json_comments
-from taxjson.bin.taxjson_sort import (RenameDestinationConflict, deduplicate,
+from taxjson.bin.taxjson_sort import (RenameDestinationConflict, deduplicate, drop_instants,
                                       rename_conflicts, sort_transactions,
                                       source_accounts_of, source_brokers_of,
-                                      source_lines_of, tt_files_of)
+                                      _row_line, source_lines_of, source_listings_of,
+                                      tt_files_of)
 from taxjson.lib.ticker_map_rules import merge_renames, bare_target_warnings
-from taxjson.lib.map_file import load_map_file
+from taxjson.lib.map_file import load_map_file, parse_map_file
 from taxjson.bin.taxjson_ticker_map import (apply_mapping, apply_drops,
                                             guard_option_listing_collisions)
 from taxjson.lib.country import country_arg
@@ -65,13 +66,34 @@ from taxjson.lib import out as _out
 from taxjson.lib.exit_codes import EXIT_FAILURE, EXIT_INPUT
 
 
-def warn_duplicate_splits(txs, conflicts=None) -> int:
+def _duplicate_split_advice(rows, lines, kept=None) -> tuple[bool, str]:
+    """(whether there is a line of the user's to delete, what to say) of the
+    copies `rows` of one split, applied once. `lines` (`source_lines_of`)
+    says which are .tt lines; None: not known, a .tt line assumed. `kept`:
+    the date the split is applied on, where the copies' dates differ: a .tt
+    line on it is the one applied, and is not to go (TJ-6315)."""
+    if lines is None:
+        return True, "delete the manual .tt SPLIT line."
+    hand = [(t, n) for t in rows if (n := _row_line(t, lines)) is not None]
+    names = ", ".join(f"{t.source} line {n}" for t, n in hand)
+    if not hand:
+        return False, "each row is a broker's."
+    if len(hand) == len(rows):
+        return True, f"keep one of the .tt lines ({names})."
+    if kept and any(t.date == kept for t, _n in hand):
+        return False, f"the date of the .tt line ({names})."
+    return True, f"delete the .tt line ({names}): the broker's row books the split."
+
+
+def warn_duplicate_splits(txs, conflicts=None, lines=None) -> int:
     """Say so when ONE account carries the same split twice — typically a
     broker parser that now books the event itself AND a manual .tt SPLIT
     line written as a workaround before it did. Identical rows (same
     symbol, date, ratio and rename target) are applied ONCE by the engines'
     split dedup, so this is a cleanup warning; rows for the same event with
     DIFFERENT ratios are all applied and would scale the pool twice.
+    ATTENTION, for the console, where a .tt line of the user's (`lines`,
+    `source_lines_of`) is one to delete (TJ-6315).
     Copies whose ratios differ only by rounding (2.333333 next to
     2.333333333), on the same date or within the split-date window, are
     one event applied once — said as ATTENTION, which `tjs run`
@@ -98,10 +120,10 @@ def warn_duplicate_splits(txs, conflicts=None) -> int:
         ratios = sorted({M.units(float(r.quantity or 0), 9) for r in rows})
         tgt = f" -> {new}" if new else ""
         if len(ratios) == 1:
-            emit_line(f"warning: duplicate split: {sym}{tgt} x{ratios[0]:g} on "
-                  f"{date} appears {len(rows)} times in account {acct} "
-                  f"(e.g. the broker parser books it AND a manual .tt SPLIT "
-                  f"line) — applied ONCE; delete the manual line.")
+            mine, what = _duplicate_split_advice(rows, lines)
+            emit_line(f"warning: {'ATTENTION: ' * mine}duplicate split: {sym}{tgt} "
+                  f"x{ratios[0]:g} on {date} appears {len(rows)} times in "
+                  f"account {acct} — applied ONCE; {what}")
         elif all(split_ratios_close(r, ratios[0]) for r in ratios):
             emit_line(f"warning: ATTENTION: split: {sym}{tgt} on {date} appears "
                   f"{len(rows)} times in account {acct} with ratios "
@@ -145,12 +167,14 @@ def warn_duplicate_splits(txs, conflicts=None) -> int:
                 n += 1
                 tgt = f" -> {new}" if new else ""
                 exact = M.units(pair[0], 9) == M.units(pair[1], 9)
-                head = ("warning: duplicate split:" if exact
+                mine, what = _duplicate_split_advice(
+                    groups[(acct, sym, d1, new)] + groups[(acct, sym, d2, new)],
+                    lines, kept=d1)
+                head = (f"warning: {'ATTENTION: ' * mine}duplicate split:" if exact
                         else "warning: ATTENTION: split:")
                 emit_line(f"{head} {sym}{tgt} is booked on {d1} (x{pair[0]:.9g}) "
                       f"and {d2} (x{pair[1]:.9g}) in account {acct} — one "
-                      f"event, applied ONCE on {d1}; delete the manual .tt "
-                      f"SPLIT line.")
+                      f"event, applied ONCE on {d1}; {what}")
     return n
 
 
@@ -489,6 +513,119 @@ def _load_json_files(paths, require_inputs=False):
     return merged, sources
 
 
+def _two_brokers_rows(txs, sources):
+    """The corporate-action rows of an account whose events come from two
+    brokers' exports, each stamped with its broker as its broker account for
+    the duplicate-rows rule (taxjson_sort `plan_dedup`: rows of two broker
+    accounts are never one row). The same holding at Questrade and at RBC
+    gives one spin-off's rows twice, field for field, and the second were
+    dropped as repeats: half the new shares were gone, and nothing said. A
+    SPLIT is not stamped: it is one event, whoever holds the shares. `txs`
+    in the order of `sources`, as `_load_json_files` gives them. -> the rows
+    stamped; the caller takes the stamp off after the rule (a row written
+    with it would read as of an account of its own)."""
+    def broker(source):
+        meta = source.get('original_metadata')
+        return (str(meta.get('brokerage') or '') if isinstance(meta, dict)
+                and meta.get('source') == 'taxjson-corp-actions' else '')
+    if len({broker(s) for s in sources} - {''}) < 2:
+        return []
+    stamped, at = [], 0
+    for s in sources:
+        for t in txs[at:at + s['count']] if broker(s) else ():
+            if t.action != 'SPLIT' and not t.source_account:
+                t.source_account = f'corp:{broker(s)}'
+                stamped.append(t)
+        at += s['count']
+    return stamped
+
+
+def _two_accounts_rows(txs):
+    """The rows a corporate action gives two accounts of one broker that hold
+    as many shares each: taxjson-corp-actions `_tell_holdings_apart` marks
+    the second's description (books read back from a `.tt` file are not its)."""
+    given = [t for t in txs if t.corp_event_id
+             and not str(t.source or '').lower().endswith('.tt')]
+    marked = {(t.corp_event_id, t.date) for t in given
+              if re.search(r' \(holding \d+\)$', t.description or '')}
+    return [t for t in given if (t.corp_event_id, t.date) in marked
+            and t.action != 'SPLIT' and (t.quantity or 0) >= 0]
+
+
+def _say_two_brokers_rows(stamped, txs):
+    """A note for each day's rows of `stamped` (`_two_brokers_rows`) that the
+    duplicate-rows rule kept beside another broker's equal one (it marks
+    their ids `<id>~<n>`), and for those of two accounts at one broker
+    (`_two_accounts_rows`). A `.tt` line of `txs` that made up for the row an
+    older release dropped now counts it twice: ATTENTION, naming the lines,
+    for books that were right before (TJ-6429). So does an elected amount
+    given for both brokers' holdings: each moves it; two accounts at one
+    broker share it."""
+    days = {}
+    for t in [t for t in stamped if '~' in t.id] + _two_accounts_rows(txs):
+        days.setdefault(t.date, []).append(t)
+    for day, kept in sorted(days.items()):
+        brokers = any('~' in t.id for t in kept)
+        text = (f"the corporate action of {day} "
+                f"({', '.join(sorted({t.symbol for t in kept}))}) has the same "
+                f"rows {'at two brokers' if brokers else 'in two broker accounts'}"
+                f": both are booked, one for each holding")
+        amount = '' if not any(
+            t.action == 'ADJUST' and t.net_amount for t in kept) else (
+            " The amount saved for its election is moved at each broker: check "
+            "that it is the amount for one holding." if brokers else
+            " The amount saved for its election is moved once, shared by "
+            "them: check that it is the amount for all of them.")
+        hand = [h for h in txs
+                if str(h.source or '').lower().endswith('.tt')
+                and any(_same_by_hand(h, t, txs) for t in kept)]
+        if hand:
+            emit_line(f"warning: ATTENTION: dedup: .tt lines may count a "
+                      f"holding twice: {'; '.join(map(_hand_line, hand))}. "
+                      f"{text[0].upper()}{text[1:]}. Take out every .tt line "
+                      f"that adds the second one by hand.{amount}")
+        else:
+            emit_line(f"note: {text} (a .tt line that adds the second "
+                      f"holding by hand counts it twice).{amount}")
+
+
+def _same_by_hand(h, t, txs):
+    """Whether the hand-kept row `h` can be what made up for the corporate
+    action's row `t`: its shares (the whole ones alone too), or its amount (a
+    cost added by an ADJUST of its own too). Two accounts at one broker share
+    the amount that each moved whole before: the sum of the event's rows like
+    `t` in `txs` is then one too."""
+    if h.symbol != t.symbol or h.date < _days_before(t.date, 45):
+        return False
+    if h.action == t.action == 'BUYSELL':
+        low = int(t.quantity) if t.quantity >= 1 else t.quantity
+        return low - 0.01 < h.quantity < t.quantity + 0.01
+    if h.action not in (t.action, 'ADJUST'):
+        return False
+    amounts = [t.net_amount or 0]
+    if '~' not in t.id:
+        amounts.append(sum(abs(r.net_amount or 0) for r in txs if (r.quantity or 0) >= 0 and (
+            r.corp_event_id, r.date, r.action, r.symbol)
+            == (t.corp_event_id, t.date, t.action, t.symbol)))
+    return any(a and abs(abs(h.net_amount or 0) - abs(a)) < 0.01 for a in amounts)
+
+
+def _days_before(day, n):
+    """The date `n` days before `day`, `day` itself where it is unreadable."""
+    from datetime import date, timedelta
+    try:
+        return (date.fromisoformat(day) - timedelta(days=n)).isoformat()
+    except ValueError:
+        return day
+
+
+def _hand_line(h):
+    """A `.tt` row as `_say_two_brokers_rows` names it."""
+    what = (f"{h.quantity:g}" if h.action == 'BUYSELL'
+            else f"{h.net_amount or 0:.2f}")
+    return f"{h.source} {h.date} {h.action} {h.symbol} {what}"
+
+
 def _to_tax_transactions(items):
     """Coerce rows into TaxTransaction through the shared loader funnel
     (tx_load.coerce_transaction_row): `qty` alias, known-field filtering
@@ -610,7 +747,10 @@ def main():
     txs, sources = _load_json_files(args.files, require_inputs=args.require_inputs)
 
     # --- Stage 2: sort / dedup ----------------------------------------
+    stamped = _two_brokers_rows(txs, sources)
     txs = _sort_dedup(args, txs, sources)
+    for t in stamped:
+        t.source_account = ''
 
     # --- Stage 2b: broker trade cancellations -------------------------
     # An IB `Ca` row whose original fill sits in ANOTHER statement of the
@@ -633,6 +773,8 @@ def main():
         if mapped is None:
             return EXIT_FAILURE
         txs = mapped
+    # After the map: a .tt line may name the symbol the map gives.
+    _say_two_brokers_rows(stamped, txs)
 
     # --- Stage 3b: opening-balance cut-off -----------------------------
     # An OPENING snapshot replaces the account's earlier rows of its
@@ -660,7 +802,8 @@ def main():
     # carrying the same split twice is said.
     _refuse_rename_conflicts(txs, sources, written)
     split_conflicts = []
-    warn_duplicate_splits(txs, split_conflicts)
+    warn_duplicate_splits(txs, split_conflicts, source_lines_of(
+        s.get('original_metadata') for s in sources))
     canonicalize_split_ratios(txs)
 
     # --- Stage 4: currency conversion ---------------------------------
@@ -892,6 +1035,20 @@ def _parse_args() -> argparse.Namespace:
     return args
 
 
+def _renames_to_come(map_file: Optional[str]) -> Optional[list[dict[str, str]]]:
+    """The renames of the ticker.map stage 3 applies (`_map_stage`), for the
+    order of a day's rows (taxjson_sort `_joined_names`): those of the
+    conversion too, so the books with and without one keep one order. None
+    for a map that cannot be read: stage 3 says so."""
+    if not map_file:
+        return []
+    try:
+        tmap = parse_map_file(Path(map_file))[0]
+        return [merge_renames(tmap, to_base=True), *({r.old: r.new} for r in tmap.dated)]
+    except (OSError, ValueError):
+        return None
+
+
 def _sort_dedup(args: argparse.Namespace, txs: list[Any],
                 sources: list[dict[str, Any]]) -> list[Any]:
     """merge2: stage 2, the rows sorted (`--sort`, `--dedup`) and the
@@ -908,7 +1065,9 @@ def _sort_dedup(args: argparse.Namespace, txs: list[Any],
             source_brokers=source_brokers_of(
                 s.get('original_metadata') for s in sources),
             # (an older conversion's other lines: what it is told to do, TJ-5214)
-            tt_files=tt_files_of(s.get('original_metadata') for s in sources))
+            tt_files=tt_files_of(s.get('original_metadata') for s in sources),
+            listings=source_listings_of(s.get('original_metadata') for s in sources),
+            country=args.country, renames=_renames_to_come(args.map_file))
         if dropped:
             emit_line(f"note: --dedup removed {len(dropped)} duplicate row(s):")
             # One line per dropped row so the user can audit which
@@ -930,7 +1089,7 @@ def _sort_dedup(args: argparse.Namespace, txs: list[Any],
                     f"account={account} id={tx_id}"
                     + (f" source={tx.source}" if getattr(tx, 'source', '')
                        else ""))
-    return txs
+    return drop_instants(txs)
 
 
 def _convert_stage(args: argparse.Namespace, txs: list[Any]) -> tuple[Any, ...]:

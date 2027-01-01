@@ -581,9 +581,10 @@ class TestTaxLogicIsTheSpec(unittest.TestCase):
             self.assertIn(rid, cat)
 
     def test_checker_passes(self):
+        # Half a minute alone; several times that on a busy GitHub runner (TJ-6408).
         r = subprocess.run([sys.executable,
                             str(REPO_ROOT / "scripts" / "check_tax_rules.py")],
-                           capture_output=True, text=True, timeout=120)
+                           capture_output=True, text=True, timeout=600)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 

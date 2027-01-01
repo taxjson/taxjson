@@ -25,9 +25,11 @@ from datetime import datetime, timedelta
 
 from taxjson.engine.rows import carry_row_marks, convert_currency
 from taxjson.model.transaction import TaxTransaction
+from taxjson.lib.option_symbols import is_option_symbol
 from taxjson.lib.tx_load import load_transactions
 from taxjson.lib.exchange_rates import (
     _PLAIN_DECIMAL_RE,
+    FOR_NOON,
     load_exchange_rates,
     PAID_DATE_ACTIONS as PAID_DATE_ACTIONS,
     norm_currency,
@@ -342,8 +344,15 @@ def convert_transaction(
             # The trade's own currency (its settlement calendar: a TSX
             # US-dollar unit's is 'CAD+USD'), which the relabel drops
             # (backlog TJ-0713); a re-conversion keeps the first.
-            if not (getattr(converted, 'trade_currency', '') or ''):
+            first = not (getattr(converted, 'trade_currency', '') or '')
+            if first:
                 converted.trade_currency = src_curr
+            # A share trade keeps the rate too, a second conversion's
+            # times the first's: a strike is compared with the price it
+            # was made at (lib/strike_price; TJ-6417).
+            if (tx.action in ('BUYSELL', 'ASSIGN') and not is_option_symbol(tx.symbol)
+                    and (first or tx.trade_rate)):
+                converted.trade_rate = float(rate) * (1.0 if first else tx.trade_rate)
             # A futures settlement part keeps the rate its P/L was
             # converted at: the Canadian engine re-averages a close
             # across accounts in the native currency (issue #76).
@@ -525,6 +534,10 @@ def rate_source_summary(sources: Dict[str, Dict[str, str]]) -> str:
     if counts.get("boc-noon"):
         text += (f", Bank of Canada noon rate (before 2017-03) for "
                  f"{counts.pop('boc-noon')}")
+    stand = [s for s in counts if s.endswith(FOR_NOON)]
+    if stand:
+        text += (", another rate, the Bank's noon rate missing, for "
+                 f"{sum(counts.pop(s) for s in stand)}")
     for src, n in sorted(counts.items()):
         text += (f", {n} from a rates file without a source column"
                  if src == "unlabelled" else f", {src} for {n}")

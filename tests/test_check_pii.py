@@ -1415,19 +1415,15 @@ class TestReleaseAndCiGates(unittest.TestCase):
     """S025-06, S024-23, S023-00: static checks of the gate wiring."""
 
     def test_release_runs_the_pre_push_gate_before_pushing(self):
-        # The tag (release.sh's cut) and main (land.sh, through which
-        # release.sh --prepare and promote.sh publish it): the gate first.
+        # The tag (release.sh's cut): the gate first. main (release.sh
+        # --prepare, promote.sh) goes through house land, whose hook is
+        # the gate (tests/features/repo_checks/test_land_hook.py).
         text = (REPO_ROOT / "scripts" / "release.sh").read_text()
         hook = text.index("scripts/hooks/pre-push origin")
         self.assertLess(hook, text.index('git push --quiet origin "refs/tags/$TAG"'))
         self.assertNotIn("git push --quiet origin main", text)
-        land = (REPO_ROOT / "scripts" / "land.sh").read_text()
-        hook = land.index("bash scripts/hooks/pre-push origin")
-        self.assertLess(hook, land.index("git push -q origin main"))
-        self.assertLess(hook, land.index('git push -q origin "HEAD:refs/heads/$BRANCH"'))
-        for f in ("release.sh", "promote.sh", "land.sh"):
-            self.assertNotIn("--no-verify", (REPO_ROOT / "scripts" / f)
-                             .read_text().replace("Never `git push --no-verify`", ""))
+        for f in ("release.sh", "promote.sh", "hooks/land"):
+            self.assertNotIn("--no-verify", (REPO_ROOT / "scripts" / f).read_text())
 
     def test_missing_ruff_fails_and_dev_extra_installs_it(self):
         ci = (REPO_ROOT / "scripts" / "ci.sh").read_text()

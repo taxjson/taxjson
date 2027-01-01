@@ -105,6 +105,8 @@ NOT_RESULTS: Tuple[Tuple[str, str, str], ...] = (
     (f"{_clean.DEPS}/*", "records",
      "the run's dependency records: hashes of what each file was built "
      "from and of the code"),
+    (_clean.FILES_WRITTEN, "records",
+     "the run's list of the files it wrote: a hash of each"),
     (f"{_clean.COMPARE}/*", "snapshots",
      "the reports of earlier runs, kept for `tjs compare`"),
     ("*.lock", "locks", "a lock a command holds while it runs"),

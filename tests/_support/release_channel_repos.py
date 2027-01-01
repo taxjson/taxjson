@@ -13,6 +13,7 @@ import unittest
 from pathlib import Path
 import _hermetic
 import _paths
+from _support.release_house_stand_in import HOUSE_STUB
 from _support.release_repo import _GH_STUB, LIVE_WORKFLOW, live_api, public_remote
 
 
@@ -35,9 +36,6 @@ GIT_ENV = {k: v for k, v in _hermetic.environ(
                GIT_AUTHOR_EMAIL="sam@example.com", GIT_COMMITTER_NAME="Sam",
                GIT_COMMITTER_EMAIL="sam@example.com",
                GIT_TERMINAL_PROMPT="0",
-               # The throwaway origin takes direct pushes (no pull
-               # requests): scripts/land.sh's escape hatch for tests.
-               TAXJSON_LAND_DIRECT="1",
                # Captured, unwrapped: a message naming a long temp path
                # must not wrap inside a phrase a test looks for.
                TAXJSON_WIDTH="0").items()
@@ -91,6 +89,10 @@ class _Repos(unittest.TestCase):
             f"GH_STUB_LOG={q(str(self.d / 'gh.log'))} GH_STUB_API={q(str(self.d / 'gh-api.json'))} "
             f"GH_STUB_AUTH=fail exec {q(sys.executable)} -I {q(str(self.d / 'gh-stub.py'))} \"$@\"\n")
         (nogh / "gh").chmod(0o755)
+        # (and main lands by the stand-in, never by a `house` this machine
+        # may have)
+        (nogh / "house").write_text(HOUSE_STUB)
+        (nogh / "house").chmod(0o755)
         self.path = f"{nogh}{os.pathsep}{os.environ['PATH']}"
         self.dev = self.d / "dev"
         self.git(self.d, "clone", "-q", str(self.origin), str(self.dev))
@@ -104,8 +106,9 @@ class _Repos(unittest.TestCase):
                     self.dev / "scripts" / "check-pii.sh")
         shutil.copy(REPO / "scripts" / "hooks" / "pre-push",
                     self.dev / "scripts" / "hooks" / "pre-push")
-        for f in ("land.sh", "github-ci.sh", "release-versions.sh"):
+        for f in ("hooks/land", "github-ci.sh", "release-versions.sh"):
             shutil.copy(REPO / "scripts" / f, self.dev / "scripts" / f)
+        shutil.copy(REPO / "house.toml", self.dev / "house.toml")
         shutil.copy(REPO / "install.sh", self.dev / "install.sh")
         if self.live_workflow:
             wf = self.dev / ".github" / "workflows" / "live-install.yml"

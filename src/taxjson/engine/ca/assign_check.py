@@ -8,12 +8,15 @@ computed: the same rows are walked again, from copies, under the other reading
 (engine/ca/assign_reading `swept`), and where it gives another figure of a
 sale or a holding than the books, the run says both, one line per underlying,
 with the rows each reading takes and what to check on the broker's statement
-(`reading_lines`). It offers no line to write: one written as the statement
-has it can walk right books wrong, the two readings then agreeing and the
-check silent (backlog TJ-6321). Where the two agree nothing is said. No
-figure of the books is read from a walk here: the books' result was complete
-before the first one started, and the check never writes to it (provisional:
-owner question, TJ-6347, any figure of a sale or a holding is said)."""
+(`reading_lines`). Where an option is in another currency than the books',
+the strike is read in its own, and then, as the books read it, against the
+converted price: a line has what each gives (TJ-6417). It offers no line to
+write: one written as the statement has it can walk right books wrong, the
+two readings then agreeing and the check silent (backlog TJ-6321). Where the
+two agree nothing is said. No figure of the books is read from a walk here:
+the books' result was complete before the first one started, and the check
+never writes to it (provisional: owner question, TJ-6347, any figure of a sale
+or a holding is said)."""
 
 from __future__ import annotations
 
@@ -33,7 +36,7 @@ from taxjson.lib.report_fmt import fmt_qty
 from taxjson.model import money as M
 from taxjson.rules import ids as R
 from taxjson.engine.assign import _assign_delivery_shares, _assign_direction
-from taxjson.engine.ca.assign_reading import _SweptLedger, swept
+from taxjson.engine.ca.assign_reading import _SweptLedger, booked_swept, swept
 
 if TYPE_CHECKING:
     from taxjson.model.transaction import TaxTransaction
@@ -49,6 +52,17 @@ TOPIC = "assignment delivery: "
 LINE_HEAD = f"warning: ATTENTION: {END_OF_RUN_MARK}{TOPIC}"
 RULE = R.CA_OPT_08
 _WINDOW = "which takes every row at its strike from 3 days before to 7 days after"
+# The same where an option is in another currency than the books' (TJ-6417):
+# the reading by the strike in its own, the one by the converted price
+# (`booked_swept`), and what introduces that one after the other's sentences.
+_WINDOW_OWN = ("which takes every row at its strike, in the option's own currency, from 3 days "
+               "before to 7 days after")
+_WINDOW_BOOKED = ("which goes by the price in the books' currency, the quantity and the day, from "
+                  "3 days before to 7 days after")
+_THIRD = "Read a third way, by the price in the books' currency: "
+# How the books tell a delivery, and how where the strike is in another currency.
+_BY = "a mark, its strike or its quantity"
+_BY_CONVERTED = "a mark, its quantity or its strike against the price in the books' currency"
 # How a group's last sentence ends: no line to write is offered (the module's
 # docstring).
 _NO_LINE = "no line is offered for it"
@@ -134,29 +148,54 @@ def reading_lines(walker: Walker, transactions: List[TaxTransaction], results: D
 
 def _lines(walker: Walker, transactions: List[TaxTransaction], results: Dict[str, Any],
            kw: Dict[str, Any], tax_date: str) -> List[str]:
-    """`reading_lines`' work."""
+    """`reading_lines`' work: the reading by the strike in its own currency,
+    and the one by the converted price where its pairs are others
+    (`_SweptLedger.apart`), so what either says is said, once where both say
+    the same."""
     if not any(t.action == "ASSIGN" and (is_option_symbol(t.symbol) or exercise_target(t))
                for t in transactions):
         return []
+    said, refused, apart = _read(walker, swept, transactions, results, kw, tax_date)
+    if apart:
+        more, no, _ = _read(walker, booked_swept, transactions, results, kw, tax_date)
+        for u, (head, text) in more.items():
+            if u not in said:
+                said[u] = head, text
+            elif head != said[u][0]:
+                said[u] = head, f"{said[u][1].removesuffix(_audit(u))} {_THIRD}{text}"
+        refused = refused or no
+    return refused + [LINE_HEAD + said[u][1] for u in sorted(said)]
+
+
+def _read(walker: Walker, reading: AssignReading, transactions: List[TaxTransaction],
+          results: Dict[str, Any], kw: Dict[str, Any], tax_date: str
+          ) -> Tuple[Dict[str, Tuple[str, str]], List[str], bool]:
+    """What the books read under `reading` give: ({underlying: (its
+    figures, its text)}, the line that they cannot be built, whether the
+    reading by the converted price is to be walked too)."""
+    booked = reading is booked_swept
     try:
-        other, o_books, o_run = _walk(walker, swept, transactions, kw)
+        other, o_books, o_run = _walk(walker, reading, transactions, kw)
     except ValueError as e:
-        return [cannot_walk_line(_first_sentence(str(e)))]
+        return {}, [cannot_walk_line(_first_sentence(str(e)))], not booked
     # Of the walk's books only its pairing is read (the rest let go before the
     # next walk: the check's peak memory).
     o_ledger = o_books.premium_ledger
     del o_books
+    assert isinstance(o_ledger, _SweptLedger), "a reading's walk keeps its own ledger"
+    apart = o_ledger.apart
     if not _converged(results):
-        return []           # (the run stops on the books' own: TJ-5615)
+        return {}, [], False    # (the run stops on the books' own: TJ-5615)
     if not _converged(other):
-        return [cannot_walk_line("Read so, the superficial-loss solver does not converge")]
+        return {}, [cannot_walk_line(
+            "Read so, the superficial-loss solver does not converge")], apart
     # The project's year (`year_end`): a figure of another year is in no
     # report of the project (an earlier year's is that year's project's), so
     # not quoted (none known: every year).
     year = str(kw.get("year_end") or "")[:4] or None
     found = _Differences(results, other, tax_date, o_run, year)
     if not found.by_underlying:
-        return []
+        return {}, [], apart
     ledger: Optional[_AssignPremiumLedger] = None
     try:
         again, b_books, _b_run = _walk(walker, None, transactions, kw)
@@ -165,9 +204,11 @@ def _lines(walker: Walker, transactions: List[TaxTransaction], results: Dict[str
         del again, b_books, _b_run
     except ValueError:
         ledger = None
-    words = _Words(transactions, o_ledger, o_run, ledger)
-    return [LINE_HEAD + _underlying_text(u, found, words)
-            for u in sorted(found.by_underlying)]
+    words = _Words(transactions, o_ledger, o_run, ledger, *(
+        (_WINDOW_BOOKED, _BY_CONVERTED) if booked else (_WINDOW_OWN, _BY_CONVERTED) if apart
+        else (_WINDOW, _BY)))
+    return {u: (_headline_in(u, "", found), _underlying_text(u, found, words))
+            for u in found.by_underlying}, [], apart
 
 
 class _Differences:
@@ -388,10 +429,13 @@ class _Words:
     where it is one, for its `.tt` place), the assignments of the taxable
     book, the other reading's pairs, classes and carried rows (its ledger,
     `o_ledger`: engine/ca/assign_reading `_SweptLedger`) and the books' pairs (`ledger`:
-    the books' walk replayed, None where it did not give their figures)."""
+    the books' walk replayed, None where it did not give their figures), and
+    how the other reading (`window`) and the books (`by`) tell a delivery."""
 
     def __init__(self, transactions: List[TaxTransaction], o_ledger: Any,
-                 o_run: _CanadaRun, ledger: Optional[_AssignPremiumLedger]) -> None:
+                 o_run: _CanadaRun, ledger: Optional[_AssignPremiumLedger],
+                 window: str = _WINDOW, by: str = _BY) -> None:
+        self.window, self.by = window, by
         given = {t.id: t for t in transactions}
         self.rows = {t.id: given.get(t.id, t) for t in o_run.all_txs}
         self.run = o_run
@@ -455,8 +499,12 @@ def _underlying_text(u: str, found: _Differences, words: _Words) -> str:
             more = sum(len(groups[k]) for k in keys[_GROUPS_SHOWN:])
             parts.append(f"And {more} more assignment{'s' if more != 1 else ''}.")
         parts += settles
-    parts.append(f"`tjs audit {u}` shows the rows ({RULE}).")
-    return " ".join(p for p in parts if p)
+    return " ".join(p for p in parts if p) + _audit(u)
+
+
+def _audit(u: str) -> str:
+    """How an underlying's line ends."""
+    return f" `tjs audit {u}` shows the rows ({RULE})."
 
 
 def _group_order(key: Tuple[Any, ...]) -> Tuple[Any, ...]:
@@ -537,19 +585,19 @@ def _group_sentences(key: Tuple[Any, ...], members: List[TaxTransaction],
         shape = _pair_shape(b, w) if not _same(b, w) or short else ""
     if shape == "a":
         said.append(f"{subj}: booked, {pron} {prem} is on {_rows_text(b, words)}; the other "
-                    f"way, {_WINDOW}, on {_rows_text(w, words, cls)}, by shares{tail}.")
+                    f"way, {words.window}, on {_rows_text(w, words, cls)}, by shares{tail}.")
     elif shape == "b":
-        said.append(f"{subj}: booked, no row is {pron} delivery by a mark, its strike or its "
-                    f"quantity, and {pron} {prem} goes to the next trade or into no gain; the "
-                    f"other way, {_WINDOW}, it is on {_rows_text(w, words, cls)}{tail}.")
+        said.append(f"{subj}: booked, no row is {pron} delivery by {words.by}, "
+                    f"and {pron} {prem} goes to the next trade or into no gain; the "
+                    f"other way, {words.window}, it is on {_rows_text(w, words, cls)}{tail}.")
     elif shape == "n":
         said.append(f"{subj}: booked, {pron} {prem} is on {_rows_text(b, words)}; the other "
-                    f"way, {_WINDOW}, no row is {pron} delivery and {pron} {prem} goes into no "
+                    f"way, {words.window}, no row is {pron} delivery and {pron} {prem} goes into no "
                     f"gain.")
     elif shape == "z":
-        said.append(f"{subj}: booked, no row is {pron} delivery by a mark, its strike or its "
-                    f"quantity, and {pron} {prem} goes to the next trade or into no gain; the "
-                    f"other way, {_WINDOW}, no row is {pron} delivery either and {pron} {prem} "
+        said.append(f"{subj}: booked, no row is {pron} delivery by {words.by}, "
+                    f"and {pron} {prem} goes to the next trade or into no gain; the "
+                    f"other way, {words.window}, no row is {pron} delivery either and {pron} {prem} "
                     f"goes into no gain.")
     if answered and not shape:
         return said, ""

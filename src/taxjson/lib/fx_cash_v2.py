@@ -47,6 +47,7 @@ securities it bought or sold have.
 from __future__ import annotations
 
 import math
+from functools import partial
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from taxjson.model import money as M
@@ -686,14 +687,6 @@ def _trade_pool_cost(series: Dict[Tuple[str, str], List[List[Any]]],
     pending proceeds came in at their own cost in its account while the
     other accounts kept the settled average (backlog TJ-0720). Days with
     nothing in lag keep their points."""
-    def at(pts: List[List[Any]], d: str) -> Optional[List[Any]]:
-        v = None
-        for p in pts:
-            if p[0] > d:
-                break
-            v = p
-        return v
-
     out = dict(series)
     for cur in sorted({k[1] for k in series}):
         ks = sorted(k for k in series if k[1] == cur)
@@ -702,22 +695,11 @@ def _trade_pool_cost(series: Dict[Tuple[str, str], List[List[Any]]],
         new: Dict[Tuple[str, str], List[List[Any]]] = {k: [] for k in ks}
         changed = False
         for d in dates:
-            du = dc = 0.0
-            rows = {}
-            for k in ks:
-                t = at(series[k], d)
-                s = at(fser.get(k, []), d)
-                ut, ct = (float(t[1]), float(t[2])) if t else (0.0, 0.0)
-                us, cs = (float(s[1]), float(s[2])) if s else (0.0, 0.0)
-                du += ut - us
-                dc += ct - cs
-                rows[k] = (ut, ct)
-            if abs(du) > _EPS or abs(dc) > 0.005:
-                pool = at(favg.get(cur, []), d)
-                pu = float(pool[2]) if pool and len(pool) > 3 else 0.0
-                pc = float(pool[3]) if pool and len(pool) > 3 else 0.0
-                tu, tc = pu + du, pc + dc
-                avg = tc / tu if tu > _EPS else 0.0
+            rows = {k: (float(t[1]), float(t[2])) if t else (0.0, 0.0)
+                    for k, t in ((k, _point_on(series[k], d)) for k in ks)}
+            lag = _lagged_pool(series, fser, favg, cur, d)
+            if lag is not None:
+                avg = lag[1] / lag[0] if lag[0] > _EPS else 0.0
                 rows = {k: (u, M.shown(u * avg, 2) if u > _EPS else 0.0)
                         for k, (u, _c) in rows.items()}
                 changed = True
@@ -729,6 +711,78 @@ def _trade_pool_cost(series: Dict[Tuple[str, str], List[List[Any]]],
             for k in ks:
                 out[k] = new[k]
     return out
+
+
+def _point_on(pts: List[List[Any]], d: str) -> Optional[List[Any]]:
+    """The last of `pts` ([[date, ...], ...]) dated on or before `d`."""
+    v = None
+    for p in pts:
+        if p[0] > d:
+            break
+        v = p
+    return v
+
+
+def _lagged_pool(series: Dict[Tuple[str, str], List[List[Any]]],
+                 fser: Dict[Tuple[str, str], List[List[Any]]],
+                 favg: Dict[str, List[List[Any]]], cur: str, d: str
+                 ) -> Optional[Tuple[float, float]]:
+    """(units, cost) of `cur`'s trade-date pool at the end of `d`
+    (_trade_pool_cost), None on a day with nothing in lag."""
+    du = dc = 0.0
+    for k in sorted(k for k in series if k[1] == cur):
+        t, st = _point_on(series[k], d), _point_on(fser.get(k, []), d)
+        ut, ct = (float(t[1]), float(t[2])) if t else (0.0, 0.0)
+        us, cs = (float(st[1]), float(st[2])) if st else (0.0, 0.0)
+        du += ut - us
+        dc += ct - cs
+    if abs(du) <= _EPS and abs(dc) <= 0.005:
+        return None
+    pool = _point_on(favg.get(cur, []), d)
+    pu = float(pool[2]) if pool and len(pool) > 3 else 0.0
+    pc = float(pool[3]) if pool and len(pool) > 3 else 0.0
+    return pu + du, pc + dc
+
+
+def _trade_averages(series: Dict[Tuple[str, str], List[List[Any]]],
+                    fser: Dict[Tuple[str, str], List[List[Any]]],
+                    favg: Dict[str, List[List[Any]]], prev_end: str
+                    ) -> Dict[str, List[List[Any]]]:
+    """`favg` on trade dates: {currency: [[date, the pool's average cost per
+    unit], ...]} at the end of each day it changed. What is in transit is
+    costed by it as the books' units are (_trade_pool_cost): costed at the
+    settled average, cash on its way missed another account's sale traded
+    and not yet settled (backlog TJ-1129). Where that pool is empty (the
+    move itself, traded and not yet settled, took the last of it), the
+    average it had."""
+    out: Dict[str, List[List[Any]]] = {}
+    for cur, avgs in favg.items():
+        days = {p[0] for p in avgs} | {
+            p[0] for by in (series, fser) for k, pts in by.items()
+            if k[1] == cur for p in pts if p[0] >= prev_end}
+        for d in sorted(days):
+            lag, at = _lagged_pool(series, fser, favg, cur, d), _point_on(avgs, d)
+            if lag is not None and lag[0] <= _EPS and out.get(cur):
+                continue
+            avg = (lag[1] / lag[0] if lag is not None and lag[0] > _EPS
+                   else float(at[1]) if at else 0.0)
+            if not out.get(cur) or out[cur][-1][1] != avg:
+                out.setdefault(cur, []).append([d, avg])
+    return out
+
+
+def _held_points(avgs: List[List[Any]], start: str, units: float,
+                 end: str = "") -> List[List[Any]]:
+    """[[date, units, cost], ...] of `units` in transit from `start` to the
+    day before `end` (to the year's end without one): their cost at the end
+    of each day, the pool's average cost per unit that day (`avgs`:
+    [[date, average, ...], ...]; before its first day, that day's)."""
+    def avg(d: str) -> float:
+        at = _point_on(avgs, d) or (avgs[0] if avgs else None)
+        return float(at[1]) if at else 0.0
+    days = [start] + [p[0] for p in avgs
+                      if start < p[0] and (not end or p[0] < end)]
+    return [[d, M.units(units, 6), M.shown(units * avg(d), 2)] for d in days]
 
 
 def _unwalked_cost(o: Dict[str, Any], cur: str, amt: float, base: str,
@@ -1067,6 +1121,12 @@ class _Evidence:
         return ({c: (p[0], p[1]) for c, p in self.pool.items()},
                 {k: (d[0], d[1]) for k, d in self.owed.items()})
 
+    def spent(self, cur: str) -> None:
+        """Units of `cur` leave the pool for a debt in an op that brings as
+        many in or more (build's `brought`): `after` sees no fewer units, and
+        the gain rests on what the pool held before it all the same."""
+        self.in_gain |= self.sets.get(("pool", cur), set())
+
     def after(self, o: Dict[str, Any], record_op: Callable[[Dict[str, Any]], None]) -> None:
         """The walk's step after op `o` (build's `record_op` first)."""
         record_op(o)
@@ -1199,12 +1259,36 @@ def _assumed_withholding(doc: Dict[str, Any], ev: _Evidence,
     return doc
 
 
+def _brought(pool, owed, evid, stat, arrive, in_cost, o, cur: str, x: float,
+             cost: float) -> None:
+    """The walk's step (`build`) for units held outside the books that come
+    in at their declared cost (`cost=`): they join the pool at it, and then
+    only change place, as an own move's do (`arrive`): a debt of the account
+    is repaid with currency you held, disposed of at the day's value, the
+    debt settled at it. Their cost stood in for that value: one gain on the
+    debt, none on the currency, with no rate asked for (TJ-6524). (A credit
+    with no declaration is walked at no cost for `stated` alone, by `inflow`:
+    no currency of yours known to be spent, TJ-6521.)"""
+    if x <= _EPS:
+        return                  # no units: nothing acquired (TJ-0722)
+    if in_cost is not None:
+        in_cost[(o.get("seq"), cur)] = cost / x
+    stat(cur)["acquired"] += x
+    if (owed.get((o["book"], cur)) or [0.0])[0] > _EPS:
+        evid.spent(cur)
+    p = pool.setdefault(cur, [0.0, 0.0])
+    p[0] += x
+    p[1] += cost
+    arrive(o, cur, x)
+
+
 def build(native: List[Dict[str, Any]], cash: Dict[str, Any], base: str,
           year: int, rate_of: RateOf, *, country: str,
           carry: Optional[Dict[str, Any]] = None,
           inflow_spot: bool = False,
           holdings: bool = False,
-          holdings_basis: str = "settle", income_rules: Any = None) -> Dict[str, Any]:
+          holdings_basis: str = "settle", income_rules: Any = None,
+          _unstated_at_nil: bool = False) -> Dict[str, Any]:
     """The v2 ledger of `year`. `native`: the taxable accounts' native
     rows, each with `_book` (lib/cash_events.Books.for_file; None when
     no book can be told). `cash`: lib/cash_events.collect's result.
@@ -1231,6 +1315,10 @@ def build(native: List[Dict[str, Any]], cash: Dict[str, Any], base: str,
     [{"id", "date", "account", "currency"}] — the currency it was paid
     in (a USD stablecoin's as USD where they are cash), which the base
     books do not keep: the income of that cash row (backlog TJ-0628)}.
+    Where the walk went on past a refused inflow at the day's rate (no cost
+    declared, or an own move that left nowhere), "stated" is the `holdings`
+    with those inflows at no cost (`_unstated_at_nil`): what the cash cost
+    at least, on what the books state (t1135_cash.cash_doc; TJ-6521).
     `holdings_basis` is the project's tax_date: "settle" (the
     walk's own dates) or "trade" (each leg traded and not yet settled
     has moved: _on_trade_dates; backlog TJ-0627) — the dates `tjs
@@ -1699,6 +1787,7 @@ def build(native: List[Dict[str, Any]], cash: Dict[str, Any], base: str,
     repaid: List[Dict[str, Any]] = []
     declared: List[Dict[str, Any]] = []
     recon: List[Dict[str, Any]] = []
+    unstated = False                # an inflow walked at a made-up cost
     unrated: List[Tuple[str, str]] = []
     # `holdings`: (book, cur) -> [[date, units held, their cost]], the
     # state at the end of each day it changed (a debt holds none).
@@ -1884,10 +1973,9 @@ def build(native: List[Dict[str, Any]], cash: Dict[str, Any], base: str,
             s["disposed"] += rep
             s["gain"] += cg
             gain_events.append({"date": o["sd"], "book": o["book"],
-                                "currency": cur, "units": M.shown(rep, 2),
-                                "rate": r, "gain": M.shown(cg, 2),
-                                "what": "repays a debt: "
-                                        + (o.get("desc") or "own move")})
+                                "currency": cur, "units": M.shown(rep, 2), "rate": r,
+                                "gain": M.shown(cg, 2), "what": "repays a debt: " + (
+                                    o.get("desc") or ("own move" if _own(o) else "brought in"))})
             repaid.append({"date": o["sd"], "book": o["book"],
                            "currency": cur, "units": M.shown(rep, 2),
                            "gain": M.shown(g, 2)})
@@ -2130,6 +2218,7 @@ def build(native: List[Dict[str, Any]], cash: Dict[str, Any], base: str,
         return out_
 
     i, evid = 0, _Evidence(native, pool, owed, opening, transit_in, carry, problems, year)
+    brought = partial(_brought, pool, owed, evid, stat, arrive, in_cost if trade_basis else None)
     walked: Optional[Dict[str, Any]] = None
     while i < len(walk):
         if _waits(i):
@@ -2248,7 +2337,8 @@ def build(native: List[Dict[str, Any]], cash: Dict[str, Any], base: str,
                                    o["sd"], o["book"], cur, amt))
                 # Walked on (to find the other problems) as the neutral
                 # reading: in at the day's rate, out at its cost.
-                how = "spot" if amt > 0 else "kept"
+                how = "kept" if amt < 0 else "cost" if _unstated_at_nil else "spot"
+                val, unstated = 0.0 if how == "cost" else None, unstated or amt > 0
         elif how in ("spot", "cost", "proceeds"):
             declared.append({"date": o["sd"], "book": o["book"],
                              "currency": cur, "amount": M.shown(amt, 2),
@@ -2268,9 +2358,9 @@ def build(native: List[Dict[str, Any]], cash: Dict[str, Any], base: str,
                     f"dates of the two CASHMOVE lines), or declare it "
                     f"cost= / spot",
                     o["sd"], o["book"], cur, amt))
-                r = rate(cur, o["sd"])
+                r, unstated = rate(cur, o["sd"]), True
                 if r is not None:
-                    inflow(o, cur, amt, amt * r)
+                    inflow(o, cur, amt, 0.0 if _unstated_at_nil else amt * r)
                 continue
             take = min(amt, t)
             transit[cur] = t - take
@@ -2290,7 +2380,7 @@ def build(native: List[Dict[str, Any]], cash: Dict[str, Any], base: str,
                     proceeds=val if how == "proceeds" else None)
             continue
         if how == "cost":
-            inflow(o, cur, amt, val)
+            (inflow if decl is None else brought)(o, cur, amt, val)
             continue
         r = rate(cur, o["sd"])                       # spot
         if r is not None:
@@ -2335,9 +2425,6 @@ def build(native: List[Dict[str, Any]], cash: Dict[str, Any], base: str,
             pending_in[o["currency"]] = (u + float(o["amount"]),
                                          min(first, o["sd"]))
     close_transit: Dict[str, Dict[str, float]] = {}
-    # Where the units in transit at the close left and go
-    # (`holdings` "transit", tjs t1135; backlog TJ-0946).
-    transit_where: List[Dict[str, Any]] = []
     for cur, t in sorted(transit.items()):
         later, when = pending_in.get(cur, (0.0, ""))
         if t > TOL and later + TOL >= t:
@@ -2367,22 +2454,6 @@ def build(native: List[Dict[str, Any]], cash: Dict[str, Any], base: str,
                 p[1] = max(p[1] - t * avg, 0.0)
                 if p[0] < _EPS:
                     p[0] = p[1] = 0.0
-    # On trade dates a move that trades in the year and settles after it
-    # has already left or reached its book (_on_trade_dates), which the
-    # settled `transit` above does not see (backlog TJ-1157, TJ-1185).
-    transit_ends: List[Dict[str, Any]] = []
-    if holdings:
-        own_moves = [o for o in ops if _own(o)]
-        for cur in sorted({o["currency"] for o in own_moves}):
-            t = float((close_transit.get(cur) or {}).get("units") or 0.0)
-            if transit.get(cur, 0.0) > TOL and not t:
-                continue        # refused above: its rows are unknown
-            p = pool.get(cur) or [0.0, 0.0]
-            at_end, ended = _transit_where(
-                own_moves, cur, t, p[1] / p[0] if p[0] > _EPS else 0.0,
-                prev_end, y0, y1, trade_basis, early)
-            transit_where += at_end
-            transit_ends += ended
     # Every account with in-year activity needs a statement balance on
     # or after its last event to reconcile against.
     checked: Dict[Tuple[str, str], str] = {}
@@ -2445,7 +2516,7 @@ def build(native: List[Dict[str, Any]], cash: Dict[str, Any], base: str,
     status = "not_computed" if problems else "computed"
     extra: Dict[str, Any] = {}
     if holdings:
-        series = fser
+        series, avgs = fser, favg
         if trade_basis:
             series = {}
             legs: Dict[Tuple[str, str], List[Tuple[str, str, float,
@@ -2465,7 +2536,12 @@ def build(native: List[Dict[str, Any]], cash: Dict[str, Any], base: str,
                                       prev_end, y1)
                 if pts or k in fser:
                     series[k] = pts
-            series = _trade_pool_cost(series, fser, favg, prev_end)
+            series, avgs = (_trade_pool_cost(series, fser, favg, prev_end),
+                            _trade_averages(series, fser, favg, prev_end))
+        own_moves = [o for o in ops if _own(o)]
+        transit_where, transit_ends = _own_transit(
+            own_moves, transit, close_transit, avgs, prev_end, y0, y1,
+            trade_basis, early)
         base_rows = _base_holdings(base_ops, base_checks, base_open,
                                    base_lost, year, holdings_basis)
         for row in base_rows:
@@ -2483,7 +2559,7 @@ def build(native: List[Dict[str, Any]], cash: Dict[str, Any], base: str,
             # Own moves in transit between days of the year (TJ-1129; on
             # trade dates, also those traded by its end: TJ-1157).
             "transit_spans": _transit_spans(
-                [o for o in ops if _own(o)], transit_in, early_in, favg,
+                own_moves, transit_in, early_in, avgs,
                 y0, y1, prev_end, trade_basis) + transit_ends,
             # The base currency's, which the balances do not show (TJ-1146).
             "base_transit": _base_transit(base_ops, y0, y1, trade_basis),
@@ -2497,6 +2573,13 @@ def build(native: List[Dict[str, Any]], cash: Dict[str, Any], base: str,
                    for c, _a in _legs(o) if c != base}),
             "interest": sorted(interest, key=lambda r: (r["date"],
                                                         r["id"]))}
+        if unstated and not _unstated_at_nil:
+            # What the cash costs at least, by what the books state.
+            extra["holdings"]["stated"] = build(
+                native, cash, base, year, rate_of, country=country,
+                carry=carry, inflow_spot=inflow_spot, holdings=True,
+                holdings_basis=holdings_basis, income_rules=income_rules,
+                _unstated_at_nil=True)["holdings"]
     doc: Dict[str, Any] = {
         **extra,
         "ledger": "v2", "label": LABEL, "status": status,
@@ -2539,13 +2622,14 @@ def build(native: List[Dict[str, Any]], cash: Dict[str, Any], base: str,
 
 
 def _transit_where(moves: List[Dict[str, Any]], cur: str, units: float,
-                   avg: float, prev_end: str, y0: str, y1: str,
+                   avgs: List[List[Any]], prev_end: str, y0: str, y1: str,
                    trade_basis: bool, early: Dict[int, float]
                    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """One currency's own moves in transit at the close, for `holdings`
     (`moves`: the walk's moves between your own accounts; `units`: what
-    the settled walk carries in transit; `avg`: the pool's average cost
-    per unit). Returns (the entries at the year end, the spans that end
+    the settled walk carries in transit; `avgs`: the pool's average cost
+    per unit at the end of each day it changed, on the holdings' basis).
+    Returns (the entries at the year end, the spans that end
     in the year). No book holds their units: they left the one and have
     not reached the other (backlog TJ-0946).
 
@@ -2556,7 +2640,9 @@ def _transit_where(moves: List[Dict[str, Any]], cur: str, units: float,
     units with no departure of the year), "to" ([the book it arrives in];
     empty when the books have no arrival for it), "since" (the departure's
     date, on the holdings' basis), "arrives" (the arrival's settlement
-    date)}. The departures are the latest of the year that cover `units`
+    date), "points" (its [[date, units, cost], ...] from `since`: the cost
+    at the end of each day, never the closing average on every day of it;
+    backlog TJ-6506)}. The departures are the latest of the year that cover `units`
     and, on trade dates, those traded in the year that settle after it;
     the arrivals, those that settle after the year, take what left first,
     the walk's order. On trade dates an arrival traded in the year is
@@ -2612,9 +2698,8 @@ def _transit_where(moves: List[Dict[str, Any]], cur: str, units: float,
                 spans.append({"currency": cur, "units": M.units(take, 6),
                               "from": q[2], "to": o["book"], "since": start,
                               "until": o["td"],
-                              "points": [[start, M.units(take, 6),
-                                          M.shown(take * avg, 2)],
-                                         [o["td"], 0.0, 0.0]]})
+                              "points": _held_points(avgs, start, take, o["td"])
+                              + [[o["td"], 0.0, 0.0]]})
     # What no arrival covers: a tolerance's rounding stays with the last
     # leg of its departure; more has no arrival in the books.
     for q in queue:
@@ -2623,11 +2708,37 @@ def _transit_where(moves: List[Dict[str, Any]], cur: str, units: float,
             legs[same[-1]][0] += q[0]
         elif q[0] > TOL:
             to_leg(q[0], q, "", "")
-    return ([{"currency": cur, "units": M.units(u, 6),
-              "cost": M.units(u * avg, 6), "from": [frm] if frm else [],
-              "to": [to] if to else [], "since": since, "arrives": arrives}
-             for (frm, since, to), (u, arrives) in sorted(legs.items())],
-            spans)
+    out = []
+    for (frm, since, to), (u, arrives) in sorted(legs.items()):
+        pts = _held_points(avgs, since or prev_end, u)
+        out.append({"currency": cur, "units": M.units(u, 6),
+                    "cost": pts[-1][2], "from": [frm] if frm else [],
+                    "to": [to] if to else [], "since": since,
+                    "arrives": arrives, "points": pts})
+    return out, spans
+
+
+def _own_transit(moves: List[Dict[str, Any]], transit: Dict[str, float],
+                 close_transit: Dict[str, Dict[str, float]],
+                 avgs: Dict[str, List[List[Any]]], prev_end: str, y0: str,
+                 y1: str, trade_basis: bool, early: Dict[int, float]
+                 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """_transit_where of every currency: the entries at the year end, and the
+    spans that end in the year. On trade dates a move that trades in the year
+    and settles after it has already left or reached its book
+    (_on_trade_dates), which the settled `transit` does not see (backlog
+    TJ-1157, TJ-1185)."""
+    where: List[Dict[str, Any]] = []
+    ends: List[Dict[str, Any]] = []
+    for cur in sorted({o["currency"] for o in moves}):
+        t = float((close_transit.get(cur) or {}).get("units") or 0.0)
+        if transit.get(cur, 0.0) > TOL and not t:
+            continue            # refused (no arrival): its rows are unknown
+        at_end, ended = _transit_where(moves, cur, t, avgs.get(cur) or [],
+                                       prev_end, y0, y1, trade_basis, early)
+        where += at_end
+        ends += ended
+    return where, ends
 
 
 def _transit_spans(moves: List[Dict[str, Any]],
@@ -2644,25 +2755,11 @@ def _transit_spans(moves: List[Dict[str, Any]],
     [{"currency", "units", "from" (the book it left; "" for units the
     prior year's close carried, when the books lack their departure),
     "to", "since", "until", "points": [[date, units, cost], ...] (the
-    pool's average cost per unit, `favg`, on the holdings' basis; the last
-    point, at the arrival, none)}]."""
+    pool's average cost per unit, `favg`, on the holdings' basis:
+    _trade_averages; the last point, at the arrival, none)}]."""
     when = "td" if trade_basis else "sd"
     out: List[Dict[str, Any]] = []
     order = (lambda o: (o["sd"], o["td"], o.get("seq") or 0))
-
-    def points(cur: str, start: str, end: str, units: float) -> List[List[Any]]:
-        series = favg.get(cur) or []
-
-        def avg(d: str) -> float:
-            v = series[0][1] if series else 0.0
-            for p in series:
-                if p[0] > d:
-                    break
-                v = p[1]
-            return float(v)
-        days = [start] + [p[0] for p in series if start < p[0] < end]
-        return [[d, M.units(units, 6), M.shown(units * avg(d), 2)]
-                for d in days] + [[end, 0.0, 0.0]]
 
     for cur in sorted({o["currency"] for o in moves} | set(transit_in)):
         mine = sorted((o for o in moves if o["currency"] == cur), key=order)
@@ -2706,7 +2803,9 @@ def _transit_spans(moves: List[Dict[str, Any]],
                     out.append({"currency": cur, "units": M.units(take, 6),
                                 "from": q[2], "to": o["book"], "since": start,
                                 "until": end,
-                                "points": points(cur, start, end, take)})
+                                "points": _held_points(favg.get(cur) or [], start,
+                                                       take, end)
+                                + [[end, 0.0, 0.0]]})
     return out
 
 

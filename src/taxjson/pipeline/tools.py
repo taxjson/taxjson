@@ -6,6 +6,8 @@ from pathlib import Path
 from typing import List, Optional, Tuple
 
 from taxjson.lib.cli_diag import write_text_atomic
+from taxjson.lib.records import remove_written
+from taxjson.lib.safe_write import keep_yours
 
 from taxjson.pipeline import run_state
 from taxjson.pipeline.messages import (
@@ -58,6 +60,8 @@ def run_to_file(cmd: List[str], out_path: Path, *, capture_diag: bool = True,
     from taxjson.pipeline.dispatch import run_cmd
     out_path.parent.mkdir(parents=True, exist_ok=True)
     if out_path.is_dir():
+        keep_yours(out_path)            # (a folder of yours: moved, TJ-6240)
+    if out_path.is_dir():
         # one line, not an IsADirectoryError at the rename (A2-0795)
         _die_input(_work_path_problem(out_path))
     # Write to a .part sidecar and rename into place only on success. A failed
@@ -75,8 +79,7 @@ def run_to_file(cmd: List[str], out_path: Path, *, capture_diag: bool = True,
         # but a STALE one from a prior non-interactive run of this
         # stage would keep polluting the .sum DIAGNOSTICS banner
         # until hand-deleted from work/ (KNOWN_ISSUES). Clear it.
-        out_path.with_name(out_path.name + ".diag").unlink(
-            missing_ok=True)
+        remove_written(out_path.with_name(out_path.name + ".diag"))
         with atomic_open(out_path, binary=True) as f:
             result = run_cmd(cmd, stdout=f,      # stderr+stdin keep TTY
                              interactive=True)
@@ -278,6 +281,8 @@ def _write_work_stamp(path: Path, text: str, *,
     from taxjson.lib.cli_diag import OutputWriteError
     from taxjson.lib.safe_write import note_unchanged
     if path.is_dir():
+        keep_yours(path)                # (a folder of yours: moved, TJ-6240)
+    if path.is_dir():
         _die_input(_work_path_problem(path))
     if changed_only and note_unchanged(path, text):
         return                          # (its bytes: taxjson's, TJ-6186)
@@ -289,15 +294,15 @@ def _write_work_stamp(path: Path, text: str, *,
 
 
 def _drop_work_file(path: Path) -> None:
-    """Remove a work/ bookkeeping file if present, and its record; a
-    directory in its place is one line naming it, not an IsADirectoryError
-    (A2-1433)."""
-    if path.is_dir() and not path.is_symlink():
-        _die_input(_work_path_problem(path))
+    """Remove a work/ bookkeeping file if present, and its record (lib/
+    records `remove_written`: a file or a folder of yours there is moved to
+    work/kept/ while a run runs, TJ-6241); a directory in its place
+    otherwise is one line naming it, not an IsADirectoryError (A2-1433)."""
     try:
-        path.unlink(missing_ok=True)
+        keep_yours(path)
+        if path.is_dir() and not path.is_symlink():
+            _die_input(_work_path_problem(path))
+        remove_written(path)
     except OSError as e:
         _die_input(f"cannot remove {path}: {e.strerror or e} — delete it "
                    f"and re-run.")
-    from taxjson.lib.records import drop_note
-    drop_note(path)                     # (its writer's note goes with it: TJ-6186)

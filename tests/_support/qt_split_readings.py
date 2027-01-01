@@ -221,14 +221,16 @@ _STAMP = re.compile(rb'(generated_at\s*=\s*|"generated_at":\s*"|# generated\s+|G
 
 def work_files(root: Path, skip=("run_summary.json",)) -> Dict[str, bytes]:
     """Every file under work/ and reports/, its time stamps masked, but the
-    run's records (work/.deps: the files' mtimes), the closing list's
+    run's records (work/.deps: the files' mtimes; work/.files_written: their
+    hashes, times and all), the closing list's
     summary (its Warnings) and the check's own files (the parse's evidence,
     the merge's findings): the .diag and .sum files are the base's."""
     out: Dict[str, bytes] = {}
     for top in ("work", "reports"):
         for p in sorted((root / top).rglob("*")) if (root / top).is_dir() else []:
             rel = str(p.relative_to(root))
-            if p.is_dir() or "/.deps/" in "/" + rel or rel.endswith(skip):
+            if (p.is_dir() or "/.deps/" in "/" + rel or p.name == ".files_written"
+                    or rel.endswith(skip)):
                 continue
             if "split_evidence" in p.name or "split_findings" in p.name:
                 continue

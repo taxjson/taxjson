@@ -108,8 +108,10 @@ def _transit(transit: Iterable[Dict[str, Any]], accounts: Dict[str, str],
     and arrives in another after it). It is still yours, and no
     account's units hold it (backlog TJ-0946). When every account it
     left and goes to is counted, under one country, it is that
-    country's cash held outside Canada: its units and cost join the
-    sending account's row from the day it left (`groups`). When only
+    country's cash held outside Canada: its units and their cost at the
+    end of each day (`points`: the pool's average that day, not the
+    closing one on every day of it; backlog TJ-6506) join the sending
+    account's row from the day it left (`groups`). When only
     some of them are counted (a move between a Canadian and a foreign
     custodian, or two countries), the books do not tell where it was
     held on December 31, as when the books have no arrival for it: it
@@ -131,8 +133,7 @@ def _transit(transit: Iterable[Dict[str, Any]], accounts: Dict[str, str],
         countries = {accounts.get(a) for a in ends}
         if frm and to and tr.get("since") and None not in countries \
                 and len(countries) == 1:
-            groups.setdefault((frm[0], cur), []).append(
-                [[str(tr["since"]), M.units(units, 6), M.shown(cost, 2)]])
+            groups.setdefault((frm[0], cur), []).append(tr["points"])
             continue
         n = named.setdefault(
             (", ".join(sorted(set(frm))), ", ".join(sorted(set(to))), cur),
@@ -227,6 +228,30 @@ def _base_spans(spans: Iterable[Dict[str, Any]], accounts: Dict[str, str],
             for (frm, to), n in sorted(named.items())]
 
 
+def _by_row(hold: Dict[str, Any], accounts: Dict[str, str], base: str,
+            short: Dict[Tuple[str, str], float], year: int
+            ) -> Tuple[Dict[Tuple[str, str], List[List[List[Any]]]],
+                       List[Dict[str, Any]]]:
+    """A ledger's holdings `hold` as the foreign-currency rows of the
+    counted accounts: ({(account, currency): its books' and its cash in
+    transit's [[date, units, cost], ...]}, _transit's and _spans'
+    not_counted entries). `short` ({(book, currency): units}): what a
+    statement shows a book to hold less than the ledger does, taken off
+    its units, at their cost, from the year's first day on."""
+    groups: Dict[Tuple[str, str], List[List[List[Any]]]] = {}
+    for s in hold.get("foreign") or []:
+        acct, cur = _label(s["book"]), str(s["currency"]).upper()
+        if acct in accounts:
+            less = short.get((s["book"], cur), 0.0)
+            groups.setdefault((acct, cur), []).append(
+                [[d, max(u - less, 0.0), c * max(u - less, 0.0) / u]
+                 if less and u and d >= f"{year}-01-01" else [d, u, c]
+                 for d, u, c in s["points"]])
+    named = _transit(hold.get("transit") or [], accounts, base, groups)
+    named += _spans(hold.get("transit_spans") or [], accounts, base, groups)
+    return groups, named
+
+
 def cash_doc(ledger: Optional[Dict[str, Any]], accounts: Dict[str, str],
              year: int, base: str, refusal: str = "",
              stablecoins: Iterable[str] = (),
@@ -239,7 +264,9 @@ def cash_doc(ledger: Optional[Dict[str, Any]], accounts: Dict[str, str],
     "ledger_status" ("computed", "not_computed", or "refused" when it
     could not run: `refusal`),
     "accounts": {account: country}, "series": [{"account", "currency",
-    "country", "points": [[date, units, cost]], "unknown", "why"}],
+    "country", "points": [[date, units, cost]], "unknown", "why",
+    "stated" (of an unknown one: the points at the costs the books state,
+    below)}],
     "not_counted": [{"account", "currency", "why", "unknown"}],
     "stablecoins": the coins whose income is the account's US-dollar
     cash's, "interest": {row id: currency} — a counted account's
@@ -250,7 +277,13 @@ def cash_doc(ledger: Optional[Dict[str, Any]], accounts: Dict[str, str],
     `ledger`: lib/fx_cash_v2.build's doc with `holdings` (None when it
     could not run). A foreign currency's row is of unknown cost when the
     ledger is not computed and a problem names its currency or none
-    (its pool's average cost is the taxpayer's, over every account); a
+    (its pool's average cost is the taxpayer's, over every account).
+    Its `points` are then the ledger's own reading, walked on at the
+    day's rate past a deposit whose cost nothing gives: shown, never the
+    verdict's. `stated` is what the row costs at least on the books' own
+    figures, the most the threshold test may rest on (that deposit at no
+    cost: the ledger's `stated` holdings; units a statement says the
+    account does not hold left out; backlog TJ-6521). A
     currency of a counted account a problem names is a row even with no
     units walked. A problem that reaches no row (it names no book or
     no currency, and the account has no row of unknown cost) leaves the
@@ -293,28 +326,25 @@ def cash_doc(ledger: Optional[Dict[str, Any]], accounts: Dict[str, str],
                 return str(p.get("text") or p.get("kind") or "")
         return None
     hold = ledger.get("holdings") or {}
-    groups: Dict[Tuple[str, str], List[List[List[Any]]]] = {}
-    for s in hold.get("foreign") or []:
-        acct = _label(s["book"])
-        if acct in accounts:
-            groups.setdefault((acct, str(s["currency"]).upper()),
-                              []).append(s["points"])
+    groups, transit_open = _by_row(hold, accounts, base, {}, int(year))
+    short: Dict[Tuple[str, str], float] = {}
     for p in problems:
         cur = str(p.get("currency") or "").upper()
         acct = _label(p.get("book") or "")
         if p.get("book") and cur and cur != base and acct in accounts:
             groups.setdefault((acct, cur), [])
-    transit_open = _transit(hold.get("transit") or [], accounts, base,
-                            groups)
-    transit_open += _spans(hold.get("transit_spans") or [], accounts, base,
-                           groups)
+            if p.get("kind") == "reconcile":
+                k = (str(p["book"]), cur)
+                short[k] = max(short.get(k, 0.0), -(p.get("amount") or 0.0))
+    stated = _by_row(hold.get("stated") or hold, accounts, base, short,
+                     int(year))[0] if problems else {}
     for (acct, cur), lists in sorted(groups.items()):
         why = why_unknown(cur) if not computed else None
-        doc["series"].append({"account": acct, "currency": cur,
-                              "country": accounts[acct],
-                              "points": merge(lists),
-                              "unknown": why is not None,
-                              "why": why or ""})
+        row = {"account": acct, "currency": cur, "country": accounts[acct],
+               "points": merge(lists), "unknown": why is not None, "why": why or ""}
+        if why is not None:
+            row["stated"] = merge(stated.get((acct, cur)) or [])
+        doc["series"].append(row)
     by_acct: Dict[str, List[Dict[str, Any]]] = {}
     for b in hold.get("base") or []:
         if _label(b["book"]) in accounts:

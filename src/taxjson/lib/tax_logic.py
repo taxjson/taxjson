@@ -88,6 +88,33 @@ _UNTIMED_ORDER = (
     "held cost, or that the bounded replay could not verify. Equal readings "
     "are quiet; this check does not establish the actual trade order.")
 
+# CA-DATE-18 / US-DATE-17 where the files are downloads (TJ-6290, TJ-1270).
+_DOWNLOADS_ORDER = (
+    "Rows of ONE account at one moment that come from different input files: "
+    "where several downloads of one broker account hold rows of it, the order "
+    "the downloads list them in, a row two of them hold being one row. A "
+    "download that holds every one of them gives the order; else an order that "
+    "agrees with each of them and with the days each covers. A download whose "
+    "dates do not show whether it lists the newest first (one of that day "
+    "alone) is read as the account's others list, and moves no row unless the "
+    "days covered or the other lists rule out the other reading. An order is "
+    "not taken that puts first the rows such a file lacks (it was made before "
+    "the day was over), nor one that such a file, read so, contradicts. "
+    "Files that name no account in common are one account's downloads for "
+    "certain where they overlap as copies or a broker's own id is in both; "
+    "one trade alike in both can be two accounts', so their lists are not "
+    "joined into one order. Where "
+    "the downloads do not settle the order, or no order holds them all, the "
+    "rows follow the files' name order (a.tt before b.tt), as any other rows "
+    "do, and an ATTENTION names two trades of a security that are not settled, "
+    "or that only the days covered settle, where the other order can move a "
+    "gain. A security keeps the files' name order too, with no ATTENTION, "
+    "where these downloads cannot tell its day: another export has rows of it "
+    "at that moment, two broker accounts trade then and one of the downloads "
+    "holds one of them alone, or two tickers that the books join as one "
+    "security (a ticker.map line, a rename) both trade then. "
+    "Coinbase and Kraken fills go by the UTC instant their exports state")
+
 _CA_EXCHANGE_ACQUISITION = (
     " An elected share exchange booked as a cost carry-over (CA-CORP-04; a "
     "registered account's merger) acquires the received shares on the exchange "
@@ -678,6 +705,51 @@ def _tz_rule_text(s: Dict[str, Any]) -> str:
 
 # CA-CARRY-04 and CA-CARRY-05 on the years a T1A carry-back went to (backlog
 # TJ-4882; the owner's ruling of 2026-11-23).
+_OWN_CLAIM = (
+    "How much to claim is the taxpayer's: a [carryover] claimed entry for the "
+    "year below that is what is applied (0 too), and the estimate says which it "
+    "used; no entry, or one above it, applies the most. ")
+_OLDER_LOCK = (
+    "The balance that lock carried out is not the year's opening where the rows or the "
+    "[carryover] claimed entry of a year since show its return can have applied some of it, "
+    "or lost more, by over 5 cents: the estimate gives no carry-forward and `tjs close-year` stops, naming the "
+    "years to close first (a balance you type is taken; a claim of 0, or a carry-back of the "
+    "whole loss you state, leaves nothing to add or take off). Where every gain of those "
+    "years a loss was left for has its claimed entry and the sales and claims leave the balance as it was, it is "
+    "the opening, and that is said. Where "
+    "these books hold no result of those years, or a sale with an unknown cost, the balance is "
+    "used, and both commands say so. A year whose own lock opened on that balance and says who "
+    "met the claims is not stopped again. ")
+_BEFORE_BOOKS = (
+    "Each dollar of a year's loss meets one claim. A claim under a year with no "
+    "lock at or before it can have been met by a loss from before the books, "
+    "carried forward, which no T1A made: where that and the project year's own "
+    "carry-back give different figures, the ledger asks, whether or not a balance "
+    "was typed, and [carryover] carried_back answers: the project year's entry (0, or "
+    "what its T1A carries back, never above that year's own net capital loss, so 0 in a "
+    "gain year) with `earlier`, what the claimed year's return, as first filed, applied "
+    "of the losses before it; one without the other is refused. The lock records who met "
+    "how much of each claim (`claims_met`): a part met is not met again, and what a claim "
+    "grew by after a close is met only by a later loss (its own year's, said, when that "
+    "year is closed again). The claimed year's own lock comes first: what it applied is "
+    "what the earlier losses met, whatever another lock or an entry says. A lock with no "
+    "such record takes no part of a claim no lock stands behind. An answer a lock recorded is read by every later year, whether "
+    "or not its project still holds that year's rows. A claim no such record settles, read "
+    "as applied whole by the claimed year's own return while the project year has a loss a "
+    "T1A could have carried there, is said, not asked: the files of the two cases are the "
+    "same. So is a claim in a [carryover] claimed table that names a year after the project "
+    "year, since it can hold a later year's T1A. "
+    "A year with no lock before these books' first sale, after a claimed year whose lock left "
+    "part of the claim, can have carried back up to all that is left of it: it is asked about "
+    "as a rebuilt year is, less what the locks after it carried back there. The lock marks a "
+    "part no year is known to have met `open`: its own year closed again keeps its answer, and "
+    "a later year is asked. Where a year is closed again on another answer for an earlier year "
+    "with no lock, none of its own lock's record stands but the `earlier` amount you gave for "
+    "a claim, which holds until you give another or an older lock says it, and the claims are read anew. "
+    "A year with rows here and no taxable sale (a purchase, a "
+    "dividend, a sheltered account's), or with no sale between two "
+    "years that have some, is read as having no loss to carry back, and said where the project "
+    "year's loss meets the claim. ")
 _CARRY_BACK_YEARS = (
     "A T1A names the years a loss is carried back to: a by-target [carryover] "
     "carried_back entry (`{ 2022 = { 2021 = 40.00 } }`; each target one of the "
@@ -703,6 +775,52 @@ _HANDOFF_PROPOSED_YEARS = (
     "Where that part, or the record's own carry-back by year, is `tjs "
     "carryover`'s proposal (the oldest claimed year first, another split "
     "open) and not years you gave, handoff says so.")
+
+
+def _ca_t1135_rows() -> Rule:
+    """What is a row of the T1135 (tjs t1135; lib/t1135_rows)."""
+    return Rule(R.CA_RPT_19,
+         "A property row is a position held long at some time in "
+         "the year. A foreign position held only short in the "
+         "year (a written option bought back or left to expire, "
+         "a short sale covered) is an obligation, not property "
+         "held: it is not a row and adds nothing to the "
+         "per-country totals, and its cost amount is nil, so the "
+         "threshold test is unchanged. It is named, and its gain "
+         "or loss stays in the capital gains; so for a futures "
+         "contract held only short, and for a Canadian issuer's "
+         "shares held only short in an account outside Canada. A "
+         "position held "
+         "long at any time in the year keeps its row, with its "
+         "whole gain for the year. A ticker change carries the "
+         "row to the new symbol whole: its cost, and the year's "
+         "income and gain under either ticker. A merger into "
+         "shares already held does not: each security has its "
+         "row, the old one's ending the year at nil, and so has "
+         "a holding exchanged for shares that are not foreign "
+         "property. A security held at no time in the year is "
+         "not a row either: an income of the year on it (a "
+         "dividend paid after the last sale) is named and stays "
+         "on the return. One the books never held in any year "
+         "keeps a row at no cost, since a purchase may be "
+         "missing. A futures contract held long in one "
+         "account and short in another is the long contract "
+         "held, at its cost amount: the short never nets it "
+         "away. A trade marked CLOSE that closes nothing in the files "
+         "(CA-ACB-11) is named where it bears on the form. A purchase "
+         "is read as the cover of a short from before the files and is "
+         "not counted, but the year is worked out again with such "
+         "purchases held long: where that total is over the threshold, "
+         "or cannot be worked out, a total below it is not settled. So "
+         "it is where a Canadian issuer's security held outside Canada "
+         "has two or more such purchases, over every account of its "
+         "pool, or one in an account in Canada beside one of another "
+         "security: at the pool's average cost, one can hide what the "
+         "other costs. (Not where one account outside Canada is all "
+         "the pool.) "
+         "It never takes back a filing required. A sale says the units "
+         "were held until then: a row of unknown cost, a Canadian "
+         "issuer's in an account outside Canada too.")
 
 
 def _ca_t1135_country() -> List[Rule]:
@@ -759,16 +877,20 @@ def _ca_t1135_country() -> List[Rule]:
              "applies to that symbol, and a line that matches no symbol in "
              "the books is named in a warning, with the symbol it is booked "
              "as. Shares of a Canadian issuer (not foreign property by the "
-             "order above) held in an account whose custodian is outside "
+             "order above), and the options on them, held long in an "
+             "account whose custodian is outside "
              "Canada (taxjson.toml `[accounts.NAME] custodian_country`; "
              "unset, Canada) are property held outside Canada: a row of "
              "their own under the custodian's country, at that account's "
              "share of the ACB pooled over every taxable account (s.47: its "
-             "units at each moment the engine walks, at the end of the day "
+             "units held long, the account's own short of the same security "
+             "taking nothing off them, and the units of a trade marked CLOSE "
+             "that closed a position from before the files counted neither "
+             "way (CA-ACB-11; named: CA-RPT-19), at each moment the engine walks, at the end of the day "
              "where a row cannot be placed between its steps, times the "
              "pool's cost per unit: shares bought and sold in one day count "
-             "while held); the same shares held in Canada are not foreign "
-             "property.", cont=True),
+             "while held); the same shares and options held in Canada are "
+             "not foreign property.", cont=True),
         Rule(R.CA_RPT_21,
              "An ISIN, or a T1135 line, speaks for the security it was given "
              "for, in every account and through its ticker changes, and for "
@@ -1039,10 +1161,8 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
                  "generic importer's other rows keep its date format's time (an "
                  "opening row: 00:00:00); a .tt ADJUST line the time written on it." + _UNTIMED_ORDER),
             Rule(R.CA_DATE_18,
-                 "Rows of ONE account at one moment that come from "
-                 "different input files follow the files' name order "
-                 "(a.tt before b.tt); give such rows distinct times or "
-                 "put them in one file.", cont=True),
+                 _DOWNLOADS_ORDER + "; give such rows distinct times or put "
+                 "them in one file.", cont=True),
             Rule(R.CA_DATE_11,
                  "Interest and other income belong to the year they are "
                  "PAID."),
@@ -1134,7 +1254,13 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
                  "the daily average from 2017-03-01, the noon rate before "
                  "(from 2007-05-01); Yahoo only before May 2007, for a "
                  "currency the Bank does not publish, or a series it "
-                 "stopped.", cont=True),
+                 "stopped. A noon rate the run could not get (the download "
+                 "failed, or offline with none in the cache) is stood in for "
+                 "by another source's: the run names the rows' dates and "
+                 "currency, and the books of the tax year their figures land "
+                 "in and later are not clean, the filing commands refusing "
+                 "them, until a run gets the noon rate (a foreign-cash line "
+                 "at such a rate is not named).", cont=True),
             Rule(R.CA_FX_02,
                  "The rates file carries each rate over weekends and holidays for up to 7 days, "
                  "and a day with no row there uses the latest row of the 5 days before, so a rate "
@@ -1184,7 +1310,9 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
                  "before the other one books the departure); "
                  "money from outside the "
                  "books costs what you declare (the day's rate only when "
-                 "you opt in with `spot`), and money leaving them is "
+                 "you opt in with `spot`; it joins the pool at that cost "
+                 "before it repays a debt of the account it comes into), "
+                 "and money leaving them is "
                  "declared too (kept elsewhere: it leaves at its cost; "
                  "converted or spent: a disposition); a negative balance "
                  "in a broker account is a debt in that currency, and "
@@ -1345,10 +1473,8 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
                  "security (an existing independent NEW position), except within a week "
                  "before it (a broker booking the new ticker early). A trade in OLD "
                  "after the date is a different security unless the declaration says "
-                 "it is the renamed shares (`late=fold`, booked as NEW); `late=separate` "
-                 "records another company reusing the ticker. Such trades are listed by "
-                 "`tjs renames` and stop `run --strict` until declared (a short one "
-                 "makes is no purchase missing from the files: `find-missing-history` "
+                 "it is the renamed shares (`late=fold`, booked as NEW); `late=separate` records another company reusing the ticker. Such trades are listed by `tjs renames` and stop `run --strict` until "
+                 "declared (a short one makes is no purchase missing from the files: `find-missing-history` "
                  "names the declaration as its fix, and `--write-missing-history` "
                  "writes no opening for it); a line's "
                  "late= applies to its own account's late rows and to "
@@ -1370,7 +1496,8 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
                  "order, so a ticker changed twice (A to B, then B to "
                  "C) carries the position both times, on one date too "
                  "(any rename row into B on the date, the broker's "
-                 "included, counts as holding B). A declaration naming "
+                 "included, counts as holding B). Where B to C is applied before A to B on one date and an account held B from more than a week before it, they are two companies: B is A's shares from "
+                 "that date. Where the rows leave open one company or two (B not so held, B to C second, an election, a split of B or an option on one that day), they are read as one and a loss that turns on it is named. A declaration naming "
                  "the symbol ticker.map gives OLD (GLOBAL RAW OLD) books "
                  "on the RAW rows too. "
                  "A declaration no account's books carry (no account of "
@@ -1498,11 +1625,13 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
             Rule(R.CA_ACB_13,
                  "A basis increase (a notional distribution) posted after "
                  "the position was fully sold has no shares to raise: it "
-                 "goes into the next purchase's ACB, with a warning to "
-                 "re-date it before the sale."),
+                 "goes into the next purchase's ACB (never a short's proceeds), "
+                 "with a warning to re-date it before the sale."),
             Rule(R.CA_ACB_14,
                  "An ADJUST on a short position is the short seller's "
-                 "compensation payment: it changes the cover's gain.",
+                 "compensation payment: it changes the cover's gain. So is an amount paid by "
+                 "an account that is short and holds none of the shares, whatever another of "
+                 "yours holds, and a part taken back; one taken back whole changes no gain.",
                  cont=True),
             (Rule(R.CA_ACB_08,
                   "For IB only, a foreign issuer's return of capital (by "
@@ -2156,7 +2285,8 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
                  "it; a mini's 10 when the row's own amount shows it; a "
                  "ticker.map `MULT ROOT N` line overrides). A root that drops "
                  "the share class (SAMPLD "
-                 "for SAMPLD.B.TO) names that class line."),
+                 "for SAMPLD.B.TO) names that class line, never a preferred series, a "
+                 "warrant, a right, a debenture or a note (SAMPLD.PR.A, SAMPLD.WT)."),
             Rule(R.CA_SL_06,
                  "Shares never replace an option; an option is replaced "
                  "only by the identical contract; a put never replaces "
@@ -2169,7 +2299,9 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
                  "So is a call on an adjusted option series (root + digit, "
                  "e.g. SAMPLE1) or a futures option on the loss's futures "
                  "contract, however it is spelled (never sized as 100 "
-                 "units). Nothing is denied for a flag, so `tjs "
+                 "units), and a call bought before the window and still open at day 30 "
+                 "where shares bought in the window were sold again by then (whether that "
+                 "older right makes the loss superficial is not settled). Nothing is denied for a flag, so `tjs "
                  "wash-sales` lists each one and the checklist's "
                  "wash-reviewed step stays open until you decide them.",
                  cont=True),
@@ -2186,7 +2318,8 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
                  "call at its contract size) and summed; a move of your own between two "
                  "of those accounts carries its units, the ones acquired in the window "
                  "still counted as such where they are held at day 30, older ones "
-                 "never, a sale or move taking the older first. The same held unit may "
+                 "never, a sale or move taking the older first; units in transit when day 30 "
+                 "ends are held by the account they go to (CA-SL-16). The same held unit may "
                  "back the denials of two sales. A sale split into fills (one account's "
                  "sales of one trade day that settle on one day, with no buy between "
                  "them) is one sale: its fills share the denial pro rata, its denied "
@@ -2268,7 +2401,12 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
                   "one) with a leg inside it — one leg may have been a "
                   "contribution; an in-kind contribution or a "
                   "purchase recorded as a BUYSELL is counted "
-                  "(transfers_as_acquisitions = false).",
+                  "(transfers_as_acquisitions = false). Shares bought in the window and sent to an "
+                  "account the files do not show are taken as still held: the warning names that "
+                  "transfer where a denial rests on it, since a sale at the other broker would change "
+                  "it. Not so, nor for shares in transit on day 30, where a registered account was ever "
+                  "short or a taxable one got shares by a transfer or a .tt line near the loss, or where "
+                  "the sender took them back by then or they may be what arrived in another registered one.",
                   keys=("transfers_as_acquisitions",))),
             Rule(R.CA_SL_18,
                  "A filing position against one denial is yours, not the "
@@ -2379,7 +2517,10 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
                  "transfers_as_acquisitions says: a taxable loss on the "
                  "same security within 30 days before or after it, with "
                  "the plan still holding at day 30, is superficial and "
-                 "lost for good (CA-SL-09)."),
+                 "lost for good (CA-SL-09). "
+                 "What a plan outside the project holds is that acquisition, a "
+                 "contract at the size its transfer states, less the "
+                 "withdrawals declared from it, in the units a split since left."),
             Rule(R.CA_INKIND_05,
                  "A withdrawal in kind is an acquisition by the taxable "
                  "account at fair market value on the transfer date (its "
@@ -2456,7 +2597,8 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
                  "else the size the export states (IB) or a mini's 10 its "
                  "own amount shows, else 100 ASSUMED and noted once per "
                  "option root; one per futures option), priced at the "
-                 "strike, dated up to 3 days before or 7 days after the "
+                 "strike (read against the price in the books' currency), "
+                 "dated up to 3 days before or 7 days after the "
                  "option row. Several assignments at one moment are told "
                  "apart by strike, never by row order; one delivery of "
                  "several assignments' shares (marked, or at their strike) "
@@ -2483,7 +2625,11 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
                  "strike from 3 days before to 7 days after it (a marked one "
                  "first, shared among the day's assignments of that strike "
                  "by their shares) gives another figure, the run says both "
-                 "and the rows each reading takes; the books keep theirs.",
+                 "and the rows each reading takes; the books keep theirs. An "
+                 "option in another currency than the books' is read there "
+                 "at its strike in its own currency, and again by the "
+                 "converted price; the books' own pairing never takes that "
+                 "strike, a trade at it being no proof of a delivery.",
                  cont=True),
             Rule(R.CA_OPT_07,
                  "If the premium's year was already filed, `tjs "
@@ -2546,14 +2692,21 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
                  "new shares cost FMV)"),
             Rule(R.CA_CORP_04,
                  "or rollover_s_85_1_5 (share-for-share; cost carries "
-                 "over).", cont=True),
+                 "over; where the export pays cash for a fraction and "
+                 "gives neither the ratio nor the fraction, or its ratio "
+                 "leaves a whole share or more undelivered, the run asks "
+                 "for the ratio: new_per_old).", cont=True),
             Rule(R.CA_CORP_05,
                  "Cash in lieu of a fractional share is a sale of the "
                  "fraction for the cash, on the pool's average cost "
-                 "(Questrade books the fraction at $0 the same day "
-                 "first); an s.86.1 spin-off's fraction is received with "
-                 "the whole shares and sold for the cash, on its share of "
-                 "the allocated cost.", cont=True),
+                 "(Questrade books it at $0 the same day first); the one "
+                 "of a Questrade share exchange or an s.86.1 spin-off is "
+                 "received with the whole shares and sold for the cash, "
+                 "the spin-off's on its share of the allocated cost. Cash "
+                 "paid in one currency, taken back and paid in another is "
+                 "one sale, for the cash that stands; cash left paid in two "
+                 "currencies is named, and no sale is made of it "
+                 "(Questrade's own rows stay).", cont=True),
             Rule(R.CA_CORP_09,
                  "A merger paid wholly in cash (IB \"Merged(Acquisition) "
                  "FOR CAD 30.00 PER SHARE\") is a sale of the shares at "
@@ -2565,7 +2718,9 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
             Rule(R.CA_CORP_06,
                  "Spin-offs: rollover_s_86_1 (ACB split between the two "
                  "by the CAD amount you enter, s.86.1(3), booked exactly "
-                 "even on a foreign listing; file the s.86.1 election "
+                 "even on a foreign listing, and once in all where the "
+                 "parent is held on two listings: shared by the parent "
+                 "shares each holds; file the s.86.1 election "
                  "when the parent is a foreign corporation — a Canadian "
                  "parent's tax-deferred spin-off booked this way, a "
                  "butterfly or an s.86 reorganization, has no election "
@@ -2592,7 +2747,7 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
                  "When one of those sales is a loss, a denied loss or a "
                  "sale of shares with a missing purchase, it stays a "
                  "gain on the distribution date (s.40(3)), with a "
-                 "warning to re-date the reduction before the sale."),
+                 "warning to correct that sale by hand."),
             Rule(R.CA_CORP_08,
                  "ignore skips broker noise only; on a real event it "
                  "leaves the books wrong."),
@@ -2601,7 +2756,9 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
                 "a registered account (RRSP, RRIF, TFSA, FHSA, RESP, RDSP, "
                 "LIRA / LIF ...)", "superficial-loss rule (s.54)",
                 "The spun-off shares are acquired on the distribution date, "
-                "as under every spin-off election."),
+                "as under every spin-off election, the fraction paid in "
+                "cash with them, sold when the cash is paid: held on day "
+                "30, it counts."),
         ]),
         ("Income", [
             Rule(R.CA_INC_01,
@@ -2853,21 +3010,27 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
             Rule(R.CA_CRYPTO_02,
                  "USD stablecoins (" + _stable_text() + "), on "
                  "Kraken and Coinbase alike, are treated as US-dollar "
-                 "cash, an approximation (their own gain or loss, a "
-                 "de-peg, is not computed; a fill more than 2% off 1.00 "
-                 "USD is warned about. A fill valued in another currency "
-                 "(CAD, EUR, ...) is first turned into US dollars through "
-                 "the day's rates from the run's rates file, the "
-                 "conversion stage's own; a fill with no rate for its day "
-                 "is said to be unchecked)."),
+                 "cash, an approximation (their own gain or loss, a de-peg, is not computed; a "
+                 "fill more than 2% off 1.00 USD is warned about. A fill valued in another "
+                 "currency (CAD, EUR, ...) is first turned into US dollars through the day's "
+                 "rates from the run's rates file, the conversion stage's own; a fill with no "
+                 "rate for its day is said to be unchecked). A Coinbase Convert with a stablecoin "
+                 "side is a sale or purchase of the coin at what the stablecoins in the row's "
+                 "Notes were worth: received, after the fee; spent, the fee included. The row's "
+                 "Subtotal, or the Subtotal with the fee taken off or added, is that amount where "
+                 "the quantity, at 1.00 USD each, and the row's own price both tell it; if not, "
+                 "the row is named, the coin sold at the Subtotal less the fee or bought with it "
+                 "added. A Convert's side in a currency (CAD, USD) is that money, never a coin: a "
+                 "coin against it is sold or bought for the amount in the Notes (where that is "
+                 "not an amount the row gives, the row is named and keeps its own figure), and a "
+                 "stablecoin or another currency against it is a currency conversion."),
             Rule(R.CA_CRYPTO_03,
-                 "A Kraken fee paid in a coin is a sale of that coin: on a "
-                 "move of coins (a withdrawal, a deposit, a transfer to "
-                 "another Kraken user or a Hybrid Earn withdrawal), on a "
-                 "fiat deposit or withdrawal, or a staking fee paid in "
-                 "another coin. A commission withheld in the reward "
-                 "asset is already netted from the acquisition, not "
-                 "another sale (CA-INC-STAKING)."),
+                 "A Kraken fee paid in a coin is a sale of that coin: on a move of coins (a "
+                 "withdrawal, a deposit, a transfer to another Kraken user or a Hybrid Earn "
+                 "withdrawal), on a fiat deposit or withdrawal, on a 1:1 swap between two codes "
+                 "of one coin, or a staking fee paid in another coin. A negative fee (coins given "
+                 "back) is refused, naming the row. A commission withheld in the reward asset is "
+                 "already netted from the acquisition, not another sale (CA-INC-STAKING)."),
             Rule(R.CA_CRYPTO_04,
                  "A trade fee taken in a coin reduces the coins bought or "
                  "adds to the coins sold.", cont=True),
@@ -2959,7 +3122,10 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
                  "a corporation resident in Canada are not; the "
                  "contract's US listing and clearing are not read as "
                  "making it property held outside Canada. CRA's T1135 "
-                 "guidance does not address listed options. A pair "
+                 "guidance does not address listed options. In an account "
+                 "whose custodian is outside Canada the option is counted "
+                 "as the shares are (CA-RPT-02): the custodian, not the "
+                 "listing, puts it there. A pair "
                  "booked under its US line (an issuer the master knows "
                  "is domiciled outside Canada) keeps its options "
                  "foreign, and a `T1135 SYMBOL COUNTRY` line in "
@@ -3009,21 +3175,7 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
                  "where it is not, the interest is in no row. A USD "
                  "stablecoin's reward in an account whose cash is a row "
                  "is that row's income."),
-            Rule(R.CA_RPT_19,
-                 "A property row is a position held long at some time in "
-                 "the year. A foreign position held only short in the "
-                 "year (a written option bought back or left to expire, "
-                 "a short sale covered) is an obligation, not property "
-                 "held: it is not a row and adds nothing to the "
-                 "per-country totals, and its cost amount is nil, so the "
-                 "threshold test is unchanged. It is named, and its gain "
-                 "or loss stays in the capital gains. A position held "
-                 "long at any time in the year keeps its row, with its "
-                 "whole gain for the year; a rename carries both to the "
-                 "new symbol. A futures contract held long in one "
-                 "account and short in another is the long contract "
-                 "held, at its cost amount: the short never nets it "
-                 "away."),
+            _ca_t1135_rows(),
             Rule(R.CA_RPT_18,
                  "Each property row carries the form's category (1 funds "
                  "held outside Canada, 2 shares of non-resident "
@@ -3069,7 +3221,12 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
                  "that a sale brought in, is not counted twice. Where the "
                  "ledger refuses or cannot run, the row's cost is "
                  "unknown and the total is not settled: the report says "
-                 "so and the checklist's t1135 step stays open; an "
+                 "so and the checklist's t1135 step stays open. Such a "
+                 "cost proves no filing: FILING REQUIRED is said only "
+                 "where the costs the books do state are over $100,000 "
+                 "(a deposit whose cost nothing gives at no cost, units a "
+                 "statement says the account does not hold left out), "
+                 "and the detailed method where they reach $250,000; an "
                  "account whose cash a refusal reaches no row of (the "
                  "ledger stopped before it walked it) is named, its "
                  "cash unknown, the total not settled either. Where "
@@ -3082,7 +3239,8 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
                  "it) is still yours: when every account it moves "
                  "between is counted, under one country, it is that "
                  "country's cash, in the sending account's row from the "
-                 "day it left, at the ledger's cost; when only some are, "
+                 "day it left, at the ledger's pooled average cost of each "
+                 "day, as the accounts' own is; when only some are, "
                  "the books do not tell where it was held, so it is "
                  "named, unknown, and the total is not settled, as it is "
                  "when the books have no arrival for it. Each departure "
@@ -3157,8 +3315,7 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
                  "Net capital losses carried forward (--other-losses, "
                  f"full dollars) are netted against the year's gains "
                  f"before the {_pct(_te().CA_INCLUSION)} inclusion and used only up to them "
-                 "(s.111(1)(b)); the rest is shown as unused. They are "
-                 "deducted below net income (line 25300), so the "
+                 "(s.111(1)(b)); the rest is shown as unused. " + _OWN_CLAIM + "They are deducted below net income (line 25300), so the "
                  "net-income tests (the BPA phase-down) still see the "
                  "gain."),
             Rule(R.CA_EST_DEDUCT,
@@ -3355,11 +3512,12 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
                  "`tjs close-year` records in filed/<year>.json the "
                  "year's carry-forwards, from the same estimate: the net "
                  "capital loss carried in, created (the year's net loss), "
-                 "applied (up to the year's gains), carried back (the "
+                 "applied (up to the year's gains, or its own "
+                 "[carryover] claimed entry when less), carried back (the "
                  "part [carryover] claimed under the 3 earlier years "
                  "takes from this year's loss, a T1A carry-back, as "
                  "`tjs carryover` folds it, at most the year's "
-                 "loss) and carried out (100% amounts); with "
+                 "loss) and carried out (100% amounts), who met how much of each claim (`claims_met`: CA-CARRY-04); with "
                  "--filed-dispositions (Canada) the net capital loss is "
                  "the filed return's: the filed gain stands in for the "
                  "books' dispositions (that year's sales only: a row "
@@ -3387,7 +3545,7 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
                  keys=("prior_year_record",)),
             Rule(R.CA_CARRY_03,
                  "It prints where each carry-forward came from, and notes a lock older than last "
-                 "year (that year's changes are missing). The unused losses it carries forward "
+                 "year (that year's changes are missing). " + _OLDER_LOCK + "The unused losses it carries forward "
                  "leave out the part of the year's loss [carryover] claimed carries back (T1A), "
                  "as `tjs carryover` folds it; when the ledger can't be used, has no row for a "
                  "year with a loss to split, or can't tell (CA-CARRY-04), the carry-forward is "
@@ -3401,7 +3559,7 @@ def _canada(s: Dict[str, Any]) -> List[RuleSection]:
                  "applied on its return) uses that much of its gain too: only the rest is offered to apply. On the row of the project year once closed, what its "
                  "return applied comes off the balance first, and claims under earlier years take what is left, as its lock's split does. In any locked year, "
                  "that year's own entry is met by what its lock applied: the rest takes nothing from a balance carried past that year, and only a later year's "
-                 "loss can meet it. The ledger reads the record a lock's opening was taken from, and every record behind it in turn: a year closed in another "
+                 "loss can meet it. " + _BEFORE_BOOKS + "The ledger reads the record a lock's opening was taken from, and every record behind it in turn: a year closed in another "
                  "folder is its lock, not a rebuild (a record it can't read is left out). A year before the project year with no lock is rebuilt, and its row "
                  "meets a claim from its loss or the balance it took in; its return may have carried back nothing, or the same from a loss these books no longer "
                  "hold. A lock after it that took its opening from that year's record checks the row: opening no higher than the row left, the row stands; "
@@ -3802,11 +3960,9 @@ def _usa(s: Dict[str, Any]) -> List[RuleSection]:
                  "date format's time (an opening row: 00:00:00); a .tt ADJUST line "
                  "the time written on it." + _UNTIMED_ORDER),
             Rule(R.US_DATE_17,
-                 "Rows of ONE account at one moment that come from "
-                 "different input files follow the files' name order "
-                 "(a.tt before b.tt), which decides which lot FIFO "
-                 "takes; give such rows distinct times or put them in "
-                 "one file.", cont=True),
+                 _DOWNLOADS_ORDER + ", which decides which lot FIFO takes; "
+                 "give such rows distinct times or put them in one file.",
+                 cont=True),
             Rule(R.US_DATE_03,
                  "Interest and other income belong to the year they are "
                  "paid."),
@@ -4853,7 +5009,7 @@ def _usa(s: Dict[str, Any]) -> List[RuleSection]:
                  "loss replaced in full is not flagged); a buy that "
                  "closes a written call is not an acquisition. A root "
                  "that drops the share class (SAMPLCB for SAMPLC.B) names that "
-                 "class line."),
+                 "class line, never a preferred, a warrant or a debt line."),
             Rule(R.US_WASH_14,
                  "A warrant or right bought in the window is flagged for a "
                  "manual wash-sale check only.", cont=True),
@@ -5285,16 +5441,15 @@ def _usa(s: Dict[str, Any]) -> List[RuleSection]:
                  "reward or a fee in one is valued at its 1.00 USD par "
                  "(on Kraken ahead of any USD value the export states; a "
                  "Coinbase row keeps the value Coinbase states for it, "
-                 "par when it states none); a sale for dollars at the "
-                 "fill's price."),
+                 "par when it states none); a sale for dollars at the fill's price, a Coinbase "
+                 "Convert into dollars at the amount in its Notes."),
             Rule(R.US_CRYPTO_03,
-                 "A Kraken fee paid in a coin is a sale of that coin: on a "
-                 "move of coins (a withdrawal, a deposit, a transfer to "
-                 "another Kraken user or a Hybrid Earn withdrawal), on a "
-                 "fiat deposit or withdrawal, or a staking fee paid in "
-                 "another coin. A commission withheld in the reward "
-                 "asset is already netted by the import convention, "
-                 "not another sale (US-INC-STAKING)."),
+                 "A Kraken fee paid in a coin is a sale of that coin: on a move of coins (a "
+                 "withdrawal, a deposit, a transfer to another Kraken user or a Hybrid Earn "
+                 "withdrawal), on a fiat deposit or withdrawal, on a 1:1 swap between two codes "
+                 "of one coin, or a staking fee paid in another coin. A negative fee (coins given "
+                 "back) is refused, naming the row. A commission withheld in the reward asset is "
+                 "already netted by the import convention, not another sale (US-INC-STAKING)."),
             Rule(R.US_CRYPTO_04,
                  "A trade fee taken in a coin reduces the coins bought or "
                  "adds to the coins sold.", cont=True),
@@ -5370,7 +5525,8 @@ def _usa(s: Dict[str, Any]) -> List[RuleSection]:
                  "else the size the export states (IB) or a mini's 10 its "
                  "own amount shows, else 100 ASSUMED and noted once per "
                  "option root; one per futures option), priced at the "
-                 "strike, dated up to 3 days before or 7 days after the "
+                 "strike (read against the price in the books' currency), "
+                 "dated up to 3 days before or 7 days after the "
                  "option row. Several assignments at one moment are told "
                  "apart by strike, never by row order; one delivery of "
                  "several assignments' shares (marked, or at their strike) "

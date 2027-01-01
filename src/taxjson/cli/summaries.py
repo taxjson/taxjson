@@ -2002,6 +2002,15 @@ def _tax_estimate_result(cfg: Dict[str, Any], est: Dict[str, float], *,
     settings = settings_of(cfg)
     _est_year = settings.year
     country = _country(settings)
+    # The year's own [carryover] claimed entry. Canada: the net capital losses
+    # its return applies (line 25300; backlog TJ-6558). US: the deduction its
+    # filed return's taxable income absorbed, which the carryover after the
+    # year (and close-year's lock) counts as used (backlog TJ-0464).
+    from taxjson.lib.project_tables import claimed_losses
+    try:
+        _claimed = claimed_losses(cfg)[0].get(int(_est_year or 0))
+    except (TypeError, ValueError):
+        _claimed = None
     if country == "canada":
         prov = (province or str(settings.province or "")).strip()
         if federal_only:
@@ -2035,7 +2044,8 @@ def _tax_estimate_result(cfg: Dict[str, Any], est: Dict[str, float], *,
                                        "cg_div", 0.0),
                                    amt_carryover=amt_carryover,
                                    amt_carryover_source=_cs.get(
-                                       "amt_carryover"))
+                                       "amt_carryover"),
+                                   losses_claimed=_claimed)
         except ValueError as e:
             _die(str(e))
         r["carry_sources"] = _carry_sources_doc(_cs)
@@ -2056,14 +2066,6 @@ def _tax_estimate_result(cfg: Dict[str, Any], est: Dict[str, float], *,
                f"treated as SHORT-TERM (conservative)",
                prog=f"tjs {_current_cmd() or 'sum'}",
                details=["Re-run `tjs run` to refresh."])
-    # The year's own [carryover] claimed entry: the deduction its filed
-    # return's taxable income absorbed, which the carryover after the
-    # year (and close-year's lock) counts as used (backlog TJ-0464).
-    from taxjson.lib.project_tables import claimed_losses
-    try:
-        _claimed = claimed_losses(cfg)[0].get(int(_est_year))
-    except (TypeError, ValueError):
-        _claimed = None
     # §1256 P/L leaves the term the engine gave it (a gain with no term
     # is in st_in) and comes back 40% short-term / 60% long-term, as
     # Form 6781 puts it on Schedule D (US-FUT-03; backlog TJ-0466).

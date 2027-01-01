@@ -38,8 +38,11 @@ _LegKey: TypeAlias = Tuple[str, str]
 # split_said once a same-day delivery shares it (_take_entry).
 _PremiumEntry: TypeAlias = Dict[str, Any]
 # `fold_state`: the staged entries (a take's facts are its return value,
-# `Taken`: nothing of a take outlives its row).
-_LedgerState: TypeAlias = Dict[_LegKey, List[_PremiumEntry]]
+# `Taken`: nothing of a take outlives its row), the shares each row a renamed
+# snapshot replaced has left to claim (by its key and place in `_snap_was`), and
+# the verdicts made (`_renamed_held`).
+_LedgerState: TypeAlias = Tuple[Dict[_LegKey, List[_PremiumEntry]],
+                                Dict[_LegKey, List[Optional[float]]], Dict[Any, bool]]
 
 
 class Taken(NamedTuple):
@@ -743,13 +746,24 @@ class _AssignPremiumLedger:
         return out
 
     def fold_state(self) -> _LedgerState:
-        """What a walk changes here: the staged entries (the Canadian
-        re-fold's checkpoint copies them, `_WalkFold`). A take's facts are
-        read by the row that took them and by no later row."""
-        return self._e
+        """What a walk changes here (the Canadian re-fold's checkpoint copies
+        it, `_WalkFold`): the staged entries, and the renamed deliveries
+        claimed (`_claim_renamed_cut`: a row is one exercise's delivery, and a
+        pass resumed after the first claim let a second exercise claim it too,
+        its premium in no record; backlog TJ-6416). A take's facts are read by
+        the row that took them and by no later row; the rest is the stream's."""
+        return (self._e, {k: [e[2] for e in cut] for k, cut in self._snap_was.items()},
+                self._renamed_held)
 
     def restore(self, state: _LedgerState) -> None:
         """Back to a `fold_state` (one copied from an earlier iteration's
-        ledger: the indexes are the stream's, the entries carry none)."""
+        ledger: the indexes are the stream's, the entries carry none, and
+        the rows a snapshot replaced are the same ones in the same order)."""
+        staged, left, held = state
         self._e.clear()
-        self._e.update(state)
+        self._e.update(staged)
+        for k, units in left.items():
+            for entry, n in zip(self._snap_was[k], units, strict=True):
+                entry[2] = n
+        self._renamed_held.clear()
+        self._renamed_held.update(held)

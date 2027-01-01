@@ -1,12 +1,11 @@
 """Backlog fix round 7 (wave B) of 2026-10-29, group `tooling`: the
 privacy and release tools — `tjs redact` (escaped ids in taxjson.toml,
 folder paths in a settings file's comments, tab- and semicolon-delimited
-exports), scripts/land.sh (the checks of the pushed commit, a status
-request that fails) and the installer (channels.json read strictly, the
-release an install stays on, a linked git worktree).
+exports) and the installer (channels.json read strictly, the release an
+install stays on, a linked git worktree).
 
-land.sh and install.sh run in throwaway folders: git remotes are local
-bare repositories, `gh` and `python` are stubs on PATH, so nothing
+install.sh runs in throwaway folders: git remotes are local bare
+repositories, `gh` and `python` are stubs on PATH, so nothing
 touches the network or the real repository. Every value is synthetic.
 
 Formerly: test_fix_1029_r7b_tooling
@@ -17,88 +16,9 @@ import unittest
 from pathlib import Path
 
 from _support.release_channel_repos import GIT_ENV
-from _support.release_land_repo import _LAND_GH
 from taxjson.bin import taxjson_redact as R
 from _support.redact_years import tjs, toml, year_folder
 from _support.suite_fixture_instance import _fixture
-
-
-class TestLandChecks(unittest.TestCase):
-    """scripts/land.sh's merge decision (backlog TJ-0701, TJ-0702)."""
-
-    def land_fixture(self):
-        from _support.release_land_repo import _LandRepo
-        return _fixture(self, _LandRepo, "runTest")
-
-    def test_a_failed_status_request_never_merges(self):
-        # TJ-0701: the Actions jobs pass, the commit-status request fails.
-        t = self.land_fixture()
-        t._stub("gh", _LAND_GH.replace(
-            'if path.endswith("/status"):\n        sys.exit(0)',
-            'if path.endswith("/status"):\n'
-            '        sys.stderr.write("HTTP 403: synthetic\\n"); sys.exit(1)'))
-        t.set_state()
-        t.commit()
-        start = t.origin_main()
-        r = t.land("--timeout", "0")
-        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
-        self.assertEqual(t.origin_main(), start, "nothing merged")
-        self.assertFalse(t.calls("pr", "close"), "left open, not failed")
-        self.assertFalse([c for c in t.calls("pr", "merge")
-                          if "--auto" not in c])
-
-    def test_a_failed_runs_request_never_merges(self):
-        # The runs request fails; a commit status that passed is all
-        # that is left, and it is not every check.
-        t = self.land_fixture()
-        t._stub("gh", _LAND_GH.replace(
-            'if "/actions/runs?" in path:',
-            'if "/actions/runs?" in path:\n        sys.exit(1)').replace(
-            'if path.endswith("/status"):\n        sys.exit(0)',
-            'if path.endswith("/status"):\n'
-            '        print("external\\tpass"); sys.exit(0)'))
-        t.set_state()
-        t.commit()
-        start = t.origin_main()
-        r = t.land("--timeout", "0")
-        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
-        self.assertEqual(t.origin_main(), start)
-
-    def test_expected_workflows_are_the_pushed_commits(self):
-        # TJ-0702: two pull-request workflows committed; the second one's
-        # run has not appeared. Deleting it only in the working tree must
-        # not make land merge on the first one's run alone.
-        t = self.land_fixture()
-        t.workflow("CI")
-        t.workflow("Second")
-        t.git(t.dev, "add", "-A")
-        t.set_state()
-        t.commit("with workflows")
-        (t.dev / ".github" / "workflows" / "second.yml").unlink()
-        start = t.origin_main()
-        r = t.land("--timeout", "0")
-        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
-        self.assertEqual(t.origin_main(), start)
-        self.assertFalse((t.dev / ".github" / "workflows"
-                          / "second.yml").exists(),
-                         "the uncommitted deletion is left as it was")
-
-    def test_an_uncommitted_rename_is_not_waited_for(self):
-        # The phantom case: the commit's CI workflow ran and passed; a
-        # rename only in the working tree must not be waited for.
-        t = self.land_fixture()
-        t.workflow("CI")
-        t.git(t.dev, "add", "-A")
-        t.set_state()
-        t.commit("with a workflow")
-        ci = t.dev / ".github" / "workflows" / "ci.yml"
-        ci.write_text(ci.read_text().replace("name: CI", "name: Future CI"))
-        r = t.land("--timeout", "0")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(t.git(t.dev, "log", "-1", "--format=%s"),
-                         "with a workflow")
-        self.assertIn("name: Future CI", ci.read_text(),
-                      "the uncommitted edit is kept")
 
 
 class TestInstaller(unittest.TestCase):

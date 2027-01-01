@@ -3,12 +3,14 @@ new-year, migrate, redact, elect, format and crypto-sends keep their
 default view within the budget (non-table lines, stdout and stderr
 together, at TAXJSON_WIDTH=100), and `--details` prints what the default
 leaves out. Synthetic style projects only (tests/_style.py)."""
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import _style
 from _style import assert_concise, assert_console, project
@@ -54,23 +56,30 @@ class TestInitAndNewYear(unittest.TestCase):
                                   _flat(d.stderr))
 
     def test_init_force_keeps_the_backup_line(self):
-        with tempfile.TemporaryDirectory() as td:
-            p = str(Path(td) / "p")
-            _tjs("init", "--single", "--country", "ca", p, cwd=td)
-            r = _tjs("init", "--single", "--country", "us", "--force", p,
-                     cwd=td)
-            self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn("wrote taxjson.toml.bak (your previous config)",
-                          r.stdout)
-            self.assertIn("re-add (see taxjson.toml.bak)", r.stdout)
-            # 6, plus the two must-not-miss lines of a --force over
-            # another country's project: the backup, the orphan folders.
-            assert_concise(self, r.stdout, r.stderr, budget=8)
-            # The project's own path is the user's to choose and can be
-            # any length (a nested TMPDIR in the gate): measure the
-            # message around it.
-            for ln in r.stdout.replace(p, "DIR").splitlines():
-                self.assertLessEqual(len(ln), 100, ln)
+        # On UTC (a server, a container) the first step asks for a crypto
+        # account's zone too, within the same width (TJ-6407).
+        for zone, asked in (("America/Toronto", False), ("UTC", True)):
+            with self.subTest(zone=zone), tempfile.TemporaryDirectory() as td, \
+                    mock.patch.dict(os.environ, {"TZ": zone}):
+                p = str(Path(td) / "p")
+                _tjs("init", "--single", "--country", "ca", p, cwd=td)
+                r = _tjs("init", "--single", "--country", "us", "--force", p,
+                         cwd=td)
+                self.assertEqual("local_timezone for crypto" in r.stdout, asked, r.stdout)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("wrote taxjson.toml.bak (your previous config)",
+                              r.stdout)
+                self.assertIn("re-add (see taxjson.toml.bak)", r.stdout)
+                # 6, plus the two must-not-miss lines of a --force over
+                # another country's project: the backup, the orphan folders.
+                # From January to April one more: last year's folder.
+                assert_concise(self, r.stdout, r.stderr,
+                               budget=8 + (" now? Run `tjs init " in r.stdout))
+                # The project's own path is the user's to choose and can be
+                # any length (a nested TMPDIR in the gate): measure the
+                # message around it.
+                for ln in r.stdout.replace(p, "DIR").splitlines():
+                    self.assertLessEqual(len(ln), 100, ln)
 
     def test_new_year(self):
         with tempfile.TemporaryDirectory() as td:

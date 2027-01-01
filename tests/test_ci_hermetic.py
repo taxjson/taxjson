@@ -12,6 +12,7 @@ core install (no extras) runs them.
 import json
 import os
 import re
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -56,6 +57,19 @@ class TestSyntheticHome(unittest.TestCase):
         home = os.environ["HOME"]
         self.assertEqual(_hermetic.install(), home)
 
+    def test_the_zone_is_the_suites_whatever_the_machines(self):
+        # TJ-6407: a GitHub runner is on UTC, where a project with a crypto
+        # account and no local_timezone is refused; the suite never sees it.
+        code = ("import _hermetic, time; from taxjson.lib.timezones import system_timezone as z;"
+                " print(z(), time.localtime(1767250800).tm_hour)")      # 2026-01-01 07:00 UTC
+        for zone in ("UTC", "Asia/Tokyo", None):
+            env = {k: v for k, v in os.environ.items() if k not in (_hermetic.MARK, "TZ")}
+            if zone:
+                env["TZ"] = zone
+            with self.subTest(zone=zone):
+                r = subprocess.run([sys.executable, "-c", code], cwd=_paths.TESTS, env=env,
+                                   capture_output=True, text=True, timeout=120)
+                self.assertEqual(r.stdout.split(), [_hermetic.ZONE, "2"], r.stderr)
 
     def test_cache_covers_every_pair_through_next_week(self):
         import datetime

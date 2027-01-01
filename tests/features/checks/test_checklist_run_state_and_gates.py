@@ -380,11 +380,13 @@ class TestCryptoSendsGates(unittest.TestCase):
         self.assertIn("out of date", res.detail)
         self.assertEqual(cl.d_run_clean(self.cl_ctx()).status, "attention")
 
-        # A2-0127: a hand-written line selling the same send.
+        # A2-0127: a hand-written line selling the same send (and one of its
+        # own: a file that only repeats the other is refused, TJ-6282).
         self.assertEqual(self.cli("run", "--no-input").returncode, 0)
         tt = (self.root / "inputs" / "crypto" / "crypto_sends.tt").read_text()
         line = [ln for ln in tt.splitlines() if ln.startswith("BUYSELL")][0]
-        (self.root / "inputs" / "crypto" / "gift_by_hand.tt").write_text(line + "\n")
+        (self.root / "inputs" / "crypto" / "gift_by_hand.tt").write_text(
+            line + "\nBUYSELL 2025-01-03 12:00:00 SOL 1 CAD 100 100 0\n")
         res = cl.d_crypto_sends(self.cl_ctx())
         self.assertEqual(res.status, "attention", res.detail)
         self.assertIn("counted twice", res.detail)

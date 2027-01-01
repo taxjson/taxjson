@@ -40,6 +40,7 @@ import shutil
 import tempfile
 import unittest
 
+from _support.filing_run_record import left_by_the_run
 from _support.rbc_assumed_withholding import (buy, build, div, export, plain, set_mark, slips,
                                               t5, taxrow, tjs, tool)
 
@@ -280,8 +281,15 @@ class TestTheAdvisoryReadsTheBooks(unittest.TestCase):
     def test_the_run_log_removed(self):
         root = self.p.parent / "moved"
         shutil.copytree(self.p, root)
-        for p in (root / "work").glob("*.diag"):
+        logs = [p for p in (root / "work").iterdir() if p.name.endswith(".diag")]
+        for p in logs:
             p.rename(p.with_name(p.name + ".kept"))
+        # Removed since the run: refused, for what else the logs say the
+        # books miss (TJ-6075). The advisory needs no log all the same.
+        rc, _out, err = tjs(root, "sum", "--json", check=False)
+        self.assertEqual(rc, 1, err)
+        self.assertIn(".diag are not as the last `tjs run` left them", " ".join(err.split()))
+        left_by_the_run(*logs)
         self.assertEqual([a["detail"] for a in self._advisories(root)],
                          ["margin: 1 dividend (ZZQX.US 2024-03-14) at an assumed 15% "
                           "withholding: gross and tax inferred"])

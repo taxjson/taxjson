@@ -30,8 +30,8 @@ _LONG_NOISE = 1e-11
 
 
 _FIELDS = ('qty', 'total_cost', 'currency', 'last_acq_date', 'last_acq_settle', 'opening_acq',
-           'position_start_date', 'closed_holding', 'deferred_wash', 'pending_wash', 'wash_cut',
-           'cut_late', 'tainted', 'taint_other', 'moved_from', 'unknown_from', 'grants',
+           'position_start_date', 'closed_holding', 'deferred_wash', 'pending_wash', 'pending_cost',
+           'wash_cut', 'cut_late', 'tainted', 'taint_other', 'moved_from', 'unknown_from', 'grants',
            'account_premiums', 'account_lots')
 
 
@@ -45,7 +45,8 @@ class AcbPool:
     closed), the denied losses in the cost (`deferred_wash`; `pending_wash`,
     an addition waiting on the pool while it holds no long position, tallied
     there but in no cost; `wash_cut` and `cut_late`, what a return of capital
-    took of them), the units of unknown cost (`tainted`,
+    took of them), `pending_cost` (an ADJUST's amount a short left aside,
+    `set_cost_aside`; none on a pool that is flat or long), the units of unknown cost (`tainted`,
     until the pool drains, and the causes: `taint_other`, `moved_from`,
     `unknown_from`) and `grants` (a short option pool's written lots).
 
@@ -66,6 +67,7 @@ class AcbPool:
         self._closed_holding: Optional[Tuple[str, str, int]] = None
         self._deferred_wash: Decimal = _ZERO
         self._pending_wash: Decimal = _ZERO
+        self._pending_cost: Decimal = _ZERO
         self._wash_cut: Decimal = _ZERO
         self._cut_late: Decimal = _ZERO
         self._tainted: bool = False
@@ -97,6 +99,8 @@ class AcbPool:
         def deferred_wash(self) -> Decimal: ...
         @property
         def pending_wash(self) -> Decimal: ...
+        @property
+        def pending_cost(self) -> Decimal: ...
         @property
         def wash_cut(self) -> Decimal: ...
         @property
@@ -143,7 +147,8 @@ class AcbPool:
         stays). `closed` (the closing row's date and identity; a long
         holding a sale closed): kept as `closed_holding` with the position's
         start, for an s.86.1 spin-off distributed after it
-        (`_s861_prior_sales`).
+        (`_s861_prior_sales`). What a short left aside (`set_cost_aside`)
+        is the flat pool's cost again: it waits on, for the next purchase.
 
         None when the position stands; else (the pool held unknown-cost
         units, its cost was wiped), for the walk's trace."""
@@ -160,6 +165,9 @@ class AcbPool:
         tainted = bool(self._tainted)
         if tainted:
             self.untaint()
+        if self._pending_cost:
+            self._total_cost += self._pending_cost
+            self._pending_cost = _ZERO
         wiped = abs(self._total_cost) < _COST_NOISE
         if wiped:
             self._total_cost = Decimal(0)
@@ -203,7 +211,7 @@ class AcbPool:
                'per_unit': M.of(premium) / _u if _u else _ZERO,
                'fee_per_unit': M.of(outlay) / _u if _u else _ZERO,
                'rec': bool(recognise), 'rec_ref': None,
-               'loss_ref': None, 'date': date,
+               'loss_ref': None, 'per_written': 1.0, 'date': date,
                'year': year, 'account': account}
         self._grants.append(lot)
         return lot
@@ -332,12 +340,16 @@ class AcbPool:
                 # deemed not to be a disposition (s.49(4) reopens
                 # the grant year) — retract these units from the grant
                 # record; the full premium folds into the share leg.
+                # The records hold the contracts as written, and a split
+                # re-denominated the lot alone: `take` in units written
+                # (backlog TJ-6412).
                 _amt = M.of(take) * lot['per_unit']
+                _written = take / lot['per_written']
                 ref = lot.get('rec_ref')
                 if ref is not None:
                     _q0 = ref['qty']
-                    _f = (take / _q0) if _q0 > 1e-12 else 1.0
-                    ref['qty'] = _q0 - take
+                    _f = (_written / _q0) if _q0 > 1e-12 else 1.0
+                    ref['qty'] = _q0 - _written
                     ref['gain'] -= _amt
                     ref['taxable_gain'] -= _amt
                     ref['cost'] -= _amt
@@ -347,7 +359,7 @@ class AcbPool:
                         ref['_void'] = True
                 lref = lot.get('loss_ref')
                 if lref is not None:
-                    lref['qty'] -= take  # cov: a2-1596-grant-loss-ref
+                    lref['qty'] -= _written  # cov: a2-1596-grant-loss-ref
                     lref['loss_amount'] = max(
                         _ZERO, lref['loss_amount'] + _amt)
                     if lref['qty'] <= 1e-9 or lref['loss_amount'] <= _MILLI:
@@ -406,7 +418,8 @@ class AcbPool:
         denied losses, and of what a return of capital took of them, that
         waited for these new shares (TJ-0062, TJ-1274); and a denied loss's
         addition waiting on the pool, when the position is long
-        (`take_pending`).
+        (`take_pending`). A short's proceeds are its own: the cost a flat
+        pool holds waits beside it (`set_cost_aside`).
 
         The position's start is seeded on the trade that re-opens the pool
         (cleared at the last drain; later buys the same way do not reset
@@ -416,6 +429,8 @@ class AcbPool:
         from the lot date (`opening_acq`). Else `date` is the last
         acquisition, and `settle` the same on the s.54 window's basis
         (CA-SL-01, A2-0958)."""
+        if units < 0:
+            self.set_cost_aside()
         self._total_cost += D(cost)
         if unknown_from is not None:
             self.taint(sources=unknown_from)
@@ -455,9 +470,25 @@ class AcbPool:
             return
         self._join_pending()
 
+    def set_cost_aside(self) -> None:
+        """Before units leave a flat pool short: the cost it holds, a basis
+        increase posted after the position was sold (CA-ACB-13), is left
+        aside (`pending_cost`). It is no part of a short's proceeds: the
+        next long position takes it (`_join_pending`), as it takes a denied
+        loss's addition (CA-SL-19); a pool flat again holds it as before
+        (`drain`). Read into the proceeds it was a gain of the cover's
+        (backlog TJ-6414)."""
+        if not self._qty and self._total_cost:
+            self._pending_cost += self._total_cost
+            self._total_cost = Decimal(0)
+
     def _join_pending(self) -> None:
         """The parked addition joins the long position's cost (it is in the
-        denied-loss tally already: `park`'s caller tallied it)."""
+        denied-loss tally already: `park`'s caller tallied it), and what a
+        short left aside with it (`set_cost_aside`)."""
+        if self._pending_cost:
+            self._total_cost += self._pending_cost
+            self._pending_cost = _ZERO
         _pw, self._pending_wash = self._pending_wash, _ZERO
         if _pw > _NANO:
             self._total_cost += D(_pw)
@@ -583,6 +614,8 @@ class AcbPool:
         joins them when they leave it long, as it joins a purchase
         (`take_pending`, CA-SL-19; TJ-4256: an own move in opened the
         position without it and the denied loss never came back)."""
+        if units < 0:
+            self.set_cost_aside()
         self.take_pending(units)
         if self._position_start_date is None:
             self._position_start_date = date
@@ -597,6 +630,8 @@ class AcbPool:
         that is flat). What waits on the pool joins the position they open
         when it is long; a short they leave takes none and it waits on
         (`take_pending`, TJ-4256, TJ-4258)."""
+        if units < 0:
+            self.set_cost_aside()
         self.take_pending(units)
         if restart:
             self._position_start_date = date
@@ -684,6 +719,8 @@ class AcbPool:
         Into a position facing the other way they are of unknown cost. A
         denied loss's addition waiting on this listing's pool joins them
         when they leave it long (`take_pending`, CA-SL-19; TJ-4256, TJ-4258)."""
+        if units * sign < 0:
+            self.set_cost_aside()
         self.take_pending(units * sign)
         if self._qty * sign < -eps:
             self.taint()                  # into an opposite position
@@ -760,8 +797,8 @@ class AcbPool:
         self._deferred_wash = deferred
         if self._pending_wash:
             self._repark_tally(self._pending_wash)
-            if units > 0:
-                self._join_pending()
+        if units > 0:
+            self._join_pending()
         self._wash_cut = _ZERO
         if unknown_from is not None:
             self.taint(sources=unknown_from)
@@ -774,13 +811,18 @@ class AcbPool:
         """A split or consolidation: the units re-denominated by `ratio`, the
         cost as it was. A short option pool's written lots
         follow the contract's re-denomination: the same premium per lot, so
-        `ratio` times the units at the premium per unit over `ratio`."""
+        `ratio` times the units at the premium per unit over `ratio`. The
+        grant's records they name stay as written, in the contracts and under
+        the symbol of the write (a filed year's may be among them); the lot
+        keeps what one of those has become (`per_written`), which a later
+        assignment reads (`close_lots`; backlog TJ-6412)."""
         self._qty *= ratio
         if ratio and self._grants:
             for _l in self._grants:
                 _l['units'] *= ratio
                 _l['per_unit'] /= M.of(ratio)
                 _l['fee_per_unit'] /= M.of(ratio)
+                _l['per_written'] *= ratio
 
     def merge(self, other: AcbPool, symbol: str, target_symbol: str) -> None:
         """A rename's source pool `other` (under `symbol`) merged into this
@@ -821,8 +863,15 @@ class AcbPool:
                 f"net automatically. Record the "
                 f"close explicitly (e.g. a .tt "
                 f"BUYSELL) before the rename.")
+        # (a flat side's cost is no part of the short the merge leaves:
+        # `set_cost_aside`, TJ-6414)
+        if self._qty + other._qty < 0:
+            self.set_cost_aside()
+            other.set_cost_aside()
         self._qty += other._qty
         self._total_cost += other._total_cost
+        self._pending_cost += other._pending_cost
+        other._pending_cost = _ZERO
         self._deferred_wash = (
             self._deferred_wash
             + other._deferred_wash)

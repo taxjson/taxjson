@@ -397,6 +397,18 @@ class TestTheCloseCarriesWhatTheCostHolds(unittest.TestCase):
         self.assertRegex(V2.render(y25, None, "canada", width_=0),
                          r"\na/manual USD debt +2024-03-14 +a/manual +ZZQX\.US +USD +14\.12 +-\n")
 
+    def test_a_debt_repaid_with_cash_brought_in_beside_the_pool(self):
+        # 200 brought in at a declared cost join the pool that holds the
+        # payment before they repay the debt of another account (TJ-6524): as
+        # many units as before, and the year's gain rests on it all the same.
+        doc = _year([], tt("CASHOPEN 2025-01-01 USD -200 260", B),
+                    tt("CASHMOVE 2025-03-03 USD 200 cost=240", B),
+                    tt("CASHBAL 2025-12-31 USD 0", B), year=2025,
+                    carry=dict(_ledger()["close"], year=2024, currency="CAD"))
+        self.assertEqual(doc["status"], "computed", doc["problems"])
+        self.assertEqual([(e["in_gain"], e["closing"]) for e in doc["assumed_withholding"]],
+                         [(True, True)])
+
     def test_a_pool_spent_to_nothing_and_bought_again_carries_none(self):
         doc = _year(_rows(), "CASHOPEN 2024-01-01 USD 3000 3300",
                     "FXCONV 2024-05-14 USD 1070.05 CAD 1444.57",

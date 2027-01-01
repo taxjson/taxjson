@@ -350,7 +350,8 @@ def cmd_gains_cra(args: argparse.Namespace) -> None:
         doc["readiness"] = _RD.build(
             run_state=state_probs or (), unknown_cost=max(tainted, len(manual)),
             no_purchase=np_, unbacked_cover=ub, covers_by_hand=True,
-            conservation=_RD.conservation_lines(paths), in_kind_unbooked=ik,
+            conservation=_RD.conservation_lines(paths, year=year), in_kind_unbooked=ik,
+            cost_rows=_RD.cost_row_advisories(paths, year=year),
             unconsumed_premium=_RD.unconsumed_premium_lines(paths),
             unsettled_compensation=_RD.unsettled_compensation_lines(paths),
             assignment_reading=_RD.assignment_reading_lines(paths))

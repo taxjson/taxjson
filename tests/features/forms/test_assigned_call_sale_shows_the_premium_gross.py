@@ -46,6 +46,7 @@ from decimal import Decimal
 from _planted_rates import plant
 from _support.engine_wash_records import rerecord_wash_files
 from _support.filing_mixed_currency_project import Project
+from _support.filing_run_record import left_by_the_run
 from taxjson.engine.ca.pool import AcbPool
 from taxjson.engine.premium_ledger import _AssignPremiumLedger
 from taxjson.lib import json_input as JI
@@ -429,7 +430,8 @@ class TestMoreUnderCloseTiming(_More, unittest.TestCase):
                         if "write_outlay" in t:
                             t["write_outlay"] = bad
                     f.write_text(json.dumps(doc), encoding="utf-8")
-                rerecord_wash_files(work)       # (else a replaced file: TJ-6000)
+                left_by_the_run(*files)         # (else replaced files: TJ-6075, TJ-6000)
+                rerecord_wash_files(work)
                 for cmd in ("sum", "form-export"):
                     r = self.p.tjs(cmd)
                     with self.subTest(value=bad, command=cmd):
@@ -439,6 +441,7 @@ class TestMoreUnderCloseTiming(_More, unittest.TestCase):
         finally:
             for f, b in saved.items():
                 f.write_bytes(b)
+            left_by_the_run(*files)
             rerecord_wash_files(work)
 
 
@@ -457,12 +460,14 @@ class TestAYearClosedBeforeTheChange(unittest.TestCase):
         plant(cls.p.root / "work" / "to_base.csv", _rates(), cls.p.home)
         cls.p.run()
         work = cls.p.root / "work"
-        for f in set(work.glob("*gains*.json")) | set(work.glob(".*gains*.json")):
+        files = set(work.glob("*gains*.json")) | set(work.glob(".*gains*.json"))
+        for f in files:
             doc = json.loads(f.read_text(encoding="utf-8"))
             for t in doc.get("transactions") or []:
                 t.pop("write_outlay", None)
             f.write_text(json.dumps(doc), encoding="utf-8")
-        rerecord_wash_files(work)               # (else a replaced file: TJ-6000)
+        left_by_the_run(*files)                 # (else replaced files: TJ-6075, TJ-6000)
+        rerecord_wash_files(work)
         r = cls.p.tjs("close-year", "--yes")
         assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
         cls.p.run()

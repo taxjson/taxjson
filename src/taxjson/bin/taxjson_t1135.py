@@ -80,6 +80,7 @@ from taxjson.lib.markets_data import known_suffixes as _known_sfx
 import argparse
 import contextlib
 import io
+import math
 import re
 import sys
 from decimal import Decimal
@@ -92,9 +93,13 @@ from taxjson.lib.report_fmt import fmt_money
 from taxjson.model import money as M
 from taxjson.model.result import GainRow
 from taxjson.lib.exchange_rates import norm_currency
+from taxjson.lib import cost_timeline as _CT
 from taxjson.lib import out as _out
 from taxjson.lib import t1135_issuer as _TI
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from taxjson.lib.t1135_closes import Closes, unmarked
+from taxjson.lib.t1135_rows import Rows
+from taxjson.lib.unbacked_close import OPENINGS_KEY
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 from taxjson.lib.exit_codes import EXIT_INPUT, EXIT_OK
 from taxjson.lib.json_contract import Said, with_said
 
@@ -418,20 +423,30 @@ def cash_mismatch(cash: Optional[Dict[str, Any]], year: int,
 
 
 class Custody:
-    """A Canadian issuer's shares held with a custodian outside Canada
-    (an account's `custodian_country` in taxjson.toml, --custodian):
-    specified foreign property, category 6, under the custodian's
-    country (tax-logic CA-RPT-02, CA-RPT-18; backlog TJ-0369). The
-    same symbol held in Canada is not.
+    """A Canadian issuer's shares, and the options listed in Canada or
+    booked under a Canadian listing (backlog TJ-6509), held with a
+    custodian outside Canada (an account's `custodian_country` in
+    taxjson.toml, --custodian): specified foreign property, category 6,
+    under the custodian's country (tax-logic CA-RPT-02, CA-RPT-18;
+    backlog TJ-0369). The same symbol held in Canada is not.
 
     The engine pools identical shares over every taxable account (s.47),
     so such an account's part of a pool of a symbol that is not foreign
     property (a Canadian listing, or a `T1135 SYMBOL CA` line) is its
-    share of the pooled ACB: its own units that day (`units`, from its
-    books as `tjs list --date` apportions a pool) times the pool's
-    cost per unit, under a key of its own, SYMBOL@ACCOUNT (`keys`:
-    {key: (symbol, account, country)}; walk_costs). Options and futures
-    keep their symbols.
+    share of the pooled ACB: its own units held long that day
+    (`long_at`, from its books as `tjs list --date` apportions a pool)
+    times the pool's cost per unit, under a key of its own,
+    SYMBOL@ACCOUNT (`keys`: {key: (symbol, account, country)};
+    walk_costs). A futures contract keeps its symbol.
+
+    An account's own short is a pool of its own in the engine (a share
+    short the broker marks, a written option: CA-DISP-04, CA-OPT-12) and
+    takes nothing off its long: `shorts`, the cost timeline's part of
+    that name, gives it back (backlog TJ-6507). The units of a trade
+    marked CLOSE that closed a position opened before the files moved
+    nothing of the account's: `openings`, the engine's record of them
+    (lib/unbacked_close OPENINGS_KEY), takes them out of the row (backlog
+    TJ-6520).
 
     A split the engine applied on another copy's earlier date (another
     account's, a registered account's: CA-CORP-12) is walked on that date
@@ -443,7 +458,9 @@ class Custody:
     def __init__(self, custody: Optional[Dict[str, Optional[str]]],
                  overrides: Dict[str, Optional[str]],
                  rows: List[Dict[str, Any]] = (),
-                 split_dates: Optional[Dict[str, Any]] = None) -> None:
+                 split_dates: Optional[Dict[str, Any]] = None,
+                 openings: Iterable[Dict[str, Any]] = (),
+                 shorts: Optional[Dict[str, Any]] = None) -> None:
         self.custody = {str(a): c for a, c in (custody or {}).items() if c}
         self.overrides = overrides
         self.keys: Dict[str, Tuple[str, str, str]] = {}
@@ -455,7 +472,16 @@ class Custody:
         self.cash_coins: Dict[Tuple[str, str], str] = {}
         # (`rows`: less the stock dividend rows the gains run booked as no
         # shares, build_report's `booked_rows`: CA-STKDIV-02, TJ-5282)
-        self._rows = at_split_dates(list(rows), dict(split_dates or {})) or []
+        self.given = at_split_dates(list(rows), dict(split_dates or {})) or []
+        self.openings = list(openings or ())
+        self._rows = _less_unbacked(self.given, self.openings)
+        # {(account, symbol): [(date, seq, its units short)]}
+        self._shorts: Dict[Tuple[str, str], List[Tuple[str, int, float]]] = {}
+        for r in _CT.rows(shorts or {}):
+            self._shorts.setdefault(
+                (str(r.get("account") or ""), str(r.get("symbol") or "")), []).append(
+                (str(r.get("date") or ""), int(r.get("seq") or 0),
+                 max(-float(r.get("qty") or 0.0), 0.0)))
         self._books: Dict[str, List[Dict[str, Any]]] = {}
         # (account, symbol, basis) -> (the rows that move those units,
         # their days); (account, symbol, day, basis) -> units.
@@ -464,11 +490,10 @@ class Custody:
         self._units: Dict[Tuple[str, str, str, str], float] = {}
 
     def canadian(self, symbol: str) -> bool:
-        """A share whose holding in Canada is not foreign property."""
-        from taxjson.lib.option_symbols import is_option_symbol
+        """A share or an option whose holding in Canada is not foreign
+        property."""
         return (bool(symbol) and "." in symbol
                 and classify_country(symbol, self.overrides) is None
-                and not is_option_symbol(symbol)
                 and not is_plain_future(symbol))
 
     def key(self, symbol: str, account: str) -> str:
@@ -495,10 +520,14 @@ class Custody:
         self.overrides[k] = country
         return k
 
+    def base(self, key: str) -> str:
+        """The books' symbol a pool key is of (a cash key: itself)."""
+        return self.keys[key][0] if key in self.keys else key
+
     def symbol(self, key: str) -> str:
         if key in self.cash_rows:
             return f"{self.cash_rows[key][0]} cash"
-        return self.keys[key][0] if key in self.keys else key
+        return self.base(key)
 
     # The rows that move an account's units (as balance_on reads them).
     MOVES = ("BUYSELL", "ASSIGN", "OPENING_BALANCE", "TRANSFER", "SPLIT")
@@ -613,13 +642,20 @@ class Custody:
         account's later copy of a split (`split_copies` per account, as
         its walk takes it) is none of the day's. The day's end where the
         step, the split or one of the day's rows cannot be placed."""
+        return self._units_at(account, symbol, date, basis, seq, seq_of)[0]
+
+    def _units_at(self, account: str, symbol: str, date: str,
+                  basis: str, seq: Optional[int],
+                  seq_of: Dict[str, int]) -> Tuple[float, bool]:
+        """(units_at's units, whether they are the step's: False where the
+        day's end stands for it)."""
         u = self.units(account, symbol, date, basis)
         if seq is None or not seq_of:
-            return u
+            return u, False
         rows, days = self._held_rows(account, symbol, basis)
         day = [t for t in rows if _tx_date(t, basis) == date]
         if not day:
-            return u
+            return u, False
         first = min(str(t.get("date") or date) for t in day)
         splits = [t for t in rows if (t.get("action") or "").upper() == "SPLIT"
                   and first <= _tx_date(t, basis) <= date]
@@ -630,10 +666,10 @@ class Custody:
             splits = [t for t in splits if id(t) not in dup]
         if any(not (_tx_date(t, basis) == date == str(t.get("date") or "")
                     and self._plain_split(t, symbol)) for t in splits):
-            return u                # a settle-lagged row's split, a rename's
+            return u, False         # a settle-lagged row's split, a rename's
         split = self._split_step(symbol, date, basis, seq_of) if splits else None
         if splits and split is None:
-            return u                # no copy of the day placed
+            return u, False         # no copy of the day placed
         before = split is not None and seq < split
         moved = 0.0
         for t in day:
@@ -643,13 +679,13 @@ class Custody:
             if (s is None or str(t.get("symbol") or "") != symbol
                     or (t.get("action") or "").upper()
                     not in self._PLACEABLE):
-                return u
+                return u, False
             if split is not None and (s < split) != (str(t.get("date") or "") < date):
-                return u            # walked on the other side of the split
+                return u, False     # walked on the other side of the split
             try:
                 q = float(t.get("quantity") or 0.0)
             except (TypeError, ValueError):
-                return u
+                return u, False
             if before and s <= seq:
                 moved += q
             elif not before and s > seq:
@@ -657,8 +693,23 @@ class Custody:
         if before:
             from bisect import bisect_left
             i = bisect_left(days, date) - 1
-            return (self.units(account, symbol, days[i], basis) if i >= 0 else 0.0) + moved
-        return u + moved
+            return (self.units(account, symbol, days[i], basis) if i >= 0 else 0.0) + moved, True
+        return u + moved, True
+
+    def long_at(self, account: str, symbol: str, date: str, basis: str,
+                seq: Optional[int], seq_of: Dict[str, int]) -> float:
+        """The units of `symbol` `account` holds long at `units_at`'s moment,
+        beside a pool that is long: its books' balance nets its own short
+        there (a share short the broker marks, contracts it wrote), which the
+        engine keeps in a pool of its own and never takes off the long
+        (backlog TJ-6507)."""
+        u, placed = self._units_at(account, symbol, date, basis, seq, seq_of)
+        short = 0.0
+        for d, n, q in self._shorts.get((account, symbol), ()):
+            if d > date or (d == date and placed and seq is not None and n > seq):
+                break
+            short = q
+        return u + short
 
     @staticmethod
     def _plain_split(t: Dict[str, Any], symbol: str) -> bool:
@@ -690,6 +741,34 @@ class Custody:
                     if d and s and self.canadian(str(s)):
                         out.setdefault(d, set()).add(str(s))
         return out
+
+
+def _less_unbacked(rows: List[Dict[str, Any]],
+                   openings: Iterable[Dict[str, Any]]
+                   ) -> List[Dict[str, Any]]:
+    """`rows`, each trade marked CLOSE less the units that closed a position
+    opened before the files (`openings`, the engine's record: {"close": the
+    id of the row, or of the part of it the account did not back, its own
+    and "#2" (engine/ca/router `_unbacked_parts`); "quantity": the opening's
+    signed units, the trade's the other way}). The engine books neither them
+    nor their opening into the account's position; the row alone took them
+    off its next purchase (backlog TJ-6520). A row that settles after a split
+    it was traded before states its units of before it, the engine those of
+    after, whatever the date basis (`_settle_lag_factors`)."""
+    from taxjson.lib.unit_balance import _settle_lag_factors
+    openings = list(openings or ())
+    if not openings:
+        return rows
+    ids = {str(t.get("id") or "") for t in rows}
+    back: Dict[str, float] = {}
+    for e in openings:
+        k = str(e.get("close") or "")
+        k = k if k in ids else k.removesuffix("#2")
+        back[k] = back.get(k, 0.0) + float(e.get("quantity") or 0.0)
+    factor = _settle_lag_factors(rows)
+    return [dict(t, quantity=float(t.get("quantity") or 0.0)
+                 + back[str(t["id"])] / factor.get(id(t), 1.0))
+            if str(t.get("id") or "") in back else t for t in rows]
 
 
 # ---------------------------------------------------------------- cost walk
@@ -816,16 +895,18 @@ def _walk(txs: List[Any], sheltered: List[Any], req: Any) -> Dict[str, Any]:
 
 
 def _shorts_held_in_year(timeline: Dict[str, Any], year: int,
-                         overrides: Dict[str, Optional[str]]) -> set:
-    """The foreign symbols the timeline's `shorts` part holds short at
+                         overrides: Dict[str, Optional[str]],
+                         custody: Optional["Custody"] = None) -> set:
+    """The foreign pool keys the timeline's `shorts` part holds short at
     some point of `year`: its state at the prior Dec 31 and every row of
     the year. A short beside a long, or beside a flat pool holding a
     denied loss's waiting addition, has no row among the pools' (it is in
     that part: lib/cost_timeline; backlog TJ-2712), and is an obligation
-    too (CA-RPT-19): walk_costs starts `short_in_year` from it, before
+    too (CA-RPT-19): walk_costs starts its rows' `short` from it, before
     the walk, so a rename carries the symbol as it carries the pools'
-    (backlog TJ-3284). A plain future is a note of its own there."""
-    from taxjson.lib import cost_timeline as _CT
+    (backlog TJ-3284). A futures contract's is one as well (backlog
+    TJ-6515), and a short of a Canadian issuer in an account held abroad is
+    that account's (`custody`; backlog TJ-6514)."""
     from taxjson.lib.pool_eps import pool_qty_eps
     shorts = timeline.get("shorts")
     if not isinstance(shorts, dict):
@@ -836,8 +917,11 @@ def _shorts_held_in_year(timeline: Dict[str, Any], year: int,
     for r in list(_CT.pools_on(shorts, f"{year - 1}-12-31").values()) + year_rows:
         s = str(r.get("symbol") or "")
         q = float(r.get("qty") or 0.0)
-        if (s and q < -pool_qty_eps(s, q) and not is_plain_future(s)
-                and classify_country(s, overrides) is not None):
+        if not s or q >= -pool_qty_eps(s, q):
+            continue
+        if custody is not None:
+            s = custody.key_of(s, str(r.get("account") or ""))
+        if classify_country(s, overrides) is not None:
             out.add(s)
     return out
 
@@ -848,7 +932,8 @@ def walk_costs(transactions: List[Dict[str, Any]], year: int,
                today: Optional[str] = None,
                timeline: Optional[Dict[str, Any]] = None,
                custody: Optional["Custody"] = None,
-               cash: Optional[Dict[str, Dict[str, Any]]] = None
+               cash: Optional[Dict[str, Dict[str, Any]]] = None,
+               same_security: Iterable[Tuple[str, str]] = ()
                ) -> Dict[str, Any]:
     """Per-symbol cost stats for `year` plus the maximum TOTAL foreign
     cost observed in the year (the ITA 233.3 filing-threshold test),
@@ -863,7 +948,9 @@ def walk_costs(transactions: List[Dict[str, Any]], year: int,
 
     `transactions` give the books' last date (`last_date`). `overrides`
     is updated with rename targets of overridden symbols (a ticker change
-    keeps its T1135 override, S051-17).
+    keeps its T1135 override, S051-17). Which row a holding is through its
+    ticker changes and mergers is lib/t1135_rows' (`rows`, a Rows;
+    `same_security`: its).
 
     With `custody` (Custody), a custody account's part of a pool of a
     Canadian issuer is a pool of its own, SYMBOL@ACCOUNT: its units at
@@ -881,7 +968,6 @@ def walk_costs(transactions: List[Dict[str, Any]], year: int,
     money that bought a property (or that a sale brought in) is never
     counted twice inside the day. A row of unknown cost is a row even
     with no units."""
-    from taxjson.lib import cost_timeline as _CT
     from taxjson.lib.option_symbols import is_option_symbol
     year_start = f"{year}-01-01"
     year_end = f"{year}-12-31"
@@ -906,19 +992,9 @@ def walk_costs(transactions: List[Dict[str, Any]], year: int,
     # (s.53(1)(f)) is its cost amount (backlog TJ-0505). Options on
     # futures stay at their premium cost.
     futures_seen: set = set()
-    # Foreign pools held at some point of the year, and those held while
-    # their cost was unknown: a holding at a known zero cost is still a
-    # property row, and a cost unknown while held leaves the year's
-    # maximum unknown even once the shares are sold (the drained pool
-    # clears its own flag).
-    held_in_year: set = set()
-    unknown_in_year: set = set()
-    # Foreign pools held long, and held short, at some point of the
-    # year: a position only ever short (a written option, a short sale)
-    # is an obligation, not property held (CA-RPT-19). Never cleared:
-    # a rename carries both to the new symbol and keeps the old one's.
-    long_in_year: set = set()
-    short_in_year: set = _shorts_held_in_year(timeline, year, overrides)
+    # Which row each pool is, and what the year saw of it.
+    seen = Rows(same_security)
+    seen.short |= _shorts_held_in_year(timeline, year, overrides, custody)
 
     def total_foreign_cost() -> Decimal:
         return sum((p.cost_exact() for s, p in pools.items()
@@ -930,16 +1006,8 @@ def walk_costs(transactions: List[Dict[str, Any]], year: int,
             if classify_country(s, overrides) is None:
                 continue
             c = p.cost_amount()
-            # A futures contract is a row only for a cost added to it
-            # (apply); held at nil cost it is a note, as it always was.
-            if not is_plain_future(s):
-                if p.held_long():
-                    held_in_year.add(s)
-                    long_in_year.add(s)
-                    if p.tainted:
-                        unknown_in_year.add(s)
-                elif p.qty < -p.eps():
-                    short_in_year.add(s)
+            seen.saw(s, long=p.held_long(), short=p.qty < -p.eps(),
+                     unknown=p.tainted, future=is_plain_future(s))
             if c > p.max_cost_in_year:
                 p.max_cost_in_year = c
         tot = total_foreign_cost()
@@ -956,8 +1024,8 @@ def walk_costs(transactions: List[Dict[str, Any]], year: int,
 
     def derive(symbol: str, date: str, seq: Optional[int] = None) -> None:
         """The pools of `symbol` from the engine's state: a custody
-        account's share of it (its units just after the engine's step
-        `seq` on `date`, else at the end of `date`, at most the pool's,
+        account's share of it (its units held long just after the engine's
+        step `seq` on `date`, else at the end of `date`, at most the pool's,
         times the pool's cost per unit; none while the pool is flat or
         on the other side), the rest under the symbol."""
         per = states.get(symbol, {})
@@ -970,8 +1038,8 @@ def walk_costs(transactions: List[Dict[str, Any]], year: int,
             from taxjson.lib.pool_eps import pool_qty_eps
             if abs(q) > pool_qty_eps(symbol, q):
                 for acct in custody.custody:
-                    u = custody.units_at(acct, symbol, date, basis,
-                                         seq, seq_of)
+                    u = (custody.long_at if q > 0 else custody.units_at)(
+                        acct, symbol, date, basis, seq, seq_of)
                     if u * q > 0:
                         shares[acct] = min(abs(u) / abs(q), 1.0)
                 tot = sum(shares.values())
@@ -988,6 +1056,7 @@ def walk_costs(transactions: List[Dict[str, Any]], year: int,
                 cp.qty = q * sh
                 cp.cost = Decimal(str(cost * sh))
                 cp.tainted = tainted and sh > 0
+                seen.key(k, date, cp.held_long())
         rest = 1.0 - sum(shares.values())
         pool = pools.setdefault(symbol, _Pool(symbol))
         pool.qty = q * rest
@@ -995,27 +1064,30 @@ def walk_costs(transactions: List[Dict[str, Any]], year: int,
         # cost_amount() counts a long's only.
         pool.cost = Decimal(str(cost * rest))
         pool.tainted = tainted
+        seen.key(symbol, date, pool.held_long())
 
-    def carry(symbol: str, new_symbol: str) -> None:
+    def carry(symbol: str, new_symbol: str, date: str, stays: bool) -> None:
         """A rename moves the pool (the target's row follows in the same
         step): the override, the year's maximum and what the year saw
-        of it go with it (S051-17)."""
+        of it go with it (S051-17). In a merger (`stays`), or a change of
+        foreign property into shares that are none, the old row keeps them
+        and ends at nil: carried, they raised the partner's, or left the form
+        with a maximum over the threshold and no row (backlog TJ-6512)."""
         if symbol in overrides and new_symbol not in overrides:
             overrides[new_symbol] = overrides[symbol]
-        pool = pools.get(symbol) or _Pool(symbol)
+        pool = pools.pop(symbol, None) or _Pool(symbol)
+        old = pools[symbol] = _Pool(symbol)
+        foreign = classify_country(symbol, overrides) is not None
+        if stays or (foreign and classify_country(new_symbol, overrides) is None):
+            old.max_cost_in_year = pool.max_cost_in_year
+            return
         dest = pools.setdefault(new_symbol, _Pool(new_symbol))
         dest.max_cost_in_year = max(dest.max_cost_in_year,
                                     pool.max_cost_in_year)
-        for seen in (held_in_year, unknown_in_year):
-            if symbol in seen:
-                seen.discard(symbol)
-                seen.add(new_symbol)
-        for seen in (long_in_year, short_in_year):
-            if symbol in seen:
-                seen.add(new_symbol)
-        pools[symbol] = _Pool(symbol)
+        seen.changed(symbol, new_symbol, date, foreign)
 
-    def apply(r: Dict[str, Any], date: str) -> None:
+    def apply(r: Dict[str, Any], date: str,
+              stays: Callable[[str, str, str], bool]) -> None:
         symbol = str(r.get("symbol") or "")
         if not symbol:
             return
@@ -1036,17 +1108,19 @@ def walk_costs(transactions: List[Dict[str, Any]], year: int,
             seq = int(r.get("seq"))
         except (TypeError, ValueError):
             seq = None
+        seen.pool(symbol, date, sum(v[0] for v in per.values()) > 1e-6)
         derive(symbol, date, seq)
         new_symbol = str(r.get("renamed_to") or "")
         if new_symbol and new_symbol != symbol:
-            carry(symbol, new_symbol)
+            carry(symbol, new_symbol, date, stays(symbol, new_symbol, symbol))
             states[symbol] = {}
             # A custody account's pool goes with it: to its key of the
             # new symbol, or into the symbol when it is foreign itself.
             for acct in (custody.custody if custody is not None else ()):
                 k = f"{symbol}{Custody.SEP}{acct}"
-                if k in pools:
-                    carry(k, custody.key_of(new_symbol, acct))
+                if k in pools or custody.key_of(symbol, acct) == k:
+                    carry(k, custody.key_of(new_symbol, acct), date,
+                          stays(symbol, new_symbol, k))
 
     # The engine's steps, by date, and after a day's steps the symbols a
     # custody account's rows moved that day (an own move leaves the pool
@@ -1089,9 +1163,14 @@ def walk_costs(transactions: List[Dict[str, Any]], year: int,
             baseline_taken = True
         if kind == 0:
             # Rows of one step (a rename empties one pool and fills
-            # another) land together before the total is taken.
+            # another) land together before the total is taken; what each
+            # one is, is read before them.
+            stays = seen.step([(str(r.get("symbol") or ""),
+                                str(r.get("renamed_to") or "")) for r in step],
+                              date, lambda k: k in pools and (
+                                  pools[k].held_long() or pools[k].qty < -pools[k].eps()))
             for r in step:
-                apply(r, date)
+                apply(r, date, stays)
         elif kind in (-1, 2):
             # An account's cash (CA-RPT-20): its state that day.
             for key, (u, c), unknown in step:
@@ -1121,11 +1200,12 @@ def walk_costs(transactions: List[Dict[str, Any]], year: int,
     def _expired(sym: str) -> bool:
         exp = parse_option_expiry(sym) or "9999"
         return exp <= year_end and (not today or exp < today)
-    expired_held = sorted(
-        s for s, p in pools.items()
-        if p.qty > p.eps() and is_option_symbol(s)
+    base = custody.base if custody is not None else str
+    expired_held = sorted({
+        base(s) for s, p in pools.items()
+        if p.qty > p.eps() and is_option_symbol(base(s))
         and classify_country(s, overrides) is not None
-        and _expired(s))
+        and _expired(base(s))})
 
     per_symbol = {}
     for s, p in pools.items():
@@ -1140,14 +1220,14 @@ def walk_costs(transactions: List[Dict[str, Any]], year: int,
         still_held_unknown = p.tainted and p.qty > p.eps() and not fut
         cash_unknown = s in (cash or {}) and bool(cash[s].get("unknown"))
         if p.max_cost_in_year <= 0 and year_end_cost <= 0 \
-                and not still_held_unknown and s not in held_in_year \
+                and not still_held_unknown and s not in seen.held \
                 and not cash_unknown:
             continue
         per_symbol[s] = {
             "country": country,
             "max_cost": round_half_up(p.max_cost_in_year, 2),
             "year_end_cost": round_half_up(year_end_cost, 2),
-            "unknown_acb": ((p.tainted or s in unknown_in_year) and not fut)
+            "unknown_acb": ((p.tainted or s in seen.unknown) and not fut)
                            or cash_unknown,
             "futures": fut,
         }
@@ -1157,7 +1237,8 @@ def walk_costs(transactions: List[Dict[str, Any]], year: int,
         "max_total_date": max_total_date,
         "futures_symbols": sorted(futures_seen),
         "expired_options_held": expired_held,
-        "short_only_symbols": sorted(short_in_year - long_in_year),
+        "short_only_symbols": seen.short_only(),
+        "rows": seen,
         "last_date": last_date,
     }
 
@@ -1378,7 +1459,8 @@ def join_income_gains(gains_paths: List[Path], year: int,
                       overrides: Optional[Dict[str, Optional[str]]] = None,
                       tax_date: str = "settle",
                       custody: Optional[Custody] = None,
-                      short_paid: Optional[Any] = None
+                      short_paid: Optional[Any] = None,
+                      row_of: Optional[Callable[[str, str], str]] = None
                       ) -> Dict[str, Dict[str, float]]:
     """Per-symbol dividend+PIL income and realized gain(loss) for `year`,
     from the pipeline's (already year-scoped) gains files. Defensively
@@ -1400,7 +1482,9 @@ def join_income_gains(gains_paths: List[Path], year: int,
     (lib/assumed_withholding) has `assumed_withholding` 1.0 (backlog
     TJ-5548), read through the one matcher of every list of them
     (`marked_income`: a reversal and its payment both of the year are no
-    such income, TJ-6228)."""
+    such income, TJ-6228). `row_of` (lib/t1135_rows.Rows): the row a key's
+    amount of a date belongs to, a ticker change's being its new symbol's
+    (backlog TJ-6511)."""
     from taxjson.lib.assumed_withholding import marked_income
     out: Dict[str, Dict[str, float]] = {}
     ystr = str(year)
@@ -1440,6 +1524,8 @@ def join_income_gains(gains_paths: List[Path], year: int,
                 # the short sale, not a reduction of the gross income
                 # the property earned (CA-RPT-14; backlog TJ-0837).
                 continue
+            if row_of is not None:
+                symbol = row_of(symbol, date)
             rec = out.setdefault(symbol, {"income": 0.0, "gain": 0.0})
             if id(e) in inferred:
                 rec["assumed_withholding"] = 1.0
@@ -1487,7 +1573,8 @@ _INCOME_ONLY = ("DIVIDEND", "DIVIDEND_IN_LIEU", "TAX", "INTEREST", "FEE")
 
 
 def property_interest(rows: List[Dict[str, Any]], year: int,
-                      custody: Optional[Custody] = None
+                      custody: Optional[Custody] = None,
+                      row_of: Optional[Callable[[str, str], str]] = None
                       ) -> Dict[str, float]:
     """{pool key: the year's interest} the books tie to a property: an
     INTEREST row naming a symbol the books trade, open or move (a
@@ -1497,7 +1584,8 @@ def property_interest(rows: List[Dict[str, Any]], year: int,
     column of a foreign debt read 0. Interest on an account's cash
     (`CASH`, no symbol) names no property (its cash row's income where
     the account's cash is a row: cash_interest); `custody` keys a
-    custody account's Canadian issuer as its pool."""
+    custody account's Canadian issuer as its pool, and `row_of` follows a
+    ticker change (join_income_gains)."""
     held = set()
     for t in rows:
         if (t.get("action") or "").upper() in _INCOME_ONLY:
@@ -1520,6 +1608,8 @@ def property_interest(rows: List[Dict[str, Any]], year: int,
             continue
         key = custody.key_of(sym, str(t.get("account") or "")) \
             if custody is not None else sym
+        if row_of is not None:
+            key = row_of(key, str(t.get("date") or ""))
         out[key] = out.get(key, 0.0) + amt
     return out
 
@@ -1561,7 +1651,8 @@ def full_history_pass(base_paths: List[Path],
                       phantoms: Optional[Path] = None,
                       tax_date: str = "settle",
                       option_timing: Optional[Dict[str, Any]] = None,
-                      income_rules: Optional[Dict[str, Any]] = None
+                      income_rules: Optional[Dict[str, Any]] = None,
+                      unmark: Iterable[Tuple[str, str]] = ()
                       ) -> Dict[str, Any]:
     """The Canada engine once over the books' FULL history, with its
     cost timeline (lib/cost_timeline; backlog TJ-0417): one `run_gains`
@@ -1571,7 +1662,9 @@ def full_history_pass(base_paths: List[Path],
     file and option timing, the way `tjs carryover` runs it. A loss
     denied in an earlier year whose replacement is still held is in the
     year's ACB (s.53(1)(f)), but not in the year-scoped gains files
-    (S008-07, S009-01, S051-21): the timeline's pools carry it."""
+    (S008-07, S009-01, S051-21): the timeline's pools carry it.
+    `unmark`: the rows, (account, id), read with no CLOSE mark, for what the
+    form would cost with them held (lib/t1135_closes; backlog TJ-6520)."""
     from taxjson.lib.json_input import load_transactions_or_exit
     txs: List[Any] = []
     for p in base_paths:
@@ -1584,7 +1677,7 @@ def full_history_pass(base_paths: List[Path],
         sheltered.extend(load_transactions_or_exit("taxjson-t1135", p))
     # (`income_rules`: the project's income dating, a listed corporation's
     # ROC on its pay date, as in the filing run: audit A2-0339)
-    return _walk(txs, sheltered, _walk_request(
+    return _walk(unmarked(txs, unmark) if unmark else txs, sheltered, _walk_request(
         tax_date=tax_date, incomplete_history=phantoms,
         **(option_timing or {}), **(income_rules or {})))
 
@@ -1610,12 +1703,13 @@ def _custody_and_cash(custody: Optional[Dict[str, Optional[str]]],
                       txs: List[Dict[str, Any]],
                       cash: Optional[Dict[str, Any]],
                       gains_paths: Sequence[Path] = (),
-                      split_dates: Optional[Dict[str, Any]] = None
+                      full: Optional[Dict[str, Any]] = None
                       ) -> Tuple["Custody", Dict[str, Dict[str, Any]]]:
     """build_report's Custody over `overrides` (it adds its keys to
     them) and the cash pools walk_costs reads: one of each per
     classification walked (classification_check walks another).
-    `split_dates`: the full-history pass's (Custody)."""
+    `full`: the full-history pass, its split dates, its openings of marked
+    closes and its shorts (Custody)."""
     # A custody account's part of a Canadian issuer's pool is a pool of
     # its own: its units times the pool's cost per unit (Custody).
     # (a stock dividend row the gains run booked as no shares, a covered
@@ -1623,8 +1717,10 @@ def _custody_and_cash(custody: Optional[Dict[str, Optional[str]]],
     # engine's own record in the gains files `gains_paths`, never decided
     # again here; CA-STKDIV-02, TJ-5282)
     from taxjson.lib.stock_dividend_cover import booked_rows
+    full = full or {}
     cust = Custody(custody, overrides, booked_rows(txs, gains_paths),
-                   split_dates)
+                   full.get(SPLIT_DATES), full.get(OPENINGS_KEY) or (),
+                   (full.get("cost_timeline") or {}).get("shorts"))
     # The cash held outside Canada (CA-RPT-20): a pool per account and
     # currency, at the cost lib/t1135_cash gives each day.
     cash_pools: Dict[str, Dict[str, Any]] = {}
@@ -1632,6 +1728,7 @@ def _custody_and_cash(custody: Optional[Dict[str, Optional[str]]],
         k = cust.cash(str(s["currency"]).upper(), str(s["account"]),
                       str(s["country"]))
         cash_pools[k] = {"points": s.get("points") or [],
+                         "stated": s.get("stated") or [],
                          "unknown": bool(s.get("unknown")),
                          "why": str(s.get("why") or "")}
     if cash and cash.get("stablecoins"):
@@ -1642,6 +1739,95 @@ def _custody_and_cash(custody: Optional[Dict[str, Optional[str]]],
             for coin in cash["stablecoins"]:
                 cust.cash_coins[(str(acct), str(coin).upper())] = k
     return cust, cash_pools
+
+
+def _one_walk(given: Dict[str, Any], ov: Dict[str, Optional[str]],
+              stated: bool = False, full: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """The cost walk of the books under the countries `ov` (it adds its keys
+    to them), with what it was read from: walk_costs' result, "custody",
+    "cash_pools" (_custody_and_cash) and "sold", the sales marked CLOSE whose
+    units the files give no cost of ({row key: them}, Closes.held; backlog
+    TJ-6520). `given`: build_report's inputs. `stated`: cash of unknown cost
+    at what the books state of it (_stated_total). `full`: another engine
+    pass than the form's (_with_closes)."""
+    full = full or given["full"]
+    cust, pools = _custody_and_cash(given["custody"], ov, given["txs"], given["cash"],
+                                    given["gains_paths"], full)
+    timeline = full.get("cost_timeline") or {}
+    read = {k: dict(p, points=p["stated"]) if stated and p["unknown"] else p
+            for k, p in pools.items()}
+    sold = Closes(cust.given, cust.openings, given["year"], given["tax_date"]).held(
+        cust.key_of, lambda k: classify_country(k, ov) is not None)
+    read.update({k: {"points": [], "unknown": True} for k in sold})
+    walk = walk_costs(given["txs"], given["year"], ov, given["tax_date"], today=given["today"],
+                      timeline=timeline, custody=cust, cash=read,
+                      same_security=given["same"])
+    return {**walk, "custody": cust, "cash_pools": pools, "sold": sold}
+
+
+def _held_pass(left: Closes, given: Dict[str, Any], run: Any
+               ) -> Tuple[Optional[Dict[str, Any]], List[Any]]:
+    """(the engine pass with the purchases of `left` held long, every purchase
+    it holds so). With one held, the sale after it is of units held, no short
+    that backs the next purchase marked CLOSE, so until none is left. None
+    where the books cannot be read so: the engine refuses them (a merger into
+    a security held short) or its superficial losses do not converge."""
+    held: List[Any] = []
+    more, full = left.buys, None
+    while more:
+        held += more
+        ids = {(t.account, t.id) for t in held}
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                full = run(ids)
+        except (ValueError, ArithmeticError, SystemExit):
+            return None, held
+        more = [t for t in Closes(left.rows, full.get(OPENINGS_KEY) or (), given["year"],
+                                  given["tax_date"]).buys if (t.account, t.id) not in ids]
+    return full, held
+
+
+def _unknown(walk: Dict[str, Any]) -> Set[str]:
+    """The rows of a walk whose cost is unknown."""
+    return {k for k, v in walk["per_symbol"].items() if v.get("unknown_acb")}
+
+
+def _with_closes(given: Dict[str, Any], walk: Dict[str, Any], conflicts: List[Dict[str, Any]],
+                 walk_as: Any, run: Any) -> Tuple[Optional[float], List[Dict[str, Any]]]:
+    """(the year's maximum with the purchases the books take as covers of a
+    short from before the files held long instead, at the highest the open
+    classifications allow, never below the form's, None where it cannot be
+    worked out (_held_pass), where a row of it is of unknown cost, or where
+    all held is not the most it can be (Closes.averaged); every trade marked
+    CLOSE that bears on the form, `closes_not_counted`): a firm "no
+    T1135 required" must stand with them too (CA-RPT-19; backlog TJ-6520).
+    `run`: the engine pass with rows unmarked (full_history_pass `unmark`)."""
+    most, cust = walk["max_total_cost"], walk["custody"]
+    left = Closes(cust.given, cust.openings, given["year"], given["tax_date"])
+    named = [t for ts in walk["sold"].values() for t in ts]
+    if left.buys:
+        full, held = _held_pass(left, given, run)
+        before = given["full"].get("cost_timeline") or {}
+        after = None if full is None else full.get("cost_timeline") or {}
+        mine = left.bearing(held, before, after)
+        lines = {k: v for c in conflicts if c["affects"] == "total"
+                 for k, v in c["_foreign"].items()}
+        bought: Dict[int, Any] = {}
+        for ls in [{}, lines] if lines else [{}]:
+            ov = walk_as(ls)
+            longer = _one_walk(given, ov, full=full)
+
+            def foreign(k: str, ov: Dict[str, Optional[str]] = ov) -> bool:
+                return classify_country(k, ov) is not None
+            these = left.not_counted(mine, before, after, longer["custody"], foreign)
+            mixed = left.averaged(these, longer["custody"], foreign)
+            bought.update((id(t), t) for t in these if t in left.buys)
+            if these and most is not None:
+                most = max(most, longer["max_total_cost"]) if full and not mixed \
+                    and _unknown(longer) <= _unknown(walk) else None
+        named += bought.values()
+    return most, [t.entry() for t in sorted(
+        named, key=lambda t: (t.day, t.symbol, t.account, t.id))]
 
 
 def _row_symbols(rows: List[Dict[str, Any]]) -> Set[str]:
@@ -1990,33 +2176,58 @@ def classification_check(walk: Dict[str, Any], threshold: float,
             "max_total_cost_high_at_least": at_least}
 
 
+def _stated_total(walk: Dict[str, Any], conflicts: List[Dict[str, Any]],
+                  cash_pools: Dict[str, Dict[str, Any]], walk_as: Any
+                  ) -> float:
+    """The most the threshold test may rest on (backlog TJ-6521): the year's
+    maximum with each cash row of unknown cost at what the books state of it
+    (lib/t1135_cash `stated`: a deposit whose cost nothing gives at no cost,
+    never at the day's rate the ledger walked on with). The lowest the open
+    classifications allow too (`conflicts`, each not foreign property), so
+    over a threshold here is over it whatever the open answers are. With
+    every cash cost known, and no conflict, it is the maximum."""
+    if not any(p["unknown"] for p in cash_pools.values()):
+        return walk["max_total_cost"]
+    lines = {k: v for c in conflicts if c["affects"] == "total"
+             for k, v in c["_canadian"].items()}
+    return min([walk["max_total_cost"]] + [
+        walk_as(x, stated=True)["max_total_cost"]
+        for x in ([{}, lines] if lines else [{}])])
+
+
 def verdict_keys(max_total: float, threshold: float, detailed: float,
                  settled: bool, complete: bool, cls: Dict[str, Any],
-                 acb_known: bool = True) -> Dict[str, Any]:
+                 acb_known: bool = True, stated: Optional[float] = None,
+                 covered: Optional[float] = 0.0) -> Dict[str, Any]:
     """The report's verdict keys, each saying what the verdict line of
     the text says (backlog TJ-4956):
 
     `over_threshold_as_counted`: the plain comparison, always a
     boolean. `filing_required`: True where "FILING REQUIRED" is
-    printed (over, and no conflict could take it back under), False
+    printed (over, and neither a conflict nor a cash cost the books do
+    not state could take it back under: `stated`, _stated_total), False
     where "no T1135 required" is (below, the year complete, the cash
     costed, every property's ACB known — `acb_known` —, no conflict
-    could take it over), None where the text gives no verdict: NOT
-    RESOLVED, NOT SETTLED, "so far". `simplified_method_available`:
+    could take it over, nor the purchases left out as covers: `covered`,
+    _with_closes, None when that is not known), None where the text gives no
+    verdict: NOT RESOLVED, NOT SETTLED, "so far". `simplified_method_available`:
     None unless a filing is required; then True or False only when the
     part is decided — not while the year is open or a cost is unknown
     under the detailed threshold, nor while the conflicts' range
     straddles it."""
     over = max_total > threshold
     low, high = cls["max_total_cost_low"], cls["max_total_cost_high"]
+    low = low if stated is None else min(low, stated)
+    high = high if high is None else math.inf if covered is None else max(high, covered)
     required: Optional[bool]
     simplified: Optional[bool] = None
     if cls["classification_status"] == UNRESOLVED:
         required = None
     elif over:
-        required = True
+        required = True if stated is None or stated > threshold else None
     else:
-        required = False if settled and complete and acb_known else None
+        under = covered is not None and covered <= threshold
+        required = False if settled and complete and acb_known and under else None
     if required and max_total >= detailed:
         simplified = False if low >= detailed else None
     elif required:
@@ -2222,6 +2433,56 @@ def _review_words(e: Dict[str, Any],
     return _isin_words(c) if c else e["reason"]
 
 
+def _year_amounts(gains_paths: List[Path], txs: List[Dict[str, Any]],
+                  year: int, overrides: Dict[str, Optional[str]],
+                  tax_date: str, cust: Custody, timeline: Dict[str, Any],
+                  cash: Optional[Dict[str, Any]], seen: Rows
+                  ) -> Dict[str, Dict[str, float]]:
+    """{row key: the year's income and gain} of build_report, each amount on
+    the row its key had on its date (`seen.row_of`)."""
+    # Dividend compensation paid on a short is not the property's gross
+    # income (CA-RPT-14; backlog TJ-0837): the timeline says when a
+    # security was held short.
+    inc = join_income_gains(gains_paths, year, overrides, tax_date, cust,
+                            short_paid=paid_on_short(timeline),
+                            row_of=seen.row_of)
+    # The interest a property pays (a foreign bond's coupon) is its
+    # income too; the gains files carry none (CA-RPT-14; backlog
+    # TJ-0504). So is the interest an account's cash earns, that cash
+    # row's (backlog TJ-0628).
+    paid = [property_interest(txs, year, cust, seen.row_of),
+            cash_interest(txs, year, cust, dict(
+                (cash or {}).get("interest") or {}))]
+    for key, amt in (e for d in paid for e in d.items()):
+        rec = inc.setdefault(key, {"income": 0.0, "gain": 0.0})
+        rec["income"] += amt
+    return inc
+
+
+def _no_rows(inc: Dict[str, Dict[str, float]], per_symbol: Dict[str, Any],
+             overrides: Dict[str, Optional[str]], cust: Custody, seen: Rows
+             ) -> Tuple[List[str], Dict[str, List[str]]]:
+    """The year's income and gains (`inc`) on a foreign key the walk gave no
+    row: (the keys that are a row all the same, at no cost: it still belongs
+    on the form, or the books lack what it was earned on; {why: the ones
+    that are none, by name}: held only short in the year, or held at no time
+    of it: Rows.no_row, CA-RPT-19). Never dropped unsaid."""
+    keep: List[str] = []
+    out: Dict[str, List[str]] = {"short": [], "not_held": []}
+    for key, ig in sorted(inc.items()):
+        if key in per_symbol or classify_country(key, overrides) is None:
+            continue
+        gain = ig.get("gain", 0.0)
+        if abs(ig.get("income", 0.0)) < 0.005 and abs(gain) < 0.005:
+            continue
+        why = seen.no_row(key, cust.base(key), gain)
+        if why is None:
+            keep.append(key)
+        else:
+            out[why].append(cust.symbol(key))
+    return keep, out
+
+
 def build_report(base_paths: List[Path], gains_paths: List[Path], year: int,
                  overrides: Dict[str, Optional[str]],
                  base_currency: str,
@@ -2270,8 +2531,8 @@ def build_report(base_paths: List[Path], gains_paths: List[Path], year: int,
     property row its T1135 category (property_category).
 
     `custody` ({account: ISO alpha-3, None for Canada}, the accounts'
-    `custodian_country`): a Canadian issuer's shares held in such an
-    account are a row of their own, category 6, under that country
+    `custodian_country`): a Canadian issuer's shares, and the options on
+    them, held in such an account are a row of their own, category 6, under that country
     (Custody; tax-logic CA-RPT-02, CA-RPT-18).
 
     `cash` (lib/t1135_cash.cash_doc, `--cash FILE`): the cash an
@@ -2314,7 +2575,7 @@ def build_report(base_paths: List[Path], gains_paths: List[Path], year: int,
     # year is in them where the engine put it (G7-0, S008-07). Custody
     # walks each split copy on the date the pass applied it (TJ-6029).
     full = full_history_pass(base_paths, sheltered_paths, phantoms, tax_date, option_timing, income_rules)
-    timeline, split_dates = full.get("cost_timeline") or {}, full.get(SPLIT_DATES) or {}
+    timeline = full.get("cost_timeline") or {}
     # The country of each security and what decided it (CA-RPT-02): the
     # registered accounts' rows too; a holding ends with the engine's pool.
     symbols = _row_symbols(txs)
@@ -2323,43 +2584,29 @@ def build_report(base_paths: List[Path], gains_paths: List[Path], year: int,
                      load_transactions(list(sheltered_paths)), timeline),
         year, mapped, dict(issuer_countries or {}), _by_listing)
     overrides = countries.overrides(symbols)  # the walk adds custody keys
-    cust, cash_pools = _custody_and_cash(custody, overrides, txs, cash, gains_paths, split_dates)
-    walk = walk_costs(txs, year, overrides, tax_date, today=today,
-                      timeline=timeline, custody=cust, cash=cash_pools)
+    given = {"custody": custody, "txs": txs, "cash": cash, "gains_paths": gains_paths, "full": full,
+             "year": year, "tax_date": tax_date, "today": today,
+             "same": {(a.symbol, b.symbol) for a, b in countries.h.kept}}
+    walk = _one_walk(given, overrides)
+    cust, cash_pools, seen = walk["custody"], walk["cash_pools"], walk["rows"]
 
-    def _walk_with(ov: Dict[str, Optional[str]]) -> Dict[str, Any]:
-        c2, pools2 = _custody_and_cash(custody, ov, txs, cash, gains_paths, split_dates)
-        return walk_costs(txs, year, ov, tax_date, today=today,
-                          timeline=timeline, custody=c2, cash=pools2)
+    def _as(lines: Dict[str, Optional[str]]) -> Dict[str, Optional[str]]:
+        # The countries as ticker.map would give them with `lines` added.
+        return countries.with_lines(lines).overrides(symbols)
 
-    def _walk_as(lines: Dict[str, Optional[str]]) -> Dict[str, Any]:
-        # The walk as ticker.map would give it with `lines` added.
-        return _walk_with(countries.with_lines(lines).overrides(symbols))
+    def _walk_as(lines: Dict[str, Optional[str]], stated: bool = False) -> Dict[str, Any]:
+        return _one_walk(given, _as(lines), stated)
     # A category follows its symbol through a rename, as the walk has
-    # carried its country.
+    # carried its country; never to a merger partner.
     for t in sorted((t for t in txs
                      if (t.get("action") or "").upper() == "SPLIT"
                      and t.get("symbol_new")),
                     key=lambda t: _sort_key(t, tax_date)):
-        if t.get("symbol") in cats and t["symbol_new"] not in cats:
+        if t.get("symbol") in cats and t["symbol_new"] not in cats \
+                and not seen.merged(str(t["symbol"]), str(t["symbol_new"])):
             cats[t["symbol_new"]] = cats[t["symbol"]]
-    # Dividend compensation paid on a short is not the property's gross
-    # income (CA-RPT-14; backlog TJ-0837): the timeline says when a
-    # security was held short.
-    inc = join_income_gains(gains_paths, year, overrides, tax_date, cust,
-                            short_paid=paid_on_short(timeline))
-    # The interest a property pays (a foreign bond's coupon) is its
-    # income too; the gains files carry none (CA-RPT-14; backlog
-    # TJ-0504).
-    for key, amt in property_interest(txs, year, cust).items():
-        rec = inc.setdefault(key, {"income": 0.0, "gain": 0.0})
-        rec["income"] += amt
-    # The interest an account's cash earns is that cash row's income
-    # (CA-RPT-14; backlog TJ-0628).
-    for key, amt in cash_interest(txs, year, cust, dict(
-            (cash or {}).get("interest") or {})).items():
-        rec = inc.setdefault(key, {"income": 0.0, "gain": 0.0})
-        rec["income"] += amt
+    inc = _year_amounts(gains_paths, txs, year, overrides, tax_date, cust,
+                        timeline, cash, seen)
     # What no gains file covers: its income and gain are unknown, not
     # 0 (backlog TJ-0355) — every row with no gains file, else each
     # symbol the year's rows of an account without one name.
@@ -2372,8 +2619,9 @@ def build_report(base_paths: List[Path], gains_paths: List[Path], year: int,
                     and _gains_row_date(t, tax_date).startswith(str(year)):
                 for s in (t.get("symbol"), t.get("symbol_new")):
                     if s:
-                        unknown_inc.add(cust.key_of(
-                            str(s), str(t.get("account") or "")))
+                        unknown_inc.add(seen.row_of(cust.key_of(
+                            str(s), str(t.get("account") or "")),
+                            _gains_row_date(t, tax_date)))
         from taxjson.lib.out import warn as _warn
         _warn(f"no gains file (--gains) for {', '.join(not_given)}: the "
               f"INCOME and GAIN(LOSS) columns of "
@@ -2443,30 +2691,15 @@ def build_report(base_paths: List[Path], gains_paths: List[Path], year: int,
             "futures": bool(s.get("futures")),
             **_custody_field(symbol), **_source(symbol),
         })
-    # Income or gain on a foreign symbol whose cost never showed up in the
-    # walk (e.g. fully disposed via a corp action the walk didn't model)
-    # still belongs on the form. A position the walk saw only short (a
-    # written option bought back or expired, a short sale covered) is
-    # not property held: named, not a row (CA-RPT-19).
-    short_only = set(walk.get("short_only_symbols") or ())
-    short_left_out: List[str] = []
-    for symbol, ig in sorted(inc.items()):
-        if symbol in walk["per_symbol"]:
-            continue
-        country = classify_country(symbol, overrides)
-        if country is None:
-            continue
-        if abs(ig.get("income", 0.0)) < 0.005 and abs(ig.get("gain", 0.0)) < 0.005:
-            continue
-        if symbol in short_only:
-            short_left_out.append(cust.symbol(symbol))
-            continue
+    keep, left_out = _no_rows(inc, walk["per_symbol"], overrides, cust, seen)
+    for symbol in keep:
         cat, cat_from = _category(symbol)
         rows.append({
-            "symbol": cust.symbol(symbol), "country": country,
+            "symbol": cust.symbol(symbol),
+            "country": classify_country(symbol, overrides),
             "category": cat, "category_from": cat_from,
             "max_cost": 0.0, "year_end_cost": 0.0,
-            **_money_cols(symbol, ig),
+            **_money_cols(symbol, inc[symbol]),
             "unknown_acb": False,
             **_custody_field(symbol), **_source(symbol),
             "futures": is_plain_future(symbol),
@@ -2492,8 +2725,11 @@ def build_report(base_paths: List[Path], gains_paths: List[Path], year: int,
 
     max_total = walk["max_total_cost"]
     cls = classification_check(walk, threshold, conflicts, _walk_as)
+    stated = _stated_total(walk, conflicts, cash_pools, _walk_as)
+    covered, closes = _with_closes(given, walk, conflicts, _as, lambda ids: full_history_pass(
+        base_paths, sheltered_paths, phantoms, tax_date, option_timing, income_rules, ids))
     by_issuer = _country_report(countries, symbols, rows, conflicts,
-                                _walk_with, year)
+                                lambda ov: _one_walk(given, ov), year)
     year_end = f"{year}-12-31"
     year_complete = today > year_end
     # The cash a ledger could not cost (CA-RPT-20): its rows, and the
@@ -2516,7 +2752,12 @@ def build_report(base_paths: List[Path], gains_paths: List[Path], year: int,
         **verdict_keys(max_total, threshold, detailed_threshold,
                        total_settled, year_complete, cls,
                        not any(r["unknown_acb"] and not r.get("cash")
-                               for r in rows)),
+                               for r in rows), stated, covered),
+        # Of the maximum, what rests on costs the books state (TJ-6521).
+        "max_total_cost_stated": stated,
+        # The trades marked CLOSE it leaves out, and the maximum with the
+        # purchases among them held long (_with_closes; TJ-6520).
+        "closes_not_counted": closes, "max_total_cost_with_closes": covered,
         **cls,
         # The verdict covers these brokerage books only (S052-13): the
         # JSON carries the text report's qualification (A2-0682).
@@ -2570,16 +2811,19 @@ def build_report(base_paths: List[Path], gains_paths: List[Path], year: int,
         # their ISIN, are gone: the ISIN decides, TJ-4957.)
         **by_issuer,
         # The accounts read as held with a custodian outside Canada
-        # ({account: ISO alpha-3}): their Canadian issuers' shares are
-        # rows (`custody_account`), category 6, at their share of the
+        # ({account: ISO alpha-3}): their Canadian issuers' shares and
+        # options are rows (`custody_account`), category 6, at their share of the
         # pooled ACB (CA-RPT-02, CA-RPT-18).
         "custodians": dict(sorted(cust.custody.items())),
         # What was read without its gains file: the income and gain of
         # its properties are null, not 0 (backlog TJ-0355).
         "gains_not_given": not_given,
         # Held only short in the year, with a gain or income: not rows
-        # (CA-RPT-19); their gains are in the capital gains report.
-        "short_only_symbols": short_left_out,
+        # (CA-RPT-19); their gains are in the capital gains report. Held
+        # at no time in the year, with an income or a gain that trails a
+        # sale or a merger of an earlier one: not rows either (TJ-6516).
+        "short_only_symbols": left_out["short"],
+        "not_held_symbols": left_out["not_held"],
     }
 
 
@@ -2697,6 +2941,58 @@ def _over(rep: Dict[str, Any]) -> bool:
     its `filing_required`)."""
     v = rep.get("over_threshold_as_counted")
     return bool(rep.get("filing_required")) if v is None else bool(v)
+
+
+def _over_unproved(rep: Dict[str, Any]) -> bool:
+    """Over the threshold only as counted: on the costs the books state it
+    is not, so cash of unknown cost decides (NOT SETTLED, not FILING
+    REQUIRED; backlog TJ-6521)."""
+    v = rep.get("max_total_cost_stated")
+    return (_over(rep) and v is not None
+            and not v > rep["filing_threshold"])
+
+
+def _not_settled_over(rep: Dict[str, Any]) -> str:
+    """The verdict of _over_unproved."""
+    cur = rep["base_currency"]
+    return (f"=> NOT SETTLED: over {_money(rep['filing_threshold'])} {cur} "
+            f"only with a cost the books do not give "
+            f"({_money(rep['max_total_cost_stated'])} {cur} without it): "
+            f"{_cash_open(rep)}")
+
+
+def _over_with_closes(rep: Dict[str, Any]) -> bool:
+    """Below the threshold as counted, but over it, or not known to be under
+    it, with the purchases left out as covers of a short from before the
+    files (NOT SETTLED; TJ-6520)."""
+    v = rep.get("max_total_cost_with_closes", 0.0)
+    return not _over(rep) and (v is None or v > rep["filing_threshold"])
+
+
+def _closes_open(rep: Dict[str, Any]) -> str:
+    """Why those purchases leave the total open."""
+    v = rep["max_total_cost_with_closes"]
+    return ("the purchases marked CLOSE (below) could take it over"
+            if v is None else f"{_money(v)} {rep['base_currency']} with the "
+            f"purchases marked CLOSE (below)")
+
+
+def _close_acts(rep: Dict[str, Any], said: Iterable[str]) -> List[str]:
+    """The `! ` line of each trade marked CLOSE that closed a position the
+    files do not hold: three, then how many more (--details names all). Not a
+    sale of a security in `said`, those the view's unknown-ACB line names."""
+    out = []
+    es = [e for e in rep.get("closes_not_counted") or []
+          if e["action"] == "buy" or e["symbol"] not in said]
+    for e in es[:3]:
+        buy = e["action"] == "buy"
+        out.append(f"{e['symbol']} ({e['account']}) {e['date']}: {e['units']:,.10g} "
+                   f"{'bought' if buy else 'sold'}, coded {e['open_close']}"
+                   f"{' (opened too)' if e['also_opens'] else ''}: "
+                   f"{'not counted' if buy else 'cost unknown'}")
+    if len(es) > 3:
+        out.append(f"{len(es) - 3} more marked CLOSE with no opening in the files")
+    return out
 
 
 def _open_conflicts(rep: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -2861,6 +3157,8 @@ def _part(rep: Dict[str, Any]) -> Tuple[Optional[bool], str]:
         why.append(f"under {_money(det)} {cur} so far")
     if under and not rep.get("total_settled", True):
         why.append(_cash_open(rep).split(" — ")[0])
+    if not under and rep.get("max_total_cost_stated", det) < det:
+        why.append(_cash_open(rep).split(" — ")[0])
     if under and _acb_unknown(rep):
         why.append(f"the cost of {_few(_acb_unknown(rep))} is unknown")
     if low < det and (high is None or high >= det):
@@ -2869,6 +3167,9 @@ def _part(rep: Dict[str, Any]) -> Tuple[Optional[bool], str]:
                 and c.get("held_in_year")]
         why.append(f"it depends on how {_few(syms)} "
                    f"{'is' if len(syms) == 1 else 'are'} counted")
+    most = rep.get("max_total_cost_with_closes", 0.0)
+    if under and (most is None or most >= det):
+        why.append(_closes_open(rep))
     return None, "; ".join(why) or "not decided"
 
 
@@ -2881,6 +3182,8 @@ def _brief_verdict(rep: Dict[str, Any], thr: str, complete: bool,
     head = _verdict_head(rep)
     if head:
         lines.append(head)
+    elif _over_unproved(rep):
+        lines.append(_not_settled_over(rep))
     elif _over(rep):
         simplified, why = _part(rep)
         part = (f"Part A or Part B open ({why})" if simplified is None
@@ -2889,14 +3192,19 @@ def _brief_verdict(rep: Dict[str, Any], thr: str, complete: bool,
         lines.append(f"=> T1135 FILING REQUIRED (over {thr}): {part}")
     elif not settled:
         # Cash of unknown cost (CA-RPT-20): no verdict below the line.
-        lines.append(f"=> NOT SETTLED: below the {thr} threshold"
+        lines.append(f"=> NOT SETTLED: below {thr}"
                      f"{'' if complete else ' so far'}, but "
                      + _cash_open(rep))
     elif _acb_unknown(rep):
-        # A property at an unknown ACB: the total is understated.
-        lines.append(f"=> NOT SETTLED: below the {thr} threshold"
+        # A property at an unknown ACB: the total is understated
+        # (--details: _ACB_FIX).
+        lines.append(f"=> NOT SETTLED: below {thr}"
                      f"{'' if complete else ' so far'}, but the cost of "
-                     f"{_few(_acb_unknown(rep))} is unknown — {_ACB_FIX}")
+                     f"{_few(_acb_unknown(rep))} is unknown — "
+                     f"tjs find-missing-history")
+    elif _over_with_closes(rep):
+        lines.append(f"=> NOT SETTLED: below {thr}"
+                     f"{'' if complete else ' so far'}, but {_closes_open(rep)}")
     elif complete:
         lines.append(f"=> below the {thr} threshold on these books: "
                      f"no T1135 required")
@@ -3095,7 +3403,8 @@ def render_brief(rep: Dict[str, Any]) -> str:
                  f"{'' if complete else ' so far'}: "
                  f"{_money(rep['max_total_cost'])} {cur}{when}")
     thr = f"{_money(rep['filing_threshold'])} {cur}"
-    lines.extend(_brief_verdict(rep, thr, complete, as_of))
+    for v in _brief_verdict(rep, thr, complete, as_of):
+        lines.extend(_out.wrap(v))
     acts: List[str] = []
     cash_acts = _cash_acts(rep)
     if rep.get("expired_options_held"):
@@ -3109,17 +3418,21 @@ def render_brief(rep: Dict[str, Any]) -> str:
         acts.append(_ng)
     rows = rep["properties"]
     end_col = "COST AT DEC 31" if complete else f"COST AT {as_of}"
+    no_cost = "unknown ACB, cost understated"
     _so = rep.get("short_only_symbols") or []
     if _so:
         acts.append(f"{_so[0]}"
                     f"{' +' + str(len(_so) - 1) + ' more' if len(_so) > 1 else ''}"
                     f": held only short: an obligation, not a row")
+    _nh = rep.get("not_held_symbols") or []
+    if _nh:
+        acts.append(f"{_few(_nh, 1)}: income or gain, but not held in "
+                    f"{rep['year']}: not a row")
     if rows:
         by_note: Dict[str, List[str]] = {}
         for r in rows:
             if r["unknown_acb"] and not r.get("cash"):
-                by_note.setdefault("unknown ACB, cost understated",
-                                   []).append(r["symbol"])
+                by_note.setdefault(no_cost, []).append(r["symbol"])
             if r["country"] == REVIEW \
                     and r.get("country_review") not in _OPEN_REVIEWS:
                 by_note.setdefault("unclassified: add a ticker.map T1135 "
@@ -3178,6 +3491,10 @@ def render_brief(rep: Dict[str, Any]) -> str:
     # whether the verdict stands (CA-RPT-20).
     for a, c in cash_acts:
         lines.append(_out.act(a, c))
+    said = {s for a in acts[:4] if a.endswith(f": {no_cost}")
+            for s in _acb_unknown(rep)[:3]}
+    for a in _close_acts(rep, said):
+        lines.append(_out.act(a))
     for a in acts[:4]:
         lines.append(_out.act(a, cmd))
     if len(acts) > 4:
@@ -3185,6 +3502,30 @@ def render_brief(rep: Dict[str, Any]) -> str:
     lines.append("Not counted: foreign property outside these books (a "
                  f"foreign bank account, cash held elsewhere) — {cmd}")
     return "\n".join(lines)
+
+
+def _close_warns(rep: Dict[str, Any]) -> List[str]:
+    """render_report's warning on each trade of _close_acts."""
+    out = []
+    for e in rep.get("closes_not_counted") or []:
+        what = f"{e['symbol']} ({e['account']}) {e['date']}: {e['units']:,.10g}"
+        buy = e["action"] == "buy"
+        opened = (" The code says the fill also opened a position: the files "
+                  "do not say how much of it." if e["also_opens"] else "")
+        out.append(
+            (f"{what} bought for {_money(e['cost'])} {rep['base_currency']} "
+             f"are coded {e['open_close']}, and the files hold no short they "
+             f"close: read as the cover of one from before the files, so they "
+             f"are not counted.{opened} If you held them, " if buy else
+             f"{what} sold are coded {e['open_close']}, and the files hold no "
+             f"purchase of them: held until then, at a cost the files do not "
+             f"give.{opened} ")
+            + ("their cost adds to the test: correct the code. If not, add the "
+               "short sale they close, or an OPENING line with their units "
+               "negative and cost=unknown" if buy else
+               "Add their purchase (`tjs find-missing-history`)")
+            + ", then `tjs run`.")
+    return out
 
 
 def _report_verdict(rep: Dict[str, Any], para: Any, complete: bool,
@@ -3195,6 +3536,8 @@ def _report_verdict(rep: Dict[str, Any], para: Any, complete: bool,
     _head = _verdict_head(rep)
     if _head:
         para(_head, "  ", "     ")
+    elif _over_unproved(rep):
+        para(_not_settled_over(rep), "  ", "     ")
     elif _over(rep):
         para(f"=> T1135 FILING REQUIRED "
              f"(exceeds {_money(rep['filing_threshold'])} {cur})",
@@ -3214,8 +3557,8 @@ def _report_verdict(rep: Dict[str, Any], para: Any, complete: bool,
                  f"{cur}; T1135 instructions)", "  ", "     ")
     elif not rep.get("total_settled", True):
         # Cash of unknown cost (CA-RPT-20): no verdict below the line.
-        para(f"=> NOT SETTLED: below the "
-             f"{_money(rep['filing_threshold'])} {cur} threshold "
+        para(f"=> NOT SETTLED: below "
+             f"{_money(rep['filing_threshold'])} {cur} "
              f"{'on these books' if complete else f'so far (books through {as_of})'}"
              + (", but where cash in transit at the year end was held is "
                 "open (see the notes) — the total may be higher"
@@ -3224,12 +3567,17 @@ def _report_verdict(rep: Dict[str, Any], para: Any, complete: bool,
                 "notes) — the total may be higher"), "  ", "     ")
     elif _acb_unknown(rep):
         # A property at an unknown ACB: the total is understated.
-        para(f"=> NOT SETTLED: below the "
-             f"{_money(rep['filing_threshold'])} {cur} threshold "
+        para(f"=> NOT SETTLED: below "
+             f"{_money(rep['filing_threshold'])} {cur} "
              f"{'on these books' if complete else f'so far (books through {as_of})'}"
              f", but the cost of {', '.join(_acb_unknown(rep))} is "
              f"unknown (bought before the data: the total is "
              f"understated) — {_ACB_FIX}", "  ", "     ")
+    elif _over_with_closes(rep):
+        para(f"=> NOT SETTLED: below "
+             f"{_money(rep['filing_threshold'])} {cur} "
+             f"{'on these books' if complete else f'so far (books through {as_of})'}"
+             f", but {_closes_open(rep)}", "  ", "     ")
     elif complete:
         para(f"=> below the {_money(rep['filing_threshold'])} {cur} "
              f"threshold on these books — no T1135 required this "
@@ -3286,6 +3634,7 @@ def render_report(rep: Dict[str, Any]) -> str:
     if _ng:
         warns.append(_ng + " — pass each account's gains file; `tjs "
                            "t1135` does.")
+    warns.extend(_close_warns(rep))
     # The cash in the books the test could not count (CA-RPT-20).
     for r in rep["properties"]:
         if r.get("cash") and r["unknown_acb"]:
@@ -3449,7 +3798,7 @@ def _render_notes(lines: List[str], rep: Dict[str, Any], item: Any) -> None:
          "property unless a custodian outside Canada holds them "
          "(`custodian_country` of its account in taxjson.toml: category "
          "6 under that country). A listed option keeps its own listing's "
-         "country.")
+         "country, and a Canadian one is counted as the shares are.")
     if rep.get("futures_symbols"):
         item(f"Futures contracts ({len(rep['futures_symbols'])}: "
              f"{', '.join(rep['futures_symbols'][:6])}"
@@ -3467,6 +3816,13 @@ def _render_notes(lines: List[str], rep: Dict[str, Any], item: Any) -> None:
              f"not a row and adds nothing to the totals; its gain or "
              f"loss is in the capital gains (`tjs gains`). A position "
              f"held long at any time in the year keeps its row.")
+    if rep.get("not_held_symbols"):
+        item(f"Not held in {rep['year']} ({_few(rep['not_held_symbols'], 6)}): "
+             f"an income or a gain of the year on a security the books hold at "
+             f"no time of it (a dividend paid after the last sale) is on no row "
+             f"and in no total here; it stays on the return. If you did hold "
+             f"it, a purchase is missing from the files (`tjs "
+             f"find-missing-history`).")
     if rep.get("crypto_symbols"):
         item("CRYPTO rows: crypto on a foreign exchange is generally "
              "SFP under that exchange's country (`T1135 SYMBOL <ISO3>` "
@@ -3727,7 +4083,7 @@ def _parse_args(argv: Optional[List[str]]) -> argparse.Namespace:
                         help="The rows of ACCOUNT (their `account`) are "
                              "held with a custodian in COUNTRY (ISO "
                              "alpha-3; CAN: Canada, the default): its "
-                             "Canadian issuers' shares are foreign "
+                             "Canadian issuers' shares and options are foreign "
                              "property, category 6, under COUNTRY; "
                              "repeatable (`tjs t1135` passes each "
                              "account's custodian_country)")

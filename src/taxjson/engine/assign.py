@@ -564,8 +564,17 @@ def _class_root_matches(root_base: str, stock_base: str) -> bool:
     head = re.split(r'[.\-]', stock_base)[0]
     if head == stock_base:
         return False
-    return (root_base == head
+    # The head alone names the common shares: a call on them delivers no
+    # preferred share, warrant or debenture (backlog TJ-6496).
+    return ((root_base == head and not _NOT_A_CLASS_RE.fullmatch(stock_base))
             or root_base == stock_base.replace('.', '').replace('-', ''))
+
+
+# What a listing's suffix says of a line that is no class of the common shares:
+# a preferred series (ZYQ.PR.A, ZYQ-PA), a warrant or a right (ZYQ.WT.B), a
+# debenture (ZYQ.DB) or a note.
+_NOT_A_CLASS_RE = re.compile(
+    r'[^.\-]+[.\-](?:(?:PR|PF|PFD|P)[.\-]?[A-Z]?|(?:WTS|WT|WS|WR|RT|RTS|W|R|DB|NT)(?:[.\-][A-Z])?)')
 
 
 def class_root_aliases(symbols: Iterable[Optional[str]]) -> Dict[str, str]:

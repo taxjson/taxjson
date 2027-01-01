@@ -576,7 +576,8 @@ def _not_in_rows(rep: Dict[str, Any]) -> List[str]:
     n = int(miss.get("conservation") or 0)
     if n:
         out.append(act(f"{n} conservation problem{'s' if n != 1 else ''}: a cost or quantity "
-                       f"these rows do not account for", "tjs audit"))
+                       f"these rows do not account for",
+                       miss.get("conservation_command") or "tjs audit"))
     if miss.get("unconsumed_premium"):
         out.append(act("option-assignment premium in no gain: an assignment's stock leg is "
                        "not in the books", "tjs audit"))
@@ -1347,8 +1348,11 @@ def _main(args) -> int:
     # (TJ-6125).
     from taxjson.lib import readiness as _RD
     _paths = list(args.files) + list(args.crypto)
+    _book_year = form_year or rep.get("year")
+    _cons = [] if args.json else _RD.conservation_lines(_paths, year=_book_year)
     _book = {} if args.json else {
-        "conservation": len(_RD.conservation_lines(_paths)),
+        "conservation": len(_cons),
+        "conservation_command": _RD.conservation_command(_cons) if _cons else "",
         "unconsumed_premium": len(_RD.unconsumed_premium_lines(_paths)),
         "unsettled_compensation": len(_RD.unsettled_compensation_lines(_paths)),
         "split_readings": len({a.get("symbol") for a in _other_readings(_paths)
@@ -1520,14 +1524,16 @@ def _export_report(args: argparse.Namespace, rep: Optional[Dict[str, Any]], tain
         # conservation warnings (2026-10 critique).
         from taxjson.lib import readiness as _RD
         if isinstance(rep, dict):
+            _paths = list(args.files) + list(args.crypto)
+            _book_year = rep.get("year") or args.year
             rep["readiness"] = _RD.build(
                 run_state=_run_state(args),
                 unknown_cost=max(tainted, len(manual)),
                 no_purchase=args.no_purchase,
                 unbacked_cover=args.unbacked_cover,
                 covers_by_hand=True,
-                conservation=_RD.conservation_lines(
-                    list(args.files) + list(args.crypto)),
+                conservation=_RD.conservation_lines(_paths, year=_book_year),
+                cost_rows=_RD.cost_row_advisories(_paths, year=_book_year),
                 in_kind_unbooked=args.in_kind_unbooked,
                 unconsumed_premium=_RD.unconsumed_premium_lines(
                     list(args.files) + list(args.crypto)),

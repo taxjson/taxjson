@@ -21,7 +21,7 @@ from taxjson.lib.corp_actions import (
     _rbc_norm_company, _rbc_removal_names, _rbc_same_account,
     _rbc_short_merger_leg, _rbc_tok_eq, _renamed, pair_rbc_reorganizations,
     rbc_is_temp_symbol, rbc_ratio_parts, rbc_row_company,
-    rbc_cil_dated, rbc_spinoff_cil_fraction)
+    cil_standing, rbc_cil_dated, rbc_spinoff_cil_fraction)
 from taxjson.lib.stage_msg import emit_line
 from taxjson.model import money as M
 
@@ -94,27 +94,53 @@ def _cil_fields(cils: List[Any], *, sized: bool,
                 ) -> Dict[str, Any]:
     """An RBC event's cash-in-lieu fields from its CIL rows. The cash is
     SIGNED: a reversal CIL row cancels its posting (audit S063-19).
-    `sized`: a spin-off's rows state the fraction paid in cash (a
-    merger's is the ratio's). The day the cash was paid, and its parts
-    when it was paid on more than one: `rbc_cil_dated` (TJ-5057).
-    `path_of` (`_rbc_rows_of`): the rows' keys too (`_cil_row_keys`)."""
-    amount = max(0.0, sum(c.value for c in cils))
+    `sized`: the rows state the fraction paid in cash (a spin-off's; a
+    merger's is the ratio's, where the export states one). The day the
+    cash was paid, and its parts when it was paid on more than one:
+    `rbc_cil_dated` (TJ-5057). `path_of` (`_rbc_rows_of`): the rows' keys
+    too (`_cil_row_keys`).
+
+    The cash is of one currency (`cil_standing`): the first row's was
+    that of a payment taken back (TJ-6430). Rows that leave it paid in two
+    are no one sale: `cil_mixed` names the amounts and the fraction is 0;
+    a spin-off keeps the first currency's payments as its cash, for its
+    UNBOOKED line."""
+    standing, mixed = cil_standing(cils)
     day, parts = rbc_cil_dated(cils, sized=sized)
+    cur = (standing[0].currency or '') if standing else ''
+    if mixed:
+        cur = next((c.currency or '' for c in cils if c.value > 0), '')
+        standing = [c for c in cils if c.value > 0 and c.currency == cur]
+        parts = []
+    amount = max(0.0, sum(c.value for c in standing))
     return dict(
         **({} if path_of is None else dict(zip(
             ('cil_row_key', 'cil_row_copies'),
             _cil_row_keys(cils, path_of)))),
         cash_in_lieu=amount,
-        cash_in_lieu_currency=(cils[0].currency or '') if cils else '',
-        fraction_in_lieu=(rbc_spinoff_cil_fraction(cils)
-                          if sized and amount > 0 else 0.0),
+        cash_in_lieu_currency=cur,
+        fraction_in_lieu=(rbc_spinoff_cil_fraction(standing)
+                          if sized and amount > 0 and not mixed else 0.0),
         cash_in_lieu_date=day,
+        cil_mixed=mixed,
         cash_in_lieu_parts=parts if amount > 0 else [])
+
+
+def _merger_cil(cils: List[Any], ratio: Any,
+                path_of: Dict[int, Tuple[str, Any]]) -> Dict[str, Any]:
+    """A merger's cash-in-lieu fields and whether the export states its
+    `ratio` (without one the event's 1 and 1 are for its id alone): the ratio
+    sizes the fraction, else the rows that state it (TJ-6483). Cash paid in two currencies is never part of the proceeds."""
+    stated = bool(ratio)
+    cil = _cil_fields(cils, sized=not stated, path_of=path_of)
+    if cil['cil_mixed']:
+        cil['cash_in_lieu'] = 0.0
+    return dict(cil, ratio_stated=stated)
 
 
 def _cil_row_keys(cils: List[Any], path_of: Dict[int, Tuple[str, Any]]
                   ) -> Tuple[str, Tuple[str, ...]]:
-    """The keys of a spin-off's cash-in-lieu rows (CorporateAction
+    """The keys of an event's cash-in-lieu rows (CorporateAction
     `cil_row_key`, `cil_row_copies`): the first row's export and line, the
     hash of every row's cells (base `row_key`, `rows_cells`); and the same
     hash at each place an export read (`path_of`) holds a row like the
@@ -391,7 +417,7 @@ def parse_rbc_corporate_actions(
             # (as the parser books a reorganization's cash in lieu), not
             # on the exchange date (TJ-0866); each day's payment on its
             # own day (TJ-5057).
-            **_cil_fields(cils, sized=False),
+            **_merger_cil(cils, min(rr) if rr else ev.ratio, path_of),
             raw_descriptions=[rem.desc, rc.desc] + [c.desc for c in cils],
             broker_account=_rbc_account(rem),
         ))

@@ -9,12 +9,9 @@
   gives the new year, and claims no holdings/ it did not make;
 - TJ-1115 the checklist's form-export step reads readiness
   `conservation` issues;
-- TJ-1116 the parser docstrings point at the settlement rule's T+5 era;
-- TJ-1127 / TJ-1128 scripts/land.sh waits for .yaml workflows and names
-  the checks still pending at its timeout.
+- TJ-1116 the parser docstrings point at the settlement rule's T+5 era.
 
-land.sh runs in throwaway folders with a stub `gh`: nothing touches the
-network. Synthetic data only (made-up tickers and accounts, amounts under
+Synthetic data only (made-up tickers and accounts, amounts under
 a thousand).
 
 Formerly: test_fix_1029_r7d_projects
@@ -26,11 +23,9 @@ import stat
 import unittest
 from pathlib import Path
 
-from _support.release_land_repo import _LAND_GH
 from _qa_project import project as qa_project, tj
 from taxjson.lib import project_layout as PL
 from _support.config_migrate_project import CFG, SNAP, TT, _Tmp, project, tjs
-from _support.suite_fixture_instance import _fixture
 import _paths
 
 REPO = _paths.REPO
@@ -364,75 +359,6 @@ class SettlementDocstrings(unittest.TestCase):
                 self.assertIsNone(
                     re.search(r"T\+3 before 2017-09-05(?!,? T\+5)", flat))
                 self.assertIn("T+5 before 1995-06-07", flat)
-
-
-class LandWorkflows(unittest.TestCase):
-    """TJ-1127 / TJ-1128: scripts/land.sh with a stub gh."""
-
-    def fixture(self):
-        from _support.release_land_repo import _LandRepo
-        return _fixture(self, _LandRepo, "runTest")
-
-    def _workflow(self, t, filename, name):
-        wf = t.dev / ".github" / "workflows"
-        wf.mkdir(parents=True, exist_ok=True)
-        (wf / filename).write_text(
-            f"name: {name}\non:\n  pull_request:\n"
-            "permissions:\n  contents: read\n")
-
-    def test_a_yaml_workflow_is_waited_for(self):
-        t = self.fixture()
-        t.workflow("CI")
-        self._workflow(t, "second.yaml", "Second")
-        t.git(t.dev, "add", "-A")
-        t.set_state()
-        t.commit("with workflows")
-        start = t.origin_main()
-        r = t.land("--timeout", "0")
-        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
-        self.assertEqual(t.origin_main(), start, "nothing merged")
-        self.assertIn("Second", r.stderr)
-
-    def test_a_yaml_workflow_with_a_paths_filter_is_not(self):
-        t = self.fixture()
-        t.workflow("CI")
-        wf = t.dev / ".github" / "workflows" / "few.yaml"
-        wf.write_text("name: Few\non:\n  pull_request:\n    paths:\n"
-                      "      - scripts/x.sh\n")
-        t.git(t.dev, "add", "-A")
-        t.set_state()
-        t.commit("with workflows")
-        r = t.land("--timeout", "0")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-
-    def test_timeout_names_a_status_request_that_failed(self):
-        t = self.fixture()
-        t._stub("gh", _LAND_GH.replace(
-            'if path.endswith("/status"):\n        sys.exit(0)',
-            'if path.endswith("/status"):\n'
-            '        sys.stderr.write("HTTP 403: synthetic\\n"); sys.exit(1)'))
-        t.set_state()
-        t.commit()
-        r = t.land("--timeout", "0")
-        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
-        self.assertIn("still pending: commit statuses (could not be read)",
-                      r.stderr)
-
-    def test_timeout_names_slow_checks(self):
-        t = self.fixture()
-        t.set_state(checks="pending")
-        t.commit()
-        r = t.land("--timeout", "0")
-        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
-        self.assertIn("still pending: CI", r.stderr)
-
-    def test_timeout_with_no_check_yet_says_so(self):
-        t = self.fixture()
-        t.set_state(checks="none")
-        t.commit()
-        r = t.land("--timeout", "0")
-        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
-        self.assertIn("no check has appeared yet", r.stderr)
 
 
 if __name__ == "__main__":

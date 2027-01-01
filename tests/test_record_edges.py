@@ -949,9 +949,10 @@ class TestTheSweepStaysInItsFolders(unittest.TestCase):
         self.assertEqual((self.root / "taxjson.toml").read_bytes(), self.toml)
 
     def test_nothing_of_yours_goes(self):
-        # (the run.json lists two of them as outputs: moved to work/kept/,
-        # where no reader of work/ or reports/ finds them: TJ-5274)
-        for rel in ("reports/mynotes.txt", "reports/adir/x.txt", "work/saved_by_me.json",
+        # (the run.json lists three of them as outputs: moved to work/kept/,
+        # where no reader of work/ or reports/ finds them: TJ-5274; the
+        # folder as the run begins: TJ-6341)
+        for rel in ("reports/mynotes.txt", "work/kept/adir/x.txt", "work/saved_by_me.json",
                     "work/in", "work/sub", "reports/link", "work/linkfile",
                     "work/gone_manifest.json", "work/kept/notes.sum",
                     "work/kept/mine_holdings.toml"):

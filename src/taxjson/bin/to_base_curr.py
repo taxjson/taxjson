@@ -9,10 +9,14 @@ SOURCES (per date, recorded in the output):
     consistently. The Valet daily series begin 2017-01-03. For a date
     before 2017-03-01 the Folio (para 1.4) names the Bank's NOON rate:
     the legacy noon series (Valet, 2007-05-01..2017-04-28; source
-    `boc-noon`) wins wherever its cache reaches.
+    `boc-noon`) wins wherever its cache reaches. When its download fails
+    (or offline, with none cached) the dates it is the rate of take the
+    daily average (January and February 2017) or Yahoo's rate, their source
+    marked (`boc-for-noon`, `yahoo-for-noon`), and the books that convert a
+    row at one are not clean until a run has the noon rates (TJ-6525).
     Yahoo Finance (<CUR>CAD=X) is only a FALLBACK: for dates the noon
-    series does not reach (before 2007-05-01, or a failed noon fetch),
-    for currencies the Bank does not publish, and for a
+    series does not reach (before 2007-05-01; and, marked, a failed noon
+    fetch), for currencies the Bank does not publish, and for a
     published series that has stopped (no observation within a week,
     e.g. RUB since 2022). A Bank of Canada fetch that FAILS is never
     papered over with Yahoo — those dates are left without a rate, and
@@ -23,7 +27,8 @@ SOURCES (per date, recorded in the output):
 
 OUTPUT: one row per calendar date,
     YYYY-MM-DD 12:00:00 FROM TO RATE SOURCE [PUBLISHED]
-SOURCE is `boc`, `boc-noon` or `yahoo`. PUBLISHED, on a weekend or
+SOURCE is `boc`, `boc-noon` or `yahoo`, `-for-noon` after it where it
+stands in for a noon rate the run did not have. PUBLISHED, on a weekend or
 holiday a Bank of Canada rate fills, is the date the Bank published that
 rate (the evidence views show it; a filled day used to look like the
 Bank's own). The sixth and seventh columns are additive: every loader
@@ -71,12 +76,15 @@ import urllib.request
 from datetime import date, datetime
 from typing import Callable, Dict, List, Optional, Tuple
 
+from taxjson.lib.exchange_rates import FOR_NOON
 from taxjson.lib.install_hint import extra_hint
 from taxjson.lib.rate_cache import (
     BOC_CURRENCIES,
     BOC_START,
     MAX_FILL_DAYS,
     NOON_BEFORE,
+    NOON_SERIES,
+    NOON_START,
     _DATE_RE,
     _coverage,
     _days,
@@ -110,26 +118,8 @@ _FILLS_CHECKED = "_yahoo_fills_checked"
 _FILL_CHAIN_MAX_DAYS = 29
 
 
-# Folio S5-F4-C1 para 1.4: a date before March 1, 2017 uses the Bank of
-# Canada NOON rate. Valet still serves the legacy noon series from
-# 2007-05-01 (audit R1-146 — those dates used Yahoo closes).
-NOON_START = "2007-05-01"
-
-
 NOON_URL = ("https://www.bankofcanada.ca/valet/observations/"
             "{series}/json?start_date={start}&end_date={end}")
-# Valet legacy noon series (group legacy_noon_rates) per currency.
-NOON_SERIES = {
-    "USD": "IEXE0101", "EUR": "EUROCAE01", "GBP": "IEXE1201",
-    "AUD": "IEXE1601", "JPY": "IEXE0701", "CHF": "IEXE1101",
-    "HKD": "IEXE1401", "NZD": "IEXE1901", "MXN": "IEXE2001",
-    "RUB": "IEXE2101", "CNY": "IEXE2201", "PLN": "IEXE2401",
-    "IDR": "IEXE2601", "BRL": "IEXE2801", "INR": "IEXE3001",
-    "KRW": "IEXE3101", "MYR": "IEXE3201", "ZAR": "IEXE3401",
-    "TWD": "IEXE3501", "THB": "IEXE3601", "SGD": "IEXE3701",
-    "PEN": "IEXE5201", "TRY": "IEXE5802", "VND": "IEXE6503",
-    "NOK": "IEXE0901", "SEK": "IEXE1001",
-}
 DEFAULT_START = "2000-01-01"
 
 
@@ -150,6 +140,13 @@ _CCY_RE = re.compile(r"^[A-Z]{3}$")
 class CacheProblem(str):
     """An entry of build_rates' `errors` that is a damaged cache value,
     not a failed download (printed with its own wording)."""
+
+
+class NoonProblem(str):
+    """An entry of build_rates' `errors` that is a failed download of the
+    noon rates: the dates it would have covered take another source's rate,
+    marked (lib/rate_cache `resolve_rows`, TJ-6525), where any other failed
+    download leaves its dates with none."""
 
 
 class SeriesNotFound(Exception):
@@ -677,7 +674,8 @@ def refresh_boc_noon(cache: dict, currency: str, start: str, end: str,
     """Fill the legacy noon-rate cache for [max(start, NOON_START),
     min(end, NOON_BEFORE - 1)]. The series is closed (it ends in April
     2017), so a covered range is never re-asked; a failed fetch is an
-    error for this run (those dates fall back to Yahoo as before)."""
+    error for this run (a NoonProblem: those dates take another source's
+    rate, marked, and the books that use one are not clean: TJ-6525)."""
     if currency not in NOON_SERIES:
         return []
     fetch = fetch or globals()["fetch_boc_noon"]
@@ -692,9 +690,16 @@ def refresh_boc_noon(cache: dict, currency: str, start: str, end: str,
     for a, b in _missing_ranges(_coverage(cache, key), lo, hi):
         try:
             got = fetch(currency, a, b)
+            if not got and _days(a, b) < MAX_FILL_DAYS and a > NOON_START:
+                # A few days with no rate: a weekend or a holiday (a new window
+                # begins with one), or no answer. Asked from a week earlier, the
+                # Bank's rates of the days before them tell: that is the whole
+                # answer, and those days' rate is the last one before them.
+                a = max(NOON_START, _shift(a, -MAX_FILL_DAYS))
+                got = fetch(currency, a, b)
         except Exception as exc:          # network, HTTP error, bad JSON
-            errors.append(f"Bank of Canada noon {currency}CAD {a}..{b}: "
-                          f"{exc}")
+            errors.append(NoonProblem(
+                f"Bank of Canada noon {currency}CAD {a}..{b}: {exc}"))
             continue
         if not got:
             continue                      # nothing to cache; asked again
@@ -707,9 +712,10 @@ def refresh_boc_noon(cache: dict, currency: str, start: str, end: str,
         last = max(got)
         if _days(last, b) > MAX_FILL_DAYS:
             _add_coverage(cache, key, a, last)
-            errors.append(f"Bank of Canada noon {currency}CAD {a}..{b}: "
-                          f"the answer stops at {last} (cut off?) — "
-                          f"the rest is asked again on the next run")
+            errors.append(NoonProblem(
+                f"Bank of Canada noon {currency}CAD {a}..{b}: "
+                f"the answer stops at {last} (cut off?) — "
+                f"the rest is asked again on the next run"))
             continue
         _add_coverage(cache, key, a, b)
     return errors
@@ -903,6 +909,8 @@ def summarize(rows: List[Tuple[str, str, str]]) -> str:
                         f"{counts['boc-noon']}")
     if counts.get("yahoo"):
         parts[-1] += f" ({span['yahoo'][0]}..{span['yahoo'][1]})"
+    if (stand := sum(n for s, n in counts.items() if s.endswith(FOR_NOON))):
+        parts.append(f"another rate, the Bank's noon rate missing, for {stand}")
     return ", ".join(parts)
 
 
@@ -1210,7 +1218,9 @@ def main(argv=None):
             emit_line(f"{PROG}: warning: {e}")
             continue
         emit_line(f"{PROG}: warning: download failed — {e}; dates it would "
-              f"have covered have no rate this run.")
+                  "have covered "
+                  + ("take another rate this run." if isinstance(e, NoonProblem)
+                     else "have no rate this run."))
     emit_line(f"{PROG}: note: FX {from_curr}→{to_curr}: "
               f"{summarize([r[:3] for r in rows])}")
     return EXIT_OK

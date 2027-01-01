@@ -22,7 +22,8 @@ from taxjson.cli.books_checks import (
     _artifact_year_mismatch, _rebuild_first, _refuse_books_older_than_inputs,
     _refuse_other_country_books, _warn_run_state, note_books,
 )
-from taxjson.cli.common import _accounts_skipped_for_no_inputs, _box18_split, _child_error
+from taxjson.cli.common import (
+    _accounts_skipped_for_no_inputs, _box18_split, _child_error, _CHILD_ERROR_LINE)
 from taxjson.pipeline import run_state
 from taxjson.pipeline.config import _country, load_config
 from taxjson.pipeline.dispatch import Captured
@@ -63,6 +64,21 @@ class CarryBack(NamedTuple):
     # [carryover] carried_back entries hold only with a gain or loss the nets
     # don't have (lib/carry_back `not_in_nets`; backlog TJ-4886).
     not_in_nets: Optional[List[Dict[str, Any]]] = None
+    # {claimed year: who met how much of its claim by the end of the year}, losses
+    # from before the books too: what the lock tells the later years (TJ-6557).
+    claims_met: Optional[Dict[str, Any]] = None
+    # What to say of a claim with more than it had at the year's close, read as its
+    # own T1A (lib/carry_back `grown_texts`).
+    grown: Optional[List[str]] = None
+    # What to say of a claim read as its own return's, none of it this year's T1A
+    # (lib/carry_back `whole_text`; TJ-6612).
+    whole: str = ""
+    # What to say of a year with no sale and no lock here, read as sending no T1A to a
+    # claim this year's loss meets (lib/carry_back `empty_text`; TJ-6611).
+    empty: str = ""
+    # What to say of an `earlier` amount taken from the year's own lock, where the entries
+    # have none of it now (lib/carry_back `earlier_kept_text`; TJ-6611).
+    from_lock: str = ""
 
 
 def _ledger_amount(row: Dict[str, Any], key: str) -> float:
@@ -165,8 +181,11 @@ def _ledger_doc(root: Path, *, filed_net: Optional[float] = None,
             if (res.stderr or "").strip() else (
                 f"`tjs carryover --json` exited {res.returncode} with no "
                 f"error output")
-        # One line: every reader puts it in a sentence (backlog TJ-1444).
-        raise LedgerUnavailable(why if len(why) <= 240 else
+        # One line: every reader puts it in a sentence (backlog TJ-1444). A
+        # refusal of the ledger's own is whole: the entry to change comes first
+        # in it (TJ-6581).
+        said = any(_CHILD_ERROR_LINE.match(x) for x in (res.stderr or "").splitlines())
+        raise LedgerUnavailable(why if said or len(why) <= 240 else
                                 f"... {why[-236:]}")
     doc = res.documents[0] if len(res.documents) == 1 and not res.stdout.strip() else None
     rows = doc.get("rows") if isinstance(doc, dict) else None
@@ -242,7 +261,8 @@ def _carry_back(root: Path, year: int, created: float = 0.0,
     met a claim (lib/carry_back `cant_tell`) or which claimed years an earlier
     carry-back went to (`split_cant_tell`): the split would rest on a guess
     (backlog TJ-1574, TJ-4882)."""
-    from taxjson.lib.carry_back import cant_tell_text, not_in_nets, split_left_out
+    from taxjson.lib.carry_back import (cant_tell_text, claims_met_read, earlier_kept_text, empty_text,
+                                        grown_texts, not_in_nets, split_left_out, whole_text)
     if not year:
         return CarryBack()
     # `opening`: the balance the caller's estimate took in, `typed` when the
@@ -265,7 +285,8 @@ def _carry_back(root: Path, year: int, created: float = 0.0,
             f"`tjs carryover --json` has no row for {year}, a year with a loss"
             + ("" if created > 0.005 else " carried in or left to carry"))
     try:
-        why, off = cant_tell_text(doc), not_in_nets(doc)
+        why, off, grown = cant_tell_text(doc), not_in_nets(doc), grown_texts(doc)
+        whole, empty, older = whole_text(doc), empty_text(doc), earlier_kept_text(doc)
     except ValueError as e:
         raise LedgerUnavailable(str(e)) from None
     if why:
@@ -279,16 +300,33 @@ def _carry_back(root: Path, year: int, created: float = 0.0,
     for x in rows:
         for t, a in _carried_back_to(x).items():
             to[str(t)] = M.shown(to.get(str(t), 0.0) + a, 2)
+    met = doc.get("claims_met")
+    try:
+        claims_met_read(met or {}, year)
+    except ValueError as e:
+        raise LedgerUnavailable(f"`tjs carryover --json`: {e}") from None
     said = [x.get("carried_back_to_said") or x.get("carried_back_split") for x in rows]
     stated_to = {str(x["year"]): {str(t): a for t, a in _carried_back_to(x).items()}
                  for x in doc["rows"]
                  if x["year"] < year and x.get("carried_back_to_said")
                  and x.get("carried_back_to_in_lock") != x["year"]}
+    # Those the year's own lock keeps, whatever the rows show of them: a close on the same
+    # lines lost them, and the next one could not tell a changed entry (TJ-6611).
+    kept = doc.get("carry_back_kept") or {}
+    if not isinstance(kept, dict):
+        raise LedgerUnavailable(f"`tjs carryover --json` gave carry_back_kept {kept!r}")
+    for y, v in kept.items():
+        by = _carried_back_to({"year": y, "carried_back_to": v}) if isinstance(v, dict) else None
+        stated[y] = (M.shown(sum(by.values()), 2) if by is not None
+                     else _ledger_amount({"year": y, "kept": v}, "kept"))
+        if by is not None:
+            stated_to[y] = {str(t): a for t, a in by.items()}
     return CarryBack(sum(_ledger_amount(x, "carried_back") for x in rows),
                      split_left_out(doc, year), stated=stated or None,
                      not_in_nets=off or None, to=to or None,
                      to_split=next((s for s in said if s), None),
-                     stated_to=stated_to or None)
+                     stated_to=stated_to or None, claims_met=met or None,
+                     grown=grown or None, whole=whole, empty=empty, from_lock=older)
 
 
 def _stale_opening(root: Path, source: Any) -> Optional[str]:
@@ -298,24 +336,65 @@ def _stale_opening(root: Path, source: Any) -> Optional[str]:
     since (`tjs close-year --force`), so its closing is built on a balance that
     record no longer carries. None when the figure is typed in, the lock names
     no record, or the record still carries what the lock opened with (backlog
-    TJ-4883; `tjs carryover` warns of the same lock, TJ-1587)."""
+    TJ-4883; `tjs carryover` warns of the same lock, TJ-1587). Each record
+    behind that lock is read too: with 2022 closed again and 2023 not, 2024's
+    lock agrees with 2023's and all three are wrong. The oldest is named, the
+    first to close again (backlog TJ-6560)."""
     from taxjson.bin import taxjson_carryover as _co
     from taxjson.lib import filed_locks
+    from taxjson.lib.carry_back import years_text
     rec = filed_locks.record_of_label(root / "filed" / "lock.json", source)
-    if rec is None:
+    found: Optional[Tuple[Tuple[int, Path], Dict[str, Any]]] = None
+    chain: Dict[Path, int] = {}
+    while rec is not None and rec[1] not in chain:
+        chain[rec[1]] = rec[0]
+        try:
+            stale = _co.lock_figure(rec[1], "canada").get("opening_stale")
+            label = filed_locks.load_lock_json(rec[1])[
+                "carryforwards"]["net_capital_loss"].get("opening_source")
+        except (_co.LockUnreadable, OSError, ValueError, TypeError, KeyError,
+                AttributeError):
+            break
+        found = (rec, stale) if stale else found
+        rec = filed_locks.record_of_label(rec[1], label)
+    if found is None:
         return None
-    try:
-        stale = _co.lock_figure(rec[1], "canada").get("opening_stale")
-    except _co.LockUnreadable:
-        return None
-    if not stale:
-        return None
+    rec, stale = found
+    after = sorted(y for y in chain.values() if y > rec[0])
     return (f"{rec[0]}'s close-year lock opened with "
             f"{M.shown(stale['opening'], 2):,.2f}, but the record it took that "
             f"from now carries {M.shown(stale['record_now'], 2):,.2f}: {rec[0]} "
             f"was not closed again after that record changed. Close {rec[0]} "
             f"again first (`tjs close-year --force` in {rec[0]}'s project), "
-            f"then come back to this year")
+            + (f"then {years_text(after)}, " if after else "")
+            + "then come back to this year")
+
+
+def _lock_gap(root: Path, year: Any, source: Any, asks: bool = False
+              ) -> Tuple[Optional[str], Optional[str]]:
+    """(why the net capital loss a Canadian estimate took in can't be carried or locked,
+    what to say of it otherwise) where the lock it came from (`source`, as
+    `_stale_opening`'s) is older than last year's. The years between have none: by their
+    rows or claims here one can have used that balance or added to it, and the opening
+    holds nothing of it (lib/carry_back `opening_gap`; backlog TJ-6610). With nothing of
+    them here the balance is used, and said (`opening_note`; not of a year the person
+    answered for). `asks`: the caller asks the ledger's own
+    question next (`_carry_back`), so an open one comes first: its answer can be that a
+    year between carried its whole loss back, and then the opening stands."""
+    from taxjson.lib import filed_locks
+    from taxjson.lib.carry_back import cant_tell_text, opening_gap_text, opening_note
+    rec = filed_locks.record_of_label(root / "filed" / "lock.json", source)
+    if rec is None or year is None or rec[0] >= int(year) - 1:
+        return None, None
+    try:
+        doc = _ledger_doc(root, on_books=True)
+        why = opening_gap_text(doc)
+        if why and asks and cant_tell_text(doc):
+            return None, None
+        return why or None, opening_note(doc, rec[0], int(year)) or None
+    except (LedgerUnavailable, ValueError) as e:
+        return (f"the year opens on {rec[0]}'s lock, and what the years since did to that "
+                f"balance could not be checked: {e}"), None
 
 
 def _claims_back(cfg: Dict[str, Any], year: Any) -> bool:
@@ -528,12 +607,14 @@ def _carryover_filing_flags(root: Path, cfg: Dict[str, Any], settings: Settings,
         argv += ["--claimed-year", f"{_y}={_amt!r}"]
     if _country(settings) == "canada":
         # A total, or by the year it went to (YEAR:TARGET=AMOUNT; TJ-4882).
-        from taxjson.lib.project_tables import carried_back_entries
+        from taxjson.lib.project_tables import carried_back_entries, earlier_losses
         _backs, _to, _ = carried_back_entries(cfg)
         for _y, _amt in sorted(_backs.items()):
             argv += [a for _t, _a in sorted(_to.get(_y, {}).items())
                      for a in ("--carried-back-year", f"{_y}:{_t}={_a!r}")] or [
                 "--carried-back-year", f"{_y}={_amt!r}"]
+        for _y, _amt in sorted(earlier_losses(cfg)[0].items()):
+            argv += ["--carried-back-year", f"earlier:{_y}={_amt!r}"]
     argv.append("--claims-in-project")      # the notes name the toml
     # Each filed-year lock — this project's filed/<year>.json and the
     # prior_year_record lock of the per-year layout (A2-0338, A2-0121):

@@ -42,6 +42,7 @@ from taxjson.lib.brokerages.base import (BaseBrokerage, BrokerageParseError,
                                          shown_name, source_identity,
                                          source_key, unique_shown_names)
 from taxjson.lib.country import country_arg
+from taxjson.lib.brokerages._crypto_common import instant_text, order_across_exports
 from taxjson.lib.brokerages.schema import ATTENTION_TAG as SCHEMA_ATTENTION_TAG
 from taxjson.lib.brokerages.schema import validate_transactions
 from taxjson.lib.brokerages.detect import same_broker_siblings
@@ -65,7 +66,28 @@ _EVIDENCE_KEYS = frozenset({'qty', 'book_value', 'broker_account',
                             'fee_qty', 'fee_currency'})
 
 
-def _sources_meta(source_accounts: dict, source_brokers: dict,
+def _source_listings(rows, row_lines, brokerage_id: str) -> dict:
+    """metadata.source_listings: per input file, how it lists its rows
+    (lib/download_order `listing_of`), for the order of a day two of an
+    account's downloads hold (backlog TJ-6290). {} for one file. IB lists
+    each security oldest first, and its parser turns no export round."""
+    from taxjson.lib.download_order import OLDEST, Listing, listing_of
+    timed = brokerage_id in ('coinbase', 'kraken')
+    files: dict = {}
+    for t, line in zip(rows, row_lines):
+        files.setdefault(source_identity(t.source, t.source_key), []).append(
+            (t.date, t.time if timed else '', t.symbol, line, t.action == 'BUYSELL'))
+    if len(files) < 2:
+        return {}
+    said = {f: (Listing(OLDEST, grouped=True) if brokerage_id == 'ib' else
+                listing_of(listed, grouped=brokerage_id == 'webull'))
+            for f, listed in files.items()}
+    return {f: {"way": x.way, "unshown": sorted(x.unshown), **({"grouped": True} if x.grouped
+                                                               else {})}
+            for f, x in said.items() if x is not None}
+
+
+def _sources_meta(source_accounts: dict, source_brokers: dict, source_listings: dict,
                   parsed_files) -> dict:
     """The output's metadata entries of where its rows came from, each
     only when it has something: the broker accounts per file, a generic
@@ -78,6 +100,8 @@ def _sources_meta(source_accounts: dict, source_brokers: dict,
                if source_accounts else {}),
             **({"source_brokers": source_brokers}
                if source_brokers else {}),
+            **({"source_listings": source_listings}
+               if source_listings else {}),
             **spellings_meta((Path(p).name, x.symbol_spellings)
                              for p, x, _t in parsed_files)}
 
@@ -624,7 +648,10 @@ def main():
             row_lines.append(_row_line)
             given_ids.append(bool(str(t.get('id') or '').strip()))
             row_instants.append(extractor.instant_of_line.get(_row_line))
+            # For the sort, where another broker's rows join these (TJ-1270).
+            normalized[-1].instant = instant_text(row_instants[-1])
 
+    source_listings = _source_listings(normalized, row_lines, brokerage_id)
     normalized, multipliers, row_lines = _brokerage_order(parsed_files, normalized, row_instants,
                                                           multipliers, row_lines, given_ids,
                                                           kept_aside_per_file, kept_aside_sources)
@@ -634,7 +661,7 @@ def main():
 
     _write_split_evidence(args, evidence_rows)
     _brokerage_write(normalized, source_label, input_paths, source_accounts, source_brokers,
-                     parsed_files, args, kept_aside_per_file, brokerage_id, override_renamed,
+                     source_listings, parsed_files, args, kept_aside_per_file, brokerage_id, override_renamed,
                      override_kept)
 
 
@@ -1090,16 +1117,17 @@ def _brokerage_account_pass(shared_context: Any, extractor_class: Any, parsed_fi
     # or cash in lieu whose row sits in ANOTHER of the account's
     # statements is applied there, and an overlapping statement that
     # holds the unadjusted original gets the same adjustment, so dedup
-    # keeps one row (audit S059-04, A2-0023 / A2-0024 / A2-0088).
-    if shared_context is not None:
-        try:
-            extractor_class.reconcile_files(parsed_files)
-        except BrokerageParseError as e:
-            # A refusal of the pass across statements (one income row two
-            # statements put on two listings, backlog TJ-5011): the
-            # parse's refusal, not a traceback.
-            emit_line(f"taxjson-brokerage: error: {_refusal(e)}")
-            sys.exit(EXIT_FAILURE)
+    # keeps one row (audit S059-04, A2-0023 / A2-0024 / A2-0088). Coinbase:
+    # a row with no ID and its copy in another export get one id (TJ-6376).
+    # Nothing for a parser with no such pass (BaseBrokerage).
+    try:
+        extractor_class.reconcile_files(parsed_files)
+    except BrokerageParseError as e:
+        # A refusal of the pass across statements (one income row two
+        # statements put on two listings, backlog TJ-5011): the
+        # parse's refusal, not a traceback.
+        emit_line(f"taxjson-brokerage: error: {_refusal(e)}")
+        sys.exit(EXIT_FAILURE)
 
     # An option trade on its expiry day is clamped to the expiry by each
     # parser — but only against the expiry rows of ITS file. The expiry
@@ -1141,7 +1169,6 @@ def _brokerage_order(parsed_files: list[Any], normalized: list[Any], row_instant
     then an id restated with other content refused."""
     # Rows of one second from two exports, by their instants (TJ-1227).
     if len(parsed_files) > 1:
-        from taxjson.lib.brokerages._crypto_common import order_across_exports
         _order = order_across_exports(normalized, row_instants)
         normalized = [normalized[i] for i in _order]
         multipliers = [multipliers[i] for i in _order]
@@ -1213,7 +1240,7 @@ def _brokerage_findings(override_raw: dict[Any, Any], overrides: list[Any],
 
 def _brokerage_write(normalized: list[Any], source_label: str, input_paths: list[Path],
                      source_accounts: dict[Any, Any], source_brokers: dict[Any, Any],
-                     parsed_files: list[Any], args: argparse.Namespace,
+                     source_listings: dict[str, Any], parsed_files: list[Any], args: argparse.Namespace,
                      kept_aside_per_file: list[Any], brokerage_id: str,
                      override_renamed: dict[Any, Any], override_kept: set[Any]) -> None:
     """taxjson-brokerage: the output: the transfer sidecar, the cash events
@@ -1225,7 +1252,7 @@ def _brokerage_write(normalized: list[Any], source_label: str, input_paths: list
             "format_version": "1.0",
             "source_brokerage": source_label,
             "input_files": [str(p) for p in input_paths],
-            **_sources_meta(source_accounts, source_brokers, parsed_files),
+            **_sources_meta(source_accounts, source_brokers, source_listings, parsed_files),
         }
     }
     if args.transfers_out and not args.transfers:

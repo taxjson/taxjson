@@ -126,7 +126,7 @@ class TestTheNextSteps(unittest.TestCase):
         import io
         from unittest import mock
         from taxjson.cli.setup import cmd_init
-        for details, said in ((False, "and, for a crypto account, [settings] local_timezone."),
+        for details, said in ((False, "and currencies, and local_timezone for crypto."),
                               (True, "and, if you keep a crypto account, [settings] "
                                      "local_timezone (your IANA zone")):
             with self.subTest(details=details):

@@ -334,7 +334,10 @@ class TestCrossFileDedupEndToEnd(unittest.TestCase):
             self.addCleanup(shutil.rmtree, root, True)
 
     def test_identical_line_in_two_tt_files_books_both(self):
-        out, _ = self._check({"m1.tt": _TTF + _TTS, "m2.tt": _TTF}, 200.0)
+        # (m2.tt has a line of its own: a file that only repeats m1.tt is
+        # refused, test_a_tt_file_that_only_repeats_another.py, TJ-6282)
+        out, _ = self._check({"m1.tt": _TTF + _TTS,
+                              "m2.tt": _TTF + "INTEREST 2025-07-02 09:30:00 CAD 1.00\n"}, 200.0)
         self.assertIn("ATTENTION: dedup: m1.tt and m2.tt", out)
 
     def test_two_ib_statements_of_different_accounts_book_both(self):
@@ -369,7 +372,8 @@ class TestCrossFileDedupEndToEnd(unittest.TestCase):
         identical commissions in two .tt files are two trades."""
         ttf = "BUYSELL  2025-03-04  09:30:00  XYZ.TO  100  CAD  10.00  1004.95  4.95\n"
         tts = "BUYSELL  2025-06-03  09:30:00  XYZ.TO  -200  CAD  11.00  2195.05  4.95\n"
-        root, r, g = _run_project({"m1.tt": ttf + tts, "m2.tt": ttf})
+        root, r, g = _run_project({"m1.tt": ttf + tts,
+                                   "m2.tt": ttf + "INTEREST 2025-07-02 09:30:00 CAD 1.00\n"})
         import shutil
         self.addCleanup(shutil.rmtree, root, True)
         self.assertEqual(r.returncode, 0, r.stderr)

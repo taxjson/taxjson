@@ -13,7 +13,9 @@ not hold its bytes (TJ-6184).
 Shared from: test_partition_foundation, test_partition_commands, test_form_export,
 test_schedule3_lines, test_ui_findings_minimal_repros, test_cross_tool_flow_consistency,
 test_other_year_banner, test_form_export_footing, test_lock_read_checks,
-test_deleted_lock_dividend_on_a_short_and_blend_messages
+test_deleted_lock_dividend_on_a_short_and_blend_messages,
+test_gains_cra_one_row_per_sale, test_assigned_call_sale_shows_the_premium_gross,
+test_fx_cash_missing_native_file, test_unapplied_adjustment_advisories, rbc_assumed_withholding
 """
 import json
 import shutil
@@ -86,6 +88,20 @@ def rates_converted_at(root, text: str) -> None:
         if "work/to_base.csv" in (doc.get("inputs") or {}):
             doc["inputs"]["work/to_base.csv"] = digest
             rec.write_text(json.dumps(doc))
+
+
+def left_by_the_run(*paths) -> None:
+    """Record each file of work/ in `paths` as the last run would have left
+    it as it is now: its record holds its bytes, or is gone with a file that
+    is. For a test that edits or removes one on purpose, to reach what a
+    command does with such books (an older taxjson's, a damaged value): one
+    its record does not describe is refused first as replaced (TJ-6075)."""
+    from taxjson.lib import records
+    for path in map(Path, paths):
+        if not path.exists():
+            records.record_path(path).unlink(missing_ok=True)
+        elif records.read_record(path) is not None:
+            records.set_record_field(path, "out", records.sha256_file(path))
 
 
 def list_books(root, names=()) -> None:

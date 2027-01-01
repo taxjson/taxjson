@@ -18,6 +18,7 @@ from pathlib import Path
 
 import _hermetic
 import _paths
+from _support.filing_run_record import left_by_the_run
 from _support.rbc_rows import HDR, row
 from taxjson.lib.dispatch import python_module_argv
 
@@ -154,8 +155,8 @@ def tool(module, *args, cwd):
 def set_mark(path, actions, value):
     """Rewrite in place the `withholding_basis` of `path`'s marked rows
     whose action is one of `actions` to `value` (JSON text: '"guessed"',
-    '""', 'null'), the file's modification time kept (as a copy that
-    keeps times leaves it), so the books' run-state check still reads it
+    '""', 'null'), the file's modification time kept and its record's
+    hash, where it has one, that of the new bytes (`left_by_the_run`), so the books' run-state check still reads it
     as the run's and the reader meets the value. Returns the count."""
     path = Path(path)
     st = path.stat()
@@ -171,4 +172,5 @@ def set_mark(path, actions, value):
             n += 1
     path.write_text(text, encoding="utf-8")
     os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+    left_by_the_run(path)
     return n

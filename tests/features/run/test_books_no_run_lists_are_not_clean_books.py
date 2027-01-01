@@ -768,11 +768,17 @@ class TestAGainsFileWithNoAccountName(_Project):
     def test_read_by_none(self):
         self.add_second()
         self.run_ok()
-        saved = (self.root / "work" / "margin_gains.json").read_bytes()
+        gains = self.root / "work" / "margin_gains.json"
+        saved, time = gains.read_bytes(), gains.stat().st_mtime
         self.aside("inputs/margin/trades.tt")
         self.edit_toml(lambda t: t.replace(MARGIN + "crypto = true\n", ""))
         self.run_ok()
-        (self.root / "work" / "_gains.json").write_bytes(saved)
+        # With its own file time, as in TestAnAccountTakenOut.put_back: by the
+        # clock, a put-back more than a second after the run (a loaded
+        # machine) makes the other account's wash file stale (backlog TJ-6401).
+        put = self.root / "work" / "_gains.json"
+        put.write_bytes(saved)
+        os.utime(put, (time, time))
         self.assertEqual(self.figures(), (5.0, 5.0))
         code, out, err = inproc(self.root, "gains-base", "--json")
         self.assertEqual(code, 0, err[-1000:])

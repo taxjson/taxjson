@@ -259,7 +259,7 @@ def coerce_transaction_row(t, i: int, ctx_prefix: str) -> TaxTransaction:
     # — none of them caught by the tools' ValueError handlers.
     for _fld in ('quantity', 'price', 'proceeds', 'commission', 'fee',
                  'net_amount', 'gross_amount', 'multiplier', 'withholding_rate',
-                 'market_value', 'delivered_cost', 'corp_parent_qty'):
+                 'market_value', 'delivered_cost', 'corp_parent_qty', 'trade_rate'):
         if _fld not in clean_t or (_fld == 'withholding_rate' and clean_t[_fld] is None):
             continue  # a null withholding_rate is no rate, its default (TJ-6176)
         _v = clean_t[_fld]
@@ -289,7 +289,7 @@ def coerce_transaction_row(t, i: int, ctx_prefix: str) -> TaxTransaction:
                  'cash_leg', 'withholding_symbol', 'withholding_line', 'withholding_reverses',
                  'no_share_count', 'contract_size_basis', 'withholding_basis',
                  'lot_date', 'opening_cut_legs', 'journal_pair', 'isin',
-                 'event_source', 'listing_currency', 'settle_native',
+                 'event_source', 'listing_currency', 'settle_native', 'instant',
                  'commission_refunds', 'trade_currency', 'swap_fee', 'security_type'):
         if _fld not in clean_t:
             continue

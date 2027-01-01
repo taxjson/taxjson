@@ -117,6 +117,7 @@ FILED_CHECK = "filed_check.state"                # lib/project_layout FILED_CHEC
 # last, with the records' folder (`remove`), so that a clean stopped part-way
 # over such a run's books leaves it, and the views still say so.
 RUN_STARTED = ".run_started"                     # lib/fingerprint_record RUN_STARTED_FILE
+FILES_WRITTEN = _R.LIST_FILE                     # what taxjson wrote there (TJ-6240)
 # Removed before anything else but the .sum files, in every project
 # (`remove`): the record the filing commands read the books' freshness
 # from, and the verdicts that would outlive the books (the checklist's,
@@ -164,7 +165,7 @@ BY_NAME_OUTPUTS = ("sheltered_base.json",)      # pipeline/stage_table "sheltere
 # blend's (each with its owner; the feature test pins them).
 WORK_FILES = frozenset((
     *(n for o in WORK_OUTPUTS + BY_NAME_OUTPUTS for n in _row(o)),
-    FINGERPRINT, CHECKLIST_RESULTS, FILED_CHECK, RUN_STARTED,
+    FINGERPRINT, CHECKLIST_RESULTS, FILED_CHECK, RUN_STARTED, FILES_WRITTEN,
     ".inputs_fingerprint.set_aside.json",       # lib/fingerprint_record SET_ASIDE_FILE
     ".to_base.start",                           # pipeline/stages RATES_START_STAMP
     ".to_base.asked",                           # pipeline/inputs RATES_ASKED_STAMP
@@ -1187,11 +1188,24 @@ _STAGING_WHY = ("a folder a `tjs run` that stopped while it copied the reports l
                 "delete it if it is not yours")
 
 
-def _plan_compare(p: Path, base: Path, f: Folder, plan: Plan) -> bool:
+def _partial_problem(p: Path, k: Known) -> Optional[str]:
+    """Why work/compare/.partial-run is not the mark `tjs run --account`
+    keeps there (lib/compare `rotate_previous`: the accounts it rebuilt, a
+    line each, sorted), None when it is: its lines each an account the
+    project knows (TJ-6242)."""
+    got = _R.read_regular(p, keep=True)
+    lines = (got.data or b"").decode("utf-8", errors="replace").splitlines()
+    if got.status == _R.OK and lines and lines == sorted(set(lines)) and set(lines) <= k.accounts:
+        return None
+    return _UNPROVEN[_R.LINK] if got.status == _R.LINK else (
+        "not the list of accounts `tjs run --account` keeps there")
+
+
+def _plan_compare(p: Path, base: Path, f: Folder, plan: Plan, k: Known) -> bool:
     """work/compare/: the run's own entries go (a folder of them holding a
     .tt stays; its copy of the reports before, `prev`, only as it made it:
-    `_prev_problems`; a staging folder a stopped copy left stays, said),
-    the snapshots stay; True when one stays."""
+    `_prev_problems`, `_partial_problem`; a staging folder a stopped copy
+    left stays, said), the snapshots stay; True when one stays."""
     stays = False
     for n, d in _entries(p):
         if _compare_kept(n):
@@ -1206,6 +1220,8 @@ def _plan_compare(p: Path, base: Path, f: Folder, plan: Plan) -> bool:
             stays = True
         elif n == COMPARE_RUN[0] and _prev_problems(p / n, base):
             plan.refused += _prev_problems(p / n, base)
+        elif n == COMPARE_RUN[1] and _partial_problem(p / n, k):
+            plan.refused.append((_shown(p / n, base, d), str(_partial_problem(p / n, k))))
         else:
             f.remove.append(_entry(p / n, d))
     if not stays:
@@ -1227,7 +1243,7 @@ def _plan_work(root: Path, base: Path, plan: Plan, k: Known,
         if name == RUN_LOCK:
             continue
         if name == COMPARE and is_dir:
-            stays = _plan_compare(p, base, f, plan) or stays
+            stays = _plan_compare(p, base, f, plan, k) or stays
             continue
         if name == DEPS:
             if is_dir:
@@ -1247,8 +1263,10 @@ def _plan_work(root: Path, base: Path, plan: Plan, k: Known,
                 (name in k.outputs and not (is_dir and name in FILE_ONLY_OUTPUTS))
                 or (not is_dir and work_ours(name, False, k))):
             # Every file it removes, only as taxjson wrote it (TJ-6186)
-            unproven = _unproven(p, completed=name in COMPLETED_OUTPUTS,
-                                 by=_WRITTEN_BY.get(name))
+            unproven = (_unproven(p, completed=name in COMPLETED_OUTPUTS,
+                                  by=_WRITTEN_BY.get(name)) if name != FILES_WRITTEN
+                        else None if _R.files_written(work) is not None
+                        else "not the list `tjs run` keeps there of the files it wrote")
             if unproven:
                 plan.refused.append((_shown(p, base, is_dir), unproven))
                 continue
@@ -1258,7 +1276,7 @@ def _plan_work(root: Path, base: Path, plan: Plan, k: Known,
         elif not work_ours(name, is_dir, k):
             plan.foreign.append(_shown(p, base, is_dir))
             stays = True
-        elif name == RUN_STARTED:
+        elif name in (RUN_STARTED, FILES_WRITTEN):
             f.last.append(_entry(p, is_dir))
         elif name in FIRST:
             f.first.append(_entry(p, is_dir))
@@ -1523,15 +1541,24 @@ def _unlock(lock: Path) -> None:
         os.unlink(lock)
 
 
+def _saved_since(f: Folder, e: Tuple[Path, int, bool], phase: str) -> bool:
+    """The file `e` of work/ or reports/ is no longer as taxjson wrote it
+    (`_unproven`), which it was as the plan was made: saved since, yours
+    (TJ-6189). Not asked of the last phase (the records are going)."""
+    return (phase != "last" and not e[2] and e[0].parent == f.path and not f.export
+            and _unproven(e[0]) is not None)
+
+
 def _remove_phase(pl: Plan, f: Folder, phase: str) -> None:
     """The entries of `f`'s `phase` removed (`_remove`); one left alone,
-    a folder made where a file was planned, is named with what taxjson did
-    not write, no longer counted, and its folder stays."""
+    a folder made where a file was planned or a file saved since the plan
+    read it (`_saved_since`), is named with what taxjson did not write, no
+    longer counted, and its folder stays."""
     entries = getattr(f, phase)
     for e in list(entries):
-        if not _remove(e[0], e[2]):
+        if _saved_since(f, e, phase) or not _remove(e[0], e[2]):
             entries.remove(e)
-            pl.foreign.append(_shown(e[0], pl.base, folder=True))
+            pl.foreign.append(_shown(e[0], pl.base, folder=_is_dir(_lstat(e[0]))))
             f.rmdir = False
 
 

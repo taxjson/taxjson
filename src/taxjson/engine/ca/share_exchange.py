@@ -9,10 +9,15 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, AbstractSet, Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from taxjson.lib.corporate_timeline import (
-    DELIVERED_ELECTIONS, DELIVERED_MOMENTS, DELIVERED_RATIOS, SplitTimeline, delivered_election,
-    delivered_moment, delivered_ratio, event_sort_key, held_before_own_row)
+    DELIVERED_ELECTIONS, DELIVERED_MOMENTS, DELIVERED_RATIOS, Handovers, SplitTimeline,
+    delivered_election, delivered_moment, delivered_ratio, event_sort_key, held_before_own_row,
+    normalize_symbol_new)
+from taxjson.lib.stage_msg import emit_line
 from taxjson.rules.corporate import is_share_exchange
-from taxjson.engine.ca.run_helpers import _ca_ev_key, _ca_row_pool_key
+from taxjson.engine.rows import _iso_ordinal
+from taxjson.engine.ca.run_helpers import (
+    _ca_ev_key, _ca_row_pool_key, _futures_names, _sl_rename_chain,
+)
 
 if TYPE_CHECKING:
     from taxjson.engine.ca.holders import _CanadaIteration, _CanadaRun
@@ -21,6 +26,9 @@ if TYPE_CHECKING:
     from taxjson.model.transaction import TaxTransaction
 
 
+# A loss's window is 30 days after it (CA-SL-01); a few more for a rename whose
+# settle date is not its trade date.
+_NEAR_DAYS = 35
 _TAXABLE = '\x00taxable'
 
 
@@ -36,7 +44,8 @@ def exchange_for(row: TaxTransaction, account: Optional[str]) -> bool:
 
 def holder_timelines(all_txs: Iterable[TaxTransaction],
                      get_sort_date: Callable[[TaxTransaction], str],
-                     holders: AbstractSet[str]) -> Dict[str, SplitTimeline]:
+                     holders: AbstractSet[str],
+                     handovers: Handovers) -> Dict[str, SplitTimeline]:
     """{account: the events as it received them}, for each of `holders` (the
     registered and affiliated accounts; a taxable account's units are the
     pool's, `_sl_view`) whose own row of a booked event gave another ratio
@@ -69,7 +78,8 @@ def holder_timelines(all_txs: Iterable[TaxTransaction],
                 t = replace(t, quantity=ratio)
             view.append(t)
         if differs:
-            out[account] = SplitTimeline.from_transactions(view, date_of=get_sort_date)
+            out[account] = SplitTimeline.from_transactions(
+                view, date_of=get_sort_date, handovers=handovers)
     return out
 
 
@@ -106,10 +116,9 @@ def holder_renames(run: _CanadaRun, renames: _Renames, account: Optional[str]) -
         return renames
     memo = run._sl_idx.renames_of
     if account not in memo:
-        memo[account] = {
-            t.symbol: (_ca_ev_key(run, t), (t.symbol_new or '').strip())
-            for t in run.all_txs if t.action == 'SPLIT' and not exchange_for(t, account)
-            and (t.symbol_new or '').strip() not in ('', t.symbol)}
+        memo[account] = _sl_rename_chain(run, sorted(
+            (t for t in run.all_txs if t.action == 'SPLIT' and not exchange_for(t, account)),
+            key=lambda t: _ca_ev_key(run, t)))
     return memo[account]
 
 
@@ -123,6 +132,103 @@ def holder_row_class(timeline: SplitTimeline, all_txs: Iterable[TaxTransaction],
         return timeline.class_of_row
     return lambda t: (timeline.class_at(t.symbol, at_event[t.id]) if t.id in at_event
                       else timeline.class_of_row(t))
+
+
+def one_day_rows(books: List[List[TaxTransaction]], days: AbstractSet[str], two: bool
+                 ) -> Optional[List[List[TaxTransaction]]]:
+    """`books` with the renames of each of `days` in the order another reading applies
+    them, from the day's open (copies). `two`: a ticker is taken away before it is given,
+    two companies'; False: only one the books name on another day too, any other given
+    before it is taken away, one company's name of a moment. None: they have no such
+    order (two tickers swapped)."""
+    traded = {t.symbol for rows in books for t in rows if t.action != 'SPLIT'}
+    # {(book, place): (its day, its old ticker, its new one)}, each rename row's
+    renames = {(b, i): (str(t.date or '')[:10], t.symbol, normalize_symbol_new(t.symbol, t.symbol_new))
+               for b, rows in enumerate(books) for i, t in enumerate(rows)
+               if t.action == 'SPLIT' and normalize_symbol_new(t.symbol, t.symbol_new)}
+    out = [list(rows) for rows in books]
+    for day in days:
+        at = {k: (old, new) for k, (d, old, new) in renames.items() if d == day}
+        known = traded | {new for d, _old, new in renames.values() if two or d != day}
+        settle = min((books[b][i].date_settle or day for b, i in at), default=day)
+        rank: Dict[Tuple[str, str], int] = {}
+        left = sorted(set(at.values()))
+        while left:
+            # (a rename waits for one that takes its new ticker away, or gives it its old one)
+            free = [p for p in left if not any((q[0] == p[1] and p[1] in known) or (q[1] == p[0] and p[0] not in known)
+                                               for q in left if q != p)]
+            if not free:
+                return None
+            for p in free:
+                rank[p] = len(rank)
+            left = [p for p in left if p not in rank]
+        for (b, i), pair in at.items():
+            out[b][i] = replace(books[b][i], time=f'00:00:{min(rank[pair], 59):02d}', date_settle=settle)
+    return out
+
+
+def loss_reading(books: Any, run: _CanadaRun, days: AbstractSet[str]
+                 ) -> Dict[Any, Tuple[bool, Dict[Any, Any]]]:
+    """{disposition id: (a loss?, {its gain, its denied amount, the part lost for good and
+    each addition to a cost, by the ticker it joins and which of `days` it is after:
+    amount})} of a converged run's `books`. A ticker before its day and after it may be two
+    companies'."""
+    out: Dict[Any, Tuple[bool, Dict[Any, Any]]] = {}
+    for g in books.final_realized_gains:
+        rid = g['id' if 'id' in g else 'tx_id']
+        out[rid] = (g['gain'] < 0, {'gain': g['gain'], 'denied': g['disallowed'],
+                                    'for good': run.permanent_by_loss.get(rid, 0)})
+    for w in books.final_wash_sales:
+        said = out[w['loss_tx_id']][1] if w['loss_tx_id'] in out else {}
+        for a in w['adjusts']:
+            to = (a['symbol'], *(a['date'] >= d for d in sorted(days)))
+            said[to] = said.get(to, 0) + a['amount']
+    return out
+
+
+def one_day_losses(run: _CanadaRun, books: Any) -> Dict[Tuple[str, str, str, str], List[Dict[str, Any]]]:
+    """{a day's rename the rows leave open (`Handovers.unsure`): the dispositions of its
+    names settled after it or no more than a window before it, by date}."""
+    out: Dict[Tuple[str, str, str, str], List[Dict[str, Any]]] = {}
+    for h in run.split_timeline.handovers.unsure:
+        first = _iso_ordinal(h[1]) - _NEAR_DAYS
+        near = [g for g in books.final_realized_gains if run.alias_of(g['symbol']) == run.alias_of(h[0])
+                and _iso_ordinal(str(g.get('date_settle') or g['date'])[:10]) >= first]
+        if near:
+            out[h] = sorted(near, key=lambda g: str(g.get('date_settle') or g['date']))
+    return out
+
+
+def warn_one_day_renames(near: Dict[Tuple[str, str, str, str], List[Dict[str, Any]]],
+                         booked: Dict[Any, Tuple[bool, Dict[Any, Any]]],
+                         others: List[Dict[Any, Tuple[bool, Dict[Any, Any]]]]) -> None:
+    """One Warning for each day a ticker was renamed away and given to another name
+    where the rows leave open whether that is one company or two (`near`:
+    `one_day_losses`) and a loss turns on it: its figures (`loss_reading`) as `booked`,
+    one company's, and in one of the other readings (`others`; none could be walked: every
+    loss may turn on it) differ (CA-SL-01, CA-ACB-RENAME; backlog TJ-6410)."""
+    from taxjson.model import money as M
+
+    def turns(g: Dict[str, Any]) -> bool:
+        rid = g['id' if 'id' in g else 'tx_id']
+        lost, a = booked[rid]
+        return lost if not others else any(
+            (lost or lost2) and any(M.cents_apart(a.get(k, 0), b.get(k, 0)) > 1 for k in {*a, *b})
+            for lost2, b in (other.get(rid, (True, {})) for other in others))
+    for (sym, day, new, old), sold in near.items():
+        said = [g for g in sold if turns(g)]
+        if said:
+            g, n = said[0], len(said) - 1
+            word = 'loss' if g['gain'] < 0 else 'gain'
+            emit_line(
+                f"warning: ATTENTION: two renames: {g['symbol']} {word} settled "
+                f"{str(g.get('date_settle') or g['date'])[:10]} may be wrong ({sym})\n"
+                f"  On {day} {sym} was renamed {new} and {old} was renamed {sym}: one company renamed twice, or two "
+                f"companies. The rows do not say, and this {word}{f' (and {n} more)' if n else ''} turns on it: it is "
+                f"worked out as for one, the renames in the order listed.\n"
+                f"  Nothing you can write in the project settles which. Check the companies' notices of the change: if "
+                f"it is one, `tjs list` shows all its shares under {new}; if two, work the {word} out by hand (an "
+                f"ALLOWLOSS line keeps a loss denied wrongly) (CA-ACB-RENAME).")
 
 
 def given_ratios(row: TaxTransaction) -> List[float]:
@@ -337,6 +443,7 @@ captured at that transition, never by a second interpretation of the book.
 """
     before: Dict[RowId, float] = {}
     running: Dict[Tuple[str, str], float] = {}
+    short, _fut_key = _futures_names()
     scope = {t.account: ('sheltered' if t.id in run.sheltered_ids else 'affiliated')
              for t in run.all_txs
              if t.id in run.sheltered_ids or t.id in run.affiliated_ids}
@@ -363,6 +470,14 @@ captured at that transition, never by a second interpretation of the book.
                               row, h))
             later.sort(key=lambda x: x[0])
             for old in list(running):
+                if old[1] == row.symbol + short:
+                    # A marked short moves at the row's ratio, as its pool does
+                    # (router `split`): unscaled, the cover of a short a split
+                    # doubled read as shares bought past it (TJ-6495).
+                    at_new = (old[0], ((row.symbol_new or '').strip() or row.symbol) + short)
+                    owed = running.pop(old) * row.quantity
+                    running[at_new] = running.get(at_new, 0.0) + owed
+                    continue
                 if old[1] != row.symbol or old[0] in own:
                     continue
                 if (old[0] == _TAXABLE and row.id not in run.taxable_ids

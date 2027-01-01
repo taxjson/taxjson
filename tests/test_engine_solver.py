@@ -13,11 +13,22 @@ the fixed point itself (the fold's cut forced to 0 is the old loop: a whole-book
 walk from a fresh state every pass) on seeded fuzz books, with the trace and the
 cost timeline, and on a book whose restore lands between a written option's
 grant record and the assignment that retracts it (s.49(3)): the record a lot
-points at must stay the list's record across the restore."""
+points at must stay the list's record across the restore.
+
+What a checkpoint must hold (`TestEveryCheckpoint`, backlog TJ-6411, TJ-6416): the
+fold's own marks stand at 8, 16, 32 rows, so a state it forgets shows only in a
+book with a mark between two particular rows. There a pass resumes at every row in
+turn: of the hand-made books, and of generated ones (broker close codes through
+zero, written options on grant timing, splits, renames, moves). Each result is the
+whole-book walk's, and every field of the iteration a resumed pass starts with is
+the one the walk had there, but for the fields named as no part of the walk."""
 import contextlib
 import io
 import json
+import random
+import re
 import unittest
+from datetime import date, timedelta
 from unittest import mock
 
 import _engine
@@ -27,6 +38,7 @@ from taxjson.engine.premium_ledger import _AssignPremiumLedger
 from taxjson.engine.ca.fold import _WalkFold
 from taxjson.lib import option_symbols as OS
 from taxjson.lib import row_types as RT
+from taxjson.lib.opening import apply_opening_cutoff
 from taxjson.engine.ca.taxrules import CanadaTaxRules
 from taxjson.model.transaction import TaxTransaction
 from tax_rules import rule
@@ -454,6 +466,241 @@ class TestForwardDenialPass(unittest.TestCase):
                                  sorted(set(fixed[1].splitlines())))
                 resumed += max(starts) > 0
         self.assertGreater(resumed, 5)
+
+
+def _two_fill_order_book():
+    """TJ-6411: A's order coded C;O closes its 100 and sells 50 short, in two rows a
+    mark stands between; B holds 100 of the same shares; a later loss makes the
+    second pass, which resumes there."""
+    def b(sym, d, q, px, account='A', **kw):
+        return _T(action='BUYSELL', date=d, symbol=sym, quantity=q, price=px, net_amount=abs(q) * px,
+                  account=account, **kw)
+    return [b('ZYQ.TO', '2024-01-02', 100, 10.0, 'B'), b('ZYQ.TO', '2024-01-03', 100, 10.0),
+            b('ZLQ.TO', '2024-01-04', 100, 10.0),
+            *(b(f'ZF{i}.TO', '2024-01-05', 1, 10.0) for i in range(4)),
+            b('ZYQ.TO', '2024-03-01', -100, 12.0, open_close='C;O'),
+            b('ZYQ.TO', '2024-03-01', -50, 12.0, open_close='C;O'),
+            b('ZYQ.TO', '2024-04-01', 50, 11.0, open_close='C'),
+            b('ZLQ.TO', '2024-06-03', -100, 5.0), b('ZLQ.TO', '2024-06-10', 100, 5.0)], {}
+
+
+def _renamed_delivery_book():
+    """TJ-6416: two puts assigned on one day and one delivery of 100, which a rename
+    and an opening snapshot replaced; the first exercise claims it, a mark stands
+    before the second, and a later loss makes the second pass."""
+    puts = ('ZYQ250620P00050000.TO', 'ZYQ250620P00055000.TO')
+    rows = [_T(action='BUYSELL', date='2025-01-02', symbol='ZLQ.TO', quantity=100, price=10.0, net_amount=1000.0)]
+    rows += [_T(action='BUYSELL', date='2025-01-03', symbol=f'ZF{i}.TO', quantity=1, price=10.0, net_amount=10.0)
+             for i in range(4)]
+    rows += [_T(action='BUYSELL', date='2025-02-03', time=f'10:0{i}:00', symbol=o, quantity=-1, price=2.0,
+                net_amount=200.0) for i, o in enumerate(puts)]
+    rows += [_T(action='ASSIGN', date='2025-06-02', time=f'10:0{i * 5}:00', symbol=o, quantity=1, price=0.0,
+                net_amount=0.0) for i, o in enumerate(puts)]
+    rows += [
+        _T(action='ASSIGN', date='2025-06-02', time='10:06:00', symbol='ZYQ.TO', quantity=100, price=50.0,
+           net_amount=5000.0),
+        _T(action='SPLIT', date='2025-06-03', symbol='ZYQ.TO', symbol_new='ZXQ.TO', quantity=1.0),
+        _T(action='BUYSELL', type=RT.OPENING_TYPE, date='2025-06-04', time='00:00:00', symbol='ZXQ.TO',
+           quantity=100, price=48.0, net_amount=4800.0, lot_date='2025-06-02'),
+        _T(action='BUYSELL', date='2025-09-02', symbol='ZLQ.TO', quantity=-100, price=5.0, net_amount=500.0),
+        _T(action='BUYSELL', date='2025-09-05', symbol='ZLQ.TO', quantity=100, price=5.0, net_amount=500.0)]
+    return apply_opening_cutoff(rows, report=io.StringIO()), {}
+
+
+def _mixed_book(seed):
+    """A made-up book of what the walk keeps state for: two accounts and at times a
+    registered one; sales in one to three fills, some coded C or C;O and past zero;
+    a call or put written, split, and assigned in parts, on either timing; a split or
+    a rename of the shares, a move between the accounts, a return of capital; losses
+    bought back, so the solver makes another pass."""
+    rng = random.Random(seed)
+    base, rows, shel, held = date(2025, 1, 6), [], [], {}
+
+    def add(day, sym, q, px, account='A', action='BUYSELL', **kw):
+        kw.setdefault('net_amount', abs(q) * px)
+        d = (base + timedelta(days=day)).isoformat()
+        (shel if account == 'R' else rows).append(_T(
+            action=action, date=d, symbol=sym, quantity=q, price=px, account=account,
+            id=f'r{len(rows) + len(shel):03d}', **kw))
+
+    for name in ('ZYQ', 'ZXQ', 'ZWQ')[:rng.randint(1, 3)]:
+        sym, px, day, event = f'{name}.TO', rng.choice([8.0, 12.0, 20.0]), 0, rng.randint(20, 90)
+        for _ in range(rng.randint(5, 9)):
+            day += rng.choice([0, 1, 4, 11, 20])
+            if event and day >= event:
+                kind, event = rng.choice(['split', 'rename', 'move', 'roc', '']), 0
+                if kind in ('split', 'rename'):
+                    ratio, new = rng.choice([2.0, 0.5, 1.0]), f'{name}N.TO' if kind == 'rename' else ''
+                    add(day, sym, ratio, 0.0, action='SPLIT', symbol_new=new, time='00:00:01')
+                    held = {k: u * ratio if k[0] == name else u for k, u in held.items()}
+                    sym = new or sym
+                elif kind == 'move' and held.get((name, 'A'), 0) >= 2:
+                    u = held[name, 'A'] // 2
+                    for a, q in (('A', -u), ('B', u)):
+                        add(day, sym, q, 0.0, a, 'TRANSFER', type=RT.LOT_MOVE_TYPE, time='09:00:00',
+                            description=f'own-account move #{name}: A -> B')
+                        held[name, a] = held.get((name, a), 0) + q
+                elif kind == 'roc':
+                    add(day, sym, 0, 0.0, action='ADJUST', net_amount=-15.0, time='09:00:00')
+            px = round(px * rng.choice([0.7, 0.85, 0.95, 1.0, 1.1, 1.25]), 2)
+            acct = rng.choice(['A', 'A', 'A', 'B', 'B', 'R'])
+            have, clock = held.get((name, acct), 0), f'10:{len(rows) % 60:02d}:00'
+            if have > 1 and rng.random() < 0.6:
+                codes = rng.choice(['', '', 'C', 'C;O']) if acct != 'R' else ''
+                cut = float(have // 2)
+                fills = [cut, have - cut] if rng.random() < 0.5 else [have] if codes else [cut]
+                if codes == 'C;O':
+                    fills.append(20.0)      # past zero, as a row of the same order
+                for q in fills:
+                    add(day, sym, -q, px, acct, time=clock, open_close=codes)
+                    have -= q
+            else:
+                q = -have if have < 0 else rng.choice([20.0, 50.0, 100.0])
+                add(day, sym, q, px, acct, time=clock, open_close='C' if have < 0 else '')
+                have += q
+            held[name, acct] = have
+    if rng.random() < 0.6:
+        right, strike, n = rng.choice('CP'), 20.0, rng.choice([2.0, 4.0])
+        for part in range(rng.randint(1, 2)):
+            add(part, f'ZVQ261218{right}{int(strike * 1000):08d}.TO', -n, 1.5, net_amount=n * 150.0)
+        n, day = n * (part + 1), 30
+        for ratio in rng.sample([1.0, 2.0, 0.5], 2):
+            old, strike = f'ZVQ261218{right}{int(strike * 1000):08d}.TO', strike / ratio
+            opt, n = f'ZVQ261218{right}{int(strike * 1000):08d}.TO', n * ratio
+            if ratio != 1.0:
+                add(day, old, ratio, 0.0, action='SPLIT', symbol_new=opt, time='00:00:01')
+            q = max(1.0, n // 2)
+            add(day + 9, opt, q, 0.0, action='ASSIGN')
+            add(day + 9, 'ZVQ.TO', (-100 if right == 'C' else 100) * q, strike, action='ASSIGN', time='10:30:00')
+            n, day = n - q, day + 40
+            if n <= 0:
+                break
+    for d in (200, 240):
+        add(d, 'ZLQ.TO', 50, 10.0)
+        add(d + 5, 'ZLQ.TO', -50, 7.0)
+        add(d + 9, 'ZLQ.TO', 50, 7.0)
+    kw = {'option_premium_timing': 'grant', 'option_grant_since': 2025} if seed % 3 else {}
+    return rows, shel, kw
+
+
+# The fields a resumed iteration starts with that are no part of the walk's state, each
+# with why it cannot matter; the walk reads none, or reads the book's rows alone in it.
+_NOT_THE_WALKS = {
+    'it.current_tx_list', 'it.iteration', 'it._pos', 'it._dis_by_id',    # the pass's rows and denials
+    # The ledger's indexes of the rows it was built from (a solver's row is in no pairing).
+    'it.pending_adjustments._pos', 'it.pending_adjustments._id_pos', 'it.pending_adjustments._legs',
+    'it.pending_adjustments._leg_id', 'it.pending_adjustments._leg_px',
+    # The denial pass's own, between two walks (`_WalkFold._fp` compares what the walk reads).
+    'run.final_virtual_txs', 'run.wash_place', 'run.permanent_by_loss', 'run._disp_last_seen',
+    'run.adjust_to_trigger', 'run.loss_to_trigger', 'run.loss_to_triggers_multi', 'run.rules',
+    'run.wash_windows', 'run._sl_idx', 'run.sheltered_ids',
+    # Memos: a function of the book's rows, or a message said once.
+    'run._ev_memo', 'run._move_notes', 'run.split_timeline'}
+
+
+def _state(o, seen=()):
+    """`o` as plain nested tuples, a row by its figures and an object by its fields,
+    so two are compared by value and in order."""
+    if isinstance(o, TaxTransaction):
+        return o.id, o.action, o.symbol, o.quantity, str(o.net_amount), o.date
+    if id(o) in seen:
+        return 'cycle'
+    seen += (id(o),)
+    if isinstance(o, dict):
+        return tuple((_state(k, seen), _state(v, seen)) for k, v in o.items())
+    if isinstance(o, (list, tuple)):
+        return tuple(_state(x, seen) for x in o)
+    if isinstance(o, (set, frozenset)):
+        return tuple(sorted(repr(_state(x, seen)) for x in o))
+    if callable(o) or isinstance(o, re.Pattern):
+        return type(o).__name__
+    if type(o).__module__.startswith('taxjson') and not isinstance(o, (str, int)):
+        return tuple((n, _state(v, seen)) for n, v in _fields(o).items())
+    return repr(o)
+
+
+def _fields(o):
+    names = [*getattr(o, '__dict__', ())]
+    names += [n for c in type(o).__mro__ for n in getattr(c, '__slots__', ()) if n != '__dict__']
+    return {n: getattr(o, n, None) for n in names}
+
+
+def _iteration_state(it, run):
+    """Every field of the iteration and the run, the router's and the premium
+    ledger's one by one, but `_NOT_THE_WALKS`."""
+    parts = {'it': it, 'run': run, 'it._msr': it._msr, 'it.pending_adjustments': it.pending_adjustments}
+    return {f'{p}.{n}': _state(v) for p, o in parts.items() for n, v in _fields(o).items()
+            if f'{p}.{n}' not in _NOT_THE_WALKS and f'{p}.{n}' not in parts}
+
+
+class TestEveryCheckpoint(unittest.TestCase):
+    def _run(self, rows, shel, kw, marks=None, seen=None):
+        """(the result, the rows the passes resumed at). `marks`: the only rows a
+        checkpoint stands before (an empty set: none, a whole-book walk each pass),
+        None for every row; `seen` is given each (row, field) that a resumed
+        pass starts with in another state than the walk had at that row."""
+        saved, starts = {}, []
+        real_restore, real_save = _WalkFold.restore, _WalkFold.save
+
+        def restore(fold, **k):
+            real_restore(fold, **k)
+            starts.append(fold.start)
+            fold.marks = set(range(len(k['it'].current_tx_list))) if marks is None else marks
+            if seen is not None and fold.start:
+                was, now = saved[fold.start], _iteration_state(k['it'], fold._run)
+                seen.extend((fold.start, f) for f in now if now[f] != was[f])
+
+        def save(fold, i, it, *a):
+            real_save(fold, i, it, *a)
+            if seen is not None:
+                saved[i] = _iteration_state(it, fold._run)
+        with mock.patch.object(_WalkFold, 'restore', restore), mock.patch.object(_WalkFold, 'save', save), \
+                contextlib.redirect_stderr(io.StringIO()):
+            r = CanadaTaxRules().compute_gains(_copy(rows), sheltered_transactions=_copy(shel), **kw)
+        return json.dumps(r, sort_keys=True, default=str), starts
+
+    @rule(R.CA_DISP_04, R.CA_OPEN_03)
+    def test_a_pass_resumed_at_any_row_gives_the_whole_walks_result(self):
+        books = {'two fills of an order': _two_fill_order_book, 'renamed delivery': _renamed_delivery_book,
+                 'grant': _grant_book, 'premium': _staged_premium_book, 'spinoff': _spinoff_book,
+                 'journal': _journal_book, 'move and short': _move_short_book, 'late move': _late_move_book}
+        for name, book in books.items():
+            rows, kw = book()
+            whole, _starts = self._run(rows, (), kw, marks=frozenset())
+            resumed = set()
+            for k in range(1, len(rows) + 2):
+                with self.subTest(book=name, row=k):
+                    got, starts = self._run(rows, (), kw, marks={k})
+                    self.assertEqual(got, whole)
+                    resumed.update(starts)
+            self.assertGreater(len(resumed), 5, name)
+
+    def test_generated_books_give_the_whole_walks_result(self):
+        resumed = 0
+        for seed in range(80):
+            rows, shel, kw = _mixed_book(seed)
+            if seed % 4 == 0:
+                kw |= {'trace': True, 'cost_timeline': 'settle', 'year_end': '2025-04-30'}
+            whole, _starts = self._run(rows, shel, kw, marks=frozenset())
+            for marks in (None, {len(rows) // 3}, {len(rows) // 2}):
+                with self.subTest(seed=seed, marks=marks):
+                    got, starts = self._run(rows, shel, kw, marks=marks)
+                    self.assertEqual(got, whole)
+                    resumed += max(starts) > 0
+        self.assertGreater(resumed, 160)
+
+    def test_a_resumed_pass_starts_with_every_field_the_walk_had_there(self):
+        """A field added to the router, the ledger, the pools or the iteration and
+        left out of the checkpoint shows here, whatever figures it moves."""
+        books = [(*b(), ()) for b in (_two_fill_order_book, _renamed_delivery_book, _move_short_book,
+                                      _staged_premium_book, _spinoff_book, _journal_book)]
+        books += [(rows, kw | {'cost_timeline': 'settle', 'year_end': '2025-04-30'}, shel)
+                  for rows, shel, kw in map(_mixed_book, range(12))]
+        for n, (rows, kw, shel) in enumerate(books):
+            for marks in [None, *({k} for k in range(1, len(rows)) if n < 2)]:
+                seen = []
+                self._run(rows, shel, kw, marks=marks, seen=seen)
+                self.assertEqual(seen, [], n)
 
 
 if __name__ == '__main__':

@@ -177,10 +177,10 @@
   "date_settle": "2025-07-15",
   "description": "Convert (buy leg): Converted 200 USDC to 0.08 ETH",
   "fee": 1.0,
-  "gross_amount": 200.0,
+  "gross_amount": 199.0,
   "id": "99900008-buy",
-  "net_amount": 201.0,
-  "price": 2500.0,
+  "net_amount": 200.0,
+  "price": 2487.5,
   "quantity": 0.08,
   "symbol": "ETH",
   "time": "11:00:00"

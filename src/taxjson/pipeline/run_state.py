@@ -123,16 +123,21 @@ class RunState:
     # rate (pipeline/run `_say_rates_after_published`): written in its list
     # (lib/report_model RATES_LATE_FIELD, TJ-6213); None: none.
     rates_late: Optional[Dict[str, Any]] = None
+    # The rows converted at a rate that stands in for a noon rate the run did
+    # not have (pipeline/run `_say_rates_not_noon`): written in its list too
+    # (lib/report_model RATES_NOT_NOON_FIELD, TJ-6525); None: none.
+    rates_not_noon: Optional[Dict[str, Any]] = None
     # An older taxjson's files the first run that lists moved to work/kept/
     # (pipeline/stage_table `commit_run`, TJ-6194), each (where it was,
     # where it went or None, why it could not be moved or None): the run
     # says them.
     older_files: List[Tuple[str, Optional[str], Optional[str]]] = field(default_factory=list)
-    # work/ as the run began holds a stage's records and no note of a file
-    # taxjson wrote (lib/records `older_records`): an older taxjson's. Its
-    # run summary goes by its name, as that taxjson's did, if it reads as
-    # one (pipeline/run `_drop_unwritten`, TJ-6194).
-    older_work: bool = False
+    # The work/ this run keeps files of yours in from being written over
+    # (pipeline/stage_table `begin_keeping`; None: no run began), and the files
+    # moved to work/kept/, each (where it was, where it went, why) until the
+    # run says them (pipeline/run `_say_kept_yours`, TJ-6240).
+    keeps_in: Optional[Path] = None
+    kept_yours: List[Tuple[str, str, str]] = field(default_factory=list)
     # taxjson.toml names T5 box 18 capital-gains dividends
     # ([[capital_gains_dividends]]): the run splits them once every
     # account's books are built (the stage table's box18 row), and the

@@ -113,6 +113,8 @@ class TestARowOnATickerAnotherAccountsRenameRetired(unittest.TestCase):
                       "cash's rename ZZQ.TO -> ZZR.TO (x2) of 2025-02-02", console)
         self.assertIn("add it to margin's inputs as a .tt line at cash's date and time: "
                       + self.LINE, console)
+        # The engine's own message sends the person to that line (TJ-6541).
+        self.assertIn("the run's \"margin's count leaves out\" warning gives", console)
         self.assertEqual(_conservation(root), [(f"ZZQ.TO: margin's {row} on 2025-06-30 {self.ACROSS}",
                                                 FILED_PASS_FIX)])
 
@@ -157,13 +159,14 @@ class TestARowOnATickerAnotherAccountsRenameRetired(unittest.TestCase):
     def test_later_rows_on_the_old_ticker(self):
         # margin's export keeps the old ticker after the rename: a purchase
         # on it takes the stranded 3.00 (5 at 53.00), a sale's short in the
-        # pass across accounts takes it (-10 at -123.00; the short itself is
-        # backlog TJ-6135's), and a row of 0.03 sits on no holding either.
+        # pass across accounts leaves it aside (-10 at -120.00, TJ-6414; the
+        # short itself is backlog TJ-6135's), and a row of 0.03 sits on no
+        # holding either.
         for later, dist, row, held in (
                 ("BUYSELL 2025-09-02 09:30:00 ZZQ.TO 5 CAD 10 -50 0\n", DIST, "ADJUST of 3.00",
                  [("ZZR.TO", 80.0, 402.0), ("ZZQ.TO", 5.0, 53.0)]),
                 ("BUYSELL 2025-09-02 09:30:00 ZZQ.TO -10 CAD 12 120 0\n", DIST, "ADJUST of 3.00",
-                 [("ZZR.TO", 80.0, 402.0), ("ZZQ.TO", -10.0, -123.0)]),
+                 [("ZZR.TO", 80.0, 402.0), ("ZZQ.TO", -10.0, -120.0)]),
                 ("", DIST.replace("per_share = 0.10", "per_share = 0.001"), "ADJUST of 0.03",
                  [("ZZR.TO", 80.0, 400.02)])):
             with self.subTest(later=later, dist=dist[-20:]):

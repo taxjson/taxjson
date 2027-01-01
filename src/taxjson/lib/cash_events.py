@@ -775,6 +775,10 @@ def _slot(e: Dict[str, Any]) -> Tuple:
     return (e.get("book"), e["kind"], e["date"], e["currency"], M.units(e["amount"], 2) > 0)
 
 
+# How far apart the rows of one event restated in another export can be.
+_RESTAMP_SECONDS = 1
+
+
 def _spans_meet(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
     """Whether the times two events' exports cover (`_span`: the first and
     last instant of the file's rows, UTC) meet; true where either is not
@@ -786,6 +790,20 @@ def _spans_meet(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
     if not x or not y:
         return True
     return x[0] <= y[1] and y[0] <= x[1]
+
+
+def _restamped(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    """Whether two events' own rows (`_at`, the row's UTC instant) are a
+    second apart or less on one UTC day: one row restated with its fraction
+    of a second rounded the other way. With nothing else in either export
+    each one's time is its row's own second, and the two do not meet
+    (backlog TJ-6286). Two reports of consecutive years part at midnight
+    UTC: rows either side of it are two."""
+    x, y = str(a.get("_at") or ""), str(b.get("_at") or "")
+    if not x or not y or x[:10] != y[:10]:
+        return False
+    gap = datetime.fromisoformat(x) - datetime.fromisoformat(y)
+    return abs(gap.total_seconds()) <= _RESTAMP_SECONDS
 
 
 def _two_events_line(e: Dict[str, Any]) -> str:
@@ -816,8 +834,9 @@ def _bare_conflicts(events: List[Dict[str, Any]],
     identified event of its book, kind, day, currency and sign (`_slot`)
     is held by a file that does not hold it, and its own file does not
     hold that one, the two files' times meeting (`_spans_meet`; backlog
-    TJ-5226): an older export with no ID column holding a deposit of 100,
-    a newer one the same day's deposit with its ID and 120. Each file
+    TJ-5226) or the two rows a second apart (`_restamped`, TJ-6286): an
+    older export with no ID column holding a deposit of 100, a newer one
+    the same day's deposit with its ID and 120. Each file
     covers the day and lacks the other's row: one row the broker restated
     (100 or 120) or two events (220), and the figures differ by reading:
     refused, naming both rows, as two contents of one id are
@@ -854,7 +873,8 @@ def _bare_conflicts(events: List[Dict[str, Any]],
                         for f in sorted(fe - set(copy_in[id(t)]))
                         for g in sorted(set(copy_in[id(t)]) - fe, key=lambda g, t=t: (
                             not copy_in[id(t)][g].get("_broker_id"), g))
-                        if _spans_meet(copy_in[id(e)][f], copy_in[id(t)][g])), None)
+                        if _spans_meet(copy_in[id(e)][f], copy_in[id(t)][g])
+                        or _restamped(copy_in[id(e)][f], copy_in[id(t)][g])), None)
             if hit is None:
                 continue
             t, f, g = hit

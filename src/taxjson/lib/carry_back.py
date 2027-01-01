@@ -7,9 +7,15 @@ reads the child's output as it comes, and `cli.carry_ledger._ledger_doc` refuses
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, NamedTuple, Optional
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
+from taxjson.lib.project_tables import EARLIER_KEY
 from taxjson.model import money as M
+
+# In a `claims_met` record: the part of the claim no year is known to have met, and the
+# `earlier` amount the person gave for the claim, where they gave one.
+OPEN_KEY = "open"
+TOLD_KEY = "told"
 
 # What a Canadian ledger's nets leave out of a year's return (the ledger's scope
 # note; tax-logic CA-CARRY-04): a balance carried in can't be set against the
@@ -352,7 +358,16 @@ def cant_tell(doc: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     the books' nets alone (`_by_books_text`; backlog TJ-4886). `books_to`:
     {year: {earlier year: amount}} for each of `years` whose carry-back, as the
     books read, could have gone to more than one [carryover] claimed year: the
-    split the ledger proposes, the oldest first (backlog TJ-4882)."""
+    split the ledger proposes, the oldest first (backlog TJ-4882). `absent`: those of
+    `years` with neither a row nor a lock here, whose most is what is left of the claims
+    (backlog TJ-6611).
+    `before_books`, where a loss from before the books can have met a claim
+    instead: {year: the project's, claims: {claimed year: the part it can have
+    met}, earlier: {reading: {claimed year: what the losses of the years before it
+    then met of all of its claim}}}. With `years` the project year alone, `if_none`
+    is that reading; else `figures` is, a third one. The line for each reading then
+    says who met all of each claim: the project year's own carry-back and `earlier`
+    too (backlog TJ-6557)."""
     ct = doc.get("carry_back_cant_tell") if isinstance(doc, dict) else None
     if not isinstance(ct, dict):
         return None
@@ -362,6 +377,9 @@ def cant_tell(doc: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             and all(_is_amount(books.get(str(y))) for y in years)):
         return None
     answered = ct.get("answered", {})
+    if not (isinstance(ct.get("absent", []), list) and all(
+            y in years for y in ct.get("absent", []))):
+        return None
     if not (isinstance(answered, dict)
             and all(_is_amount(v) or _is_split(v) for v in answered.values())
             and _is_splits(ct.get("books_to", {}))):
@@ -371,7 +389,36 @@ def cant_tell(doc: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if not (isinstance(fig, dict) and _is_amount(fig.get("carried_back"))
                 and _is_amount(fig.get("carryforward"))):
             return None
+    early = ct.get("before_books")
+    if early is not None and not (
+            isinstance(early, dict) and _is_year(early.get("year"))
+            and _is_split(early.get("claims")) and _is_split(early.get("old_locks", {}))
+            and isinstance(early.get(EARLIER_KEY), dict)
+            and all(_is_split(early[EARLIER_KEY].get(k))
+                    for k in ("if_none", "if_all", "figures"))
+            and (years == [early["year"]] or (
+                isinstance(early.get("figures"), dict)
+                and all(_is_amount(early["figures"].get(k))
+                        for k in ("carried_back", "carryforward"))))):
+        return None
     return ct
+
+
+def _own_claims(ct: Dict[str, Any]) -> bool:
+    """Whether a `cant_tell` entry asks about the project year's own carry-back
+    alone: its T1A, or a loss from before the books (TJ-6557)."""
+    return bool(ct.get("before_books")) and ct["years"] == [ct["before_books"]["year"]]
+
+
+def readings_when(ct: Dict[str, Any]) -> Tuple[str, str]:
+    """The two readings of a `cant_tell` entry, each to follow "if"."""
+    if _own_claims(ct):
+        claims = years_text(sorted(int(c) for c in ct["before_books"]["claims"]))
+        return (f"its T1A met the {claims} claim",
+                "a loss from before these books did")
+    return (f"{years_text(ct['years'])} carried back "
+            + ("all of the claim left" if set(ct["years"]) <= set(ct.get("absent", ()))
+               else "what these books show"), "nothing")
 
 
 def not_in_nets(doc: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -437,6 +484,273 @@ def _is_split(v: Any) -> bool:
         str(t).isdigit() and _is_amount(a) for t, a in v.items())
 
 
+def claims_met_read(v: Any, year: int) -> Dict[int, Dict[str, Any]]:
+    """`claims_met` (a lock's of `year`, the ledger's, the estimate's: who met how much
+    of each [carryover] claimed amount, bin/taxjson_carryover `_WhoMet`) as {claimed
+    year: {claimed, earlier, by: {loss year: what its T1A carried back}, open?, told?}},
+    `open` the part a year these books hold nothing of can have met, `told` the `earlier`
+    amount the person gave; ValueError when it is not whole."""
+    out: Dict[int, Dict[str, Any]] = {}
+    for c, rec in v.items() if isinstance(v, dict) else [("", v)]:
+        by = {k: a for k, a in rec.items() if str(k).isdigit()} if isinstance(rec, dict) else {}
+        if not (isinstance(rec, dict) and str(c).isdigit() and year - 3 <= int(c) < year
+                and by.keys() | {"claimed", EARLIER_KEY} == set(rec) - {OPEN_KEY, TOLD_KEY}
+                and all(_is_amount(a) and 0 <= a < float("inf") for a in rec.values())
+                and all(int(c) < int(k) <= year for k in by)):
+            raise ValueError(f"claims_met is not {{YEAR: {{claimed, {EARLIER_KEY}, YEAR, open?, told?}}}} "
+                             f"under the 3 years before {year}: {v!r}")
+        out[int(c)] = {"claimed": float(rec["claimed"]), EARLIER_KEY: float(rec[EARLIER_KEY]),
+                       "by": {int(k): float(a) for k, a in by.items()},
+                       **{k: float(rec[k]) for k in (OPEN_KEY, TOLD_KEY) if k in rec}}
+    return out
+
+
+def claims_grown(doc: Dict[str, Any]) -> Dict[int, Dict[str, float]]:
+    """A Canadian ledger's `claims_grown`: {claimed year: {at_close, now,
+    carried_back, carried_back_to?}}, the [carryover] claimed amounts with more than they had when the
+    project year was closed, the rest read as its own T1A. {} with none; ValueError
+    when it is not whole."""
+    v = doc.get("claims_grown", {}) if isinstance(doc, dict) else {}
+    if not (isinstance(v, dict) and all(
+            str(c).isdigit() and isinstance(g, dict) and all(
+                _is_amount(g.get(k)) for k in ("at_close", "now", "carried_back"))
+            and _is_split(g.get("carried_back_to", {}))
+            for c, g in v.items())):
+        raise ValueError(f"`tjs carryover --json` gave claims_grown {v!r}")
+    return {int(c): g for c, g in sorted(v.items())}
+
+
+def grown_acts(doc: Dict[str, Any]) -> List[Tuple[int, str]]:
+    """The default view's lines for `claims_grown`: [(the project year, text)]."""
+    return [(doc.get("project_year") or 0,
+             f"claimed {c} is {g['now'] - g['at_close']:,.2f} more than its lock has, "
+             f"read as its own T1A") for c, g in claims_grown(doc).items()]
+
+
+def grown_texts(doc: Dict[str, Any]) -> List[str]:
+    """`claims_grown` in sentences, with the line for the other reading."""
+    year = doc.get("project_year") or 0
+    return [f"[carryover] claimed {c} is {g['now']:,.2f}; "
+            + (f"it was {g['at_close']:,.2f} when {year} was closed. The "
+               f"{g['now'] - g['at_close']:,.2f} more is" if g["at_close"] > 0.005 else
+               f"{year}'s close-year lock has none of it. It is")
+            + f" read as {year}'s own T1A. If a later year's T1A carried it back, say what "
+            f"{year}'s did, under [carryover] in taxjson.toml: `carried_back = {{ {year} = "
+            f"{entry_text(g.get('carried_back_to') or g['carried_back']) if g['carried_back'] > 0.005 else 0} }}`"
+            for c, g in claims_grown(doc).items()]
+
+
+def earlier_kept(doc: Dict[str, Any]) -> Dict[int, float]:
+    """A Canadian ledger's `earlier_from_lock`: {claimed year: the `earlier` amount the project
+    year's own lock keeps as the person's, used where their entries have none of it now
+    (TJ-6611)}. {} with none; ValueError when it is not whole."""
+    v = doc.get("earlier_from_lock", {}) if isinstance(doc, dict) else {}
+    if not _is_split(v):
+        raise ValueError(f"`tjs carryover --json` gave earlier_from_lock {v!r}")
+    return {int(c): a for c, a in sorted(v.items())}
+
+
+def earlier_kept_act(doc: Dict[str, Any]) -> List[str]:
+    """The default view's lines for `earlier_from_lock`."""
+    return [f"`{EARLIER_KEY}` for {c}, {a:,.2f}: from {doc.get('project_year')}'s own lock"
+            for c, a in earlier_kept(doc).items()]
+
+
+def earlier_kept_text(doc: Dict[str, Any]) -> str:
+    """`earlier_from_lock` in a sentence, with the entry to type where it was wrong. "" with
+    none."""
+    kept, year = earlier_kept(doc), doc.get("project_year")
+    if not kept:
+        return ""
+    line = ", ".join(f"{c} = {a:.2f}" for c, a in kept.items())
+    return (f"{year} was closed on `{EARLIER_KEY} = {{ {line} }}`, and [carryover] carried_back "
+            f"has none of it now: it is still used. If it was wrong, type the right amount "
+            f"in carried_back's `{EARLIER_KEY}`")
+
+
+# What a person reads off a form is half of what every amount here is: capital losses are
+# kept at 100%, and the forms state them at the 50% inclusion rate.
+_TWICE = "line 25300, the T1A and the notice of assessment show half of it, so type twice that"
+
+
+def _is_gap(v: Any) -> bool:
+    """Whether `v` is whole: {lock, balance, years: {year: {applied} or {lost}}, unclaimed,
+    whole} (bin/taxjson_carryover `_opening_gap`)."""
+    return (isinstance(v, dict) and _is_year(v.get("lock")) and _is_amount(v.get("balance"))
+            and isinstance(v.get("years"), dict) and bool(v["years"]) and all(
+                str(y).isdigit() and isinstance(g, dict) and len(g) == 1
+                and _is_amount(g.get("applied", g.get("lost"))) for y, g in v["years"].items())
+            and all(isinstance(v.get(k, []), list) and all(
+                how in v["years"].get(str(y), {}) for y in v.get(k, []))
+                for k, how in (("unclaimed", "applied"), ("whole", "lost"))))
+
+
+def opening_gap(doc: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """A Canadian ledger's `opening_gap` (`_is_gap`): the years after the lock the project
+    year opens from whose returns can have moved that balance; of them, those with a gain and
+    no [carryover] claimed entry, and those whose whole loss the claims can hold. None with
+    none; ValueError when it is not whole."""
+    v = doc.get("opening_gap") if isinstance(doc, dict) else None
+    if v is not None and not _is_gap(v):
+        raise ValueError(f"`tjs carryover --json` gave opening_gap {v!r}")
+    return v
+
+
+def opening_gap_act(gap: Dict[str, Any]) -> str:
+    """The default view's line for `opening_gap`."""
+    return (f"the year opens on {gap['lock']}'s lock, {gap['balance']:,.2f}: close "
+            f"{years_text(sorted(map(int, gap['years'])))} first")
+
+
+def _gap_here(gap: Dict[str, Any]) -> str:
+    """The entries of this project that settle a year of `gap`, each with its case."""
+    return "".join([f". If {y}'s return applied none of it, `{y} = 0` in [carryover] claimed here "
+                    f"settles {y}" for y in gap.get("unclaimed", [])] + [
+        f". If {y}'s T1A carried its whole loss back, `{y} = {gap['years'][str(y)]['lost']:.2f}` in "
+        f"[carryover] carried_back here settles {y}" for y in gap.get("whole", [])])
+
+
+def opening_gap_text(doc: Dict[str, Any]) -> str:
+    """Why the balance of a Canadian ledger's `opening_gap` can't be carried or locked,
+    and what settles it, the act first: a narrow view cuts the rest. What this project can
+    say of a year comes before closing it, and closing one names what its T1A carried back:
+    closed without that, a loss used twice is locked (TJ-6610). "" with none."""
+    gap = opening_gap(doc)
+    if not gap:
+        return ""
+    did = "; ".join(
+        f"{y} has no close-year lock, and "
+        + (f"its return can have applied up to {g['applied']:,.2f} of that" if "applied" in g
+           else f"lost {g['lost']:,.2f}, not in that") for y, g in sorted(gap["years"].items()))
+    one, here = len(gap["years"]) == 1, _gap_here(gap)
+    lost = [y for y, g in sorted(gap["years"].items()) if "lost" in g]
+    whose = "its" if one else "a year's"
+    own = (f". Where {whose} T1A carried a loss back, its "
+           f"[carryover] carried_back needs `{lost[0]} = AMOUNT, {EARLIER_KEY} = {{ YEAR = AMOUNT }}` "
+           f"too: `{EARLIER_KEY}` is what older losses met of each claim that went to" if lost else "")
+    return (f"{opening_gap_act(gap)}{'' if one else ', the oldest first'}. {did}{here}. "
+            f"{'Else run' if here else 'Run'} `tjs close-year` in "
+            f"{'its project' if one else 'their projects'}, with [carryover] claimed at what "
+            f"that year's own return, as first filed, applied, and under each earlier year all "
+            f"that was applied to it by then, with what that year's T1A carried back{own}. Name "
+            f"the last one's lock in this project's [settings] prior_year_record. Or type the "
+            f"balance carried into this year in [estimate] other_losses. Every amount is a 100% one: "
+            f"{_TWICE}")
+
+
+def opening_note(doc: Dict[str, Any], lock: int, year: int) -> str:
+    """What to say of a balance carried in from the lock of `lock`, older than last year's,
+    where it is used: the years between these books hold no result of, and those they read as
+    leaving it as it was (the ledger's `opening_since`; with none, no year between was looked
+    at). "" where every one is settled (TJ-6610)."""
+    v = doc.get("opening_since", {"unseen": list(range(lock + 1, year))})
+    if not (isinstance(v, dict) and all(
+            isinstance(v.get(k, []), list) and all(_is_year(y) for y in v.get(k, []))
+            for k in ("unseen", "unknown_cost")) and ("years" not in v or _is_gap(v))):
+        raise ValueError(f"`tjs carryover --json` gave opening_since {v!r}")
+    out = []
+    unseen, cost = v.get("unseen", []), v.get("unknown_cost", [])
+    if unseen:
+        one = len(unseen) == 1
+        out.append(f"the net capital loss carried in is {lock}'s lock's: {years_text(unseen)} "
+                   f"{'has' if one else 'have'} none, and what {'it' if one else 'they'} used or "
+                   f"added is not in it"
+                   + (f" ({years_text(cost)}: a sale with an unknown cost)" if cost else ""))
+    if v.get("years"):
+        one, names = len(v["years"]) == 1, years_text(sorted(map(int, v["years"])))
+        did = "; ".join(f"{y} " + (f"applied up to {g['applied']:,.2f}" if "applied" in g else
+                                   f"lost {g['lost']:,.2f}") for y, g in sorted(v["years"].items()))
+        out.append(f"{names} {'has' if one else 'have'} no close-year lock, and by the sales and "
+                   f"[carryover] claimed here {'leaves' if one else 'leave'} the balance of "
+                   f"{lock}'s lock, {v['balance']:,.2f}, as it was ({did}). If a return or T1A of "
+                   f"{'it' if one else 'theirs'} says otherwise, close {names} first{_gap_here(v)}")
+    return ". ".join(out)
+
+
+def read_empty(doc: Dict[str, Any]) -> Dict[int, List[int]]:
+    """A Canadian ledger's `years_read_empty` (bin/taxjson_carryover `_WhoMet.read_empty`):
+    {year: the claimed years}. {} with none; ValueError when it is not whole."""
+    v = doc.get("years_read_empty", {}) if isinstance(doc, dict) else {}
+    if not (isinstance(v, dict) and all(
+            str(y).isdigit() and isinstance(cs, list) and cs and all(_is_year(c) for c in cs)
+            for y, cs in v.items())):
+        raise ValueError(f"`tjs carryover --json` gave years_read_empty {v!r}")
+    return {int(y): cs for y, cs in sorted(v.items())}
+
+
+def empty_act(doc: Dict[str, Any]) -> List[str]:
+    """The default view's line for `years_read_empty`."""
+    years = read_empty(doc)
+    claims = sorted({c for cs in years.values() for c in cs})
+    return [f"{years_text(list(years))}: no taxable sale here, read as no T1A to claimed "
+            f"{years_text(claims)}"] if years else []
+
+
+def empty_text(doc: Dict[str, Any]) -> str:
+    """`years_read_empty` in a sentence, with the entry for the other case. "" with none
+    (TJ-6611)."""
+    years, year = read_empty(doc), doc.get("project_year") or 0
+    if not years:
+        return ""
+    one = len(years) == 1
+    claims = years_text(sorted({c for cs in years.values() for c in cs}))
+    entry = ", ".join(f"{y} = AMOUNT" for y in years)
+    return (f"{years_text(list(years))} {'has' if one else 'have'} no lock and no taxable sale in "
+            f"these books, so no T1A of {'it' if one else 'theirs'} is read, and {year}'s loss meets "
+            f"claimed {claims}. If {'its' if one else 'their'} T1A carried a loss back there, add "
+            f"`{entry}` to [carryover] carried_back (a 100% amount, twice the T1A's; 0 if it sent "
+            f"none)")
+
+
+def whole_claims(doc: Dict[str, Any]) -> Dict[int, Dict[str, float]]:
+    """A Canadian ledger's `claims_read_whole` (bin/taxjson_carryover `_WhoMet.read_whole`).
+    {} with none; ValueError when it is not whole."""
+    v = doc.get("claims_read_whole", {}) if isinstance(doc, dict) else {}
+    if not (isinstance(v, dict) and all(
+            str(c).isdigit() and isinstance(g, dict) and all(
+                _is_amount(g.get(k)) for k in ("claimed", "applied", "could"))
+            for c, g in v.items())):
+        raise ValueError(f"`tjs carryover --json` gave claims_read_whole {v!r}")
+    return {int(c): g for c, g in sorted(v.items())}
+
+
+def whole_act(doc: Dict[str, Any]) -> List[str]:
+    """The default view's lines for `claims_read_whole`."""
+    year = doc.get("project_year") or 0
+    return [f"claimed {c}: {g['applied']:,.2f} read as {c}'s own return's, not {year}'s T1A"
+            for c, g in whole_claims(doc).items()]
+
+
+def whole_text(doc: Dict[str, Any]) -> str:
+    """`claims_read_whole` in a sentence, with the entry for the other case: no amounts,
+    which only the returns have (TJ-6612). "" with none."""
+    claims, year = whole_claims(doc), doc.get("project_year") or 0
+    if not claims:
+        return ""
+    read = " and ".join(f"{g['applied']:,.2f} of [carryover] claimed {c} as applied by {c}'s "
+                        f"own return" for c, g in claims.items())
+    entry = ", ".join(f"{c} = AMOUNT" for c in claims)
+    return (f"these books read {read}. If {year}'s T1A carried part of that back, add under "
+            f"[carryover] in taxjson.toml `carried_back = {{ {year} = AMOUNT, {EARLIER_KEY} = "
+            f"{{ {entry} }} }}`: {year}'s is its T1A's; {EARLIER_TEXT_SHORT}. Also set [estimate] "
+            f"other_losses to the balance carried into {year}. Every amount is a 100% one: {_TWICE}")
+
+
+def typed_later_text(claimed: Dict[int, float], year: int, applied: bool, loss: bool) -> str:
+    """Why a claim this year's figures rest on may hold a later year's T1A: [carryover]
+    claimed names a year after this one, so it was typed after that year's return, and an
+    amount in it is what stands today. `applied`: this year's return applied its own
+    claim; `loss`: it has a loss to carry back to an earlier one. "" with none (TJ-6612)."""
+    later = sorted(c for c, a in claimed.items() if c > year and a > 0.005)
+    mine = [c for c, a in sorted(claimed.items()) if a > 0.005 and (
+        c == year and applied or loss and year - 3 <= c < year)]
+    if not later or not mine:
+        return ""
+    names = years_text(mine)
+    return (f"[carryover] claimed names {years_text(later)}, after {year}: if the amount under "
+            f"{names} holds a T1A of a year after {year}, take it out in this project")
+
+
 def _is_splits(v: Any) -> bool:
     return isinstance(v, dict) and all(
         str(y).isdigit() and _is_split(to) for y, to in v.items())
@@ -489,6 +803,18 @@ def entry_text(v: Any) -> str:
     return f"{v:.2f}"
 
 
+def answer_line(entries: Dict[str, Any]) -> str:
+    """The [carryover] carried_back line that says `entries`: {year: total or split,
+    `earlier`: {claimed year: amount, 0 too}}."""
+    said = {k: v for k, v in entries.items() if k != EARLIER_KEY}
+    parts = [f"{y} = {v if isinstance(v, str) else entry_text(v)}" for y, v in sorted(said.items())]
+    if entries.get(EARLIER_KEY):
+        parts.append(f"{EARLIER_KEY} = {{ " + ", ".join(
+            f"{c} = {a:.2f}" if a > 0.005 else f"{c} = 0"
+            for c, a in sorted(entries[EARLIER_KEY].items())) + " }")
+    return "`carried_back = { " + ", ".join(parts) + " }`"
+
+
 def split_text(to: Any) -> str:
     """A carry-back by the year it went to, for a sentence: "2020 40.00, 2021
     20.00"; "" with none."""
@@ -520,10 +846,7 @@ def went_to(to: Any) -> str:
 
 def _split_line(ct: Dict[str, Any], reading: Dict[str, Any]) -> str:
     """The exact taxjson.toml line for one reading, the entries in use kept."""
-    entries = {str(y): entry_text(v) for y, v in ct.get("answered", {}).items()}
-    entries.update({str(y): entry_text(to) for y, to in reading["to"].items()})
-    return ("`carried_back = { "
-            + ", ".join(f"{y} = {v}" for y, v in sorted(entries.items())) + " }`")
+    return answer_line({**ct.get("answered", {}), **reading["to"]})
 
 
 def reading_when(ct: Dict[str, Any], r: Dict[str, Any]) -> str:
@@ -579,9 +902,41 @@ SPLIT_WAYS = (
     "the answer, and the next years' projects read it there.")
 
 
+def asked_claims(doc: Dict[str, Any]) -> Dict[str, float]:
+    """{claimed year: amount}: the claims the ledger can't tell what met, a loss
+    from before the books or a T1A (`cant_tell`'s `before_books`)."""
+    return ((cant_tell(doc) or {}).get("before_books") or {}).get("claims") or {}
+
+
+# What `earlier` is, in the words of the return it is read off (TJ-6557).
+EARLIER_TEXT_SHORT = (
+    f"`{EARLIER_KEY}` is what the claimed year's own return, as first filed, applied of "
+    f"losses from the years before it, no T1A's part in it")
+EARLIER_TEXT = f"{EARLIER_TEXT_SHORT}: change the amounts to your returns'"
+
+
+def ways_text(doc: Dict[str, Any]) -> str:
+    """The ways out of the ledger's open question."""
+    ct = cant_tell(doc)
+    if not ct:
+        return SPLIT_WAYS
+    if not _own_claims(ct):
+        return CANT_TELL_WAYS
+    year = ct["before_books"]["year"]
+    return (f"{year}'s amount is the net capital loss its own T1A carries back, 0 if "
+            f"you file none; {EARLIER_TEXT}. `tjs close-year` records the answer, and a "
+            f"later year asks only about a part it leaves to a year with nothing here. The "
+            f"close-year lock of the claimed year, in this project's filed/, settles it too.")
+
+
 def cant_tell_act(doc: Dict[str, Any]) -> str:
     """The default view's one line."""
     ct = cant_tell(doc)
+    if ct and _own_claims(ct):
+        early = ct["before_books"]
+        return (f"can't tell what met the "
+                f"{years_text(sorted(int(c) for c in early['claims']))} claim, an "
+                f"earlier loss or {early['year']}'s T1A: set [carryover] carried_back")
     if not ct:
         return (f"can't tell which claimed years "
                 f"{years_text((split_cant_tell(doc) or {'years': []})['years'])} "
@@ -590,9 +945,47 @@ def cant_tell_act(doc: Dict[str, Any]) -> str:
             f"set [carryover] carried_back")
 
 
-def _answer_line(ct: Dict[str, Any], books: bool) -> str:
-    """The exact taxjson.toml line for one reading, the entries in use kept."""
-    entries = {str(y): entry_text(v) for y, v in ct.get("answered", {}).items()}
+def _old_locks(ct: Dict[str, Any]) -> str:
+    """What to do first where a lock from before `claims_met` has a carry-back that
+    may be no T1A's (TJ-6557). "" with none."""
+    return "".join(
+        f". {y} was closed by v5.1.0 or older with {a:,.2f} carried back: if its T1A didn't, "
+        f"answer this in {y}'s project and close it again first (`tjs close-year --force`)"
+        for y, a in sorted((ct["before_books"].get("old_locks") or {}).items()))
+
+
+def _own_filed(year: int, fig: Dict[str, Any]) -> str:
+    """What a line says of the project year's own T1A, to follow "if"."""
+    return (f"{year}'s T1A carries back {fig['carried_back']:,.2f}"
+            f"{went_to(fig.get('carried_back_to'))}" if fig["carried_back"] > 0.005
+            else f"{year} has no T1A")
+
+
+def _first_filed(met: Dict[str, float]) -> str:
+    """What a line's `earlier` says, to follow "if": "2024's return, as first filed,
+    applied 100.00 of earlier years' losses"."""
+    return " and ".join(
+        f"{c}'s return, as first filed, applied "
+        + (f"{a:,.2f}" if a > 0.005 else "none") + " of earlier years' losses"
+        for c, a in sorted(met.items()))
+
+
+def _own_entry(ct: Dict[str, Any], fig: Dict[str, Any]) -> str:
+    """The project year's own entry for a reading's figures: by the year it goes
+    to where more than one claimed year is in reach, as its T1A names them
+    (TJ-6557)."""
+    if fig["carried_back"] <= 0.005:
+        return "0"
+    to = fig.get("carried_back_to") or {}
+    return entry_text(to if to and ct["before_books"].get("by_target")
+                      else fig["carried_back"])
+
+
+def _answer_line(ct: Dict[str, Any], books: bool, early: bool = False) -> str:
+    """The exact taxjson.toml line for one reading, the entries in use kept
+    (`early`: a loss from before the books met the claims)."""
+    entries: Dict[str, Any] = dict(ct.get("answered", {}))
+    own = ct.get("before_books") or {}
     for y in ct["years"]:
         amount = ct["books"][str(y)] if books else float(
             (ct.get("least") or {}).get(str(y)) or 0.0)
@@ -600,8 +993,12 @@ def _answer_line(ct: Dict[str, Any], books: bool) -> str:
         to = (ct.get("books_to") or {}).get(str(y)) if books else None
         entries[str(y)] = (entry_text(to) if to and amount > 0.005 else
                            f"{amount:.2f}" if amount > 0.005 else "0")
-    return ("`carried_back = { "
-            + ", ".join(f"{y} = {v}" for y, v in sorted(entries.items())) + " }`")
+    if own:
+        # Who met all of each claim, so that no later year has to ask (TJ-6557).
+        at = "figures" if early else "if_all" if books else "if_none"
+        entries[str(own["year"])] = _own_entry(ct, own["figures"] if early else ct[at])
+        entries[EARLIER_KEY] = {**entries.get(EARLIER_KEY, {}), **own[EARLIER_KEY][at]}
+    return answer_line(entries)
 
 
 def _by_books_text(ct: Dict[str, Any]) -> str:
@@ -644,8 +1041,17 @@ def cant_tell_text(doc: Dict[str, Any]) -> str:
     if not ct:
         split = split_cant_tell(doc)
         return _split_cant_tell_text(split) if split else ""
+    if _own_claims(ct):
+        return _own_claims_text(ct)
     years = years_text(ct["years"])
     one = len(ct["years"]) == 1
+    early = ct.get("before_books")
+    gone = years_text(ct.get("absent") or [])
+    read = ("all of the claim left" if set(ct["years"]) <= set(ct.get("absent") or ())
+            else "as the books read")
+
+    def told(at: str) -> str:
+        return f", and {_first_filed(early[EARLIER_KEY][at])}" if early else ""
     # The figure that differs: the carry-back, else the balance carried out.
     key, verb = ("carried_back", "back") if abs(
         ct["if_all"]["carried_back"] - ct["if_none"]["carried_back"]) > 0.005 else (
@@ -654,17 +1060,40 @@ def cant_tell_text(doc: Dict[str, Any]) -> str:
             f"{'return' if one else 'returns'} of {years} carried a loss back "
             f"(T1A) to the [carryover] claimed amounts, or this year's does. "
             f"Under [carryover] in taxjson.toml add {_answer_line(ct, True)} "
-            f"if {'it' if one else 'they'} did, as the books read (this year "
+            f"if {'it' if one else 'they'} did, {read}{told('if_all')} (this year "
             f"then carries {verb} {ct['if_all'][key]:,.2f}), or "
-            f"{_answer_line(ct, False)} if not (then "
-            f"{ct['if_none'][key]:,.2f}); or put "
+            f"{_answer_line(ct, False)} if not{told('if_none')} (then "
+            f"{ct['if_none'][key]:,.2f}); "
+            + (f"or {_answer_line(ct, False, early=True)} if no T1A did{told('figures')} (then "
+               f"{early['figures'][key]:,.2f}). {EARLIER_TEXT}"
+               f"{_old_locks(ct)}; " if early else "") + f"or put "
             f"{'its' if one else 'their'} close-year "
             f"{'lock' if one else 'locks'} in filed/"
             + (f". Where the line names the years the loss went back to, it is "
                f"the oldest claimed year first: write the years and amounts "
                f"{'its' if one else 'their'} T1A names"
                if ct.get("books_to") else "")
+            + (f". These books hold no sale and no lock of {gone}: make the amount its T1A's, "
+               f"0 if it sent none (a 100% amount: twice what the T1A shows)" if gone else "")
             + (". " + _by_books_text(ct) if _by_books_text(ct) else ""))
+
+
+def _own_claims_text(ct: Dict[str, Any]) -> str:
+    """`cant_tell_text` where only the project year's own carry-back is in
+    question (`_own_claims`)."""
+    early = ct["before_books"]
+    year, claims = early["year"], early["claims"]
+    named = split_text(claims)
+    every, none = ct["if_all"], ct["if_none"]
+    return (f"these books can't tell what met [carryover] claimed {named}: a loss from "
+            f"before these books, carried forward, or {year}'s, carried back (T1A). "
+            f"Under [carryover] in taxjson.toml add {_answer_line(ct, False)} if "
+            f"{_own_filed(year, none)} and {_first_filed(early[EARLIER_KEY]['if_none'])} "
+            f"({none['carryforward']:,.2f} is then carried forward), or "
+            f"{_answer_line(ct, True)} if {_own_filed(year, every)} and "
+            f"{_first_filed(early[EARLIER_KEY]['if_all'])} (then "
+            f"{every['carryforward']:,.2f}). {EARLIER_TEXT}; what they leave of the claim is "
+            f"another year's T1A{_old_locks(ct)}")
 
 
 def lock_split(ncl: Dict[str, Any], back: float, to: Any, how: Any,
@@ -734,5 +1163,5 @@ def split_proposed_said(ncl: Dict[str, Any], year: int) -> str:
             f"oldest [carryover] claimed year first: {split_text(to)}. The lock "
             f"records it (carried_back_to), and the next years' ledgers read it. "
             f"If the T1A names other years, say so under [carryover] in "
-            f"taxjson.toml, `carried_back = {{ {year} = {{ YEAR = AMOUNT }} }}`, "
+            f"taxjson.toml, with its years and amounts in {answer_line({str(year): to})}, "
             f"and close {year} again (--force).")

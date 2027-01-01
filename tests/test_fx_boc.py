@@ -97,9 +97,10 @@ class TestBankOfCanadaPrimary(_CacheCase):
         rows, errors, _ = self.build()
         self.assertEqual(errors, [])
         src = {d: s for d, _v, s in rows}
-        self.assertEqual(src["2016-12-30"], "yahoo")
-        self.assertEqual(src["2017-01-02"], "yahoo")
-        self.assertEqual(src["2017-01-03"], "boc")
+        # (the Bank's noon rate should be there: Yahoo stands in for it, TJ-6525)
+        self.assertEqual(src["2016-12-30"], "yahoo-for-noon")
+        self.assertEqual(src["2017-01-02"], "yahoo-for-noon")
+        self.assertEqual(src["2017-01-03"], "boc-for-noon")
         self.assertEqual(src["2026-09-25"], "boc")
         # Yahoo asked ONLY for the pre-2017 range.
         self.assertEqual(self.yahoo_calls,
@@ -132,17 +133,16 @@ class TestBankOfCanadaPrimary(_CacheCase):
                          "--end", "2017-01-06"])
         self.assertEqual(rc, 0)
         lines = out.getvalue().splitlines()
-        self.assertIn("2017-01-03 12:00:00 USD CAD 1.3500 boc", lines)
-        self.assertIn("2016-12-28 12:00:00 USD CAD 1.2 yahoo", lines)
-        self.assertIn("FX USD→CAD: Bank of Canada Valet for 4 dates, "
-                      "Yahoo fallback for 6", err.getvalue())
+        self.assertIn("2017-01-03 12:00:00 USD CAD 1.3500 boc-for-noon", lines)
+        self.assertIn("2016-12-28 12:00:00 USD CAD 1.2 yahoo-for-noon", lines)
+        self.assertIn("another rate, the Bank's noon rate missing, for 10", err.getvalue())
         # The consumer contract is unchanged: five-column loaders read it.
         rf = Path(self.td.name) / "to_base.csv"
         rf.write_text(out.getvalue())
         hist = load_exchange_rates(rf, "CAD")
         self.assertEqual(str(hist["USD"]["2017-01-03"]), "1.3500")
         self.assertEqual(load_rate_sources(rf, "CAD")["USD"]["2016-12-28"],
-                         "yahoo")
+                         "yahoo-for-noon")
 
     def test_unpublished_currency_uses_yahoo(self):
         rows, _, notes = self.build(frm="ILS", start="2025-01-01",
@@ -223,8 +223,8 @@ class TestWindowAndCache(_CacheCase):
         self.assertEqual(self.yahoo_calls,
                          [("USDCAD=X", "2017-01-01", "2017-01-02")])
         got = {d: (v, s) for d, v, s in rows}
-        self.assertEqual(got["2016-07-04"], ("1.31", "yahoo"))
-        self.assertEqual(got["2017-01-04"][1], "boc")
+        self.assertEqual(got["2016-07-04"], ("1.31", "yahoo-for-noon"))
+        self.assertEqual(got["2017-01-04"][1], "boc-for-noon")
 
 
 class TestOffline(_CacheCase):

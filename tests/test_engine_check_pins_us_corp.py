@@ -106,6 +106,22 @@ class TestStockDividendOnSharesSoldAfterTheExDate(unittest.TestCase):
         self.assertEqual(_lots(res, 'b', 'QZRX'),
                          [('2024-06-03', 2.0, round(400 / 11, 6))])
 
+    @rule(R.US_STKDIV_05)
+    def test_the_note_counts_the_new_shares_paid_on_the_ones_sold(self):
+        # 20 bought 2025-01-02 for 800, 10 of them sold 2025-05-05 after the
+        # 2025-05-01 ex-date; 2 new shares paid 2025-05-15 on the 20 (one
+        # for ten). The 10 sold were paid 1 of them, which takes an eleventh
+        # of their 400: 36.36.
+        res = _engine([
+            tx('BUYSELL', '2025-01-02', 'QZRX', 20, 800.0, account='b'),
+            tx('BUYSELL', '2025-05-05', 'QZRX', -10, 550.0, account='b'),
+            _stkdiv('2025-05-15', 2, ex_date='2025-05-01')])
+        self.assertEqual(_lots(res, 'b', 'QZRX'),
+                         [('2025-01-02', 11.0, 400.0),
+                          ('2025-01-02', 1.0, round(400 / 11, 6))])
+        self.assertIn("those sales' cost falls by 36.36, which the 1 new "
+                      "share(s) paid on them carry", res['_stderr'])
+
 
 class TestStockDividendWithNoDateNamesRecentLots(unittest.TestCase):
     """`_us_walk_stock_dividend`, a row with no ex-dividend or record date:
@@ -232,6 +248,55 @@ class TestSpinoffLotBoughtOnTheRecordDate(unittest.TestCase):
                           ('2025-03-20', 10.0, 600.0)])
         self.assertEqual(_lots(res, 'b', 'QZSP'),
                          [('2024-01-02', 5.0, 100.0)])
+
+
+class TestSpinoffOnSharesHeldLongBeforeSaysNothing(unittest.TestCase):
+    """`_us_walk_spinoff`, no lot bought on or after the record date: every
+    share held is entitled, and there is nothing to check by hand (core:
+    `elif _late and _adj is not None`)."""
+
+    @rule(R.US_CORP_07)
+    def test_no_warning_about_shares_bought_after_the_record_date(self):
+        # 10 QZRX bought 2024-01-02 for 400; 5 QZSP on 2025-04-01 take 100
+        # of it, with the record date stated and without one.
+        for record in ('2025-03-20', ''):
+            with self.subTest(record=record):
+                res = _engine([tx('BUYSELL', '2024-01-02', 'QZRX', 10, 400.0,
+                                  account='b')]
+                              + _spin_rows(100.0, 5.0, record=record))
+                self.assertEqual(_lots(res, 'b', 'QZRX'),
+                                 [('2024-01-02', 10.0, 300.0)])
+                self.assertEqual(_lots(res, 'b', 'QZSP'),
+                                 [('2024-01-02', 5.0, 100.0)])
+                self.assertEqual(res['_stderr'], '')
+
+
+class TestSpinoffOnAReplacementSoldBeforeThePayDate(unittest.TestCase):
+    """`_us_walk_spinoff`, entitled shares sold between the record date and
+    the pay date whose basis held a disallowed loss (US-WASH-09): the
+    spin-off takes the same fraction of the add as of the basis (Reg.
+    §1.358-2), so the sale recovered only the rest of it."""
+
+    @rule(R.US_CORP_07, R.US_WASH_09)
+    def test_the_sale_recovers_the_add_less_the_spun_off_fraction(self):
+        # 10 bought 2025-01-06 for 500, sold 2025-02-03 for 400 and rebought
+        # 2025-02-10 for 400: basis 500, 100 of it the disallowed loss. Sold
+        # 2025-03-24 for 600, after the 2025-03-20 record date; 5 QZSP on
+        # 2025-04-01 take 100 of the 500, a fifth. The sale: cost 400, gain
+        # 200, 80 of the add recovered; QZSP holds 100, 20 of it the add.
+        res = _engine([
+            tx('BUYSELL', '2025-01-06', 'QZRX', 10, 500.0, account='b'),
+            tx('BUYSELL', '2025-02-03', 'QZRX', -10, 400.0, account='b'),
+            tx('BUYSELL', '2025-02-10', 'QZRX', 10, 400.0, account='b'),
+            tx('BUYSELL', '2025-03-24', 'QZRX', -10, 600.0, account='b')]
+            + _spin_rows(100.0, 5.0, record='2025-03-20'))
+        [sale] = _sales(res, '2025-03-24')
+        self.assertEqual((round(sale['cost'], 6), round(sale['gain'], 6),
+                          round(sale['deferred_loss_recovered'], 6)),
+                         (400.0, 200.0, 80.0))
+        [spun] = [lot for lot in res['lots_at'] if lot['symbol'] == 'QZSP']
+        self.assertEqual((round(spun['basis'], 6), spun['deferred']),
+                         (100.0, 20.0))
 
 
 class TestSpinoffDueBillSaleOfALateLot(unittest.TestCase):

@@ -131,6 +131,19 @@ class TestAReportSavedWhileTheRunRuns(_Project):
         code, out, err = inproc(self.root, "clean", "--dry-run", "--json")
         self.assertEqual(code, 0, err[-1500:])
 
+    def test_with_a_file_of_yours_at_its_records_place(self):
+        """That file kept the run from noting what it wrote, so the saved
+        bytes read as the run's and `tjs clean` removed them: it is moved to
+        work/kept/ as the run begins (TJ-6248)."""
+        from taxjson.lib.records import record_path
+        report = self.root / "reports" / "margin.sum"
+        self.run_ok()
+        record_path(report).write_text('{"x": 1}')
+        self.run_ok(during=(report, NOTES))
+        self.assertEqual((self.root / "work/kept/margin.sum.json").read_text(), '{"x": 1}')
+        self.clean_refuses(report)
+        self.assertEqual(report.read_text(), NOTES)
+
 
 class TestABookSavedWhileTheRunRuns(_Project):
     """A lone crypto account's gains book (its plain gains are its books: no

@@ -365,6 +365,17 @@ def format_option_replacement_warning(w: Dict[str, Any], *, country: str) -> str
             f"purchase was real, so under {w['statute']} "
             f"{_LOSS_TERM[country]} — review it by hand "
             f"[{w['rule']}]")
+    if w['rule'] == 'older_call_vs_loss':
+        return (
+            f"older call (warn-only, numbers unchanged): {w['loss_symbol']} "
+            f"loss {_shown_if_float(w['loss_amount'], 2):+,.2f} on {w['loss_date']}: "
+            f"some of the shares bought in the ±30d window were sold again by "
+            f"day 30, but {w['option_qty']:g} {w['option_symbol']}, bought "
+            f"{w['option_acquired']}, before the window, was still open then; "
+            f"what the books allow of the loss stays allowed, and whether an "
+            f"older right to acquire the shares makes that part superficial "
+            f"under {w['statute']} is not settled "
+            f"— review it by hand [{w['rule']}]")
     held = ''
     if w['held_at_window_end'] is not None:
         held = (' — still held at window end'

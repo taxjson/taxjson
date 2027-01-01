@@ -16,6 +16,7 @@ from taxjson.rules import ids as R
 from _support.engine_rules import assert_rule
 
 from taxjson.engine.us.taxrules import USATaxRules
+from taxjson.lib.cost_timeline import inventory_on, us_eps
 from taxjson.lib.row_types import LISTING_JOURNAL_TYPE, LOT_MOVE_TYPE, OPENING_TYPE
 
 
@@ -186,6 +187,32 @@ class TestZeroAdjustLeavesTheWashAdd(unittest.TestCase):
         [sale] = [t for t in res['transactions'] if t['date'] == '2025-04-01']
         self.assertAlmostEqual(sale['gain'], 100.0, places=6)
         self.assertAlmostEqual(sale['deferred_loss_recovered'], 100.0,
+                               places=6)
+
+
+class TestNewCostDoesNotBringTheAddBack(unittest.TestCase):
+    """`_us_walk_adjust`, the cap on a lot's §1091(d) add: a basis increase
+    caps it at the basis held BEFORE the increase (core:
+    `lot['cost_basis'] - share`), all a return of capital had left of it."""
+
+    @rule(R.US_ROC_01)
+    @rule(R.US_WASH_09)
+    def test_the_sale_recovers_only_what_the_distribution_left(self):
+        # The replacement lot: 10 at 400 + the 100 disallowed = 500. A
+        # return of capital of 450 leaves 50, so at most 50 of the add; a
+        # notional distribution then adds 60 of new cost: 110. Sold for
+        # 200: a gain of 90, and 50 of the add recovered, not the 100.
+        book = _washed() + [
+            tx('ADJUST', '2025-03-03', 'ZZQ', 0, -450.0, account='b',
+               type='roc'),
+            tx('ADJUST', '2025-03-10', 'ZZQ', 0, 60.0, account='b')]
+        self.assertEqual(_lots(_engine(book), 'b', 'ZZQ'),
+                         [(10.0, 110.0, 50.0)])
+        res = _engine(book + [tx('BUYSELL', '2025-05-01', 'ZZQ', -10, 200.0,
+                                 account='b')])
+        [sale] = [t for t in res['transactions'] if t['date'] == '2025-05-01']
+        self.assertAlmostEqual(sale['gain'], 90.0, places=6)
+        self.assertAlmostEqual(sale['deferred_loss_recovered'], 50.0,
                                places=6)
 
 
@@ -665,6 +692,35 @@ class TestMoveIntoAShortAccountClosesTheShort(unittest.TestCase):
 
 
 # --------------------------------------------------------- _us_scan_events
+class TestMovedSharesTakeNoAssignmentPremium(unittest.TestCase):
+    """`_us_take_option_adj`: only a stock trade takes an assigned option's
+    premium. Shares of your own moved in from another account are no
+    delivery on the assignment, though they cover a short as a purchase
+    would (core: `or tx.action not in ('BUYSELL', 'ASSIGN')`)."""
+
+    @rule(R.US_BASIS_05, R.US_OPT_05)
+    def test_the_cover_costs_the_moved_lots_basis_and_the_premium_is_said(self):
+        # c is short 100 ZZQ for 550 and writes a 5 put for 30; the put is
+        # assigned 2025-03-20 and the 100 shares it bought are missing from
+        # the books. b's 100, bought for 400, move to c the next day and
+        # close the short: a gain of 150. The put's 30 belongs to the
+        # missing purchase: in no gain, and said.
+        put = 'ZZQ250418P00005000'
+        res = _engine([
+            tx('BUYSELL', '2025-01-02', 'ZZQ', 100, 400.0, account='b'),
+            tx('BUYSELL', '2025-02-03', 'ZZQ', -100, 550.0, account='c'),
+            tx('BUYSELL', '2025-02-10', put, -1, 30.0, account='c'),
+            tx('ASSIGN', '2025-03-20', put, 1, 0.0, account='c')]
+            + _move('2025-03-21', 'ZZQ', 100, 'b', 'c'))
+        [cover] = [t for t in res['transactions'] if t['symbol'] == 'ZZQ']
+        self.assertEqual((cover['date'], cover['direction'],
+                          round(cover['gain'], 6)),
+                         ('2025-03-21', 'SHORT', 150.0))
+        self.assertIn('1 unconsumed option-assignment adjustment(s)',
+                      res['_stderr'])
+        self.assertIn('ZZQ (c): -30.00', res['_stderr'])
+
+
 class TestMovedSharesLeaveTheSendersPosition(unittest.TestCase):
     """`_us_scan_events`, a custody move in the replacement scan: each leg
     moves its account's running position (core: `net_qty_state[_nk] =
@@ -890,6 +946,144 @@ class TestPartlyExercisedReplacementWarrantsStillReplace(unittest.TestCase):
         self.assertEqual(_lots(res, 'b', 'ZZQ'),
                          [(10.0, 200.0, 50.0), (10.0, 210.0, 60.0),
                           (10.0, 150.0, 0.0)])
+
+
+class TestJournalOfAShortLargerThanTheShort(unittest.TestCase):
+    """`_us_book_journal`, a short journaled between listings with more units
+    than the books are short: a journal is no trade, so the count is the same
+    before and after. The units with no sale in the books are a short on the
+    new listing and a long on the old one, once each."""
+
+    @rule(R.US_XLIST_01)
+    def test_the_share_count_is_what_it_was(self):
+        # b is short 50 ZZQ.US for 600; 80 are journaled to ZZQ.TO, which
+        # holds nothing. ZZQ.TO: short the 50 (600) and 30 at unknown
+        # proceeds; ZZQ.US: long 30. In all still short 50.
+        res = _engine([tx('BUYSELL', '2025-02-03', 'ZZQ.US', -50, 600.0,
+                          account='b')]
+                      + _journal('2025-03-03', 'ZZQ.TO', 'ZZQ.US', 80, 'b'))
+        self.assertEqual(sorted(_lots(res, 'b', 'ZZQ.TO')),
+                         [(-50.0, -600.0, 0.0), (-30.0, 0.0, 0.0)])
+        self.assertEqual(_lots(res, 'b', 'ZZQ.US'), [(30.0, 0.0, 0.0)])
+        self.assertNotIn('conservation', res['_stderr'])
+
+
+class TestExercisedReplacementOptionCoversAShort(unittest.TestCase):
+    """`_us_walk_buy`, an exercised call whose basis held a disallowed loss
+    and whose shares cover a short and open a long: each part takes its share
+    of the add by its units (US-OPT-05, US-WASH-09)."""
+
+    @rule(R.US_WASH_09, R.US_OPT_05)
+    def test_the_cover_recovers_its_share_of_the_add(self):
+        # A call bought for 400, sold for 100 and bought again two days
+        # later for 150: 300 disallowed, the new call's basis 450. b shorts
+        # 40 ZZQ for 480, then exercises the call: 100 ZZQ for 1000 + 450.
+        # 40 cover the short at 580: a loss of 100, 120 of the add in it.
+        # The other 60 are held at 870, 180 of it the add.
+        call = 'ZZQ250620C00010000'
+        res = _engine([
+            tx('BUYSELL', '2025-03-03', call, 1, 400.0, account='b'),
+            tx('BUYSELL', '2025-03-10', call, -1, 100.0, account='b'),
+            tx('BUYSELL', '2025-03-12', call, 1, 150.0, account='b'),
+            tx('BUYSELL', '2025-05-05', 'ZZQ', -40, 480.0, account='b'),
+            tx('ASSIGN', '2025-06-16', call, -1, 0.0, account='b'),
+            tx('BUYSELL', '2025-06-16', 'ZZQ', 100, 1000.0, account='b',
+               time='10:00:01')])
+        [cover] = [t for t in res['transactions'] if t.get('direction') == 'SHORT']
+        self.assertEqual((cover['qty'], round(cover['gain'], 6),
+                          round(cover['deferred_loss_recovered'], 6)),
+                         (40.0, -100.0, 120.0))
+        self.assertEqual(_lots(res, 'b', 'ZZQ'), [(60.0, 870.0, 180.0)])
+
+
+class TestReplacementSharesSoldAfterASplit(unittest.TestCase):
+    """`_us_plan_draw`, replacement shares split and then partly sold: a sale
+    uses up the purchase in the split's units, so the shares still held go on
+    replacing share for share (US-WASH-02, US-CORP-01)."""
+
+    @rule(R.US_WASH_02, R.US_WASH_09, R.US_WASH_22, R.US_CORP_01)
+    def test_the_shares_still_held_replace_one_for_one(self):
+        # b holds 100 ZZQ for 2000; c buys 100 for 1200 on 03-10. Split 2:1
+        # on 03-12. c sells 60 of its 200 on 03-14; b sells its 200 for 1200
+        # on 03-20, a loss of 4 a share, 800. c's 200 were all bought in the
+        # window: the 140 held take 560 (840 + 560) and the 60 sold take
+        # 240 (cost 360 + 240). The whole loss is disallowed.
+        res = _engine([
+            tx('BUYSELL', '2025-01-06', 'ZZQ', 100, 2000.0, account='b'),
+            tx('BUYSELL', '2025-03-10', 'ZZQ', 100, 1200.0, account='c'),
+            tx('SPLIT', '2025-03-12', 'ZZQ', 2.0, 0.0, account='b'),
+            tx('SPLIT', '2025-03-12', 'ZZQ', 2.0, 0.0, account='c'),
+            tx('BUYSELL', '2025-03-14', 'ZZQ', -60, 390.0, account='c'),
+            tx('BUYSELL', '2025-03-20', 'ZZQ', -200, 1200.0, account='b')])
+        self.assertEqual(_rows(res, 'b'), [(200.0, 2000.0, 0.0, 800.0)])
+        self.assertEqual(_rows(res, 'c'), [(60.0, 600.0, -210.0, 0.0)])
+        self.assertEqual(_lots(res, 'c', 'ZZQ'), [(140.0, 1400.0, 560.0)])
+
+
+class TestRoundingOfAFractionIsNoResidue(unittest.TestCase):
+    """`_us_dust_noise`: what binary arithmetic leaves of ordinary decimal
+    quantities grows with them, and is no unit of anything. It is neither the
+    residue US-CRYPTO-08 warns of nor history missing from the sender."""
+
+    @rule(R.US_CRYPTO_08)
+    def test_a_holding_sold_in_two_parts_has_no_residue(self):
+        # 899.96 bought at 1.00, 182.9 and 717.06 sold: nothing is left.
+        res = _engine([
+            tx('BUYSELL', '2025-01-02', 'ZZQ', 899.96, 899.96, account='b'),
+            tx('BUYSELL', '2025-02-03', 'ZZQ', -182.9, 182.9, account='b'),
+            tx('BUYSELL', '2025-03-03', 'ZZQ', -717.06, 717.06, account='b')])
+        [(sold, *money)] = _rows(res, 'b', '2025-03-03')
+        self.assertAlmostEqual(sold, 717.06, places=9)
+        self.assertEqual(money, [717.06, 0.0, 0.0])
+        self.assertEqual(_lots(res, 'b', 'ZZQ'), [])
+        self.assertNotIn('residue', res['_stderr'])
+
+    @rule(R.US_BASIS_05, R.US_CRYPTO_08)
+    def test_a_whole_coin_position_moved_is_not_short_of_history(self):
+        # 277,353,333.0 and 450,310,074.9 of a coin bought, 49,664,979.3
+        # sold, and all that is left, 677,998,428.6, moved from b to c.
+        res = _engine(
+            [tx('BUYSELL', '2025-01-02', 'QZC', 277353333.0, 800.0,
+                account='b'),
+             tx('BUYSELL', '2025-01-03', 'QZC', 450310074.9, 500.0,
+                account='b'),
+             tx('BUYSELL', '2025-02-03', 'QZC', -49664979.3, 450.0,
+                account='b')]
+            + _move('2025-03-03', 'QZC', 677998428.6, 'b', 'c'))
+        self.assertAlmostEqual(sum(q for q, _b, _d in _lots(res, 'c', 'QZC')),
+                               677998428.6, places=5)
+        self.assertNotIn('ATTENTION', res['_stderr'])
+
+
+class TestOneSatoshiLeftIsFoldedAndSaid(unittest.TestCase):
+    """`_us_plan_draw`, a sale that leaves exactly 1e-08 of a coin: that much
+    is folded into the sale and said (US-CRYPTO-08), not kept as a lot."""
+
+    @rule(R.US_CRYPTO_08)
+    def test_the_sale_takes_the_whole_lot_and_the_run_says_so(self):
+        # 0.5 QZC for 450, 0.49999999 sold for 500: the sale's cost is 450.
+        res = _engine([
+            tx('BUYSELL', '2025-01-02', 'QZC', 0.5, 450.0, account='b'),
+            tx('BUYSELL', '2025-03-03', 'QZC', -0.49999999, 500.0,
+               account='b')])
+        [(sold, cost, gain, _dis)] = _rows(res, 'b')
+        self.assertEqual((sold, cost, round(gain, 2)), (0.5, 450.0, 50.0))
+        self.assertEqual(_lots(res, 'b', 'QZC'), [])
+        self.assertIn('a lot residue of at most 1e-08 units was folded',
+                      res['_stderr'])
+
+
+class TestADatedShortIsNegative(unittest.TestCase):
+    """`_us_tl_state`, a short in the cost timeline the dated list reads: its
+    units are negative, as its cost is (the proceeds of its opening)."""
+
+    @rule(R.US_BASIS_01)
+    def test_a_short_of_fifty_is_minus_fifty(self):
+        res = _engine([tx('BUYSELL', '2025-02-03', 'ZZQ', -50, 600.0,
+                          account='b')], cost_timeline='trade')
+        held, = inventory_on(res['cost_timeline'], '2025-12-31', eps=us_eps)
+        self.assertEqual((held['account'], held['qty'], held['total_cost']),
+                         ('b', -50.0, -600.0))
 
 
 if __name__ == '__main__':

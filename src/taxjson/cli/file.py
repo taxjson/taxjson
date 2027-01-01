@@ -36,7 +36,7 @@ from taxjson.lib.run_problems import has_kind, kinds
 from taxjson.cli.carry_ledger import (
     _carried_back_to, _carry_back, _carryover_main, _claims_back,
     _gain_left_out, _stop_on_incomplete_split,
-    _return_row_totals, _stale_opening, _typed_opening,
+    _lock_gap, _return_row_totals, _stale_opening, _typed_opening,
     _ledger_amount, _ledger_doc, LedgerUnavailable,
 )
 from taxjson.cli.common import (
@@ -450,7 +450,7 @@ def cmd_t1135(args: argparse.Namespace) -> None:
              # project's tax_date, like the gains files.
              "--tax-date", _tax_date_basis(settings)]
     # An account held with a custodian outside Canada: its Canadian
-    # issuers' shares are T1135 property (tax-logic CA-RPT-02; backlog
+    # issuers' shares and options are T1135 property (tax-logic CA-RPT-02; backlog
     # TJ-0369). The config check has read the value.
     for name in taxable:
         cc = account_of(_accts, name).custodian_country
@@ -852,12 +852,14 @@ def _close_year_refusals(root: Path, cfg: Dict[str, Any], files: Dict[str, Path]
         _state = []         # (its own refusal below: a re-run is not its fix)
     # Gains files that are not the last full run's (TJ-6038), missing, or that
     # nothing in an account's folder builds (TJ-6002), books no run lists
-    # (TJ-6185), a rates file that is not the run's, or an earlier run's
-    # kept when its refresh failed (TJ-6184), and rows converted at a rate
-    # before their day's was published (TJ-6213): never locked.
+    # (TJ-6185), another file of work/ the run did not leave so (TJ-6075), a
+    # rates file that is not the run's, or an earlier run's kept when its
+    # refresh failed (TJ-6184), and rows converted at a rate before their day's
+    # was published (TJ-6213) or in place of the noon rate (TJ-6525): never locked.
     _stale_gains = any(has_kind(_state, k) for k in (
         "stale-gains", "no-gains-file", "no-activity-input", "unlisted-books",
-        "rates-changed", "rates-not-refreshed", "rates-not-published"))
+        "files-replaced", "rates-changed", "rates-not-refreshed", "rates-not-published",
+        "rates-not-noon"))
     if _state and (not args.force or _unfinished or _stale_gains):
         _forceable = not (_unfinished or _unblended or stale or _changed or _unconverged
                           or _stale_gains)
@@ -1548,8 +1550,9 @@ def _carryforwards_for_lock(root: Path, cfg: Dict[str, Any],
             "Fix the input, then close. Nothing was written.")
     _doc = _est.doc
     r = _doc.get("estimate") or {}
-    _stale = _stale_opening(root, (r.get("carry_sources") or {}).get(
-        "other_losses")) if country == "canada" else None
+    _source = (r.get("carry_sources") or {}).get("other_losses")
+    _stale, _gap = (_stale_opening(root, _source), _lock_gap(root, settings.year, _source)[0]
+                    ) if country == "canada" else (None, None)
     if _stale:
         # A filing command refuses stale input (the owner's rule; TJ-4883).
         _die("the net capital loss carried into this year comes from a "
@@ -1562,10 +1565,17 @@ def _carryforwards_for_lock(root: Path, cfg: Dict[str, Any],
     ncl = block.get("net_capital_loss")
     if (isinstance(ncl, dict) and isinstance(filed_totals, dict)
             and filed_totals.get("gain") is not None):
-        _as_filed(ncl, _doc, float(filed_totals["gain"]))
+        from taxjson.lib.project_tables import claimed_losses
+        _as_filed(ncl, _doc, float(filed_totals["gain"]),
+                  claimed_losses(cfg)[0].get(int(settings.year or 0)))
     _filed_gain = ((filed_totals or {}).get("gain")
                    if isinstance(filed_totals, dict) else None)
-    if isinstance(ncl, dict) and float(ncl.get("closing") or 0.0) > 0.005:
+    left = isinstance(ncl, dict) and float(ncl.get("closing") or 0.0) > 0.005
+    if _gap and (not left or r.get("carry_back_unknown") in (None, _gap)):
+        # (else the estimate's question comes first, and the split stops on it)
+        _die("the net capital loss carried into this year comes from an older year's "
+             "lock, and a year since has none", _gap + ". Nothing was written.")
+    if isinstance(ncl, dict) and left:
         _split_for_lock(root, cfg, settings, r, ncl, accepted, _filed_gain)
     elif isinstance(ncl, dict) and _filed_gain is None:
         _gain_left_out(root, cfg, settings, ncl, accepted)  # cli/carry_ledger; TJ-1488
@@ -1615,6 +1625,7 @@ def _split_for_lock(root: Path, cfg: Dict[str, Any], settings: Settings,
     year = settings.year
     back = float(r.get("losses_carried_back") or 0.0)
     incomplete, stated = r.get("carry_back_incomplete"), r.get("carry_back_stated")
+    met = r.get("claims_met")
     to: Any = (r.get("losses_carried_back_to"), r.get("carry_back_split"),
                r.get("carry_back_stated_to"))
     if incomplete is not None and not (
@@ -1632,6 +1643,7 @@ def _split_for_lock(root: Path, cfg: Dict[str, Any], settings: Settings,
         except LedgerUnavailable as e:
             stop(e)
         back, incomplete, stated = cb.amount, cb.incomplete, cb.stated
+        met = cb.claims_met
         to = (cb.to, cb.to_split, cb.stated_to)
     if incomplete:
         from taxjson.lib.carry_back import incomplete_record
@@ -1641,6 +1653,10 @@ def _split_for_lock(root: Path, cfg: Dict[str, Any], settings: Settings,
     if stated:
         # The split rests on the person's own figures for those years.
         ncl["carry_back_stated"] = stated
+    if met:
+        # What of each claim is met by now: no later year's loss meets it, or
+        # asks (backlog TJ-6557, TJ-6559).
+        ncl["claims_met"] = met
     if back > 0.005:
         # At most the loss the lock holds (a filed loss below the books'
         # one): the rest of the claim stays for a later year's loss.
@@ -1654,13 +1670,15 @@ def _split_for_lock(root: Path, cfg: Dict[str, Any], settings: Settings,
 
 
 def _as_filed(ncl: Dict[str, Any], doc: Dict[str, Any],
-              filed_gain: float) -> None:
+              filed_gain: float, claimed: Optional[float] = None) -> None:
     """Make the lock's net capital loss block `ncl` the filed return's:
     the dispositions filed with another tool (gain `filed_gain`) stand
     in for the books' (`doc`, the year's `estimate --json`); the T5 box
     18 capital gains the estimate adds stay. The next year's carryover
     reads the filed gain from the lock, so the balance the lock carries
-    out comes from it too (workflow audit 2026-10-23 item 4)."""
+    out comes from it too (workflow audit 2026-10-23 item 4). `claimed`: the
+    year's [carryover] claimed, what the return applied when that is below the
+    most it could (as the estimate; backlog TJ-6558)."""
     filing = (doc.get("filing") or {}).get("totals") or {}
     books = filing.get("gain")
     if books is None:
@@ -1675,8 +1693,10 @@ def _as_filed(ncl: Dict[str, Any], doc: Dict[str, Any],
                                    or 0.0))
     opening = float(ncl.get("opening") or 0.0)
     ncl["created"] = M.shown(max(0.0, -realized), 2)
-    ncl["applied"] = M.shown(min(max(0.0, realized), opening), 2)
-    ncl["closing"] = M.shown(max(0.0, opening - realized), 2)
+    applied = min(max(0.0, realized), opening,
+                  opening if claimed is None else claimed)
+    ncl["applied"] = M.shown(applied, 2)
+    ncl["closing"] = M.shown(opening - applied + max(0.0, -realized), 2)
     ncl["filed_gain"] = M.shown(filed_gain, 2)
     ncl["books_gain"] = M.shown(books, 2)
 

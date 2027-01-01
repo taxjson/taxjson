@@ -24,6 +24,7 @@ import unittest
 from pathlib import Path
 
 import _paths
+from _support.filing_run_record import left_by_the_run
 from _support.tt_projects import settle_tt_project as _project
 
 
@@ -63,10 +64,17 @@ class TestFxCashRefusesAMissingNativeFile(unittest.TestCase):
             for p in gone:
                 p.unlink()
             r = _cli(root, "fx-cash")
+            since = _cli(root, "sum")
+            left_by_the_run(*gone)
             s = _cli(root, "sum")
         self.assertNotEqual(r.returncode, 0, r.stdout[-1000:])
         self.assertIn("no native transaction file for taxable account "
                       "'cash'", r.stderr)
+        # Removed since the run: `tjs sum` refuses rather than leave a line
+        # of the return out (TJ-6075); of books no run's record has the file
+        # for, it says so.
+        self.assertEqual(since.returncode, 1, since.stdout[-1000:])
+        self.assertIn("work/cash_raw.json", since.stderr)
         self.assertEqual(s.returncode, 0, s.stderr[-1500:])
         self.assertIn("FX-on-cash (line 15300) estimate omitted", s.stderr)
 

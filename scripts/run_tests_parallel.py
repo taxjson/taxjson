@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run the unittest suite across worker processes (standard library only).
 
-    scripts/run_tests_parallel.py [--jobs N] [--serial] [MODULE...]
+    scripts/run_tests_parallel.py [--jobs N] [--shard K/N] [--serial] [MODULE...]
 
 The serial suite (`python -m unittest discover -s tests`) was ~97% of
 the gate's time, on one core. This runner runs the same tests on N:
@@ -42,8 +42,14 @@ compiled once per run, and tests/_hermetic's child guard refuses a test's
 child that would write into the tree, as it does in a builder's run
 (TJ-5960: the guard slept in the gate and in CI).
 
-Output: a line per part as it finishes, then each failing part's full
-output, the slowest 15 modules, the totals, the held skips taken and any
+Shards: `--shard K/N` runs the K-th of N shares of the modules, for a
+suite spread over N machines (the public repo's CI: backlog TJ-6408).
+Every share collects the whole suite, and the shares follow from the test
+files alone (`shard_of`), so N runs of one tree run each module once.
+
+Output: a line per part as it finishes, a failing part's full output with
+it (a run cancelled before its end has said why), then the slowest 15
+modules, the totals, the held skips taken and any
 new skip. Exit 0 only when all
 passed. Nothing is retried: a test that fails only in parallel shares
 something it must not (a fixed temp path, a port, a file in the
@@ -193,6 +199,8 @@ print(json.dumps({"total": total, "errors": errors, "modules": mods, "bound": so
 _RAN = re.compile(r"^Ran (\d+) tests? in ([0-9.]+)s$", re.MULTILINE)
 _STATUS = re.compile(r"^(OK|FAILED|NO TESTS RAN)\b(.*)$", re.MULTILINE)
 
+_FAILED = "\n".join(("=" * 70, "FAILED: {} — {}", "=" * 70, "{}", "=" * 70))    # a part's output
+
 _live = set()            # running Popen objects (their process groups)
 _live_lock = threading.Lock()
 _stopping = threading.Event()
@@ -295,6 +303,33 @@ def kill_all():
             _kill(p)
 
 
+def parse_shard(text: str) -> tuple:
+    """(K, N) of `K/N`, 1 <= K <= N."""
+    m = re.fullmatch(r"(\d+)/(\d+)", text, re.ASCII)
+    if not m or not 1 <= int(m.group(1)) <= int(m.group(2)):
+        raise argparse.ArgumentTypeError(f"{text!r}: K/N, with K from 1 to N (such as 1/4)")
+    return int(m.group(1)), int(m.group(2))
+
+
+def module_size(start: Path, mod: str) -> int:
+    """The bytes of a module's file (a package's: its __init__.py)."""
+    rel = Path(*mod.split("."))
+    f = start / rel.with_suffix(".py")
+    if not f.is_file():
+        f = start / rel / "__init__.py"
+    return f.stat().st_size if f.is_file() else 0
+
+
+def shard_of(collected: dict, start: Path, k: int, n: int) -> dict:
+    """The K-th of N shares of the collected modules that hold tests: dealt
+    out one at a time, the largest file first. Only the tree decides (never
+    a recorded time, which each machine has its own of), so the N shares of
+    one tree hold every module once."""
+    order = sorted((m for m in collected if collected[m]["count"]),
+                   key=lambda m: (-module_size(start, m), m))
+    return {m: collected[m] for m in order[k - 1::n]}
+
+
 def load_durations(path: Path) -> dict:
     try:
         d = json.loads(path.read_text())
@@ -353,6 +388,23 @@ def select(collected: dict, names) -> tuple:
     return out, unknown
 
 
+def asked_for(a, collected: dict, start: Path) -> tuple:
+    """The collected modules the command line asks for (its names, or its
+    shard; else all), and why that is no run ("" when it is one)."""
+    if a.modules:
+        mods, unknown = select(collected, a.modules)
+        if unknown:
+            return mods, "not test modules or classes here: " + ", ".join(unknown)
+        if not sum(m["count"] for m in mods.values()):
+            return mods, "no tests in: " + ", ".join(a.modules)
+        return mods, ""
+    if a.shard:
+        mods = shard_of(collected, start, *a.shard)
+        return mods, "" if mods else ("no tests in shard {}/{}: the suite has fewer modules "
+                                      "with tests").format(*a.shard)
+    return collected, ""
+
+
 def plan(collected: dict, start: Path, durations: dict, split_over: float,
          jobs: int = 1):
     """The parts to run — (name, module, expected tests, expected
@@ -364,12 +416,7 @@ def plan(collected: dict, start: Path, durations: dict, split_over: float,
     for mod, info in collected.items():
         if not info["count"]:
             continue
-        rel = Path(*mod.split("."))
-        f = start / rel.with_suffix(".py")
-        if not f.is_file():
-            f = start / rel / "__init__.py"
-        size = f.stat().st_size if f.is_file() else 0
-        guesses[mod] = durations.get(mod, size / BYTES_PER_SECOND)
+        guesses[mod] = durations.get(mod, module_size(start, mod) / BYTES_PER_SECOND)
     limit = max(split_over, 0.5 * sum(guesses.values()) / max(1, jobs))
     for mod, guess in guesses.items():
         info = collected[mod]
@@ -548,6 +595,8 @@ def main(argv=None) -> int:
     ap.add_argument("-j", "--jobs", type=int,
                     default=min(os.cpu_count() or 1, 16),
                     help="processes at a time (default: min(CPUs, 16))")
+    ap.add_argument("--shard", type=parse_shard, metavar="K/N",
+                    help="only the K-th of N shares of the suite (the N together run it once)")
     ap.add_argument("--serial", action="store_true",
                     help="run the plain serial discovery instead")
     ap.add_argument("-s", "--start-dir", default=str(REPO / "tests"))
@@ -570,6 +619,8 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     py = sys.executable
     start = Path(a.start_dir).resolve()
+    if a.shard and (a.serial or a.modules):
+        ap.error("--shard is a share of the whole suite: not with --serial or MODULE")
     if a.serial:
         cmd = [py, "-m", "unittest", "discover", "-s", str(start),
                "-p", a.pattern, "-q"]
@@ -637,21 +688,18 @@ def _run(a, py, start, preload, root, t0) -> int:
         print(f"COLLECT FAILED: the modules found hold {whole} tests, "
               f"discovery {col['total']} — the module list misses some")
         return 1
-    if a.modules:
-        mods, unknown = select(mods, a.modules)
-        if unknown:
-            print("not test modules or classes here: " + ", ".join(unknown))
-            return 2
-        if not sum(m["count"] for m in mods.values()):
-            print("no tests in: " + ", ".join(a.modules))
-            return 2
+    mods, none = asked_for(a, mods, start)
+    if none:
+        print(none)
+        return 2
     expected = sum(m["count"] for m in mods.values())
     durations_path = Path(a.durations)
     old = load_durations(durations_path)
     parts = plan(mods, start, old,
                  a.split_over if a.split_over > 0 else float("inf"), a.jobs)
     jobs = min(a.jobs, max(1, len(parts)))
-    print(f"{expected} tests in {len(mods)} modules, {len(parts)} processes, "
+    share = "shard {}/{}: ".format(*a.shard) if a.shard else ""
+    print(f"{share}{expected} tests in {len(mods)} modules, {len(parts)} processes, "
           f"{jobs} at a time (collect {time.monotonic() - t0:.1f}s)",
           flush=True)
 
@@ -695,6 +743,8 @@ def _run(a, py, start, preload, root, t0) -> int:
                 print(f"[{done[0]:>{len(str(len(parts)))}}/{len(parts)}] "
                       f"{tag:<4} {secs:6.1f}s  {name} ({ran if ran is not None else '?'}/{want})"
                       + (f"  {why}" if why else ""), flush=True)
+            if why:
+                print(_FAILED.format(name, why, text.rstrip()), flush=True)
 
     with ThreadPoolExecutor(max_workers=jobs) as ex:
         futs = [ex.submit(work, i, p) for i, p in enumerate(parts)]
@@ -715,8 +765,6 @@ def _run(a, py, start, preload, root, t0) -> int:
             new[m] = round(s, 2)
     save_durations(durations_path, old, new)
 
-    for n, (mod, want, ran, secs, why, text) in sorted(failed.items()):
-        print(f"\n{'=' * 70}\nFAILED: {n} — {why}\n{'=' * 70}\n{text.rstrip()}")
     cpu = sum(r[3] for r in results.values())
     print(f"\nslowest {SLOWEST} modules (seconds, all parts summed):")
     for m, s in sorted(per_mod.items(), key=lambda kv: -kv[1])[:SLOWEST]:

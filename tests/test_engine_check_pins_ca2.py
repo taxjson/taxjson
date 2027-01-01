@@ -8,6 +8,7 @@ import io
 import unittest
 
 from taxjson.engine.ca.taxrules import CanadaTaxRules
+from taxjson.lib.cost_timeline import inventory_on, short_rows_on
 from taxjson.model.transaction import TaxTransaction
 from taxjson.lib.row_types import (IN_KIND_CONTRIBUTION_TYPE, IN_KIND_DISPOSITION_TYPE,
                                    LOT_MOVE_TYPE, OPENING_TYPE)
@@ -469,6 +470,153 @@ class TestLotMovesSetAsideKeepTheOtherTransfers(unittest.TestCase):
                                 for t in out),
                          [('BUYSELL', 'b', 10), ('TRANSFER', 'b', -10),
                           ('TRANSFER', 'c', 10)])
+
+
+# ------------------------------------------------- _finish, the cost timeline
+
+class TestTheWarrantWindowRunsFromTheLossesSettlement(unittest.TestCase):
+    """`_finish`, the warrants and rights named beside a loss (CA-SL-14): the
+    30 days run from the day the loss is realized, its settlement
+    (CA-DATE-01). 100 ZYQ sold at a loss of 500 on Monday 2025-03-03 settle on
+    03-04; the warrants bought 04-02 settle on 04-03, day 30 from the
+    settlement and day 31 from the trade. They are named."""
+
+    def _named(self, settles):
+        res, _ = _run([_trade('2025-01-06', 100, -1000, sym='ZYQ.TO'),
+                       _trade('2025-03-03', -100, 500, sym='ZYQ.TO',
+                              settle='2025-03-04'),
+                       _trade('2025-04-02', 50, -20, sym='ZYQ.WT.TO',
+                              settle=settles)])
+        return [(w['option_symbol'], w['loss_date'])
+                for w in res['option_replacement_warnings']]
+
+    @rule(R.CA_SL_14, R.CA_DATE_01)
+    def test_day_30_from_the_settlement_is_named(self):
+        self.assertEqual(self._named('2025-04-03'),
+                         [('ZYQ.WT.TO', '2025-03-04')])
+
+    @rule(R.CA_SL_14, R.CA_DATE_01)
+    def test_day_31_from_the_settlement_is_not(self):
+        self.assertEqual(self._named('2025-04-04'), [])
+
+
+class TestASaleAtAGainNamesNoWarrant(unittest.TestCase):
+    """`_finish`, the sales the warrant warning (CA-SL-14) is given: a
+    superficial loss is a loss (s.54), so warrants bought within 30 days of
+    a sale at a gain are no matter. 100 ZYQ bought for 1000 and sold for
+    1200 name nothing; sold for 900 beside the same warrants, the loss is
+    named."""
+
+    def _named(self, proceeds):
+        res, err = _run([_trade('2025-01-06', 100, -1000, sym='ZYQ.TO'),
+                         _trade('2025-03-03', -100, proceeds, sym='ZYQ.TO'),
+                         _trade('2025-03-10', 50, -20, sym='ZYQ.WT.TO')])
+        return ([(w['loss_symbol'], w['option_symbol'], w['loss_amount'])
+                 for w in res['option_replacement_warnings']],
+                'ZYQ.WT.TO' in err)
+
+    @rule(R.CA_SL_14)
+    def test_a_gain_is_not_named(self):
+        self.assertEqual(self._named(1200), ([], False))
+
+    @rule(R.CA_SL_14)
+    def test_a_loss_beside_the_same_warrants_is(self):
+        self.assertEqual(self._named(900),
+                         ([('ZYQ.TO', 'ZYQ.WT.TO', -100.0)], True))
+
+
+class TestAWritesCommissionAndFeeAreTheAssignedSalesOutlay(unittest.TestCase):
+    """`_ca_open_short_option`, the charges a written call's premium is net
+    of: once it is assigned, its commission and its fee alike are outlays of
+    the shares' sale (CA-OPT-06, CA-DISP-06), so Schedule 3 shows the premium
+    gross. 100 bought for 1000, a call written at 0.50 for 50 less a
+    commission of 4 and a fee of 3 (43 net), the shares called away at 12:
+    proceeds 1200 + 43, a gain of 243, and 7 of outlays for the write."""
+
+    C = 'ZYQ250321C00012000.TO'
+
+    @rule(R.CA_OPT_06, R.CA_DISP_06)
+    def test_both_are_in_the_write_outlay(self):
+        for commission, fee, outlay in ((4.0, 3.0, 7.0), (4.0, 0.0, 4.0),
+                                        (0.0, 3.0, 3.0)):
+            with self.subTest(commission=commission, fee=fee):
+                write = _trade('2025-02-03', -1, 50 - commission - fee,
+                               sym=self.C, price=0.5)
+                write.commission, write.fee = commission, fee
+                res, err = _run([
+                    _trade('2025-01-06', 100, -1000, sym='ZYQ.TO'), write,
+                    _tx('ASSIGN', '2025-03-21', 1, 0, sym=self.C,
+                        time='16:00:00'),
+                    _tx('ASSIGN', '2025-03-21', -100, 1200, sym='ZYQ.TO',
+                        time='16:00:00')])
+                sale, = [r for r in res['transactions']
+                         if r['symbol'] == 'ZYQ.TO']
+                self.assertEqual(
+                    (round(sale['proceeds'], 2), round(sale['gain'], 2),
+                     round(sale.get('write_outlay', 0.0), 2)),
+                    (1250 - outlay, 250 - outlay, outlay), err)
+
+
+class TestALossDeniedButForACentIsDeniedInPart(unittest.TestCase):
+    """`_finish`, the denial as the trace words it: 1,001 bought for 2002.00
+    and sold for 1991.99 lose a cent a share, 10.01; 1,000 rebought and held
+    deny 1,000 / 1,001 of it, 10.00 (CA-SL-08). One cent stays deductible, so
+    the loss is not "fully disallowed"."""
+
+    @rule(R.CA_SL_08)
+    def test_a_cent_left_is_a_partial_denial(self):
+        res, _ = _run([_trade('2025-01-06', 1001, -2002.00),
+                       _trade('2025-03-03', -1001, 1991.99),
+                       _trade('2025-03-10', 1000, -1990.00)])
+        self.assertEqual(_sales(res), [('2025-03-03', -0.01, 2002.0, 10.0)])
+        sale, = [r for r in res['transactions'] if r.get('qty')]
+        self.assertIs(sale['wash_trigger']['is_full_disallowance'], False)
+
+    @rule(R.CA_SL_08)
+    def test_the_whole_position_rebought_is_a_full_one(self):
+        res, _ = _run([_trade('2025-01-06', 1001, -2002.00),
+                       _trade('2025-03-03', -1001, 1991.99),
+                       _trade('2025-03-10', 1001, -1991.99)])
+        self.assertEqual(_sales(res), [('2025-03-03', 0.0, 2002.0, 10.01)])
+        sale, = [r for r in res['transactions'] if r.get('qty')]
+        self.assertIs(sale['wash_trigger']['is_full_disallowance'], True)
+
+
+class TestADatedPositionNamesItsCurrency(unittest.TestCase):
+    """`_ca_pool_state`, a pool in the cost timeline: the ACB is an amount in
+    the pool's currency, and the dated list and the year-end snapshot read
+    that currency from the timeline."""
+
+    @rule(R.CA_ACB_01)
+    def test_the_position_held_that_day_is_in_canadian_dollars(self):
+        res, _ = _run([_trade('2025-01-06', 100, -1000, sym='ZYQ.TO'),
+                       _trade('2025-06-02', -100, 1200, sym='ZYQ.TO')],
+                      cost_timeline='settle')
+        held, = inventory_on(res['cost_timeline'], '2025-03-31')
+        self.assertEqual((held['symbol'], held['qty'], held['total_cost'],
+                          held['currency']), ('ZYQ.TO', 100.0, 1000.0, 'CAD'))
+
+
+class TestADatedShortNamesItsCurrency(unittest.TestCase):
+    """`_ca_short_state`, a short held beside another account's long
+    (CA-DISP-04): its row in the dated list is its opening proceeds in the
+    pool's currency, as the long's row beside it is a cost in it."""
+
+    @rule(R.CA_DISP_04)
+    def test_the_short_beside_a_long_is_in_canadian_dollars(self):
+        short = _trade('2025-02-03', -40, 480, sym='ZYQ.TO', account='m')
+        short.description = 'SELL SHORT.'
+        res, err = _run([_trade('2025-01-06', 100, -1000, sym='ZYQ.TO'), short],
+                        cost_timeline='settle')
+        day = '2025-03-31'
+        self.assertEqual(
+            [(r['account'], r['qty'], r['total_cost'], r['currency'])
+             for r in short_rows_on(res['cost_timeline'], day)],
+            [('m', -40.0, -480.0, 'CAD')], err)
+        self.assertEqual(
+            [(r['qty'], r['total_cost'], r['currency'])
+             for r in inventory_on(res['cost_timeline'], day)],
+            [(100.0, 1000.0, 'CAD')], err)
 
 
 if __name__ == '__main__':

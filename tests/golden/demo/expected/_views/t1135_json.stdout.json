@@ -40,6 +40,18 @@
   "classification_status": "resolved",
   "classification_unknown_cost_symbols": [],
   "classification_unresolved_symbols": [],
+  "closes_not_counted": [
+    {
+      "account": "margin",
+      "action": "sell",
+      "also_opens": false,
+      "cost": null,
+      "date": "2024-03-18",
+      "open_close": "C",
+      "symbol": "SAMPG.US",
+      "units": 20.0
+    }
+  ],
   "country_decisions": [
     {
       "country": "USA",
@@ -141,8 +153,11 @@
   "max_total_cost_high": 117465.8,
   "max_total_cost_high_at_least": 117465.8,
   "max_total_cost_low": 117465.8,
+  "max_total_cost_stated": 117465.8,
+  "max_total_cost_with_closes": 117465.8,
   "max_total_date": "2024-04-22",
   "missing_history_applied": false,
+  "not_held_symbols": [],
   "over_threshold_as_counted": true,
   "properties": [
     {

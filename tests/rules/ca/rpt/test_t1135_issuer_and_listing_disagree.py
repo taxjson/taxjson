@@ -375,7 +375,7 @@ class TestAShareItsSourcesDisagreeOn(unittest.TestCase):
         self.assertIsNone(rep["filing_required"])
         for text in texts(rep):
             self.assertNotIn("no T1135 required", text)
-            self.assertIn(f"=> NOT SETTLED: below the {THR} threshold",
+            self.assertIn(f"=> NOT SETTLED: below {THR}",
                           text)
             self.assertIn("the cost of FGN.TO is unknown", text)
 
@@ -639,11 +639,13 @@ class TestACostTheBooksDoNotGive(unittest.TestCase):
         self.assertIsNone(rep["simplified_method_available"])
         for text in texts(rep):
             self.assertNotIn("no T1135 required", text)
-            self.assertIn(f"=> NOT SETTLED: below the {THR} threshold", text)
+            self.assertIn(f"=> NOT SETTLED: below {THR}", text)
             self.assertIn("the cost of FGN.TO is unknown", text)
-            self.assertIn("add its purchase (an older export, or an "
-                          "OPENING line with its cost: tjs "
-                          "find-missing-history), then `tjs run`", text)
+        brief, full = texts(rep)
+        self.assertIn("is unknown — tjs find-missing-history", brief)
+        self.assertIn("add its purchase (an older export, or an "
+                      "OPENING line with its cost: tjs "
+                      "find-missing-history), then `tjs run`", full)
         res = TestTheChecklistStep().step(rep)
         self.assertEqual(res.status, "attention")
         self.assertIn("the cost of FGN.TO is unknown — the T1135 total is "
@@ -657,7 +659,7 @@ class TestACostTheBooksDoNotGive(unittest.TestCase):
         self.assertIn("=> NOT SETTLED: below", texts(rep)[0])
         # In an open year it is said with its "so far".
         rep = report([unknown("QZX.US")], today="2025-09-01")
-        self.assertIn(f"=> NOT SETTLED: below the {THR} threshold so far, "
+        self.assertIn(f"=> NOT SETTLED: below {THR} so far, "
                       "but the cost of QZX.US is unknown", texts(rep)[0])
 
     @rule(R.CA_RPT_15)
@@ -710,7 +712,7 @@ class TestCashInTransitAtTheYearEnd(unittest.TestCase):
         rep = report(book("QZX.US", SMALL, "US"), cash=self.CASH)
         self.assertIsNone(rep["filing_required"])
         for text in texts(rep):
-            self.assertIn("=> NOT SETTLED: below the", text)
+            self.assertIn("=> NOT SETTLED: below 1", text)
             self.assertIn("where cash in transit at the year end was held "
                           "is open", text)
             self.assertNotIn("cash's cost is unknown", text)

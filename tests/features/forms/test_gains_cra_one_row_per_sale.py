@@ -28,7 +28,7 @@ from decimal import Decimal
 
 import _golden
 from _support.filing_mixed_currency_project import MARGIN_TT, TFSA_TT, Project, cents, usd_cad_rate
-from _support.filing_run_record import rates_converted_at
+from _support.filing_run_record import left_by_the_run, rates_converted_at
 
 from taxjson.lib import gains_cra as GC
 from taxjson.lib import json_contract as J
@@ -323,6 +323,8 @@ class TestTheNativeBooksMissing(unittest.TestCase):
         cls.p.run()
         work = cls.p.root / "work"
         (work / "margin_raw_gains.json").unlink()
+        cls.removed = cls.p.tjs("gains-cra")
+        left_by_the_run(work / "margin_raw_gains.json")
         cls.doc = cls.p.json("gains-cra")
         cls.text = cls.p.tjs("gains-cra").stdout
         # Rates that held no USD rate, as the run converted the books at
@@ -331,6 +333,12 @@ class TestTheNativeBooksMissing(unittest.TestCase):
         rates_converted_at(cls.p.root, "")
         cls.doc2 = cls.p.json("gains-cra")
         cls.text2 = cls.p.tjs("gains-cra").stdout
+
+    def test_removed_since_the_run_it_is_refused(self):
+        # (the dashes are of books no run's record has the file for: TJ-6075)
+        self.assertEqual(self.removed.returncode, 1, self.removed.stdout[-1000:])
+        self.assertIn("work/margin_raw_gains.json is not as the last `tjs run` left it",
+                      " ".join(self.removed.stderr.split()))
 
     def test_no_native_record_is_a_dash_with_a_note(self):
         usd = [r for r in self.doc["rows"] if r["currency"] == "USD"]

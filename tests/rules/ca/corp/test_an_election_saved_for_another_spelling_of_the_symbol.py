@@ -19,7 +19,11 @@ own rollover unused, with nothing said. Now:
     in lieu's gain 3.60, the later sale's 13.95);
 (c) two saved elections that make the same choice give the same books:
     the run goes on; the same election at another value is another
-    choice (lib/corp_actions Manifest `_spelling_conflicts`).
+    choice (lib/corp_actions Manifest `_spelling_conflicts`);
+(d) an entry of a file written before elections kept the id their event was
+    read under (`read_event_id`) is told by its summary, which names the
+    class (SAMP.R.US): the run booked SAMPR's taxable disposition with
+    nothing said (backlog TJ-6293).
 
 Pin (the base read it so too): `test_the_same_choice_goes_on`.
 
@@ -143,6 +147,25 @@ class TestTwoElectionsForOneEvent(unittest.TestCase):
         self.assertEqual(sold, [('2025-03-20', 'SAMPT.US', 3.6),
                                 ('2025-11-03', 'SAMPT.US', 13.95)])
 
+    def test_an_entry_saved_before_the_read_id_was_kept(self):
+        """(d)"""
+        with tempfile.TemporaryDirectory() as td:
+            root = _both_elected(td, 'rollover_s_85_1_5')
+            saved = root / 'inputs' / 'margin' / 'elections.json'
+            doc = json.loads(saved.read_text())
+            for e in doc['elections'].values():
+                e.pop('read_event_id', None)
+            saved.write_text(json.dumps(doc))
+            r = _run(root, 'run', '--no-input')
+            out = ' '.join((r.stdout + r.stderr).split())
+            self.assertEqual(r.returncode, 1, out[-3000:])
+            self.assertIn(f'two saved elections could apply to {MERGER_ID}', out)
+            _ok(_run(root, 'elections', 'margin', '--set',
+                     f'{MERGER_ID}=rollover_s_85_1_5'))
+            _ok(_run(root, 'run', '--no-input'))
+            self.assertEqual(_books(root)[1], [('2025-03-20', 'SAMPT.US', 3.6),
+                                               ('2025-11-03', 'SAMPT.US', 13.95)])
+
     def test_the_same_choice_goes_on(self):
         """(c)"""
         with tempfile.TemporaryDirectory() as td:
@@ -178,7 +201,7 @@ class TestTheManifestsCheck(unittest.TestCase):
     SAMPR's id, with SAMPR's election under the id and the class's under
     its own."""
 
-    def _conflicts(self, own, other):
+    def _conflicts(self, own, other, read_id=MERGER_ID_AS_READ, summary=''):
         from taxjson.lib.corp_actions import ElectionRecord, Manifest
         with tempfile.TemporaryDirectory() as td:
             ev, = _events(td, upper=False, cls=True)
@@ -187,8 +210,8 @@ class TestTheManifestsCheck(unittest.TestCase):
         m = Manifest({
             MERGER_ID: ElectionRecord(MERGER_ID, ev.summary(), *own),
             CLASS_MERGER_ID: ElectionRecord(
-                CLASS_MERGER_ID, '', *other,
-                read_event_id=MERGER_ID_AS_READ)})
+                CLASS_MERGER_ID, summary, *other,
+                read_event_id=read_id)})
         m.migrate_legacy([ev])
         return m.migration_conflicts
 
@@ -199,6 +222,28 @@ class TestTheManifestsCheck(unittest.TestCase):
         self.assertEqual(len(said), 1)
         self.assertIn(f'{CLASS_MERGER_ID} (taxable_disposition; '
                       f'fmv_per_share=12.5)', said[0][0])
+
+    def test_an_entry_with_no_read_id_is_told_by_its_summary(self):
+        """(d) The merger's own, one symbol of it spelled as a class at least."""
+        own = ('taxable_disposition', '', {'fmv_per_share': 10.0})
+        said = ('2025-03-17 merger: {} → {} (1.05-for-1.0, ratio 1.05, FMV 0.00 USD)')
+        for summary, found in (
+                (said.format('SAMP.R.US', 'SAMP.T.US'), 1),
+                (said.format('SAMP.R.US', 'SAMPT.US'), 1),
+                (said.format('SAMPR.US', 'SAMP.T.US'), 1),
+                (said.format('SAMPR.US', 'SAMPT.US'), 0),       # the event's own spelling
+                (said.format('SAMP.R.US', 'ZXQ.US'), 0),        # another event
+                (said.format('SAMP.R.US', 'SAMP.T.US').replace('-17', '-18'), 0),
+                (said.format('SAMP.R.US', 'SAMP.T.US').replace('1.05', '1.2'), 0),
+                ('', 0)):
+            with self.subTest(summary):
+                got = self._conflicts(own, ('rollover_s_85_1_5', '', {}), '', summary)
+                self.assertEqual(len(got), found, got)
+        # The same choice, or an entry another event was read under: none.
+        cls = said.format('SAMP.R.US', 'SAMP.T.US')
+        self.assertEqual(self._conflicts(own, own, '', cls), [])
+        self.assertEqual(self._conflicts(own, ('rollover_s_85_1_5', '', {}),
+                                         '20250317-zxq-zyq-0000', cls), [])
 
     def test_the_same_choice(self):
         self.assertEqual(self._conflicts(

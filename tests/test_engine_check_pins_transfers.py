@@ -433,6 +433,14 @@ class TestTaxableTransferRefusalNamesItsRows(unittest.TestCase):
         self.assertEqual(listed, [f'2025-03-0{i}' for i in range(1, 6)])
         self.assertIn('(+2 more)', msg)
 
+    @rule(R.CA_ACB_10)
+    def test_exactly_five_leave_none_to_count(self):
+        rows = [_xfer(f'2025-03-0{i}', 10, sym=f'QQ{i}.TO', account='a')
+                for i in range(1, 6)]
+        _head, listed, msg = self._error(rows)
+        self.assertEqual(listed, [f'2025-03-0{i}' for i in range(1, 6)])
+        self.assertNotIn('more)', msg)
+
 
 if __name__ == '__main__':
     unittest.main()

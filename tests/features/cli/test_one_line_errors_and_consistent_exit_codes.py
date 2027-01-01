@@ -180,15 +180,15 @@ class TestRunInputs(_Built):
         self.assertNotIn("Traceback", r.stderr)
 
     def test_directory_in_place_of_work_files(self):
-        """A2-1433: one line naming the path, exit 2."""
+        """A2-1433: one line naming the path; a folder is moved to
+        work/kept/ and the run goes on (TJ-6240, TJ-6341)."""
         for name in ("m_inputs.fingerprint",):
             with self.subTest(name=name):
                 root = self.copy()
                 p = root / "work" / name
                 p.unlink(missing_ok=True)
                 p.mkdir()
-                self.assertOneLine(self.cli(root, "run", "--no-input"), 2,
-                                   name)
+                self.assertFolderKept(root, name)
 
     def test_cad_only_to_base_csv_directory(self):
         root = self.copy()
@@ -197,8 +197,15 @@ class TestRunInputs(_Built):
         (root / "taxjson.toml").write_text(cfg)
         (root / "work" / "to_base.csv").unlink()
         (root / "work" / "to_base.csv").mkdir()
-        self.assertOneLine(self.cli(root, "run", "--no-input"), 2,
-                           "to_base.csv")
+        self.assertFolderKept(root, "to_base.csv")
+
+    def assertFolderKept(self, root, name):
+        r = self.cli(root, "run", "--no-input")
+        self.assertOneLine(r, 0)
+        self.assertTrue((root / "work" / "kept" / name).is_dir())
+        self.assertFalse((root / "work" / name).is_dir())
+        self.assertEqual(r.stdout.count(
+            f"moved work/{name} to work/kept/{name} (no regular file)"), 1, r.stdout)
 
     def test_damaged_holdings_snapshot(self):
         """A2-0792: the previous run's holdings report, damaged."""

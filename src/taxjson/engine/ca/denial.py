@@ -9,14 +9,14 @@ from __future__ import annotations
 from taxjson.lib import loss_overrides as _LO
 from taxjson.lib.sale_groups import disposition_groups
 import functools
-from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Mapping, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 from datetime import datetime, timedelta
 
 from taxjson.model import money as M
 from taxjson.rules.corporate import is_share_exchange
 from taxjson.lib.option_symbols import is_option_symbol, parse_option_expiry
 from taxjson.lib.contract_size import option_contract_size
-from taxjson.lib.row_types import LOT_MOVE_TYPE, OWN_MOVE_TYPE
+from taxjson.lib.row_types import CUSTODY_TYPES, LOT_MOVE_TYPE, OWN_MOVE_TYPE
 from taxjson.lib.pool_eps import pool_qty_eps, qty_noise
 from taxjson.model.transaction import TaxTransaction
 from taxjson.engine.assign import class_root_aliases
@@ -24,13 +24,15 @@ from taxjson.rules import ids as R
 from taxjson.engine.consts import _ZERO, _HALF_CENT, _MILLI, _NANO
 from taxjson.engine.rows import AmbiguousTransferDateError, in_kind_record, override_record
 from taxjson.engine.ca.run_helpers import (
-    _sl_holder, _sl_holder_rank, _sl_call_und, _sl_pkey, _sl_symbol_asof, _sl_opening_qty,
-    _sl_wpos, _ca_ev_key, _ca_opt_root, _ca_row_pool_key,
+    _ROW, _sl_holder, _sl_holder_rank, _sl_call_und, _sl_pkey, _sl_symbol_asof, _sl_opening_qty,
+    _sl_wpos, _ca_ev_key, _ca_opt_root, _ca_row_pool_key, _sl_next_rename, _sl_pool_asof,
+    _sl_rename_chain,
 )
 from taxjson.engine.ca.indexes import (
     _SL_WASH_AFTER_ACTIONS, WashPlace, _own_move_held, _ClassBalances, _WashAdjustIndex,
 )
 from taxjson.engine.ca.holders import _SL_BOOKKEEPING_ACTIONS, _SLLoss, _SLHeld, _SLPass
+from taxjson.engine.ca.day_thirty import held_by_part, note_held_outside, note_older_calls
 from taxjson.engine.ca.share_exchange import holder_renames
 
 if TYPE_CHECKING:
@@ -39,7 +41,7 @@ if TYPE_CHECKING:
     from taxjson.engine.rows import RowId, RuleTable
     from taxjson.lib.corporate_timeline import SplitTimeline
     from taxjson.engine.ca.holders import _CanadaIteration, _CanadaRun
-    from taxjson.engine.ca.run_helpers import _EvKey, _Holder, _Renames
+    from taxjson.engine.ca.run_helpers import _EvKey, _Holder, _Moment, _Renames
 
 
 def _sl_view(run: _CanadaRun, t: TaxTransaction) -> Optional[str]:
@@ -406,27 +408,34 @@ def _sl_identical_units(cb: _ClassBalances, same: Callable[[str, Any, Optional[s
     if cb.unit_symbol is not None:
         return [(t, t.quantity * 1.0) for t in cb.rows]
     own: Dict[Tuple[_Holder, str], float] = {}
-    # Each bucket's first row's main-pass key: a rename moves its units only
-    # when applied after it (`_sl_symbol_asof`'s `lo_key`; TJ-3301).
-    since: Dict[Tuple[_Holder, str], _EvKey] = {}
+    # Each bucket's moment: its first row's, or the last rename's that moved it.
+    # A rename moves its units only when applied after it (`_sl_pool_asof`'s
+    # `lo`; TJ-3301).
+    since: Dict[Tuple[_Holder, str], _Moment] = {}
     pend: Dict[Tuple[str, str], List[float]] = {}      # (symbol, move type): takes
     out = []
     for t in cb.rows:
         q = units(t, t.quantity)
         k = _ca_ev_key(run, t)
         if own:
-            for (oh, os), n in list(own.items()):
-                # (the holder's own chain: where it exchanged its shares they
-                # left at the fact, and no rename moves them, TJ-6379)
-                chain = holder_renames(run, pas._renames, oh[1] if len(oh) > 1 else None)
-                ns = _sl_symbol_asof(chain, os, k, since.get((oh, os)))
-                if ns != os:
-                    lo = since.pop((oh, os))
-                    since[(oh, ns)] = min(since[(oh, ns)], lo) if (oh, ns) in own else lo
-                    own[(oh, ns)] = own.get((oh, ns), 0.0) + own.pop((oh, os))
+            # (the holder's own chain: where it exchanged its shares they
+            # left at the fact, and no rename moves them, TJ-6379)
+            to = {(oh, os): _sl_pool_asof(
+                holder_renames(run, pas._renames, oh[1] if len(oh) > 1 else None),
+                os, (k, _ROW), since[(oh, os)]) for oh, os in own}
+            if any(at != since[b] for b, (_s, at) in to.items()):
+                # (every bucket from where it stands: one that arrives under a
+                # ticker is not moved with what left it, TJ-6410)
+                was, had = own, since
+                own, since = {}, {}
+                for b, (ns, at) in to.items():
+                    nb = (b[0], ns)
+                    lo = had[b] if at is None else at
+                    since[nb] = min(since[nb], lo) if nb in own else lo
+                    own[nb] = own.get(nb, 0.0) + was[b]
         key = (_sl_holder(run, t), t.symbol)
         if key not in own:
-            since[key] = k
+            since[key] = (k, _ROW)
         kind = (getattr(t, 'type', '') if t.action == 'TRANSFER' else '')
         leg = kind in (OWN_MOVE_TYPE, LOT_MOVE_TYPE)
         if not same(t.symbol, run._sl_idx.at_event.get(t.id, t.date), _sl_view(run, t)):
@@ -555,15 +564,13 @@ def _sl_window_walk(*, pas: _SLPass, rec: _SLLoss, run: _CanadaRun) -> _SLHeld:
     # acquired in the window back a denial in the account
     # that holds them at day 30 (backlog TJ-0654: r1's
     # replacement moved to r2 and held there was lost, the
-    # sender having no units and the receiver no purchase),
-    # and older units moved in back nothing.
+    # sender having no units and the receiver no purchase), older units
+    # nothing; so with those sent outside the files (TJ-6492).
     _held_mv = _own_move_held(
         rec.loss_date, rec.end_window_date, rows,
         rec.potential_triggers, rec._call_ids, _gone_by_end,
         (lambda t, q: q) if _unit else _row_loss_units, pas=pas, run=run)
-    if _held_mv is not None:
-        _held_h = {h: max(0.0, n - rec._grp_claim.get(h, 0.0))
-                   for h, n in _held_mv.items()}
+    _held_h = held_by_part(_held_mv, _held_h, rec)
     # Calls back a denial per (holder, contract): units of
     # THAT series opened in the window and still held at day
     # 30 — a contract bought, sold and bought again counts
@@ -691,6 +698,8 @@ def _sl_window_trace(*, disallowed_qty: float, held: _SLHeld, pas: _SLPass, rec:
             'affiliated': t.id in run.affiliated_ids,
             'role': role,
             'running_bal': _tally.get(t.id),
+            # (a transfer kept in the books is a BUYSELL row, and no sale: TJ-6492)
+            **({'transfer': True} if t.type in CUSTODY_TYPES else {}),
             **({'source_tx_id': run._sl_idx.exchange_sources[t.id].id,
                 'acquisition_scope': acquisition_scope(run, t.id),
                 'acquisition': 'share_exchange'} if t.id in run._sl_idx.exchanges else {}),
@@ -709,6 +718,8 @@ def _sl_window_trace(*, disallowed_qty: float, held: _SLHeld, pas: _SLPass, rec:
         _bal_at_end = sum(q for t, q in held.rows
                           if not _sl_gone_by_end(t, rec=rec)
                           and run.get_sort_date(t) <= rec.end_window_date)
+    _moved = rec._grp_state.get('moved')
+    _away = sum(_moved.outside.values()) if _moved else 0.0
     run.wash_windows[rec.tx.id] = {
         'window_start': window_start_dt.strftime('%Y-%m-%d'),
         'window_end': rec.end_window_date,
@@ -717,6 +728,8 @@ def _sl_window_trace(*, disallowed_qty: float, held: _SLHeld, pas: _SLPass, rec:
         'loss_settle': rec.loss_sort,
         'loss_direction': rec.loss['direction'],
         'bal_at_end': _bal_at_end,
+        # (beside that balance: the files' own rows, CA-SL-16)
+        **({'held_outside': _away} if _away else {}),
         'loss_qty': rec.loss['qty'],
         'disallowed_qty': disallowed_qty,
         'transactions': win_txs,
@@ -736,19 +749,24 @@ def _sl_trigger_holder(trg: TaxTransaction, *, pas: _SLPass, rec: _SLLoss, run: 
 
 
 def _sl_pool_rows(*, account: Optional[str], pas: _SLPass, rec: _SLLoss, run: _CanadaRun,
-                  symbol: str) -> Tuple[List[TaxTransaction], Optional[TaxTransaction]]:
+                  since: TaxTransaction, symbol: str
+                  ) -> Tuple[List[TaxTransaction], Optional[TaxTransaction]]:
     """One pool's rows in the loss's window, in processing order, each a
     position change of the pool itself with the walk's pool units after it
     (`pool_snapshots_this_iter`): a purchase, a sale, an assignment's share
     leg, an opening balance; never a split or rename row (the pool at 0 after
     a rename's merge read as a sell-out and the loss was lost, TJ-2760), a
     transfer the walk skips, a row of another holder, or a marked or futures
-    short's. The symbol's rows, then the symbols a rename moves the pool to
+    short's. The symbol's rows up to the rename that moves the pool standing
+    under it at row `since` (rows under the ticker after it are another
+    pool's: the next company's, TJ-6410), then the symbols that rename and the
+    ones after it move the pool to
     by day 30 (`holder_renames`). `account` None: the taxable pool; else that
     registered or affiliated account's own. Returns (rows, the last row
     after which the pool holds no long position, None for none; the rows'
     processing positions are the pass's, read at use, since the virtual rows
-    a pass adds shift them). Built once per window, pool and tolerance for the run
+    a pass adds shift them). Built once per window, pool (the ticker and the
+    rename that moves it on) and tolerance for the run
     (`run._sl_idx.pool_rows`: the rows and their units are the book's, the
     same for a sale's fills and on every solver pass): the sold-out test of
     every trigger is then a comparison of positions and the landing walk
@@ -757,18 +775,21 @@ def _sl_pool_rows(*, account: Optional[str], pas: _SLPass, rec: _SLLoss, run: _C
     _eps = pool_qty_eps(symbol, rec.loss['qty'])
     assert run._sl_idx.pool_rows is not None, "built by the first pass (_SLIndexes.build)"
     _cache: Dict[Tuple[Any, ...], Tuple[List[TaxTransaction], Optional[TaxTransaction]]] = run._sl_idx.pool_rows
-    _ck = (rec.loss_sort, rec.end_window_date, symbol, account, _eps)
+    _chain = holder_renames(run, pas._renames, account)
+    _eow = ((rec.end_window_date, 99, '99:99:99', 99), _ROW)
+    _on = _sl_next_rename(_chain, symbol, (_ca_ev_key(run, since), _ROW), _eow)
+    _ck = (rec.loss_sort, rec.end_window_date, symbol, _on, account, _eps)
     if _ck in _cache:
         return _cache[_ck]
     snaps = pas.pool_snapshots_this_iter
-    _eow_key = (rec.end_window_date, 99, '99:99:99', 99)
 
-    def _own(t: TaxTransaction, lo_key: Optional[_EvKey]) -> bool:
+    def _own(t: TaxTransaction, lo: Optional[_Moment], hi: Optional[_Moment]) -> bool:
         if (t.action not in _SL_WASH_AFTER_ACTIONS or t.id not in snaps
                 or t.id in run._short_routed
                 or _ca_row_pool_key(run, t) != t.symbol
                 or run.get_sort_date(t) > rec.end_window_date
-                or (lo_key is not None and _ca_ev_key(run, t) <= lo_key)):
+                or (lo is not None and _ca_ev_key(run, t) <= lo[0])
+                or (hi is not None and _ca_ev_key(run, t) > hi[0])):
             return False
         other = t.id in run.sheltered_ids or t.id in run.affiliated_ids
         if account is None:
@@ -776,18 +797,16 @@ def _sl_pool_rows(*, account: Optional[str], pas: _SLPass, rec: _SLLoss, run: _C
         return other and t.account == account
 
     rows: List[TaxTransaction] = []
-    sym: Optional[str]
-    lo_key: Optional[_EvKey]
-    sym, lo_key, seen = symbol, None, set()
-    while sym and sym not in seen:
-        seen.add(sym)
+    sym, lo = symbol, None
+    while True:
         _idx = pas._sl_sym.get(sym)
         rows += [t for t in (_idx.within(rec.loss_date.toordinal(), 30)
                              if _idx is not None else ())
-                 if _own(t, lo_key)]
-        _nxt = holder_renames(run, pas._renames, account).get(sym)
-        sym, lo_key = ((_nxt[1], _nxt[0]) if _nxt and _nxt[0] <= _eow_key
-                       else (None, None))
+                 if _own(t, lo, None if _on is None else _on[0])]
+        if _on is None:
+            break
+        lo, sym = _on
+        _on = _sl_next_rename(_chain, sym, lo, _eow)
     rows.sort(key=lambda t: pas._pos.get(id(t), -1))
     # The pool's units after each row: the walk's snapshot for the taxable
     # pool; for a registered or affiliated account's own pool the holder's
@@ -795,9 +814,14 @@ def _sl_pool_rows(*, account: Optional[str], pas: _SLPass, rec: _SLLoss, run: _C
     # sheltered row's snapshot is the taxable pool's (TJ-2767: an RRSP
     # trigger read as sold out when the taxable pool was flat).
     _last_flat = None
+    # (What the walk found a transfer sent outside the files is held there, CA-SL-16.)
+    _moved = rec._grp_state.get('moved')
+    _sent = _moved.sent if account is not None and _moved else {}
+    _out = 0.0
     for t in rows:
+        _out += _sent.get(t.id, 0.0)
         _after = (snaps[t.id]['pool_qty'] if account is None
-                  else pas._bal_before.get(t.id, 0.0) + t.quantity)
+                  else pas._bal_before.get(t.id, 0.0) + t.quantity + _out)
         if _after <= _eps:
             _last_flat = t
     _cache[_ck] = (rows, _last_flat)
@@ -820,7 +844,7 @@ def _sl_sold_out(trg: TaxTransaction, *, pas: _SLPass, rec: _SLLoss, run: _Canad
         _acct = (trg.account if (trg.id in run.sheltered_ids
                                  or trg.id in run.affiliated_ids) else None)
         _rows, _last_flat = _sl_pool_rows(account=_acct, pas=pas, rec=rec,
-                                          run=run, symbol=trg.symbol)
+                                          run=run, since=trg, symbol=trg.symbol)
         _v = _memo[_mk] = (
             _last_flat is not None
             and pas._pos.get(id(trg), -1) < pas._pos.get(id(_last_flat), -1))
@@ -967,7 +991,7 @@ def _sl_landing_row(*, pas: _SLPass, rec: _SLLoss, run: _CanadaRun, start: TaxTr
     if _pos0 < 0:
         return None
     _rows, _last_flat = _sl_pool_rows(account=None, pas=pas, rec=rec, run=run,
-                                      symbol=symbol)
+                                      since=start, symbol=symbol)
     rows = [t for t in _rows if pas._pos.get(id(t), -1) > _pos0]
     if not rows:
         return None
@@ -1139,6 +1163,46 @@ def _sl_fill_denied(*, held: _SLHeld, pas: _SLPass, rec: _SLLoss) -> float:
     return min(units * frac, held.held_substituted)
 
 
+def _sl_restate_denial(denial: TaxTransaction, *, allocations: Sequence[Tuple[TaxTransaction, float, Decimal]],
+                       disallowed_amt: Decimal, disallowed_qty: float, held: _SLHeld,
+                       mk_adjust: Callable[[TaxTransaction, Decimal], TaxTransaction], pas: _SLPass,
+                       perm_amt: Decimal, rec: _SLLoss, run: _CanadaRun,
+                       trg_was: Optional[List[RowId]]) -> bool:
+    """Bring an earlier pass's denial of this loss (its DISALLOW, `denial`) to this
+    pass's: the amount, the units, each replacement's addition and the part lost for
+    good. False, nothing changed, when all of them are as they were."""
+    # FULL loss-tx id: 8-hex prefixes collided across losses, so a
+    # solver re-iteration could update the WRONG ADJUST and a
+    # report row could attach another loss's adjustment.
+    # (every ADJUST whose id starts WASH_<tx.id>__)
+    new_amts: Dict[RowId, Decimal] = {f"WASH_{rec.tx.id}__{trg.id}": amt
+                                      for trg, _q, amt in allocations}
+    # The parts as well as their sum: another fill of the sale that became a
+    # loss moves this one's shares of the replacements (a registered one's for
+    # good) and can leave its denied amount as it was (backlog TJ-6409).
+    parts = {v.id: M.of(v.net_amount) for v in pas._adj_idx.of(rec.tx.id)}
+    if (abs(M.of(denial.net_amount) - M.of(disallowed_amt)) < _MILLI
+            and abs(denial.quantity - disallowed_qty) <= pool_qty_eps(rec.tx.symbol, disallowed_qty)
+            and all(abs(parts.get(a, _ZERO) - new_amts.get(a, _ZERO)) < _MILLI
+                    for a in {**parts, **new_amts})):
+        return False
+    # The window the report lists (its denied units, its triggers) as of this
+    # denial, not of the pass that first made it.
+    if denial.quantity != disallowed_qty or trg_was != run.loss_to_triggers_multi.get(rec.tx.id):
+        _sl_window_trace(rec=rec, held=held, pas=pas, run=run, disallowed_qty=disallowed_qty)
+    denial.net_amount = disallowed_amt  # type: ignore[assignment]  # TaxTransaction.net_amount is float; a solver row's is Decimal (TJ-4113)
+    denial.quantity = disallowed_qty
+    # Update the corresponding ADJUST vtx as well.
+    for v in pas._adj_idx.of(rec.tx.id):
+        v.net_amount = new_amts.get(v.id, _ZERO)  # type: ignore[assignment]  # as the denial's
+    for trg, _q, amt in allocations:
+        if f"WASH_{rec.tx.id}__{trg.id}" not in parts:
+            run.final_virtual_txs.append(mk_adjust(trg, amt))
+            pas._adj_idx.add(run.final_virtual_txs[-1])
+    run.permanent_by_loss[rec.tx.id] = perm_amt
+    return True
+
+
 def _sl_allocate(*, held: _SLHeld, pas: _SLPass, rec: _SLLoss, run: _CanadaRun) -> bool:
     """One loss of the denial pass, third part: the sale's min(S, P, B) / S formula
     shared pro rata by its fills, its denied units allocated over the triggers
@@ -1297,13 +1361,15 @@ def _sl_allocate(*, held: _SLHeld, pas: _SLPass, rec: _SLLoss, run: _CanadaRun) 
                     else 'taxable')
             return found_new_wash_sale
 
+        _trg_was = run.loss_to_triggers_multi.get(rec.tx.id)
         if allocations:
             run.loss_to_trigger[rec.tx.id] = allocations[0][0].id
             run.loss_to_triggers_multi[rec.tx.id] = [
                 trg.id for trg, _q, _a in allocations]
 
         # Check if we already have a disallowance for this loss. If
-        # so, update it if the amount has changed (due to basis
+        # so, update it if its amount, its units or any replacement's
+        # part of it has changed (due to basis
         # adjustments from a previous iteration). This fixes the
         # "solver stale-mate" where DISALLOW amounts would stay
         # stuck at their first-iteration values even as the
@@ -1328,29 +1394,10 @@ def _sl_allocate(*, held: _SLHeld, pas: _SLPass, rec: _SLLoss, run: _CanadaRun) 
                     _moved = True
             if _moved:
                 found_new_wash_sale = True
-            if abs(M.of(existing_disallow.net_amount) - M.of(disallowed_amt)) < _MILLI:
-                return found_new_wash_sale
-            existing_disallow.net_amount = disallowed_amt
-            existing_disallow.quantity = disallowed_qty
-            # Update the corresponding ADJUST vtx as well.
-            # FULL loss-tx id: 8-hex prefixes collided across losses, so a
-            # solver re-iteration could update the WRONG ADJUST and a
-            # report row could attach another loss's adjustment.
-            # (every ADJUST whose id starts WASH_<tx.id>__)
-            _new_amts: Dict[RowId, Decimal] = {f"WASH_{rec.tx.id}__{trg.id}": amt
-                         for trg, _q, amt in allocations}
-            _seen_adj = set()
-            for v in pas._adj_idx.of(rec.tx.id):
-                v.net_amount = _new_amts.get(v.id, _ZERO)  # type: ignore[assignment]  # TaxTransaction.net_amount is float; a solver row's is Decimal (TJ-4113)
-                _seen_adj.add(v.id)
-            for trg, _q, amt in allocations:
-                a_id = f"WASH_{rec.tx.id}__{trg.id}"
-                if a_id not in _seen_adj:
-                    run.final_virtual_txs.append(_mk_adjust(trg, amt))
-                    pas._adj_idx.add(run.final_virtual_txs[-1])
-            run.permanent_by_loss[rec.tx.id] = perm_amt
-            found_new_wash_sale = True
-            return found_new_wash_sale
+            return _sl_restate_denial(
+                existing_disallow, allocations=allocations, disallowed_amt=disallowed_amt,
+                disallowed_qty=disallowed_qty, held=held, mk_adjust=_mk_adjust, pas=pas,
+                perm_amt=perm_amt, rec=rec, run=run, trg_was=_trg_was) or found_new_wash_sale
 
         disallow_vtx = TaxTransaction(action='DISALLOW', date=rec.tx.date, time=rec.tx.time, symbol=rec.tx.symbol, currency=rec.tx.currency, net_amount=disallowed_amt, quantity=disallowed_qty, id=rec.tx.id, date_settle=rec.tx.date_settle)
 
@@ -1479,12 +1526,9 @@ def _superficial_loss_pass(*, it: _CanadaIteration, run: _CanadaRun) -> Tuple[bo
     # a pool the rename had already deleted — the deferred loss
     # stranded on an invisible empty pool and a later sale of
     # the new symbol used the un-bumped basis.
-    _renames: _Renames = {}
-    for _t in it.current_tx_list:
-        if _t.action == 'SPLIT' and not is_share_exchange(_t):
-            _new_sym = (_t.symbol_new or '').strip()
-            if _new_sym and _new_sym != _t.symbol:
-                _renames[_t.symbol] = (_ca_ev_key(run, _t), _new_sym)
+    _renames: _Renames = _sl_rename_chain(run, (
+        _t for _t in it.current_tx_list
+        if _t.action == 'SPLIT' and not is_share_exchange(_t)))
 
     _bal_before = replacement_balances(run, it)
     _open_memo = place_acquisition_facts(run, it)
@@ -1529,7 +1573,8 @@ def _superficial_loss_pass(*, it: _CanadaIteration, run: _CanadaRun) -> Tuple[bo
         run._sl_idx.build(all_txs=run.all_txs, rows_of_cls=run._rows_of_cls,
                       get_sort_date=run.get_sort_date, row_cls=run.row_cls,
                       short_routed=run._short_routed,
-                      holders={t.account for t in run.all_txs if _sl_view(run, t) is not None})
+                      holders={t.account for t in run.all_txs if _sl_view(run, t) is not None},
+                      handovers=run.split_timeline.handovers)
     if run._sl_idx.call is None and any(
             _l.get('direction', 'LONG') == 'LONG'
             and not is_option_symbol(_l['tx'].symbol)
@@ -1582,9 +1627,12 @@ def _superficial_loss_pass(*, it: _CanadaIteration, run: _CanadaRun) -> Tuple[bo
         if not rec.potential_triggers: continue
 
         held = _sl_window_walk(pas=pas, run=run, rec=rec)
+        note_older_calls(functools.partial(_sl_row_loss_units, rec=rec, run=run),        # (warn-only, TJ-6504)
+                         held=held, pas=pas, rec=rec, run=run)
         if run._sl_idx.other is not None:          # before the allocation: its state as the walk left it
             run._sl_idx.other.read(held=held, pas=pas, rec=rec, run=run)       # (engine/ca/call_reading, TJ-6246)
         run._sl_idx.counted.update(((rec.tx.id, h), n) for h, n in held._held_h.items()
                                    if h[0] == 'other')      # (a holder's units, TJ-6030)
         found_new_wash_sale |= _sl_allocate(held=held, pas=pas, run=run, rec=rec)
+        note_held_outside(held=held, rec=rec, run=run)
     return found_new_wash_sale, _ov_would

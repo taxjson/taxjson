@@ -28,7 +28,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from _support.cli_clean_files import files, plant
+from _support.cli_clean_files import as_an_older_work, files, plant
 from _support.cli_command_runs import REPO, _tjs
 from _support.transfer_out_and_in import _QH
 from _support.years_multi_projects import multi
@@ -172,8 +172,8 @@ class TestAFileOfYoursAtARecordsPlace(unittest.TestCase):
 
     def test_never_written_over_by_a_note(self):
         """A file of yours where the record of a stamp goes: the run's note
-        of the stamp is not written over it (lib/records `note_written`),
-        and `tjs clean` names it."""
+        of the stamp is not written over it: the run moves it to work/kept/
+        first (pipeline/stage_table `begin_keeping`, TJ-6248)."""
         root = _ran()
         stamp = root / "work/margin_sources.list"
         self.assertEqual(R.vouched(stamp), R.OK)
@@ -181,12 +181,9 @@ class TestAFileOfYoursAtARecordsPlace(unittest.TestCase):
         mine.write_text("my notes\n", encoding="utf-8")
         r = _tjs(root, "run", "--no-input")
         self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr[-2000:])
-        self.assertEqual(mine.read_text(encoding="utf-8"), "my notes\n")
-        r = _tjs(root, "clean")
-        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-        self.assertRegex(r.stderr, _said("work/.deps/margin_sources.list.json",
-                                         "in the records' folder, and not a record"))
-        self.assertEqual(mine.read_text(encoding="utf-8"), "my notes\n")
+        self.assertEqual((root / "work/kept" / mine.name).read_text(encoding="utf-8"),
+                         "my notes\n")
+        self.assertEqual(R.vouched(stamp), R.OK)
 
 
 class TestNoRecordCanShow(unittest.TestCase):
@@ -240,9 +237,7 @@ class TestAfterUpgrading(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr[-2000:])
         state = root / "work/loss_overrides.json"
         self.assertTrue(state.is_file())
-        for rp in (root / "work/.deps").rglob("*.json"):
-            if set(json.loads(rp.read_text(encoding="utf-8"))) <= {"format", R.PENDING}:
-                rp.unlink()             # (a note alone: none in an older work/)
+        as_an_older_work(root)
         self.assertEqual(R.vouched(state), R.NONE)
         r = _tjs(root, "run", "--no-input")
         self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr[-2000:])
@@ -265,9 +260,7 @@ class TestAfterUpgrading(unittest.TestCase):
                     ("_own_moves.json", "_transfer_costs.json")))
                 self.assertEqual(moves, ["qa_own_moves.json", "qb_own_moves.json",
                                          "qc_transfer_costs.json"])
-                for rp in (root / "work/.deps").rglob("*.json"):
-                    if set(json.loads(rp.read_text(encoding="utf-8"))) <= {"format", R.PENDING}:
-                        rp.unlink()     # (a note alone: none in an older work/)
+                as_an_older_work(root)
                 r = _tjs(root, "run", "--no-input")
                 self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr[-2000:])
                 for n in moves:

@@ -166,6 +166,15 @@ class TestFuturesFillAtPriceZero(unittest.TestCase):
             self.assertIn("at a stated price of 0", str(cm.exception))
             self.assertIn("carry no sign", str(cm.exception))
 
+    def test_a_buy_with_no_amount_is_no_sign_that_cash_is_signed(self):
+        # Shares bought with the amount cell blank (10 x 5.00) say nothing
+        # of the file's signs: the future's 2.50 could be a charge or a
+        # rebate still.
+        with self.assertRaises(ValueError) as cm:
+            _parse(H7 + "2025-06-02,BUY,ZYQ,10,5.00,,CAD\n"
+                   "2025-06-20,SELL,F:ESM25,-1,0,2.50,USD\n", NOFEE)
+        self.assertIn("carry no sign", str(cm.exception))
+
     def test_refused_when_the_amount_is_not_the_fee(self):
         with self.assertRaises(ValueError) as cm:
             _parse(H8 + "2025-06-02,BUY,F:ESM25,1,10.00,-500.00,0,USD\n"

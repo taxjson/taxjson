@@ -31,6 +31,7 @@ from taxjson.lib import readiness as RD
 from _support.cli_inproc import inproc
 from _support.filing_checklist_docs import form_export_doc
 from _support.filing_checklist_run_project import _ctx, _project
+from _support.filing_run_record import left_by_the_run
 from _support.suite_projects import accounts_files_project
 
 
@@ -258,9 +259,11 @@ class TestTheFormExportText(unittest.TestCase):
             diag.write_text(kept + "warning: ZZQ: 1 unconsumed option-assignment adjustment(s) of "
                                    "2.00 left in no gain\nwarning: ATTENTION: dividend "
                                    "compensation not settled: ZZQ 2025-12-15 0.50\n")
+            left_by_the_run(diag)       # (else a replaced file: TJ-6075)
             acts = self._acts()
         finally:
             diag.write_text(kept)
+            left_by_the_run(diag)
         self.assertIn("! option-assignment premium in no gain: an assignment's stock leg is not in "
                       "the books — tjs audit", acts)
         self.assertIn("! 1 dividend compensation payment on a short inside its 45 days: not settled "

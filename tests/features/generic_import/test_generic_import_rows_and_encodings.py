@@ -112,6 +112,22 @@ class TestDanglingSidecar(unittest.TestCase):
             with self.assertRaises(ValueError):
                 mapping_path(c)
 
+    def test_the_run_records_the_sidecar_and_leaves_the_refusal_to_the_parse(self):
+        # What the run notes of the file before it parses it: the sidecar,
+        # and as the files the choice rests on the sidecar and the folder's
+        # mapping, so mending the link is seen.
+        from taxjson.lib.brokerages.detect import mapping_choice
+        with tempfile.TemporaryDirectory() as td:
+            c = Path(td) / "generic_a.csv"
+            c.write_text(_HDR + "2025-01-02,BUY,XYZ,1,10,-10,0,CAD\n")
+            shared, sidecar = Path(td) / "generic.toml", Path(td) / "generic_a.csv.toml"
+            shared.write_text(_toml())
+            os.symlink(Path(td) / "gone.toml", sidecar)
+            choice = mapping_choice(c)
+            self.assertEqual((choice.path, choice.how, choice.deps),
+                             (sidecar, "sidecar", [sidecar, shared]))
+            self.assertEqual(choice.manifest(), "-")
+
 
 class TestRebates(unittest.TestCase):
     """A2-0626 / A2-1079: a credited commission lowers the cost and

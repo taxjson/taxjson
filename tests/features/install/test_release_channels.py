@@ -20,6 +20,7 @@ import time
 import unittest
 from datetime import datetime, timedelta, timezone
 import _paths
+from _support.release_house_stand_in import HOUSE_STUB, LAND_FAILS, LAND_WAITS
 from _support.release_channel_repos import REPO, GIT_ENV, _channels_json, _Repos, _Installer
 from _support.release_repo import _ReleaseRepo, public_remote
 from _support.release_changelog import RELEASE, releases
@@ -877,12 +878,12 @@ class TestPromote(_Repos):
     # no tag; and year 9999's next second by the calendar, nine digits before
     # the T, sorted before it and the hook refused it).
     def test_a_late_tag_of_month_13_gets_a_tag_after_it(self):
-        self.assertEqual(self.promote_past("channels-20261305T120000Z"),  # pii-ok: a tag name
-                         "channels-20261305T120001Z")  # pii-ok: a tag name, month 13
+        self.assertEqual(self.promote_past("channels-20991305T120000Z"),  # pii-ok: a tag name
+                         "channels-20991305T120001Z")  # pii-ok: a tag name, month 13
 
     def test_a_late_tag_of_hour_25_gets_a_tag_after_it(self):
-        self.assertEqual(self.promote_past("channels-20261231T250000Z"),
-                         "channels-20261231T250001Z")
+        self.assertEqual(self.promote_past("channels-20991231T250000Z"),
+                         "channels-20991231T250001Z")
 
     def test_a_late_tag_of_year_9999_gets_a_tag_after_it(self):
         self.assertEqual(self.promote_past("channels-99991231T235959Z"),
@@ -919,7 +920,7 @@ class TestPromote(_Repos):
                       "beta and stable: the publisher's fast lane copies only a file with exactly the public "
                       "file's channels (its gate's channel_check), so the fast-lane tag would wait for good, "
                       "never published — nothing changed.", " ".join(r.stderr.split()))
-        self.assertIn("To go on: give main's channels.json a release for beta, by hand (scripts/land.sh), "
+        self.assertIn("To go on: give main's channels.json a release for beta, by hand (house land), "
                       "then promote again.", " ".join(r.stderr.split()))
         self.assertEqual(self.origin_main(), head)
         self.assertEqual(self.fast_lane_tags(), {})
@@ -991,7 +992,7 @@ class TestPromote(_Repos):
                       "channels (its gate's channel_check), so the fast-lane tag would wait for good, never "
                       "published — nothing changed. To go on: take beta out of main's channels.json (the public "
                       "file names no beta, and the fast lane copies no file that adds a channel), by hand "
-                      "(scripts/land.sh), then promote again.", said)
+                      "(house land), then promote again.", said)
         self.assertNotIn("give main's channels.json a release", said)
         self.assertEqual(self.origin_main(), head)
         self.assertEqual(self.fast_lane_tags(), {})
@@ -1432,7 +1433,7 @@ class TestTheCutAndTheChannels(_ReleaseRepo):
                       "v0.2.0's publish could put back a channel the fast lane moved — nothing tagged or pushed. "
                       "Update the publisher's kit_ref to kit-v15 or later (the publish kit's kit update, its "
                       "publisher step); then set TRIPWIRE_AFTER=v4.0.3 in scripts/release-versions.sh, landed "
-                      "with scripts/land.sh, so this publish is read as answered, and cut again: "
+                      "with house land, so this publish is read as answered, and cut again: "
                       "scripts/release.sh v0.2.0.", said)
         self.assertEqual(self.ci_paths(), [], "refused before GitHub CI is asked")
         self.assertNotIn("stays", r.stdout)
@@ -1488,7 +1489,7 @@ class TestTheCutAndTheChannels(_ReleaseRepo):
         self.assertIn("is a copy the publisher's fast lane never knew", said)
         self.assertIn("main's channels.json is the public file with another mode (100755, the public one "
                       "100644), which no fast-lane tag carries (scripts/promote.sh sees the same object): put "
-                      "the mode back, git update-index --chmod=-x channels.json, landed with scripts/land.sh, "
+                      "the mode back, git update-index --chmod=-x channels.json, landed with house land, "
                       "then prepare again.", said)
         self.assertNotIn("scripts/promote.sh v", said)
 
@@ -1722,9 +1723,6 @@ class TestTheCutAndTheChannels(_ReleaseRepo):
     CANCEL = "Cancel v0.2.0: never published; what it held goes to the next release"
     # Where release.sh keeps this clone's copy of the tag until the cancel is done.
     COPY = "refs/taxjson/cancelled/v0.2.0"
-    # scripts/land.sh stand-ins: a landing that fails, one still waiting on its pull request.
-    LAND_FAILS = "#!/usr/bin/env bash\necho '(stand-in land.sh) a check failed'\nexit 1\n"
-    LAND_WAITS = "#!/usr/bin/env bash\necho '(stand-in land.sh) the pull request still waits on its checks'\nexit 3\n"
 
     def cut(self):
         self.prepared()
@@ -1734,16 +1732,9 @@ class TestTheCutAndTheChannels(_ReleaseRepo):
         return self.git(self.dev, "rev-parse", "v0.2.0")
 
     def land_as(self, text):
-        """scripts/land.sh replaced by `text` (None: put back), a change git
-        does not see (the cancel refuses a tree that is not clean)."""
-        land = self.dev / "scripts" / "land.sh"
-        if text is None:
-            land.write_text(self.__dict__.pop("_land"))
-            self.git(self.dev, "update-index", "--no-assume-unchanged", "scripts/land.sh")
-            return
-        self._land = land.read_text()
-        self.git(self.dev, "update-index", "--assume-unchanged", "scripts/land.sh")
-        land.write_text(text)
+        """The `house` the scripts find is `text` (None: the stand-in that
+        lands, again)."""
+        self._stub("house", HOUSE_STUB if text is None else text)
 
     def origin_main(self):
         self.git(self.dev, "fetch", "-q", "origin")
@@ -1844,12 +1835,12 @@ class TestTheCutAndTheChannels(_ReleaseRepo):
         hook.chmod(0o755)
         r = self.release("v0.2.0", "--cancel")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("✓ landed 1 commit(s) on main", r.stdout)
+        self.assertIn("Landed 1 commit(s) on main", r.stdout)
         rec = self.git(self.dev, "rev-parse", "--short", "origin/main")
         self.assertIn("✗ v0.2.0 was published while it was being cancelled: a publisher run reached it "
                       "first, and the public repo has it now. Its tag is back on origin. The release is "
                       "out; the record of its cancel has landed on main and is wrong now: take it back "
-                      f"with git revert --no-edit {rec}, then scripts/land.sh.", self.said(r))
+                      f"with git revert --no-edit {rec}, then house land.", self.said(r))
         self.assertTrue(self.origin_tags())
         self.assertEqual(self.git(self.dev, "rev-parse", "refs/tags/v0.2.0"), obj)
         hook.unlink()
@@ -1865,7 +1856,7 @@ class TestTheCutAndTheChannels(_ReleaseRepo):
         the cancel puts the tag back from that copy and names the reset."""
         obj = self.cut()
         head = self.origin_main()
-        self.land_as(self.LAND_FAILS)
+        self.land_as(LAND_FAILS)
         self.assertEqual(self.release("v0.2.0", "--cancel").returncode, 1)
         self.land_as(None)
         self.assertFalse(self.origin_tags())
@@ -1976,7 +1967,7 @@ class TestTheCutAndTheChannels(_ReleaseRepo):
         # Then the tag went, then the record landed.
         out = r.stdout
         self.assertLess(out.index("== the cancel's checks"), out.index("✓ deleted the tag v0.2.0 from origin"))
-        self.assertLess(out.index("✓ deleted the tag"), out.index("✓ landed 1 commit(s) on main"))
+        self.assertLess(out.index("✓ deleted the tag"), out.index("Landed 1 commit(s) on main"))
         self.assertFalse(self.origin_tags())
         self.assertEqual(self.origin_main(), head)
         self.assertEqual(self.git(self.dev, "show", "origin/main:CHANGELOG.md"), seen.strip())
@@ -2007,7 +1998,7 @@ class TestTheCutAndTheChannels(_ReleaseRepo):
         r = self.release("v0.2.0", "--cancel")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertLess(r.stdout.index("✓ deleted the tag v0.2.0 from origin"),
-                        r.stdout.index("✓ landed 2 commit(s) on main"))
+                        r.stdout.index("Landed 2 commit(s) on main"))
         self.assertFalse(self.origin_tags())
         self.origin_main()
         self.assertEqual(self.git(self.dev, "log", "-2", "--format=%s", "origin/main").split("\n"),
@@ -2036,7 +2027,7 @@ class TestTheCutAndTheChannels(_ReleaseRepo):
         hook.unlink()
         r = self.release("v0.2.0", "--cancel")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertLess(r.stdout.index("✓ deleted the tag v0.2.0"), r.stdout.index("✓ landed 1 commit(s)"))
+        self.assertLess(r.stdout.index("✓ deleted the tag v0.2.0"), r.stdout.index("Landed 1 commit(s)"))
         self.assertIn("✓ v0.2.0 is cancelled", r.stdout)
         self.assertFalse(self.origin_tags())
 
@@ -2076,7 +2067,7 @@ class TestTheCutAndTheChannels(_ReleaseRepo):
         so, and --cancel again lands it, with no check and no delete left."""
         self.cut()
         head = self.origin_main()
-        self.land_as(self.LAND_FAILS)
+        self.land_as(LAND_FAILS)
         r = self.release("v0.2.0", "--cancel")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("✗ the record of the cancel of v0.2.0 did NOT land (above): the tag v0.2.0 is gone "
@@ -2090,14 +2081,14 @@ class TestTheCutAndTheChannels(_ReleaseRepo):
         self.env["CI_STUB_LOG"] = str(self.d / "ci.log")
         r = self.release("v0.2.0", "--cancel")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("✓ landed 1 commit(s) on main", r.stdout)
+        self.assertIn("Landed 1 commit(s) on main", r.stdout)
         self.assertNotIn("deleted the tag", r.stdout)
         self.assertFalse((self.d / "ci.log").exists(), "no check ran")
         self.assertEqual(self.git(self.dev, "log", "-1", "--format=%s", "origin/main"), self.CANCEL)
 
     def test_a_record_whose_pull_request_waits_is_done_once_it_merges(self):
         self.cut()
-        self.land_as(self.LAND_WAITS)
+        self.land_as(LAND_WAITS)
         r = self.release("v0.2.0", "--cancel")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("✗ the record of the cancel of v0.2.0 waits on its pull request (above): the tag "
@@ -2125,7 +2116,7 @@ class TestTheCutAndTheChannels(_ReleaseRepo):
         r = self.release("v0.2.0", "--cancel")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("local main has 1 commit(s) that have not landed — nothing changed: a cancel lands "
-                      "its record alone. Land them first (scripts/land.sh), or take them off main, then "
+                      "its record alone. Land them first (house land), or take them off main, then "
                       f"cancel: {other} other work", self.said(r))
         self.assertTrue(self.origin_tags())
         self.assertEqual(self.git(self.dev, "rev-parse", "--short", "HEAD"), other)
@@ -2143,7 +2134,7 @@ class TestTheCutAndTheChannels(_ReleaseRepo):
         self.assertTrue(self.origin_tags())
 
     def test_a_first_prepare_whose_landing_failed_is_prepared_again(self):
-        self.land_as(self.LAND_FAILS)
+        self.land_as(LAND_FAILS)
         r = self.prepare()
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.land_as(None)
@@ -2174,7 +2165,7 @@ class TestTheCutAndTheChannels(_ReleaseRepo):
         said = " ".join(r.stdout.split())
         self.assertIn(f"v0.2.0 is prepared: its version commit {vc[:9]} is on main, and local main has "
                       "1 commit(s) on top of origin/main that have not landed — nothing changed.", said)
-        self.assertIn("Land them first (scripts/land.sh); their notes stay under '## Unreleased'.", said)
+        self.assertIn("Land them first (house land); their notes stay under '## Unreleased'.", said)
         self.assertEqual(self.git(self.dev, "rev-parse", "HEAD"), later)
         self.assertEqual(self.git(self.dev, "status", "--porcelain"), "")
         self.assertEqual({f: (self.dev / f).read_text() for f in files}, files)
@@ -2308,7 +2299,6 @@ class TestACancelledTagIsNoRelease(_ReleaseRepo):
     v0.1.0."""
 
     BASE = 'FEATURES = (\n    Feature("base_layout", "0.1.0", "there since v0.1.0"),\n)\n'
-    LAND_WAITS = "#!/usr/bin/env bash\necho '(stand-in land.sh) the pull request still waits on its checks'\nexit 3\n"
 
     def write_changelog(self, unreleased):
         # (v0.1.0's own tree holds requires.py, as every real release does)
@@ -2331,15 +2321,11 @@ class TestACancelledTagIsNoRelease(_ReleaseRepo):
         self.ci()
         self.assertEqual(self.release("v0.2.0").returncode, 0)
         obj = self.git(self.dev, "rev-parse", "v0.2.0")
-        land = self.dev / "scripts" / "land.sh"
-        real = land.read_text()
-        self.git(self.dev, "update-index", "--assume-unchanged", "scripts/land.sh")
-        land.write_text(self.LAND_WAITS)
+        self._stub("house", LAND_WAITS)
         r = self.release("v0.2.0", "--cancel")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("waits on its pull request", r.stdout)
-        land.write_text(real)
-        self.git(self.dev, "update-index", "--no-assume-unchanged", "scripts/land.sh")
+        self._stub("house", HOUSE_STUB)
         self.git(self.dev, "push", "-q", "origin", "main")          # the pull request merged
         # The copy is aside, where nothing reads it as a release.
         self.assertEqual(self.git(self.dev, "rev-parse", "refs/taxjson/cancelled/v0.2.0"), obj)

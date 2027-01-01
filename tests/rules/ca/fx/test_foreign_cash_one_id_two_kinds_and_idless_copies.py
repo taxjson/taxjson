@@ -374,6 +374,69 @@ class TestWhatIsNotCompared(unittest.TestCase):
             self.assertEqual(CE._id_conflicts(evs), [])
 
 
+class TestAnIdlessCopyASecondAway(unittest.TestCase):
+    """TJ-6286: the two exports hold one row each, so the times they cover
+    are those seconds alone and do not meet."""
+
+    def _amounts(self, old_at, new_at, old="100.00", new="120.00", typ="Deposit", bid="CB-SYN-1"):
+        evs = _coinbase({"coinbase_old.csv": (CB_H_OLD, _cb(typ, "USD", old, old_at, None)),
+                         "coinbase_new.csv": (CB_H, _cb(typ, "USD", new, new_at, bid))},
+                        spans=True)
+        return sorted(e["amount"] for e in CE.dedup_across_files(evs))
+
+    @rule(R.CA_FX_07)
+    def test_refused_naming_both_rows(self):
+        at = "2026-03-02 16:24:"
+        for typ in ("Deposit", "Withdrawal", "Subscription"):
+            for a, b in (("11", "12"), ("12", "11")):
+                with self.subTest(f"{typ} {a} {b}"), self.assertRaises(CE.CashIdConflict) as cm:
+                    self._amounts(at + a, at + b, typ=typ)
+                self.assertIn("coinbase_old.csv:2, a row with no broker's id",
+                              str(cm.exception))
+                self.assertIn("one row the broker restated, or two events", str(cm.exception))
+
+    def test_a_kraken_row_with_a_blank_txid(self):
+        evs = _coinbase({
+            "kraken_ledgers_a.csv": (KR_H, ",R1,2026-03-02 16:24:11.9,deposit,,currency,"
+                                           "ZUSD,100,1,\n"),
+            "kraken_ledgers_b.csv": (KR_H, "L2,R2,2026-03-02 16:24:12.0,deposit,,currency,"
+                                           "ZUSD,120,1,\n")}, broker="kraken", spans=True)
+        with self.assertRaises(CE.CashIdConflict):
+            CE.dedup_across_files(evs)
+
+    @rule(R.CA_FX_07)
+    def test_what_stays_two_events(self):
+        # A second either side of midnight UTC (two year reports), two
+        # seconds apart, and hours apart.
+        for a, b in (("2025-12-31 23:59:59", "2026-01-01 00:00:00"),
+                     ("2026-03-02 16:24:11", "2026-03-02 16:24:13"),
+                     ("2026-03-02 14:00:00", "2026-03-02 20:00:00")):
+            with self.subTest(a):
+                self.assertEqual(self._amounts(a, b), [100.0, 120.0])
+
+    def test_a_deposit_and_a_withdrawal_a_second_later(self):
+        evs = _coinbase({
+            "coinbase_old.csv": (CB_H_OLD, _cb("Deposit", "USD", "100.00",
+                                               "2026-03-02 16:24:11", None)),
+            "coinbase_new.csv": (CB_H, _cb("Withdrawal", "USD", "120.00",
+                                           "2026-03-02 16:24:12", "CB-SYN-1"))}, spans=True)
+        self.assertEqual(sorted(e["amount"] for e in CE.dedup_across_files(evs)),
+                         [-120.0, 100.0])
+
+    def test_the_rows_themselves_not_the_exports_edges(self):
+        # The exports' times part by a second, at trades of a coin; the
+        # deposits are hours apart: two.
+        evs = _coinbase({
+            "coinbase_old.csv": (CB_H_OLD, _cb("Deposit", "USD", "100.00", "2026-03-02 14:00:00",
+                                               None)
+                                 + _cb("Buy", "SOL", "50", "2026-03-02 16:24:11", None)),
+            "coinbase_new.csv": (CB_H, _cb("Buy", "SOL", "90", "2026-03-02 16:24:12", "CB-SYN-1")
+                                 + _cb("Deposit", "USD", "120.00", "2026-03-02 20:00:00",
+                                       "CB-SYN-2"))}, spans=True)
+        self.assertEqual(sorted(e["amount"] for e in CE.dedup_across_files(evs)
+                                if e["kind"] == "CASHMOVE"), [100.0, 120.0])
+
+
 class TestTheExportsTime(unittest.TestCase):
     """The first and last instant of an export's rows (the parser's
     `cash_span`): one file's, whatever the parser read before."""

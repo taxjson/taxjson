@@ -8,7 +8,7 @@ wait ("How a release reaches the public repo", below).
 
 | Line | What it is | Who runs it |
 | --- | --- | --- |
-| `main` | Development, on the dev repo. Changes land by pull request once CI passes (`scripts/land.sh`); every commit passes `scripts/ci.sh --quick`, the full gate before a release. The public repo's `main` holds one commit per published release, plus channel updates. | The maintainer; installs on the `dev` channel run the public `main`. |
+| `main` | Development, on the dev repo. Changes land by pull request once CI passes (`house land`); every commit passes `scripts/ci.sh --quick`, the full gate before a release. The public repo's `main` holds one commit per published release, plus channel updates. | The maintainer; installs on the `dev` channel run the public `main`. |
 | `vX.Y.Z` tags | Releases. Never moved, and never deleted but to cancel a release that has not published (`scripts/release.sh vX.Y.Z --cancel`); each one passed the full local gate (fuzzers included) and CI before it was tagged, and the publisher's gate twice before it was published. | Installs on a channel that names it, or pinned to it. |
 
 | Channel | Points at | Moves when |
@@ -125,8 +125,11 @@ values: never run it where its output would be kept. The public repo's
 `tests.yml` runs on a tree without any of the four (publish.toml's `exclude`
 and its `values`): a test reaches such a file only through
 `tests/_support/suite_unpublished.py`, which skips it there (backlog TJ-5869,
-TJ-5881), and the suite jobs allow 120 minutes on GitHub's
-runners (about an hour on 4 cores) against the dev runner's 60.
+TJ-5881). On GitHub's runners (4 cores, their speed uneven: the whole
+suite took one to more than two hours) each suite job is four, a quarter
+of the suite each (`scripts/run_tests_parallel.py --shard K/N`, backlog
+TJ-6408), with a limit of 120 minutes; the dev runner runs it whole, with
+a limit of 60.
 
 A pull request on the public repo cannot be merged there. The maintainer
 brings it into the dev repo (the contributor stays the commit's author),
@@ -185,7 +188,7 @@ v4.0.10), and that every release it names is a tag.
 
 `scripts/promote.sh <tag> [stable|beta]` edits `channels.json`, commits
 only that file as `Promote vX.Y.Z to stable` and lands it on `main`
-through `scripts/land.sh` (the pre-push PII gate, then a pull request
+through `house land` (the pre-push PII gate, then a pull request
 merged once its checks pass; see "main takes pull requests only"). Then
 it asks the publisher for it with a fast-lane tag (above).
 
@@ -310,7 +313,7 @@ the publisher has taken the tags waiting, they are asked before the
 promote's commit (so `main` never moves without its tag) and again before
 the tag, unless this run asked them already. That covers `main` naming a
 release no promote checked (a promote landed before these checks existed,
-or a hand edit landed by `scripts/land.sh`): run then, `promote.sh` makes no
+or a hand edit landed by `house land`): run then, `promote.sh` makes no
 commit, only the tag. Passed over: beta moving to the release the public
 repo names for stable (a beta that catches up with stable, or is put back
 to it: stable's users run it already), and a move back. Stable moving to
@@ -334,13 +337,13 @@ anything but `y` changes nothing. When the promote cannot land (main
 moved on meanwhile, the PII gate refuses, a check fails), the promote
 commit is taken back off the local `main`: only that commit (the script checks HEAD is it,
 its parent the `main` it started from, its only file `channels.json`),
-and other staged or uncommitted work is left alone. When `land.sh` is
+and other staged or uncommitted work is left alone. When `house land` is
 still waiting at its timeout (exit 3), the pull request stays open; run
 `scripts/promote.sh` again once it merges. Trailers
 go on the commit only when you pass them:
 `TAXJSON_PROMOTE_TRAILERS='Co-Authored-By: …' scripts/promote.sh v0.17.0`.
 `TAXJSON_SLUG` names the dev repository when `origin` is not a
-github.com URL (`release.sh` and `land.sh` read it too);
+github.com URL (`release.sh` reads it too);
 `TAXJSON_PUBLIC_SLUG` the public one (default: the remote `public`'s
 address, else `taxjson/taxjson`), which `check-public.sh` scans.
 
@@ -488,14 +491,14 @@ python3 -I scripts/kit_checks.py --only deps  # or --only code
 
 A dependency hit is fixed by regenerating the locks with the fixed version
 let past the cooldown (`scripts/lock_deps.py --security-update PKG`,
-above). `scripts/land.sh` waits for the job like every other pull-request
+above). `house land` waits for the job like every other pull-request
 check, and counts a workflow every pull request triggers (no `paths`
 filter) whose run GitHub has not created yet as pending.
 
 `scripts/release.sh --prepare` does not run `kit_checks.py` itself, on
-purpose: it lands the version commit through `land.sh`, so the
+purpose: it lands the version commit through `house land`, so the
 `kit-checks` job runs on that commit's pull request, on the very tree the
-cut tags (`land.sh` merges only onto the base the checks ran on), and a
+cut tags (`house land` merges only onto the base the checks ran on), and a
 hit closes the pull request before anything is tagged. A local run would
 repeat the same script on the same tree, and would need an export of it
 (the tools scan every file of a working tree), Python 3.11+ and the
@@ -535,13 +538,13 @@ lockstep, `packages/taxjson-fetch/pyproject.toml` (the broker-fetch
 plugin's version and its `taxjson>=` floor) — scans the release notes,
 runs the **full** local gate (or reuses a recorded PASS of the same tree:
 "Reusing a PASS" below), commits `release v0.17.0` and publishes `main`
-through `scripts/land.sh` (the pre-push PII gate, then a pull request
+through `house land` (the pre-push PII gate, then a pull request
 rebase-merged once its checks pass). That push is the one in
 `publish_main`, the only place `release.sh` publishes `main`. GitHub CI
 then runs `tests.yml` on the version commit's push to `main`. That run
 exists only when the version commit is the head of its push, so it must
 land last: should a check fail on its pull request, a flaky one is landed
-again as it is (`scripts/land.sh`), but for one that needs a fix the
+again as it is (`house land`), but for one that needs a fix the
 version commit is taken back first (`git reset --keep HEAD~1`), the fix
 landed, and `--prepare` run again. `--prepare` refuses an earlier version
 commit, not yet landed, that has commits on top of it. It refuses too,
@@ -819,7 +822,7 @@ owner's: check the record here, delete the tag, then land the record
    message names the `git reset --keep` that takes the record back (it has
    not landed). A delete that fails leaves the tag and the record here,
    nothing landed: `--cancel` again once what refused it is fixed.
-5. Then the record lands through `scripts/land.sh`, as a version commit
+5. Then the record lands through `house land`, as a version commit
    lands (with any commit made on top of it, a fix for a failed check). The
    tag is gone by then, so the publisher drops the version for good
    whatever happens to the landing. A landing that fails, or still waits on
@@ -956,53 +959,49 @@ edited: that was wrong.)
 ## main takes pull requests only
 
 Every change reaches the dev repo's `main` through a pull request whose
-checks passed, whoever or whatever made it. `scripts/land.sh` is how the
+checks passed, whoever or whatever made it. `house land` is how the
 maintainer's own commits land (and how `scripts/release.sh --prepare` and
 `scripts/promote.sh` publish `main`):
 
 ```bash
 git commit -m "…"           # on main, as before
-scripts/land.sh             # a pull request; rebase-merged once its checks pass
+house land                  # a pull request; rebase-merged once its checks pass
 ```
 
+`house` is the maintainer's shared command for all of their repositories
+(`house land --help` has the options and the exit codes), installed on
+the maintainer's machine and not part of taxjson; `house.toml` is what
+this repository tells it. The two scripts refuse, before they change
+anything, on a machine without it.
+
 It refuses (exit 2) off `main`, behind `origin/main` (pull --rebase
-first) or when the pre-push PII gate refuses — which it runs itself,
-through `bash`, on exactly what it publishes. Then it pushes the new
+first) or when this repository's `land` hook refuses: `scripts/hooks/land`
+(`[hooks]` in `house.toml`), the pre-push PII gate, run through `bash` on
+exactly what the landing publishes. Then it pushes the new
 commits as a branch `land/<time>-<sha>`, opens the pull request (title:
 the commit subject; body: the subjects), waits for every check and
 rebase-merges it once all have passed — if `origin`'s `main` is still the
-commit it pushed on. (Were `main` given a ruleset that
-requires checks and a branch up to date with `main` ("require branches to
-be up to date before merging"), and auto-merge allowed, it would hand the
-merge to GitHub's auto-merge instead once every check has passed, which
-then refuses to merge onto a `main` that moved. Never earlier: GitHub's
-auto-merge waits only for the checks the ruleset requires, so a failed
-check it does not name would merge. A ruleset that requires checks but not an up-to-date
-branch is not enough: auto-merge would replay the commits onto whatever
-`main` is when the checks pass, so `land.sh` merges itself then. The
-private dev repo, on GitHub's free plan, has no ruleset. Should `main`
-move in the moment between its last look and its own merge, it warns
-that the landed commits do not sit on the gated base: run the gate on
-`main`.) It waits (`--timeout`, 60 minutes; `--no-wait` returns once
-the pull request is open, and nothing merges it by itself: merge it once
-its checks pass, as the message says) and brings local `main` to what landed
+commit it pushed on. (Should `main` move in the moment between its last
+look and the merge, it warns that the commits did not land on the commit
+they were checked on: run the gate on `main`.) It waits (`--timeout`, 60
+minutes; `--no-wait` returns once the pull request is open, and nothing
+merges it by itself: merge it once its checks pass, as the message says)
+and brings local `main` to what landed
 (`git pull --rebase --autostash`: the rebase merge gave the commits new
 ids, and the local copies drop out). A failed check (exit 1) closes the
 pull request and deletes its branch, so nothing merges later behind your
 back; the commits stay on local `main` to fix and land again. When GitHub
 refuses that (an outage), the message says the pull request is still open
-(with auto-merge still on, it may merge by itself) and how to close it. So does a
-`main` that moved on while the checks ran (another pull request merged, a
-promote from another clone, a merge on the web; exit 1): `git pull
---rebase`, run the gate again, and land again. Exit 3:
-still waiting at the timeout; the pull request stays open. Never
-`git push --no-verify`. `TAXJSON_LAND_DIRECT=1` pushes straight to `main`
-after the same gate — only for the script tests' throwaway remotes and
-the emergency below.
+and how to close it. A `main` that moved on while the checks ran (another
+pull request merged, a promote from another clone, a merge on the web)
+ends the same way (exit 1): `git pull --rebase`, run the gate again, and
+land again. Exit 3: still waiting at the timeout; the pull request stays
+open. Never `git push --no-verify`, and never push `main` straight: there
+is no switch for it ("Emergencies" below has the way for those).
 
 **Why a rebase merge**, not a merge commit or a squash:
 
-- **What lands is what was gated.** `land.sh` pushes only when `main` has
+- **What lands is what was gated.** `house land` pushes only when `main` has
   not moved on and merges only while it still has not, so the rebase
   replays the commits unchanged onto the base they were gated on: after a
   landing, `main`'s tip is the very tree the local gate and the pull
@@ -1025,8 +1024,11 @@ the emergency below.
 The cost: the landed commits get new ids, hence the `git pull --rebase`
 and `release.sh` finding the version commit by content.
 
-Nothing enforces this on the dev repo but the tooling: land through
-`scripts/land.sh`. Every `tests.yml` job that runs on a pull request runs
+GitHub holds the dev repo to this: the publish kit's rule on `main`
+(`kit-dev-main`, under Settings → Rules → Rulesets) takes pull requests
+only, merged by rebase, with the checks it names passed on a branch that is
+up to date with `main`. It is never deleted or force-pushed, and nobody may
+bypass the rule. Every `tests.yml` job that runs on a pull request runs
 on every one (no path filter, no `if:` that skips one), so a check that
 should have run is never simply missing from the wait
 (`tests/features/repo_checks/test_release_and_ci_hardening.py`).
@@ -1049,7 +1051,8 @@ the push of a landing, nothing again: below): its steps are gated on
 `code != 'no' && code != 'tested'`, so no answer, and any other answer,
 runs them. Lint, the gates job (`check-consistency.sh`, which checks that
 the releases `channels.json` names are tags and that beta is not behind
-stable), the secrets scan, the commit scan and kit-checks run in full. It
+stable), the secrets scan, the commit scan, kit-checks and `house doctor`
+run in full. It
 is safe because the tree under test is the base's tree with
 `channels.json` changed: `main` takes only pull requests merged onto the
 base their checks ran on, so the base's code passed the suite in its pull
@@ -1116,7 +1119,7 @@ keeps the workflow's `contents: read`, and nothing may write.
 It is safe because the files are the same: the pull request's run tested
 the merge of its head into `main` as `main` was then, which is the head's
 own tree when that `main` is an ancestor of the head, and the rebase
-merge gave the pushed commit that very tree — what `land.sh` arranges
+merge gave the pushed commit that very tree — what `house land` arranges
 ("What lands is what was gated", above), checked here rather than
 trusted. Two things it rests on are not checked by the script, and are
 the flow's to keep:
@@ -1126,20 +1129,21 @@ the flow's to keep:
   it was when the run tested the merge is one too only because `main`
   moves forward alone. A force-push that moved `main` back between the
   run and the merge could leave a run that tested the head merged with
-  commits `main` no longer has: another tree. `land.sh` never
+  commits `main` no longer has: another tree. `house land` never
   force-pushes `main`, and nothing else should.
 - **`main` takes nothing but landings**, each merged onto the base its
   checks ran on. Then the pull request's run and the push compare against
   the same base, so a run that ran the channels tests alone (`code=no`)
   is a push that says `code=no` too, never `tested`. A commit pushed
-  straight to `main` (`TAXJSON_LAND_DIRECT=1`, "Emergencies" below) while
+  straight to `main` (nothing here does, and nothing should) while
   a pull request whose branch already holds that commit is open breaks
   that, if the pull request is then merged by hand: its run compared
   against the older `main` and may have been a channels-only one, while
   the push's diff, against the pushed commit, is more, and `tested` would
-  rest on a run that did not run the suite. `land.sh` closes a pull
-  request whose `main` moved while its checks ran; after a direct push,
-  land what is open again rather than merging it on the web.
+  rest on a run that did not run the suite. `house land` closes a pull
+  request whose `main` moved while its checks ran; before merging one by
+  hand ("Emergencies" below), see that its branch is up to date with
+  `main`.
 
 The release cut and promote read the push run's conclusion on the version
 commit as before (`scripts/github-ci.sh`): that run is the full one, or a
@@ -1181,11 +1185,17 @@ since a self-hosted runner keeps its Python between jobs.
 ### Emergencies
 
 - **A broken `main` that blocks every pull request** (or GitHub Actions
-  down while a fix must ship): push the fix with
-  `TAXJSON_LAND_DIRECT=1 scripts/land.sh` (the PII gate still runs) and
-  **say so in the commit message** ("pushed straight to main: <why>"). A
-  release still needs green CI on its version commit; there is no way
-  around that but waiting.
+  down while a fix must ship): run the gate here (`scripts/ci.sh`), then
+  open the pull request without waiting, `house land --no-wait` (the PII
+  gate still runs). GitHub refuses to merge it without its checks, so the
+  owner turns the rule off on the dev repo's page (Settings → Rules →
+  Rulesets, `kit-dev-main`, Disabled). Merge it by hand:
+  `gh pr merge <its address> --rebase --delete-branch`, then
+  `git pull --rebase`. Then the owner turns the rule on again (Active);
+  `kit doctor` reports it for as long as it is off. **Say so in the commit
+  message** ("merged without its checks: <why>"). The change is then still a
+  pull request, with what its checks said beside it. A release still needs
+  green CI on its version commit; there is no way around that but waiting.
 - **A bad release:** roll back first, then fix. Promote the previous good
   release (`scripts/promote.sh vA.B.C`; "Rolling back", below), then
   prepare and cut the fix (`scripts/release.sh vA.B.D --prepare`, then
@@ -1278,8 +1288,11 @@ gh api "repos/<owner>/<action>/contents/action.yml?ref=<commit>" --jq .content |
 ```
 
 To move the runner image, change every `runs-on:` and the `os:` matrix,
-which renames the matrix checks: update the ruleset's required checks
-(above) in the same change.
+which renames the matrix checks. The dev repo's rule on `main` requires
+them by name, as it does each Python version's, so that pull request cannot
+merge while the old names are required: the owner turns the rule off
+("Emergencies", above, says where), merges, then gives it the new names with
+the publish kit's `kit protect`, which turns it on again.
 
 ## Checks on GitHub besides the suite
 
@@ -1296,6 +1309,19 @@ which renames the matrix checks: update the ruleset's required checks
   a new exception lands on `main` before the fixture that needs it.
 - **Kit checks** (`kit-checks`, the dev repo only): known-vulnerable pins
   and unsafe code patterns, above.
+- **House standards** (`doctor`, `.github/workflows/house.yml`, the dev
+  repo only, on every pull request): `house doctor` compares the repository
+  with the standards `house.toml` names, and fails on a rule that is
+  neither met nor under `[skip]` with its reason, or on a file or function
+  that `docs/troubleshooting.md` or `docs/architecture-map.md` names and
+  that is gone. The gate runs in `tests.yml`'s jobs, so this is not
+  `house check`, which would run it again. `house` comes from a private
+  repository used as an action, pinned like every other: a new release of
+  the standards changes `standard` in `house.toml` and the pin in one commit,
+  which `house follow` writes (`tests/features/repo_checks/test_ci_scripts_and_workflows.py` holds them
+  together). `[nightly]` names the nightly mutation check's workflow: on the
+  maintainer's machine `house doctor` warns when its newest run on `main` is a
+  week old or failed. It never fails for that.
 - **Per-commit PII scan** (`pii / new commits`): every commit a pull
   request adds — and, on a push to `main`, every commit from `before` to
   the new head — its patch, message and identities, with the base's
@@ -1370,7 +1396,7 @@ which renames the matrix checks: update the ruleset's required checks
 
 ## Rolling back
 
-Never move or delete a published tag — installers may already have it. Roll the channel back instead: `scripts/promote.sh v0.16.0` (it asks before moving `stable` backwards; the fast lane has no wait, and its tag states the rollback, `rollback stable v0.17.0 → v0.16.0`, as the publisher's gate asks), and new installs on `stable` get the good release again once the publisher has run (start a run by hand to hurry it). A release waiting for the publisher does not hold the rollback back: it publishes with the public `channels.json`, the rolled-back one (backlog TJ-5863; kit-v15 and later). Installs already on the bad release stay there — a channel never moves an install backwards — until the fix ships: fix it on `main` (`scripts/land.sh`), release the next patch (`scripts/release.sh v0.17.1 --prepare`, then `scripts/release.sh v0.17.1`; it publishes after its wait), and promote that. A user who cannot wait goes back to the good release: `tjs upgrade v0.16.0` (or `tjs default v0.16.0` when that copy is still installed).
+Never move or delete a published tag — installers may already have it. Roll the channel back instead: `scripts/promote.sh v0.16.0` (it asks before moving `stable` backwards; the fast lane has no wait, and its tag states the rollback, `rollback stable v0.17.0 → v0.16.0`, as the publisher's gate asks), and new installs on `stable` get the good release again once the publisher has run (start a run by hand to hurry it). A release waiting for the publisher does not hold the rollback back: it publishes with the public `channels.json`, the rolled-back one (backlog TJ-5863; kit-v15 and later). Installs already on the bad release stay there — a channel never moves an install backwards — until the fix ships: fix it on `main` (`house land`), release the next patch (`scripts/release.sh v0.17.1 --prepare`, then `scripts/release.sh v0.17.1`; it publishes after its wait), and promote that. A user who cannot wait goes back to the good release: `tjs upgrade v0.16.0` (or `tjs default v0.16.0` when that copy is still installed).
 
 ## Your own install
 

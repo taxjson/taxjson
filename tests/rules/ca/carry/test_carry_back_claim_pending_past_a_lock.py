@@ -22,7 +22,7 @@ from tax_rules import rule
 from taxjson.rules import ids as R
 
 from taxjson.project.settings import Settings
-from _support.years_carryover_ledger import _TOML, _cli
+from _support.years_carryover_ledger import _close_2022, _TOML, _cli
 from _support.cli_captured_runs import handed
 
 _UNKNOWN_2022 = ('OPENING 2020-12-31 QZRX.TO 50 cost=unknown reason="synthetic"\n'
@@ -202,6 +202,7 @@ def _project(top, unknown):
     for year, prior in ((2023, None), (2024, 2023), (2025, 2024)):
         d = top / str(year)
         d.mkdir()
+        _close_2022(d, 200.0, year=2021)
         toml = _TOML.replace("year = 2023", f"year = {year}")
         if prior:
             toml = toml.replace('[accounts.margin]', f'prior_year_record = '

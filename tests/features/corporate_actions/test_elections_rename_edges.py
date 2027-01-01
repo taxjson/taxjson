@@ -8,6 +8,7 @@ command outside the history pages.
 Every fixture is SYNTHETIC: `tjs init --demo`'s made-up exports and a
 one-account project of made-up trades (ZZQ.TO).
 """
+import datetime
 import json
 import os
 import re
@@ -337,12 +338,14 @@ class TestAPartialLock(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             year = _demo(td)
             top = year.parent
-            _ok(_tjs(top, "new-year", "2025"))
-            _ok(_tjs(top, "new-year", "2026"))
-            y26 = top / "2026"
-            _ok(_tjs(y26, "run", "--no-input"))
-            _ok(_tjs(y26, "close-year", "--force", "--yes"))
-            lock = y26 / "filed" / "2026.json"
+            # The year that has not ended: this one, whenever the test runs.
+            this_year = datetime.date.today().year
+            for y in range(2025, this_year + 1):
+                _ok(_tjs(top, "new-year", str(y)))
+            still_open = top / str(this_year)
+            _ok(_tjs(still_open, "run", "--no-input"))
+            _ok(_tjs(still_open, "close-year", "--force", "--yes"))
+            lock = still_open / "filed" / f"{this_year}.json"
             text = lock.read_text()
             self.assertIn('"inputs/margin/elections.json"', text)
             lock.write_text(text.replace('"inputs/margin/elections.json"',
@@ -350,13 +353,13 @@ class TestAPartialLock(unittest.TestCase):
             _shared(year).rename(_shared(year, "manifest.json"))
             self.assertIn("../inputs/margin/manifest.json: the elections "
                           "file is now named elections.json",
-                          _flat(_ok(_tjs(y26, "run", "--no-input"), 2)))
+                          _flat(_ok(_tjs(still_open, "run", "--no-input"), 2)))
             _ok(_tjs(top, "migrate"))
-            _ok(_tjs(y26, "run", "--no-input"))
-            said = _flat(_ok(_tjs(y26, "check-filed")))
-            self.assertIn("filed 2026: OK", said)
+            _ok(_tjs(still_open, "run", "--no-input"))
+            said = _flat(_ok(_tjs(still_open, "check-filed")))
+            self.assertIn(f"filed {this_year}: OK", said)
             doc = json.loads(_ok(_tjs(top, "years", "--json")).stdout)
-            y = next(x for x in doc["years"] if x["year"] == 2026)
+            y = next(x for x in doc["years"] if x["year"] == this_year)
             self.assertEqual(y.get("shared_exports_changed") or [], [])
             self.assertIsNone(y["problem"])
 

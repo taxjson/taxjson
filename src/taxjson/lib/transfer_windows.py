@@ -32,6 +32,11 @@ _TRANSFER_PAIR_MAX_GAP_DAYS = 35
 # cancel/rebook restatements included) completes well inside 45 days.
 _TRANSFER_SEGMENT_MAX_SPAN_DAYS = 45
 
+# A registered account's unmatched transfer out and an arrival of as many shares
+# that was netted inside another registered account: as close as this (days), the
+# arrival may be that transfer's (backlog TJ-6492).
+_NETTED_ARRIVAL_DAYS = 10
+
 # How close a main-book trade of the symbol may be to a zero-net
 # TRANSFER segment before netting is refused — mirrors the engine's
 # ±30-day superficial-loss window.

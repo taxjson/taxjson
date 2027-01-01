@@ -161,6 +161,13 @@ def bad_date_refusal(rates_file, lineno: int, line: str, what: str) -> str:
             f"that holds it. Fix or regenerate the rates file.")
 
 
+# The end of the source (the sixth column) of a rate that stands in for the
+# Bank of Canada's noon rate, which the run did not have (lib/rate_cache
+# `resolve_rows`: `yahoo-for-noon`, `boc-for-noon`): a rate to convert at,
+# never one to file with (lib/report_model `rates_without_noon`, TJ-6525).
+FOR_NOON = "-for-noon"
+
+
 class RateHistory(dict):
     """load_exchange_rates' {currency: {date: rate}}, with `published`:
     {currency: {date: the date the rate was published}} for a date the

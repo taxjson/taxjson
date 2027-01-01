@@ -328,6 +328,9 @@ def record_block(country: str, r: Dict[str, Any],
             "created": float(r.get("losses_created") or 0.0),
             "applied": float(r.get("losses_applied") or 0.0),
             "closing": float(r.get("losses_unused") or 0.0)}
+        if r.get("losses_applied_from") == "claimed":
+            # The person's figure, below the most the gain allowed (TJ-6558).
+            out["net_capital_loss"]["applied_source"] = "[carryover] claimed"
         c = ((r.get("amt") or {}).get("carryover"))
         if isinstance(c, dict):
             out["minimum_tax"] = {
@@ -446,7 +449,7 @@ def _order_notes(cfg: Dict[str, Any], block: Dict[str, Any], ry: int,
     ncl = block.get("net_capital_loss")
     if country != "canada" or not isinstance(ncl, dict):
         return ()
-    from taxjson.lib.carry_back import split_text
+    from taxjson.lib.carry_back import answer_line, split_text
     from taxjson.lib.project_tables import claimed_losses
     notes: List[str] = []
     if ncl.get("carried_back_split") == "oldest_first" and isinstance(
@@ -457,7 +460,8 @@ def _order_notes(cfg: Dict[str, Any], block: Dict[str, Any], ry: int,
             f"first ({split_text(ncl['carried_back_to'])}): no [carryover] "
             f"carried_back entry gave the years. This project's ledger reads "
             f"that split. If {ry}'s T1A named other years, say so in the "
-            f"{ry} project (`carried_back = {{ {ry} = {{ YEAR = AMOUNT }} }}`) "
+            f"{ry} project, with its years and amounts in "
+            f"{answer_line({str(ry): ncl['carried_back_to']})}, "
             f"and re-close it with --force.")
     if "applied" in ncl and ry in claimed_losses(cfg)[0] \
             and not carry_back.unknown and carry_back.proposed:
@@ -466,9 +470,9 @@ def _order_notes(cfg: Dict[str, Any], block: Dict[str, Any], ry: int,
             f"{CLAIMED_KEY} {ry} was compared taking {M.shown(back, 2):,.2f} of "
             f"this project's loss as carried back to {ry}: `tjs carryover`'s "
             f"proposal for this year's T1A, the oldest {CLAIMED_KEY} year first "
-            f"({carry_back.proposed}). If the T1A names other years, say so: "
-            f"`carried_back = {{ {ry + 1} = {{ YEAR = AMOUNT }} }}` under "
-            f"[carryover].")
+            f"({carry_back.proposed}). If the T1A names other years, say so under "
+            f"[carryover], with its years and amounts in "
+            f"{answer_line({str(ry + 1): carry_back.amounts})}.")
     return tuple(notes)
 
 

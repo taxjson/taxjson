@@ -306,7 +306,7 @@ _OTHER = "c" * 40             # a commit of another pull request
 
 
 class TestTestedByItsPullRequest(_ScopeRepo):
-    """A landing as GitHub makes it (scripts/land.sh): the commits of a
+    """A landing as GitHub makes it (house land): the commits of a
     branch, kept by origin as refs/pull/7/head, rebase-merged onto main
     with new ids; CI's checkout is a clone of main two commits deep, which
     has neither the branch nor (past one commit) the push's `before`. gh

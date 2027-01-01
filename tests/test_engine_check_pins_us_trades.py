@@ -146,6 +146,29 @@ class TestPartialCoverReleasesTheShortsWashAdd(unittest.TestCase):
                          [(-1.0, -95.0, 10.0), (-6.0, -630.0, 0.0)])
 
 
+class TestACoverAtNoGainIsNoLoss(unittest.TestCase):
+    """`_us_walk_buy`, the term of a cover while the same shares were held
+    over a year at the short sale: §1233(d) makes the LOSS long-term, and a
+    cover at exactly what the short brought has none (core: `raw_gain <
+    0`)."""
+
+    @staticmethod
+    def _cover(cost):
+        [row] = [t for t in _engine([
+            tx('BUYSELL', '2023-01-10', 'ZZQ.US', 10, 300.0, account='b'),
+            tx('BUYSELL', '2025-02-03', 'ZZQ.US', -10, 500.0, account='c'),
+            tx('BUYSELL', '2025-03-03', 'ZZQ.US', 10, cost, account='c')]
+            )['transactions'] if t.get('qty')]
+        return round(row['gain'], 6), row['term']
+
+    @rule(R.US_HOLD_01)
+    def test_an_even_cover_is_short_term_and_a_loss_long_term(self):
+        # Bought for the cover, the shares were held for no time at all:
+        # short-term, unless there is a loss for §1233(d) to act on.
+        self.assertEqual(self._cover(500.0), (0.0, 'SHORT_TERM'))
+        self.assertEqual(self._cover(501.0), (-1.0, 'LONG_TERM'))
+
+
 class TestReplacementShortSplitKeepsItsCarriedAdd(unittest.TestCase):
     """`_us_walk_buy`, a short-cover loss matched to part of a replacement
     short that already carries an add (a written call's, rolled in by

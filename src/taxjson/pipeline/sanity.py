@@ -2,7 +2,7 @@
 import argparse
 import re
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from taxjson.lib.exit_codes import EXIT_FAILURE, EXIT_OK
 from taxjson.project.accounts import account_of, accounts_of, typed_account, typed_accounts
@@ -29,6 +29,8 @@ from taxjson.pipeline.stages import _is_us
 from taxjson.lib.privacy import mask_ids
 # A holdings file's symbol in the books' spelling (backlog TJ-4605).
 from taxjson.lib.symbol_case import book_symbol
+from taxjson.lib.unbooked_rows import (documents as unbooked_documents,
+                                       naming as unbooked_naming, said as unbooked_said)
 from taxjson.model import money as M
 
 
@@ -304,6 +306,13 @@ def _renames(root: Path) -> Tuple[Optional[Dict[str, str]], Optional[Dict[str, s
     return renames, native_renames, distinct, map_symbol, (case, then)
 
 
+def _paid_rows(mismatches: List[Dict[str, Any]]) -> str:
+    """The rows of `income_share_mismatches`, named by their kinds."""
+    kinds = {m["kind"] for m in mismatches}
+    return " or ".join(k for k in ("dividend", "return of capital")
+                       if k in kinds) + " row(s)"
+
+
 def _nothing_to_compare_json(*, basis: str, cost_tol: float, _inc: List[Dict[str, Any]],
                              _unchk: List[str], _unread: List[str]) -> Dict[str, Any]:
     """`tjs sanity --json` when no account has a holdings file: a document
@@ -331,7 +340,8 @@ def _sanity_json_doc(*, basis: str, accounts: List[str], files: List[Path],
                      cost_skipped: List[str], cost_tol: float, cost_all: List[Dict[str, Any]],
                      income_all: List[Dict[str, Any]], all_rows: List[Dict[str, Any]],
                      uncovered: List[str], cfg_unchecked: List[str], config_notes: List[str],
-                     open_notes: List[str], items: List[str], unread: int) -> Dict[str, Any]:
+                     open_notes: List[str], items: List[str], unread: int,
+                     unbooked: Sequence[Any] = ()) -> Dict[str, Any]:
     """`tjs sanity --json`'s document: the groups, the costs, the income
     share counts and the verdict (`clean`, `complete`; `incomplete`, an
     added key: the counts its text's INCOMPLETE line says,
@@ -370,6 +380,8 @@ def _sanity_json_doc(*, basis: str, accounts: List[str], files: List[Path],
         "cost_differences": cost_diffs,
         "income_share_mismatches": income_all,
         "discrepancies": all_rows,
+        # (the rows the run left UNBOOKED that name one: TJ-6645)
+        "unbooked_rows": unbooked_documents(unbooked),
         "uncovered_accounts": uncovered,
         # (the accounts whose `holdings` setting was not checked —
         # each named in notes — open positions or not)
@@ -1780,6 +1792,12 @@ def _sanity_unchecked_text(d: _out.Doc,
                                _PL.shown(_PL.holdings_folder(root), root)))
 
 
+def _unbooked_of(root: Path, rows: List[Dict[str, Any]]) -> List[Any]:
+    """The UNBOOKED rows that name a difference's symbol in one of its
+    accounts (lib/unbooked_rows `naming`; TJ-6645)."""
+    return unbooked_naming(root, [(a, r["symbol"]) for r in rows for a in r["accounts"]])
+
+
 def _sanity_verdict_text(d: _out.Doc,
                          all_rows: List[Dict[str, Any]], open_notes: List[str], multi: bool,
                          uncovered: List[str], items: List[str], _det: bool, root: Path,
@@ -1822,6 +1840,13 @@ def _sanity_verdict_text(d: _out.Doc,
         # account's copy is no missing history: its note says so)
         _fewer = any(r["holdings_qty"] - r["taxjson_qty"] > 0
                      and id(r) not in between for r in all_rows)
+        # A row the run left UNBOOKED before any advice: the difference may be
+        # its shares, no purchase missing (TJ-6645).
+        _rows_first = unbooked_said(_unbooked_of(root, all_rows), details=_det)
+        if _rows_first:
+            d.blank()
+            for ln in _rows_first:
+                d.line(ln)
         if not _det:
             d.blank()
             # One `! ` line per kind of difference, each naming the fix
@@ -1974,8 +1999,8 @@ def cmd_sanity(args: argparse.Namespace) -> None:
             cost_na=cost_na, cost_skipped=cost_skipped, cost_tol=cost_tol,
             cost_all=cost_all, income_all=income_all, all_rows=all_rows,
             uncovered=uncovered, cfg_unchecked=cfg_unchecked, config_notes=config_notes,
-            open_notes=open_notes, items=items,
-            unread=len(config_kinds.get("unread") or ())), schema="sanity", said=said_by(args))
+            open_notes=open_notes, items=items, unread=len(config_kinds.get("unread") or ()),
+            unbooked=_unbooked_of(root, all_rows)), schema="sanity", said=said_by(args))
         raise SystemExit(EXIT_OK if not all_rows else EXIT_FAILURE)
 
     # Essentials first (docs/output-style.md): --details adds the
@@ -2178,7 +2203,7 @@ def _sanity_print_extras(groups, cost_all, cost_diffs, cost_matched,
                    f"--details")
         if income_all:
             d.blank()
-            d.line(f"INCOME: {len(income_all)} dividend row(s) state shares "
+            d.line(f"INCOME: {len(income_all)} {_paid_rows(income_all)} state shares "
                    f"the books did not hold — tjs sanity --details")
         return
     if compared or cost_na:
@@ -2229,8 +2254,8 @@ def _sanity_print_extras(groups, cost_all, cost_diffs, cost_matched,
             INCOME_WINDOW_DAYS as _INCOME_WINDOW_DAYS)
         d.blank()
         _p(f"INCOME ON SHARES THE BOOKS DO NOT HOLD — {len(income_all)} "
-           f"dividend row(s) state more shares than the books held when "
-           f"it was earned (on the record date; without one, at any "
+           f"{_paid_rows(income_all)} state more shares than the books held "
+           f"when it was earned (on the record date; without one, at any "
            f"time in the {_INCOME_WINDOW_DAYS} days to the pay date) — "
            f"missing history or a missing trade is the usual cause; "
            f"informational:")

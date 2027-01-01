@@ -1,5 +1,7 @@
 """The Explain and check commands: audit, wash-sales, tax-logic, edge-cases, check-dates, check-tt, journals, renames, spinoffs, splits (sanity: pipeline/sanity.py)."""
 import argparse
+import contextlib
+import io
 import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -328,6 +330,27 @@ def _tt_account_names(items: List[str]) -> List[str]:
     return out
 
 
+def _repeated_tt(files: List[Path], account: str, equity: bool) -> List[str]:
+    """What `tjs run` says of the .tt files of `account` that only repeat
+    another of them, and stops on (taxjson_sort `repeated_tt_files`,
+    TJ-6282): the files converted as the run converts them, their warnings
+    left to the check that reads each line."""
+    from taxjson.bin.taxjson_sort import repeated_tt_files, tt_files_of
+    from taxjson.lib.brokerages.base import shown_name
+    from taxjson.lib.tt_format import tt_to_json
+    rows: List[Dict[str, Any]] = []
+    metas = []
+    with contextlib.redirect_stderr(io.StringIO()):
+        for f in files:
+            try:
+                doc = tt_to_json(f, account, equity)
+            except (OSError, ValueError):       # (named by that check)
+                continue
+            rows += [dict(t, source=shown_name(f)) for t in doc["transactions"]]
+            metas.append(doc["metadata"])
+    return repeated_tt_files(rows, tt_files_of(metas))
+
+
 def cmd_check_tt(args: argparse.Namespace) -> None:
     """`tjs check-tt [ACCOUNT | FILE.tt ...]`: every line of the .tt
     files read with the run's own parsers, every problem named with its
@@ -378,7 +401,7 @@ def cmd_check_tt(args: argparse.Namespace) -> None:
         # `names` is empty only when no ACCOUNT item was given (a comma
         # item gives its names or is refused): every account's files.
         doc = CT.check_project(root, accounts, only=names if names else None,
-                               before_books=before_books)
+                               before_books=before_books, repeats=_repeated_tt)
     else:
         doc = {"files": [], "problems": [], "lines": 0, "rows": 0,
                "events": 0, "errors": 0, "warnings": 0}
@@ -391,7 +414,7 @@ def cmd_check_tt(args: argparse.Namespace) -> None:
         more = CT.check_paths(files, account=getattr(args, "account", None),
                               crypto=crypto, shown=paths,
                               root=root if _PL.has_config(root) else None,
-                              before_books=before_books)
+                              before_books=before_books, repeats=_repeated_tt)
         for k in ("files", "problems"):
             doc[k] = doc[k] + more[k]
         for k in ("lines", "rows", "events", "errors", "warnings"):

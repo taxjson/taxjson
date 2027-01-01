@@ -92,6 +92,7 @@ CARRIED = {
     REORG_356: _boot(),
     RT.TRANSFER_CUSTODY_TYPE: [_trade(RT.TRANSFER_CUSTODY_TYPE),
                                _trade(RT.TRANSFER_CUSTODY_TYPE, -10.0)],
+    RT.TRANSFER_ANSWERED_TYPE: [_trade(RT.TRANSFER_ANSWERED_TYPE, -10.0)],
     TRANSFER_REWRITE: [_trade(TRANSFER_REWRITE)],
     RT.LISTING_JOURNAL_TYPE: [
         dict(_transfer(RT.LISTING_JOURNAL_TYPE, -10.0), symbol='QZRX.TO',

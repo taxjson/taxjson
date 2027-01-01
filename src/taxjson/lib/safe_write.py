@@ -122,12 +122,10 @@ def publish(tmp: Union[str, Path], final: Union[str, Path], *,
             except OSError:
                 pass
     digest = _digest_of_file(tmp)       # (the bytes this writer publishes)
-    if digest is None:
-        os.replace(str(tmp), str(final))
-        return
 
     def _step() -> None:
-        noted(final, digest)
+        keep_yours(final, digest)
+        noted(final, digest or "")      # ("": bytes that could not be read back)
         os.replace(str(tmp), str(final))
 
     # Noted before the rename, the two one step to a Ctrl-C (TJ-6186): a
@@ -135,6 +133,34 @@ def publish(tmp: Union[str, Path], final: Union[str, Path], *,
     # the earlier ones or these. Noted after the rename, a stop in between
     # left the file with none.
     _as_one_step(_step)
+
+
+# Who moves a file that is not taxjson's out of the way of a step that writes
+# over it or removes it (`keep_yours`): `tjs run`'s, while it runs
+# (pipeline/stage_table `keep_from_run`, which this module cannot import).
+_KEEPERS: List[Callable[[Path, Optional[str]], None]] = []
+
+
+@contextlib.contextmanager
+def keeping(keeper: Callable[[Path, Optional[str]], None]) -> Iterator[None]:
+    """While the block runs, `keeper(path, digest)` is asked of each file a
+    writer is about to write over or a step to remove (`keep_yours`)."""
+    _KEEPERS.append(keeper)
+    try:
+        yield
+    finally:
+        _KEEPERS.remove(keeper)
+
+
+def keep_yours(path: Union[str, Path], digest: Optional[str] = None) -> None:
+    """Asked just before a writer renames over `path` (`publish`: `digest`,
+    the sha256 of the bytes it writes) or a step removes it (lib/records
+    `remove_written`: none): during a `tjs run`, a file there that taxjson
+    did not write as it is now is moved to work/kept/ and named (`keeping`;
+    TJ-6240, TJ-6241). OSError when it cannot be moved: the file is left as
+    it is, neither written over nor removed. Nothing outside a run."""
+    for keeper in _KEEPERS[-1:]:
+        keeper(Path(os.path.abspath(path)), digest)
 
 
 def _as_one_step(fn: Callable[[], None]) -> None:
@@ -214,7 +240,9 @@ def noted(final: Union[str, Path], digest: str) -> None:
     """`final`, just written with the bytes whose sha256 is `digest` (or
     found holding the bytes a writer was about to write: `write_changed`),
     noted as taxjson's when it is a file straight in a project's work/ or
-    reports/ (NOTED_FOLDERS: the folder beside a regular taxjson.toml):
+    reports/ (NOTED_FOLDERS: the folder beside a taxjson.toml, a link to one
+    too, or beside a work/ that holds records already: taxjson.toml away for
+    the moment an editor saves it, TJ-6240):
     lib/records `note_written` (`on_publish`), that hash in its record —
     the writer's own, never one read back from the file at the name. Never raises: a
     note that cannot be written leaves the file one taxjson has no record
@@ -223,10 +251,8 @@ def noted(final: Union[str, Path], digest: str) -> None:
     p = Path(os.path.abspath(final))
     if p.parent.name not in NOTED_FOLDERS:
         return
-    try:
-        if not stat.S_ISREG(os.lstat(p.parent.parent / _PROJECT_FILE).st_mode):
-            return
-    except OSError:
+    root = p.parent.parent
+    if not (os.path.isfile(root / _PROJECT_FILE) or os.path.isdir(root / "work" / ".deps")):
         return
     for noter in _NOTERS:
         try:

@@ -48,7 +48,7 @@ import re
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 from taxjson.lib import project_layout as _PL
 from taxjson.lib.privacy import mask_id
 from taxjson.lib.base_rates import Rates, load_rates
@@ -1390,8 +1390,8 @@ def coinbase_pool_flows(path: Path) -> List[Dict[str, Any]]:
     the pool (backlog TJ-0499: the US dollars were left out, so such a
     buy entered the pool as new units at the day's rate). Send/Receive
     come from the sidecar. Each flow's 'key' is its row's identity (the
-    ID column, else the row's cells): `build_report` reads a row once
-    across overlapping exports."""
+    ID column, else the row's cells) and its 'at' the row's UTC time:
+    `account_pool_flows` reads a row once across overlapping exports."""
     from taxjson.lib.brokerages import coinbase as C
     from taxjson.lib.brokerages._crypto_common import strict_money
     from taxjson.lib.timezones import utc_to_local
@@ -1402,6 +1402,7 @@ def coinbase_pool_flows(path: Path) -> List[Dict[str, Any]]:
         rows = list(csv.reader(f))
     hmap: Dict[str, int] = {}
     start = None
+    ids: Set[str] = set()
     for i, row in enumerate(rows):
         if row and "timestamp" in [c.lower().strip() for c in row]:
             raw = {c.lower().strip(): j for j, c in enumerate(row)}
@@ -1428,6 +1429,9 @@ def coinbase_pool_flows(path: Path) -> List[Dict[str, Any]]:
         # The row's identity across overlapping exports: Coinbase's
         # per-event ID, or (an export with no ID) the row's cells.
         cb_id = col(row, "id").strip()
+        if cb_id and cb_id in ids:
+            continue            # the row again: read once, as the parse does
+        ids.add(cb_id)
         key = (("coinbase", "id", cb_id) if cb_id
                else ("coinbase", "row", tuple(c.strip() for c in row)))
         type_raw = col(row, "transaction type").strip()
@@ -1444,7 +1448,7 @@ def coinbase_pool_flows(path: Path) -> List[Dict[str, Any]]:
                 continue
         if dt is None:
             continue
-        dt = utc_to_local(dt)
+        at, dt = dt, utc_to_local(dt)
         # Every code as the book names it (ticker.map GLOBAL lines,
         # coinbase._cb_symbol): `GLOBAL SYNUSD USDC` makes a SYNUSD row a
         # stablecoin flow, as the parser books it (backlog TJ-0533).
@@ -1460,7 +1464,7 @@ def coinbase_pool_flows(path: Path) -> List[Dict[str, Any]]:
 
         def flow(units: float, cad: float = 0.0) -> None:
             if abs(units) > 1e-9:
-                out.append({"dt": dt, "units": units, "cad": cad,
+                out.append({"dt": dt, "at": at, "units": units, "cad": cad,
                             "what": f"Coinbase {type_raw}", "key": key})
 
         def total(sell: bool, par: Optional[float] = None) -> float:
@@ -1476,24 +1480,20 @@ def coinbase_pool_flows(path: Path) -> List[Dict[str, Any]]:
                     raise
                 return par
         if "convert" in tl:
-            # One row carries BOTH legs in its Notes, and Coinbase names
-            # either leg in the Asset column (the parser accepts both):
-            # read the stablecoin flow from the Notes alone, so the same
-            # Convert moves the pool the same way whichever leg the
-            # Asset column names (re-audit A2-0243 / A2-0574). Numbers
-            # go through the strict reader: '0,125' is a decimal comma,
-            # never 125 (A2-1008).
+            # One row carries BOTH legs in its Notes, and Coinbase names either leg in
+            # the Asset column (the parser accepts both): read the dollars from the
+            # Notes alone, so the same Convert moves the pool the same way whichever
+            # leg the Asset column names (re-audit A2-0243 / A2-0574). Numbers go through
+            # the strict reader: '0,125' is a decimal comma, never 125 (A2-1008).
             m = C._CONVERT_NOTES_RE.search(notes)
             if m:
-                units = 0.0
-                if C._cb_symbol(m.group(2)) in STABLECOINS:
-                    units -= strict_money(m.group(1), "Convert quantity",
-                                          ctx)
-                if C._cb_symbol(m.group(4)) in STABLECOINS:
-                    units += strict_money(m.group(3), "Convert quantity",
-                                          ctx)
-                if units:
-                    out.append({"dt": dt, "units": units, "cad": 0.0,
+                gave = strict_money(m.group(1), "Convert quantity", ctx)
+                units = -gave if C._cb_symbol(m.group(2)) in USD_FAMILY else 0.0
+                if C._cb_symbol(m.group(4)) in USD_FAMILY:
+                    units += strict_money(m.group(3), "Convert quantity", ctx)
+                if units:   # (Canadian dollars are its cost, as a Buy's: TJ-6463)
+                    cad = -gave if C._cb_symbol(m.group(2)) == "CAD" else 0.0
+                    out.append({"dt": dt, "at": at, "units": units, "cad": cad,
                                 "what": "Coinbase Convert", "key": key})
             continue
         # The currency a row priced in a stablecoin is valued in: US
@@ -1566,6 +1566,27 @@ def merge_pool_flows(per_file: List[List[Dict[str, Any]]]
     return out
 
 
+def _coinbase_events(per_file: List[List[Dict[str, Any]]]) -> None:
+    """One key for the copies of one row in several Coinbase exports of an
+    account, in place: a row with no ID is the copy of the row of another
+    export with its time, its kind and its amounts, whatever the layout and
+    whether that one has an ID (lib/export_rows, as the parse
+    pairs them; TJ-6376). By its cells alone it was another row."""
+    from taxjson.lib.export_rows import ExportRow, pair_rows
+    flow_of: Dict[int, Dict[str, Any]] = {}
+    rows = []
+    for i, flows in enumerate(per_file):
+        for n, f in enumerate(flows):
+            r = ExportRow(str(i), n, f["key"][2] if f["key"][1] == "id" else "", f["at"],
+                          f["what"].lower().replace("advanced trade ", ""),
+                          (("USD", f["units"]),), (("CAD", f["cad"]),))
+            flow_of[id(r)] = f
+            rows.append(r)
+    for n, e in enumerate(pair_rows(rows)):
+        for r in e.rows:
+            flow_of[id(r)]["key"] = ("coinbase", "event", n)
+
+
 def account_pool_flows(broker_files: Dict[str, List[Tuple[str, Path]]],
                        accts: Iterable[str]) -> List[Dict[str, Any]]:
     """The pool flows of every crypto account in `accts`: each account's
@@ -1585,6 +1606,7 @@ def account_pool_flows(broker_files: Dict[str, List[Tuple[str, Path]]],
                 kraken.append(p)
             elif broker == "coinbase":
                 per_file.append(coinbase_pool_flows(p))
+        _coinbase_events(per_file)
         # A Kraken account's ledgers are joined row by row before their
         # refids are grouped (backlog TJ-0667).
         out += merge_pool_flows(per_file) + kraken_account_flows(kraken)

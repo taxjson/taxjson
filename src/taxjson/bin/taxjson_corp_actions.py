@@ -32,10 +32,12 @@ from __future__ import annotations
 
 from taxjson.lib.stage_msg import emit_line
 import argparse
+import contextlib
+import io
 import json
 import sys
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from taxjson.lib import out as _out
 from taxjson.lib.safe_write import write_atomic
@@ -47,22 +49,28 @@ from taxjson.lib.corp_actions import (
     apply_auto_defaults,
     HINTS_BY_ELECTION,
     IGNORE_ELECTION,
+    join_unasked_mergers,
     Manifest,
     combine_broker_copies,
     options_for,
     parse_ib_corporate_actions,
     parse_questrade_corporate_actions,
     rates_converter,
-    read_tt_sales, tt_row_keys,
+    read_tt_sales, tt_row_keys, tt_sales_for,
     resolve_event,
     SHELTERED_ELECTION_MODES,
     SHELTERED_ELECTIONS_DEFAULT,
     sheltered_default_applies,
+    share_allocated_basis,
     sheltered_default_rows,
 )
 from taxjson.lib.rbc_corp_actions import parse_rbc_corporate_actions
-from taxjson.parsers.registry import SPECS
+from taxjson.parsers.registry import SPECS, recorded_id
 from taxjson.lib.corp_extract import extract_events, map_tables
+from taxjson.lib.exchanges_by_hand import (Beside, Other, as_questrade_rows,
+                                           csv_lines, hand_lines, left_unbooked, map_joins,
+                                           refuse_carried_by_hand, warn_one_ticker)
+from taxjson.lib.questrade_exchanges import say_unbooked
 from taxjson.lib.exit_codes import EXIT_ELECTIONS_REQUIRED, EXIT_INPUT
 
 
@@ -161,6 +169,93 @@ def _read_events(args, csv_paths):
     return combine_broker_copies(events), reads
 
 
+def _transfers_beside(spec: str, where: str) -> List[dict]:
+    """The transfer rows a parse (`spec`: ACCOUNT=FILE) kept out of the books,
+    from the file beside it; none where it has no such file."""
+    path = Path(spec.partition('=')[2])
+    try:
+        doc = json.loads(path.with_name(path.stem + '_transfers.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(doc, dict):
+        return []
+    # (a row there does not say which export it is of)
+    files = (doc.get('metadata') or {}).get('input_files') or ()
+    at = where + (str(files[0]) if len(files) == 1 else '*.csv')
+    return [{**t, 'where': at} for t in doc.get('transactions') or () if isinstance(t, dict)]
+
+
+def _beside(args) -> Beside:
+    """What the run holds beside the events: the .tt files' lines and row
+    keys, the map's renames, and the rows of every account's parse (a cost
+    carry-over moves each account's shares of the old ticker), a row two
+    exports of an account hold once, as the merge keeps it. The rows of a
+    generic CSV of an account whose lines are read are lines too. An account's
+    transfers are in the file beside each parse (`--transfers-out`), read for
+    Questrade's exchanges, the only ones left UNBOOKED for them."""
+    from taxjson.bin.taxjson_sort import plan_dedup, source_accounts_of, source_brokers_of
+    tmap = Path(args.ticker_map) if args.ticker_map else None
+    renames, case = map_tables(tmap) if tmap and tmap.exists() else ({}, None)
+    books: Dict[str, List[dict]] = {}
+    metas: Dict[str, List[dict]] = {}
+    parses: Dict[str, List[Tuple[str, List[Path]]]] = {}
+    questrade = extractor_for(args.brokerage_id) is parse_questrade_corporate_actions
+    generic: Set[str] = set()           # the files read by a column mapping
+    moved: Dict[str, List[dict]] = {}
+    for spec, (where, doc) in zip(args.spellings_from, _spellings_from(args.spellings_from)):
+        rows = [{**t, 'where': f"{where}{t.get('source') or ''}"}
+                for t in doc.get('transactions') or () if isinstance(t, dict)]
+        books.setdefault(where, []).extend(rows)
+        meta = doc.get('metadata') or {}
+        if str(meta.get('source_brokerage') or '').split(':')[0] == 'generic':
+            generic |= {t['where'] for t in rows}
+        moved.setdefault(where, []).extend(_transfers_beside(spec, where) if questrade else ())
+        metas.setdefault(where, []).append(meta)
+        if extractor_for(meta.get('source_brokerage')):
+            parses.setdefault(where, []).append(
+                (meta['source_brokerage'], [Path(p) for p in meta.get('input_files') or ()]))
+    for where, rows in books.items():
+        plan = plan_dedup(rows, source_accounts_of(metas[where]), source_brokers_of(metas[where]))
+        books[where] = [rows[i] for i in plan.keep]
+    own = f"inputs/{args.account_name or ''}/"
+    made: Dict[str, List[dict]] = {}
+    for where in [own, *(f"inputs/{n}/" for n in args.pooled_with)]:
+        rows = books.get(where, [])
+        made[where] = [t for t in rows if t['where'] in generic]
+        if where in books:
+            books[where] = [t for t in rows if t['where'] not in generic]
+
+    tt_of: Dict[str, List[str]] = {}
+    for spec in args.pooled_tt:
+        name, _eq, path = spec.partition('=')
+        tt_of.setdefault(name, []).append(path)
+
+    def events_of(where: str, besides: Any = None) -> Callable[[], List[CorporateAction]]:
+        def read() -> List[CorporateAction]:
+            # (the account's own stage says what its exports leave unbooked;
+            # two brokers' events of one id are two holdings, no copies)
+            with contextlib.redirect_stderr(io.StringIO()):
+                return [e for broker, files in parses.get(where, ())
+                        if extractor_for(broker) is not besides for e in combine_broker_copies(extract_events(
+                            extractor_for(broker), files, where,
+                            renames=renames or None, case=case))]
+        return read
+    return Beside(
+        lines=hand_lines(args.tt, tmap) + csv_lines(made[own]),
+        books=[t for rows in books.values() for t in rows],
+        own=books[own] + moved.get(own, []) if own in books else None,
+        renames=renames,
+        joined=map_joins(tmap),
+        booked=tt_row_keys(args.tt),
+        events=events_of(own, extractor_for(args.brokerage_id)),
+        others={n: Other(books.get(f"inputs/{n}/", []) + moved.get(f"inputs/{n}/", []),
+                         events_of(f"inputs/{n}/"),
+                         # (the RENAMEs of every account are in the run's map)
+                         [x for x in hand_lines(tt_of.get(n, ())) if x.action != 'RENAME']
+                         + csv_lines(made[f"inputs/{n}/"]))
+                for n in args.pooled_with})
+
+
 def _refuse_conflicts(manifest: Manifest, shown: str,
                       account: Optional[str]) -> None:
     """Exit 2, before any election is applied or asked, on each event two
@@ -180,7 +275,6 @@ def extractor_for(label):
     """The extractor of a parser named by its id or any spelling (a
     sources list's or a group's label, folded through the registry), or
     None for a parser without one."""
-    from taxjson.parsers.registry import recorded_id
     return EXTRACTORS.get(recorded_id(label))
 
 
@@ -373,17 +467,41 @@ def _log_saved(log: Optional[str], records) -> None:
             f.write(json.dumps(asdict(rec), sort_keys=True) + '\n')
 
 
+def _tell_holdings_apart(rows: List[dict], earlier: List[dict]) -> None:
+    """Two broker accounts of one taxjson account can hold the same number of
+    shares, and `combine_broker_copies` keeps their copies of a spin-off apart
+    where the cash in lieu is of two currencies: their rows are then equal,
+    field for field, and the merge took the second for a repeat of the first
+    (half the new shares were gone). `rows`, a copy's, equal to one of
+    `earlier`, its event's copies before it, say which holding they are of; so
+    do new shares as many as another's whose part of the cost differs by an
+    odd cent. taxjson-merge2 `_two_accounts_rows` reads the mark. A SPLIT is
+    one event of the security, whoever holds it. (Two brokers' copies are two
+    runs of this program: taxjson-merge2 `_two_brokers_rows`.)"""
+    def like(r):
+        return ({**r, 'net_amount': None, 'price': None}
+                if r.get('action') == 'BUYSELL' else r)
+    for r in rows:
+        same = sum(1 for e in earlier if like(e) == like(r))
+        earlier.append(dict(r))
+        if same and r.get('action') != 'SPLIT':
+            r['description'] = f"{r.get('description') or ''} (holding {same + 1})"
+
+
 def _emit_resolved(events: List[CorporateAction], manifest: Manifest,
                    country: str, fx=None,
                    sheltered_default: frozenset = frozenset(),
-                   tt_sales: Optional[List[dict]] = None) -> dict:
+                   tt_sales: Optional[List[dict]] = None,
+                   beside: Optional[Beside] = None) -> dict:
     """Emit taxjson rows for every event. Events whose election is
     `ignore` produce no rows (resolve_event returns an empty list).
     Hints stored on the manifest record (FMV, ACB allocation, etc.)
     flow into the country rule via `resolve_event`. An event id in
     `sheltered_default` with no saved election is a sheltered account's
     event booked without asking (corp_actions.sheltered_default_rows);
-    a saved election always wins."""
+    a saved election always wins. An exchange `beside` (the person's lines,
+    the parses) has in the books by hand, or whose cost cannot be carried
+    that day, is left UNBOOKED (lib/exchanges_by_hand, TJ-6644)."""
     transactions = []
     emitted_event_count = 0
     ignored = 0
@@ -394,28 +512,49 @@ def _emit_resolved(events: List[CorporateAction], manifest: Manifest,
     # But the same event in a SECOND broker account is a second holding,
     # not a duplicate — combine_broker_copies tells the two apart (it is
     # idempotent; main() already applied it and printed its notes).
-    import io
-    events = combine_broker_copies(events, stream=io.StringIO())
+    events = join_unasked_mergers(
+        combine_broker_copies(events, stream=io.StringIO()), sheltered_default)
+    beside = beside or Beside()
     # The shares each cost carry-over (a SPLIT that renames) was exchanged
     # for: the run compares them with the position (TJ-0950).
     carried = {}
+    # One election over the listings of one spin-off moves its amount once
+    # (TJ-6478).
+    copies = {}
+    for ev in events:
+        copies.setdefault(ev.event_id, []).append(ev)
+    shared = {}
+    for eid, group in copies.items():
+        rec = manifest.get(eid)
+        if rec is not None:
+            shared.update(zip(map(id, group), share_allocated_basis(
+                group, rec.election, rec.hints)))
+    spun: Dict[str, List[dict]] = {}
     for ev in events:
         rec = manifest.get(ev.event_id)
-        if rec is None and ev.event_id in sheltered_default:
+        if rec is None and ev.event_id not in sheltered_default:
+            raise RuntimeError(f"event {ev.event_id} unresolved at emit time")
+        sales = tt_sales_for(ev, events, tt_sales)
+        rows = (sheltered_default_rows(ev, country, sales) if rec is None else
+                resolve_event(ev, rec.election, country=country,
+                              hints=shared[id(ev)], fx=fx, tt_sales=sales))
+        why = left_unbooked(ev, rows, events, beside, country)
+        if why:
+            say_unbooked(ev.exchange_rows, why, beside.booked)
+            continue
+        rows = as_questrade_rows(ev, rows, beside)
+        warn_one_ticker(ev, rows, events, beside, country)
+        if rec is None:
             emitted_event_count += 1
-            rows = sheltered_default_rows(ev, country)
             transactions.extend(rows)
             defaulted.append(ev.event_id)
-        elif rec is None:
-            raise RuntimeError(f"event {ev.event_id} unresolved at emit time")
         else:
-            rows = resolve_event(ev, rec.election, country=country,
-                                 hints=rec.hints, fx=fx, tt_sales=tt_sales)
             if rows:
                 emitted_event_count += 1
                 transactions.extend(rows)
             else:
                 ignored += 1
+        _tell_holdings_apart(rows, spun.setdefault(ev.event_id, []))
         if ev.qty_disposed > 0 and any(
                 r.get('action') == 'SPLIT' and r.get('symbol_new')
                 and r['symbol_new'] != r.get('symbol') for r in rows):
@@ -630,10 +769,12 @@ def main():
                   f"election not asked (only {args.ask_event} was): "
                   f"`tjs run` asks about them.", file=sys.stderr)
         events = [ev for ev in events if ev.event_id not in not_asked]
+    beside = _beside(args)
     try:
         out = _emit_resolved(events, manifest, args.country, fx=fx,
                              sheltered_default=sheltered_default,
-                             tt_sales=read_tt_sales(args.tt or []))
+                             tt_sales=read_tt_sales(args.tt or []), beside=beside)
+        refuse_carried_by_hand(events, out['transactions'], beside)
     except (KeyError, ValueError) as e:
         # A saved election the rules cannot apply (an unknown election
         # key, a misspelled or missing hint): refuse by name instead of
@@ -646,7 +787,9 @@ def main():
     # `tjs audit` names them beside a corporate-action row, as a
     # parsed row names its export (backlog TJ-0359). Not `input_files`,
     # which the export checks read as broker exports of their own.
-    out['metadata'].update(_statements_meta(csv_paths, reads))
+    out['metadata'].update(_statements_meta(csv_paths, reads),
+                           # (taxjson-merge2 `_two_brokers_rows`)
+                           brokerage=recorded_id(args.brokerage_id))
     json.dump(out, sys.stdout, indent=2, sort_keys=True)
     sys.stdout.write("\n")
 
@@ -743,6 +886,17 @@ def _corp_actions_options(parser: argparse.ArgumentParser) -> None:
         help="The project's ticker.map (`tjs run` passes it): a "
              "temporary code it already renames is not warned about.",
     )
+    parser.add_argument(
+        '--pooled-with', metavar='ACCOUNT', action='append', default=[],
+        help="Another taxable account of the project (`tjs run` passes each, for a "
+        "taxable account): a row of its generic CSVs may have a Questrade exchange "
+        "in the books by hand, and in Canada, where the accounts are one cost pool, "
+        "the exchange's cost is not carried over while it keeps shares of the old "
+        "ticker")
+    parser.add_argument(
+        '--pooled-tt', metavar='ACCOUNT=FILE', action='append', default=[],
+        help="One of the .tt files of a --pooled-with account (`tjs run` passes "
+        "each): a line there may have a Questrade exchange in the books by hand")
     parser.add_argument(
         '--spellings-from', metavar='ACCOUNT=FILE', action='append',
         default=[], help="A parse or corporate-action output of the run "

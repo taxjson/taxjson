@@ -8,9 +8,11 @@ import unittest
 
 from taxjson.model.transaction import TaxTransaction
 from taxjson.lib.corporate_timeline import (
+    Handovers,
     SplitTimeline,
     cumulative_factor,
     normalize_symbol_new,
+    same_day_handovers,
 )
 
 
@@ -280,6 +282,75 @@ class TestRadarPriority(unittest.TestCase):
         self.assertIs(radar.get_tx_priority, radar_priority)
 
 
+
+
+class TestSameDayHandovers(unittest.TestCase):
+    """`same_day_handovers`: one company renamed twice in a day, or two and
+    one ticker (backlog TJ-6410). B leaves for C and A becomes B on 03-10."""
+    BC = split('B', '2025-03-10', 1.0, 'C')
+    AB = split('A', '2025-03-10', 1.0, 'B')
+    ROW = ('B', '2025-03-10', 'C', 'A')
+
+    def _is(self, rows, sure=(), unsure=()):
+        got = same_day_handovers(rows)
+        self.assertEqual((got.sure, got.unsure), (tuple(sure), tuple(unsure)))
+        self.assertEqual(got.days(), {(r[0], r[1]) for r in sure})
+
+    def test_two_companies(self):
+        for label, rows in (
+                ('B held before the split window', [buy('B', '2025-01-06'), self.BC, self.AB]),
+                ('B was given its name before it', [buy('Z', '2025-01-02'), split('Z', '2025-01-06', 1.0, 'B'),
+                                                    self.BC, self.AB]),
+                ('part of B sold in the window', [buy('B', '2025-01-06'), buy('B', '2025-03-06', -4),
+                                                  self.BC, self.AB])):
+            with self.subTest(label):
+                self._is(rows, sure=[self.ROW])
+
+    def test_one_company(self):
+        self._is([buy('A', '2025-01-06'), self.AB, self.BC, buy('C', '2025-03-11')])
+        self._is([buy('B', '2025-01-06'), self.BC, split('C', '2025-03-10', 1.0, 'B')])     # and back
+        self._is([buy('B', '2025-01-06'), self.BC, split('A', '2025-03-11', 1.0, 'B')])     # two days
+
+    def test_left_open(self):
+        held = buy('B', '2025-01-06')
+        option = buy('B250620C00010000', '2025-01-06')
+        elected = split('B', '2025-03-10', 1.0, 'C')
+        elected.corp_election = '85.1'
+        for label, rows in (
+                ('B held, A given it first', [held, self.AB, self.BC]),
+                ('the new ticker booked early, or another', [buy('B', '2025-03-05'), self.BC, self.AB]),
+                ('nothing was B', [buy('A', '2025-01-06'), self.BC, self.AB]),
+                ('B sold out the year before', [buy('B', '2024-01-08'), buy('B', '2024-02-05', -10), self.BC, self.AB]),
+                ('B sold out in the window, then bought', [held, buy('B', '2025-03-05', -10), buy('B', '2025-03-06'),
+                                                           self.BC, self.AB]),
+                ('B after the day only', [buy('A', '2025-01-06'), self.BC, self.AB, buy('B', '2025-06-02')]),
+                ('B booked early, and after', [buy('B', '2025-03-05'), self.BC, self.AB, buy('B', '2025-03-11')]),
+                ('B given its name, none held', [split('Z', '2025-01-06', 1.0, 'B'), self.BC, self.AB]),
+                ('a sale with no purchase', [buy('B', '2025-01-06', -10), self.BC, self.AB]),
+                ('B before its last rename only', [held, split('B', '2025-02-03', 1.0, 'Y'), self.BC, self.AB]),
+                ('B after its next rename only', [self.BC, self.AB, split('B', '2025-04-01', 1.0, 'Y'),
+                                                  buy('B', '2025-05-01')]),
+                ('a split of B that day', [held, split('B', '2025-03-10', 2.0), self.BC, self.AB]),
+                ('an elected exchange', [held, elected, self.AB]),
+                ('an option on B', [held, option, self.BC, self.AB])):
+            with self.subTest(label):
+                self._is(rows, unsure=[self.ROW])
+
+    def test_the_timeline_keeps_them_apart(self):
+        rows = [split('B', '2025-03-10', 0.5, 'C'), split('A', '2025-03-10', 3.0, 'B')]
+        tl = SplitTimeline.from_transactions(rows, handovers=Handovers(sure=(self.ROW,)))
+        same = [('A', '2025-03-01', 'B', '2025-03-10'), ('A', '2025-03-01', 'B', '2025-03-20'),
+                ('B', '2025-03-01', 'C', '2025-03-10')]
+        other = [('A', '2025-03-01', 'B', '2025-03-05'), ('A', '2025-03-01', 'C', '2025-03-20'),
+                 ('B', '2025-03-05', 'B', '2025-03-10'), ('B', '2025-03-20', 'C', '2025-03-20')]
+        for pair in same + other:
+            with self.subTest(pair):
+                self.assertIs(tl.identical(*pair), pair in same)
+                self.assertIs(tl.identical(*pair[2:], *pair[:2]), pair in same)
+                self.assertIs(tl.class_at(*pair[:2]) == tl.class_at(*pair[2:]), pair in same)
+        self.assertEqual(tl.end_factor('A', '2025-03-01'), 3.0)
+        self.assertEqual(tl.end_factor('B', '2025-03-01'), 0.5)
+        self.assertEqual(tl.lineage_factor('A', '2025-03-01', 'B', '2025-03-20'), 3.0)
 
 
 class TestSameDayChainedRenameOrder(unittest.TestCase):

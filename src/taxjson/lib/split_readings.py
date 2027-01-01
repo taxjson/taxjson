@@ -795,14 +795,12 @@ def file_hashes(paths: Iterable[Path], root: Path) -> Dict[str, Optional[str]]:
 def drop_state(work: Path) -> None:
     """Remove work/split_readings.state and its record: a full run that
     does not run the pass across accounts leaves none (pipeline/run
-    `_run_reports`), nor one the check could not write. A folder at its
-    place is left; never a refusal."""
-    from taxjson.lib.records import drop_note
-    p = Path(work) / STATE
+    `_run_reports`), nor one the check could not write: a file of yours
+    there is moved to work/kept/ (lib/records `remove_written`, TJ-6353). A
+    folder that cannot be moved is left; never a refusal."""
+    from taxjson.lib.records import remove_written
     try:
-        if p.is_symlink() or p.is_file():
-            p.unlink()
-        drop_note(p)
+        remove_written(Path(work) / STATE)
     except Exception:                               # noqa: BLE001
         # (the check must never stop or change the run; read_state reads no
         # state its record does not vouch for)

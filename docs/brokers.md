@@ -20,7 +20,8 @@ broker; brokers rename menus often, so look for the report by its name.
   ([How a file's broker is detected](#how-a-files-broker-is-detected)).
   Several files per account are fine: overlapping rows are read once.
   Keep each download in a file of its own: two overlapping downloads
-  pasted into one file are refused.
+  pasted into one file are refused, and so is a second one that lacks a
+  column of the first (other than the account's, at the end).
 - **Don't edit the files.** Re-saving a CSV in a spreadsheet can drop
   columns or change dates and the encoding.
 - **Keep two positions reports with book cost** for each account (the
@@ -285,6 +286,13 @@ refused.
   has no clock of its own (the export's midnight) is placed there too,
   after it. A reinvestment with a real clock keeps it, and no credit
   with a later clock moves it.
+- **Share exchanges** (`MGR` rows, the old shares out and the new ones
+  in) are one event, elected as any merger is. A row that no other
+  matches in units, ratio and name within 7 days is UNBOOKED, with what
+  is missing; so are the rows of an exchange your own `.tt` lines
+  or a generic CSV may already hold, or whose cost is carried over while
+  old shares are, or may be, kept, or of more shares than your files hold.
+  Lines that book its rows by their `row=` keys keep it yours. Keep both rows' exports in `inputs/`.
 - **Internal symbol codes** (`X000123`) on some dividend, spin-off and
   journal rows, and currency journals (Norbert's gambit): see
   [troubleshooting.md](troubleshooting.md#questrade-rbc-direct-and-webull).
@@ -530,6 +538,10 @@ take from a few minutes to a week.
   pasted together) are read once; two rows that differ are refused,
   naming both lines: the books keep one row per id, so one trade would
   be dropped.
+- **Fees in a coin** are sales of that coin, the fee of a trade between
+  two codes of one coin (`DOT28.S/DOT`) too. A negative fee in a coin (a
+  withdrawal that was reversed) is refused, naming the row: delete it and
+  the row it reverses.
 - **Required columns:** trades `txid`, `pair`, `time`, `type`, `price`,
   `cost`, `fee`, `vol`; ledgers `txid`, `refid`, `time`, `type`,
   `asset`, `amount`, `fee`.
@@ -558,14 +570,28 @@ dates as CSV.
   layouts; the parser reads them by their column names (Timestamp,
   Transaction Type, Asset, Quantity Transacted, the price and total
   columns), with any preamble lines above the header. A layout it does
-  not know is refused, never guessed.
+  not know is refused, never guessed. An export with no `Price Currency`
+  column is read in US dollars, as in the older US layout: an `ATTENTION`
+  line says so where no row names the currency, and a row that names
+  another one stops the parse.
 - **Advanced Trade** buys and sells in the transaction history are
   read. Rewards and staking income (several labels) are income plus a
-  purchase at fair value. Convert rows are swaps.
+  purchase at fair value. Convert rows are swaps. A Convert into or out
+  of a stablecoin (US-dollar cash in Canadian books) books the coin at
+  what the stablecoins in its Notes were worth, whether the export's
+  Subtotal is before or after the fee; a row whose price and Notes do
+  not agree on which keeps the older reading and is named in an
+  `ATTENTION` line. A Convert's side in a currency (CAD, USD) is cash,
+  in the amount its Notes name. A Convert that states no fee has the gap
+  between its Total and its Subtotal as its fee, where its price agrees;
+  if not, it is booked with none and named.
 - **Sends and arrivals.** A Send or Receive is kept as custody
   evidence, not a sale. `tjs crypto-sends` lists every send that did not
   arrive in another of your crypto accounts and records your decision
-  (your own wallet, a gift, a payment) with the sale line it needs.
+  (your own wallet, a gift, a payment) with the sale line it needs. A
+  Receive whose Notes say it came from Coinbase itself (Earn, Rewards, a
+  referral) is no arrival: it is an `UNBOOKED` line with the `.tt` lines
+  that book it as income.
 - **Unknown types.** A row of a type the parser does not book that
   moves coins (an airdrop, a new reward label) is an `UNBOOKED`
   warning: enter it as a `.tt` line.
@@ -573,7 +599,14 @@ dates as CSV.
   row without one (an older layout with no ID column, or a blank cell)
   is told apart from an identical row of the same file by its order, and
   the same rows in an overlapping export are still read once (in the
-  stablecoin pool `tjs crypto-sends` rebuilds too). One ID on two rows
+  stablecoin pool `tjs crypto-sends` rebuilds too), whatever the layouts:
+  a row with no ID is the copy of the other export's row, with an ID or
+  without, that states the same time, kind, coins, quantities and money
+  (to the cent). Two rows alike in one file stay two. A row that agrees
+  with one of another export in all but an amount, or but for seconds, is
+  refused, naming both, where each export lacks the other's row and the
+  dates of one cover it: it is one trade stated two ways, or two trades.
+  One ID on two rows
   of a file: identical rows are read once, and two rows that differ
   are refused, naming both lines. One ID on a cash row (a deposit, a
   withdrawal, a stablecoin buy or sell) in two overlapping exports with

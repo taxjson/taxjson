@@ -31,7 +31,7 @@ on:
 # commit SHA (a moved tag cannot change what runs), the version beside it,
 # and runners to an explicit image (ubuntu-24.04, never ubuntu-latest: the
 # image changes only when we choose; tests/features/repo_checks/test_release_and_ci_hardening.py
-# checks both). scripts/land.sh merges a pull request once every check
+# checks both). house land merges a pull request once every check
 # has passed (docs/releasing.md, "main takes pull requests only"): every
 # job that runs on a pull request runs on EVERY pull request (no paths
 # filter, no `if:` that skips one), so none is missing from that wait.
@@ -43,7 +43,7 @@ on:
 #   channels.json tests run instead. Safe because the base's code passed
 #   the suite, and only channels.json differs from it.
 # - `code=tested`: a push to main whose tree is exactly the tree a merged
-#   pull request's run tested (a landing: scripts/land.sh rebase-merges a
+#   pull request's run tested (a landing: house land rebase-merges a
 #   pull request only once every check has passed). Said only when GitHub
 #   names one merged pull request with this commit as its merge commit,
 #   that pull request's head commit has this commit's tree and holds the
@@ -270,12 +270,14 @@ jobs:
 
   test:
     if: github.event_name != 'schedule' || github.repository == 'taxjson/taxjson'
-    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
+    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}${{ matrix.shard != '1/1' && format(' / part {0}', matrix.shard) || '' }}
     runs-on: ${{ github.repository == 'taxjson/taxjson' && matrix.os || 'taxjson-dev' }}
-    # The whole suite takes about an hour on GitHub's 4-core runners, and the
-    # limit was 60: the public repo's suite jobs were cancelled at it on
-    # every push and every night (backlog TJ-5869). 120 there; the dev
-    # repo's own runner stays at 60.
+    # The whole suite takes one to more than two hours on GitHub's 4-core
+    # runners (their speed differs from run to run), and jobs that ran all of
+    # it were cancelled at 60 minutes, then at 120 (backlog TJ-5869,
+    # TJ-6408). There each cell is four jobs, a quarter of the suite each
+    # (scripts/run_tests_parallel.py --shard); the dev repo's own runner runs
+    # it whole, in one job named as before, with a limit of 60.
     timeout-minutes: ${{ github.repository == 'taxjson/taxjson' && 120 || 60 }}
     # The scope step asks GitHub which pull request landed a push and
     # whether tests.yml passed on it (scripts/ci-scope.sh): read-only.
@@ -288,6 +290,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04]
         python-version: ["3.12", "3.13"]
+        shard: ${{ fromJSON(github.repository == 'taxjson/taxjson' && '["1/4", "2/4", "3/4", "4/4"]' || '["1/1"]') }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -347,7 +350,9 @@ jobs:
       # before it replaced the serial run here; `--serial` is the fallback.
       - name: Run tests
         if: steps.scope.outputs.code != 'no' && steps.scope.outputs.code != 'tested'
-        run: python scripts/run_tests_parallel.py
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: python scripts/run_tests_parallel.py --shard "$SHARD"
 
       # The broker-fetch plugin, installed the way a user installs it.
       - name: Install and test taxjson-fetch
@@ -387,10 +392,14 @@ jobs:
     # imported in CI instead of silently skipping — the extras rotted
     # undetected before this job existed.
     if: github.event_name != 'schedule' || github.repository == 'taxjson/taxjson'
-    name: ubuntu-24.04 / Python 3.12 / all extras
+    name: ubuntu-24.04 / Python 3.12 / all extras${{ matrix.shard != '1/1' && format(' / part {0}', matrix.shard) || '' }}
     runs-on: ${{ github.repository == 'taxjson/taxjson' && 'ubuntu-24.04' || 'taxjson-dev' }}
-    # (as the test job's: about an hour on GitHub's runners, TJ-5869)
+    # (as the test job's: four jobs on GitHub's runners, TJ-6408)
     timeout-minutes: ${{ github.repository == 'taxjson/taxjson' && 120 || 60 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(github.repository == 'taxjson/taxjson' && '["1/4", "2/4", "3/4", "4/4"]' || '["1/1"]') }}
     # As the test job: the scope step's two read-only questions to GitHub.
     permissions:
       contents: read
@@ -444,7 +453,9 @@ jobs:
           pip install -e ".[all,dev]"
       - name: Run tests
         if: steps.scope.outputs.code != 'no' && steps.scope.outputs.code != 'tested'
-        run: python scripts/run_tests_parallel.py
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: python scripts/run_tests_parallel.py --shard "$SHARD"
       # Only channels.json changed (the scope above): the tests of
       # channels.json alone. The core needs only the standard library, so
       # the checkout's src/ runs without an install.

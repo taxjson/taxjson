@@ -34,7 +34,7 @@ SLOTS = set(AcbPool.__slots__)
 # The pool's operations: every public name of the class that is not a field.
 POOL_OPERATIONS = {
     'new', 'open', 'take_pending', 'close', 'leftover', 'drain',
-    'add_cost', 'park', 'tally_denied', 'give_up', 'cut_for_roc', 'restore_roc',
+    'add_cost', 'park', 'set_cost_aside', 'tally_denied', 'give_up', 'cut_for_roc', 'restore_roc',
     'reset_negative', 'late_premium', 'add_wash_cut',
     'move_in', 'move_beyond', 'move_out', 'move_out_lots', 'move_in_from',
     'split', 'merge', 'stamp_currency',

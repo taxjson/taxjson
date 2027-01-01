@@ -178,7 +178,12 @@ Canada; a US return: [A US return](#a-us-return).
 - [ ] `tjs carryover` — net capital losses of other years (line
       25300); record what is actually claimed in taxjson.toml's
       `[carryover] claimed = { YEAR = AMOUNT }` as the 100% loss applied (the line 25300 amount divided by the
-      inclusion rate — twice it at 50%).
+      inclusion rate — twice it at 50%). To apply less than the most the
+      gain allows, enter that before you close: this year's entry is what
+      the estimate applies and the lock records, 0 for none. The first
+      time you record an earlier return's claim, `tjs carryover` may ask
+      whether a loss from before your files met it or this year's T1A
+      does: it gives the line for each answer.
 - [ ] `tjs fx-cash` — gains on foreign-currency cash above the $200
       de minimis (ITA s.39(1.1)). The default ledger says NOT RELIABLE:
       it reads no conversion, deposit or margin balance, so never file

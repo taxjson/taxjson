@@ -9,8 +9,9 @@ offline rebuild reads ~/.currency_price_cache.json only. A test's own
 empty HOME then gives the run no rate at all ("no exchange rate"), and
 the suite's synthetic HOME (tests/_hermetic) its synthetic ones, so the
 figures change. mirror() writes the planted rows into that cache: the
-Bank of Canada series for a CAD target the Bank publishes, Yahoo's
-otherwise, each with the coverage the rebuild checks.
+Bank of Canada series for a CAD target the Bank publishes (its noon series
+for a day the noon rate is the rate of), Yahoo's otherwise, each with the
+coverage the rebuild checks.
 
     plant(root / "work" / "to_base.csv", text, home)    # the test's HOME
     plant(path, text, cleanup=self.addCleanup)          # the suite's HOME
@@ -52,7 +53,11 @@ def merge_into(cache: dict, planted: Iterable[Row]) -> dict:
     spans = {}
     for d, src, dst, rate in planted:
         pair = f"{src}{dst}"
-        if dst == "CAD" and src in TB.BOC_CURRENCIES and d >= TB.BOC_START:
+        if dst == "CAD" and src in TB.NOON_SERIES and TB.NOON_START <= d < TB.NOON_BEFORE:
+            blk = cache.setdefault("_boc_noon", {}).setdefault(pair, {})
+            blk.setdefault("obs", {})[d] = rate
+            key = f"boc_noon:{pair}"
+        elif dst == "CAD" and src in TB.BOC_CURRENCIES and d >= TB.BOC_START:
             blk = cache.setdefault("_boc", {}).setdefault(pair, {})
             blk.setdefault("obs", {})[d] = rate
             key = f"boc:{pair}"

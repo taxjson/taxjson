@@ -323,6 +323,13 @@ class TaxTransaction:
     # radar's rescue and re-entry dates (backlog TJ-0713). Evidence
     # only: NOT part of compute_id, omitted when empty.
     trade_currency: str = ''
+    # The rate that took a share trade's amounts from `trade_currency` to
+    # `currency` (one of the first in the second; a row converted twice, the
+    # two together), set by taxjson_convert_currency: an option's strike is
+    # in the trade's own currency, so a price is compared with it before the
+    # conversion (lib/strike_price; TJ-6417). Evidence only: NOT part of
+    # compute_id, omitted when 0.
+    trade_rate: float = 0.0
     # The fee of a crypto-to-crypto swap whose legs the export left
     # unpriced, as "<units> received" or "<units> spent" (in the coin
     # of the leg that received or spent it), set by the
@@ -348,6 +355,15 @@ class TaxTransaction:
     isin: str = ''
     isins: Optional[List[str]] = None
     security_type: str = ''
+    # The UTC instant the export states for the row ("2025-11-02T05:00:01",
+    # its fraction after it where the export prints one), stamped by
+    # taxjson-brokerage on a Coinbase row and a Kraken fill: `time` is the
+    # local second, and in the hour the clocks repeat one local second is two
+    # UTC ones, so two brokers' rows of it are told apart by this alone. Read
+    # by the sort (bin/taxjson_sort `_by_instant`), which writes the books
+    # without it (backlog TJ-1270). NOT part of compute_id, omitted when
+    # empty.
+    instant: str = ''
 
     def __post_init__(self) -> None:
         # A blank id is no id: two different trades with `"id": ""` kept
@@ -440,5 +456,5 @@ EVIDENCE_FIELDS = ('broker_time', 'security_name', 'open_close',
                    'no_share_count', 'corp_parent_qty', 'lot_date', 'opening_cut_legs',
                    'market_value', 'delivered_cost', 'journal_pair',
                    'event_source', 'listing_currency', 'settle_native',
-                   'staking_reward', 'trade_currency', 'swap_fee',
-                   'isin', 'isins', 'security_type')
+                   'staking_reward', 'trade_currency', 'trade_rate', 'swap_fee',
+                   'isin', 'isins', 'security_type', 'instant')

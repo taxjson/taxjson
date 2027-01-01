@@ -231,10 +231,11 @@ class TestNeedsRebuild(unittest.TestCase):
         inp = self._file("in.csv", "a")
         out = self._file("out.json", "built")
         self._built(out, inp)
-        set_record_field(out, "wash", {"blend": "blend"})
+        wash = {"blend": "blend", "wash": None, "inputs": {}, "books": []}
+        set_record_field(out, "wash", wash)
         out.write_text("rebuilt")
         self._built(out, inp)
-        self.assertEqual(read_record(out)["wash"], {"blend": "blend"})
+        self.assertEqual(read_record(out)["wash"], wash)
         self.assertFalse(needs_rebuild(out, inp))
 
     def test_record_now_vouches_for_one_output(self):

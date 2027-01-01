@@ -20,6 +20,7 @@ from taxjson.engine.rows import _iso_ordinal
 from taxjson.lib.corporate_timeline import (
     SPLIT_DATE_WINDOW_DAYS, normalize_symbol_new, split_ratios_close,
 )
+from taxjson.lib.rename_decl import SOURCE_MAP, SOURCE_TT
 
 if TYPE_CHECKING:
     from taxjson.model.transaction import TaxTransaction
@@ -50,6 +51,27 @@ def split_dest(symbol: str, symbol_new: Optional[str]) -> str:
     booked on two listings."""
     new = normalize_symbol_new(symbol, symbol_new)
     return _listing_root(new) if new else ''
+
+
+# The Canadian run's memo of the SPLIT rows of the taxable book as given, before CA-CORP-12
+# keeps one copy of a split (`splits_given`, recorded by `compute_gains`): which account's
+# export row or line books a split on which listing, whichever copy the walk kept.
+SPLITS_GIVEN = '_splits_given'
+# The same memo's renames a .tt or ticker.map RENAME line declares (`renames_declared`), read
+# by the word of a cost row on the old ticker (ca/empty_pool: TJ-6541).
+RENAMES_DECLARED = '_renames_declared'
+
+
+def renames_declared(transactions: Sequence[TaxTransaction]
+                     ) -> Tuple[Tuple[str, str, str, str, str], ...]:
+    """(listing, where it renames to: `split_dest`, account, date, the line's place:
+    `row_place`, or ticker.map) of each taxable SPLIT row a RENAME line booked, whichever copy
+    the walk keeps. The line may be another account's: one books a row in each that holds the
+    ticker, and none where the broker's own rename row is there."""
+    return tuple((t.symbol, split_dest(t.symbol, t.symbol_new), t.account, t.date,
+                  row_place(t) or 'ticker.map')
+                 for t in transactions if t.action == 'SPLIT' and t.event_source in (SOURCE_TT, SOURCE_MAP)
+                 and split_dest(t.symbol, t.symbol_new))
 
 
 def splits_given(transactions: Sequence[TaxTransaction]

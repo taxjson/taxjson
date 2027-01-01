@@ -13,8 +13,8 @@ re-close would be (bin/taxjson_carryover `_left_out_years`, `_left_out_moves`):
 
 The lock's balance stays its own in that fold, with the change of the books'
 balance there added: a balance typed in [estimate] other_losses is in no book
-(ch2: 2023 closes 290 from a typed 300, and 2024, a gain year, carries 40 back
-to 2022 from it), and a carry-back of the project year to a claim the lock's
+(ch2: 2023 closes 290 from a typed 300, and 2024, a gain year, carries none of it
+back to 2022), and a carry-back of the project year to a claim the lock's
 record names is marked on that record too.
 
 Synthetic data only: made-up tickers and accounts, amounts under a thousand.
@@ -31,7 +31,7 @@ from tax_rules import rule
 from taxjson.rules import ids as R
 
 from taxjson.project.settings import Settings
-from _support.years_carryover_ledger import _TOML, _cli, _GAIN_2022
+from _support.years_carryover_ledger import _TOML, _cli, _close_2022, _GAIN_2022
 
 
 def _net(net, n=2):
@@ -84,24 +84,24 @@ class TestTheLedger(unittest.TestCase):
 
     @rule(R.CA_CARRY_04)
     def test_a_typed_balance_stays_the_locks(self):
-        """ch2: 2024 carries 40 back to 2022 from the lock's typed 290; the
-        2023 sale's result can meet the claim in 2023 instead."""
+        """ch2: of the lock's typed 290 nothing goes back to 2022 in 2024, a gain
+        year: no loss of a year after 2022 is in it (40 did; TJ-6562)."""
         nets = {**_NETS, 2024: _net(10.0)}
         lock = {"carried": {2023: 290.0}, "locked_back": {2023: 0.0},
                 "locked_applied": {2023: 10.0}}
         plain = _ledger(nets, {2022: 40.0}, **lock)
-        self.assertEqual(next(x for x in plain["rows"] if x["year"] == 2024)
-                         ["carried_back_to"], {"2022": 40.0})
+        row = next(x for x in plain["rows"] if x["year"] == 2024)
+        self.assertEqual((row["carried_back"], row["carryforward_balance"]), (0.0, 290.0))
         for record in ({}, {2022: [2023]}):
             with self.subTest(claims_recorded=record):
                 doc = _ledger(nets, {2022: 40.0}, left_out={2023}, reopen={2023: record}, **lock)
-                self.assertEqual(doc["carry_back_left_out"], {"2024": {"2022": [2023]}})
+                self.assertNotIn("carry_back_left_out", doc)
                 self.assertEqual(doc["rows"], plain["rows"])
 
     def test_the_locks_record_marks_a_carry_back_to_its_claim(self):
         from unittest import mock
         from taxjson.bin import taxjson_carryover as C
-        nets = {**_NETS, 2024: _net(10.0)}
+        nets = _NETS
         lock = {"carried": {2023: 290.0}, "locked_back": {2023: 0.0},
                 "locked_applied": {2023: 10.0}}
         with mock.patch.object(C, "_folds_that_move", side_effect=lambda *a: {}):
@@ -198,6 +198,8 @@ class _AfterAForcedLock(unittest.TestCase):
         for year, prior in ((2023, None), (2024, 2023), (2025, 2024)):
             d = top / str(year)
             d.mkdir()
+            if not cls.TYPED:
+                _close_2022(d)      # (2022's return applied nothing: a T1A met the claim)
             toml = _TOML.replace("year = 2023", f"year = {year}")
             if prior:
                 toml = toml.replace('[accounts.margin]', f'prior_year_record = '
@@ -290,8 +292,9 @@ class TestAfterAForcedLock(_AfterAForcedLock):
 
 
 class TestATypedBalanceAfterAForcedLock(_AfterAForcedLock):
-    """ch2: 2023 closes 290 from the typed 300; 2024, a gain of 10, carries 40
-    back to 2022 from that balance."""
+    """ch2: 2023 closes 290 from the typed 300; 2024, a gain of 10, has no loss to
+    carry back to 2022, and that balance's are of years before it: 40 of it was
+    carried back all the same (TJ-6562). So the 2023 sale moves no split of 2024."""
     TYPED = True
 
     def test_the_2023_lock_holds_the_typed_balance(self):
@@ -299,48 +302,19 @@ class TestATypedBalanceAfterAForcedLock(_AfterAForcedLock):
         self.assertEqual((ncl["closing"], ncl["carry_back_incomplete"]["claims"]),
                          (290.0, {"2022": [2023]}))
 
-    def test_the_ledger_marks_2024(self):
+    @rule(R.CA_CARRY_04)
+    def test_2024_carries_nothing_back(self):
         doc = json.loads(self.carryover.stdout)
-        self.assertEqual(doc["carry_back_left_out"], {"2024": {"2022": [2023]}})
+        self.assertNotIn("carry_back_left_out", doc)
         row = next(x for x in doc["rows"] if x["year"] == 2024)
-        self.assertEqual((row["carried_back"], row["carryforward_balance"]), (40.0, 250.0))
-
-    @rule(R.CA_CARRY_03)
-    def test_the_estimate_keeps_its_figures_and_marks_them(self):
-        self.assertEqual(self.estimate.returncode, 0, self.estimate.stderr[-2000:])
+        self.assertEqual((row["carried_back"], row["carryforward_balance"]), (0.0, 290.0))
         est = json.loads(self.estimate.stdout)["estimate"]
-        # 10 of the 290 is applied to this year's gain: 240 forward.
+        # 10 of the 290 is applied to this year's gain: 280 forward.
         self.assertEqual((est["losses_carried_back"], est["losses_carried_forward"]),
-                         (40.0, 240.0))
-        self.assertEqual(est["carry_back_incomplete"]["years"], [2023])
-        text = " ".join(self.estimate.stderr.split())
-        self.assertIn("this year's carry-back may change", text)
-        self.assertNotIn("this year's loss", text)
-
-    @rule(R.CA_CARRY_03)
-    def test_close_year_stops_and_names_the_claim(self):
-        self.assertEqual(self.close.returncode, 1)
-        self.assertFalse(self.locked_after_stop)
-        text = " ".join(self.close.stderr.split())
-        self.assertIn("this year's carry-back rests on sales with an unknown cost (2023)", text)
-        self.assertIn("The result of the 2023 sale can change how much of [carryover] "
-                      "claimed 2022 is still unmet when this year folds", text)
-        for untrue in ("this year's loss", "this year's gain", "make a loss of this year"):
-            self.assertNotIn(untrue, text)
-        self.assertIn("--force to lock the year as computed", text)
-
-    @rule(R.CA_CARRY_05)
-    def test_force_records_it_and_the_2025_handoff_says_the_split_can_move(self):
-        self.assertEqual(self.forced.returncode, 0, self.forced.stderr[-2000:])
+                         (0.0, 280.0))
+        self.assertEqual(self.close.returncode, 0, self.close.stderr[-2000:])
         ncl = self.ncl()
-        self.assertEqual((ncl["carried_back"], ncl["closing"]), (40.0, 240.0))
-        self.assertEqual(ncl["carry_back_incomplete"]["claims"], {"2022": [2023]})
-        from taxjson.lib.carryforward import handoff_issues
-        res = handoff_issues(self.top / "2025", {"settings": Settings.from_table(
-            {"country": "canada", "year": 2025})}, self.lock)
-        note = " ".join(res.split_note.split())
-        self.assertIn("The 2024 record's T1A carry-back split can still move", note)
-        self.assertIn("what 2024 carries back to [carryover] claimed 2022.", note)
+        self.assertEqual((ncl.get("carried_back", 0.0), ncl["closing"]), (0.0, 280.0))
 
 
 class TestTheSameChainWithNoSaleLeftOut(_AfterAForcedLock):

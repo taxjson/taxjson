@@ -90,6 +90,7 @@ fees-sum	meta.zero_fee_brokers
 find-missing-history	held
 find-missing-history	remove
 find-missing-history	replaced
+find-missing-history	unbooked_rows
 form-export	books_state.problems
 form-export	manual_reporting_required[].replacement_lot_ids
 form-export	part_II
@@ -149,6 +150,7 @@ sanity	groups[].fractions_awaiting_cash_in_lieu
 sanity	groups[].matched_via_underlying
 sanity	income_share_mismatches
 sanity	notes
+sanity	unbooked_rows
 slip-audit	accounts[].groups[].buckets[].split_by_t3
 slip-audit	accounts[].groups[].payments.amount_differs
 slip-audit	accounts[].groups[].payments.currency_differs
@@ -186,6 +188,7 @@ t1135	expired_options_held
 t1135	futures_symbols
 t1135	gains_not_given
 t1135	listing_overruled_symbols
+t1135	not_held_symbols
 t1135	unused_overrides
 taxjson-sum-gains	assumed_withholding
 taxjson-sum-income	assumed_withholding

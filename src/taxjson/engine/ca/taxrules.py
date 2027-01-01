@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Set, Tupl
 
 from taxjson.rules.country import CANADA as _CANADA, check_engine_allowed as _check_engine_allowed
 from taxjson.lib.corporate_timeline import (SplitTimeline, delivered_moment, event_sort_key,
-                                            split_dates_key, split_in_settle_lag, split_time_for)
+                                            read_as_two, same_day_handovers, split_dates_key, split_in_settle_lag, split_time_for)
 from decimal import Decimal
 
 from taxjson.model import money as M
@@ -46,6 +46,7 @@ from taxjson.engine.ca.router import (
 from taxjson.engine.ca.holders import _SLIndexes, _CanadaRun
 from taxjson.engine.ca.share_exchange import holder_row_class
 
+from taxjson.engine.split_word import RENAMES_DECLARED, renames_declared
 from taxjson.engine.ca.walk import (
     SPLITS_GIVEN, STKDIV_DELIVERED, STKDIV_DELIVERY, STOCK_DIVIDENDS_AFTER_COVER,
     STOCK_DIVIDENDS_OWED, _conserved_rows, splits_given, stock_dividend_after_cover_line,
@@ -55,6 +56,7 @@ from taxjson.lib.row_types import is_stock_dividend
 from taxjson.engine.ca.solve import _ca_solve
 from taxjson.engine.ca.denial import _ca_live_rules
 from taxjson.engine.ca.call_reading import OtherReading
+from taxjson.engine.ca.day_thirty import held_outside, older_call_flags
 
 if TYPE_CHECKING:
     from taxjson.engine.rows import RowId, RuleTable
@@ -119,6 +121,7 @@ def _seed_memo(run: _CanadaRun, transactions: List[TaxTransaction], owed: List[R
     delivered cost, joined to its cover (`gone`)."""
     run._ev_memo[STOCK_DIVIDENDS_OWED] = frozenset(owed)
     run._ev_memo[SPLITS_GIVEN] = splits_given(transactions)
+    run._ev_memo[RENAMES_DECLARED] = renames_declared(transactions)
     for _id, _f in gone.items():
         run._ev_memo.setdefault(STKDIV_DELIVERY, {}).setdefault(
             _f['cover'], []).append((_id, max(M.of(_f['cost']), M.of(0.0))))
@@ -225,6 +228,9 @@ class CanadaTaxRules(TaxRules):
     # books' pairing by the check's replay alone (`_AssignReplay`, below;
     # TJ-3223): never set on the books' walk.
     _assign_reading: Optional[AssignReading] = None
+    # How a ticker renamed away and given in one day is read (`_TwoCompanies`,
+    # below, walks the other reading; TJ-6410).
+    _one_day = staticmethod(same_day_handovers)
 
     @M.engine
     def compute_gains(self, transactions: List[TaxTransaction], sheltered_transactions: Optional[List[TaxTransaction]] = None, affiliated_transactions: Optional[List[TaxTransaction]] = None, cross_asset: bool = False, trace: bool = False, detect_wash_sales: bool = True, option_premium_timing: str = 'close', option_grant_since: Optional[int] = None, option_buyback_loss_superficial: bool = False, option_grant_basis: str = 'settle', loss_overrides: Sequence[Dict[str, Any]] = (), year_end: Optional[str] = None, year_end_basis: Optional[str] = None, cost_timeline: Optional[str] = None, registered_book: bool = False, pooled_elsewhere: bool = False, across_accounts: bool = False) -> Dict[str, Any]:
@@ -266,7 +272,8 @@ class CanadaTaxRules(TaxRules):
         `across_accounts`: the book is the taxable accounts' together, the pass
         filed (`tjs run`'s pass across the accounts, taxjson-gains
         --pass-across-accounts): it also says where a call series reads another
-        way (engine/ca/call_reading, TJ-6246). No figure moves.
+        way (engine/ca/call_reading, TJ-6246), and a loss that turns on one company
+        or two (`_say_one_day_renames`, TJ-6410). No figure moves.
         """
         _kw: Dict[str, Any] = dict(
             affiliated_transactions=affiliated_transactions,
@@ -282,7 +289,7 @@ class CanadaTaxRules(TaxRules):
             cost_timeline=cost_timeline,
             detect_wash_sales=detect_wash_sales,
             loss_overrides=loss_overrides,
-            pool_words=not pooled_elsewhere,
+            pool_words=not pooled_elsewhere, registered=registered_book,
             trace=trace,
             transactions=transactions, **_kw)
         _seed_memo(_run, transactions, _owed, _gone)
@@ -293,7 +300,10 @@ class CanadaTaxRules(TaxRules):
         books = _ca_solve(run=_run)
         if detect_wash_sales:
             self._refuse_unread_deliveries(_run, transactions, _kw, loss_overrides, _owed, _gone)
+            if across_accounts and not pooled_elsewhere and not registered_book:
+                self._say_one_day_renames(_run, books, transactions, _kw, loss_overrides, _owed, _gone)
         res = self._finish(books=books, run=_run)
+        res.update(held_outside(_run, res['transactions']))      # (transfers out, CA-SL-16, TJ-6492)
         if _run._sl_idx.other is not None:       # (engine/ca/call_reading, TJ-6246)
             _run._sl_idx.other.emit(_run, books.final_realized_gains)
         _stock_dividend_lines(_run, transactions, _gone)
@@ -353,6 +363,42 @@ class CanadaTaxRules(TaxRules):
             found = filed_difference(run, walks) if len(walks) == 2 else None
             if found is not None or None in counts:
                 raise UnknownDeliveryError(unknown_delivery_line(m, a, run, found, counts))
+
+    def _say_one_day_renames(self, run: _CanadaRun, books: _CanadaBooks, transactions: List[TaxTransaction],
+                             kw: Dict[str, Any], loss_overrides: Sequence[Dict[str, Any]],
+                             owed: List[RowId], gone: Dict[RowId, Dict[str, Any]]) -> None:
+        """A day a ticker was renamed away and given to another name, where the rows leave
+        open whether that is one company or two, is read as one company's. Where a loss of
+        those names may turn on it the books are walked again, silently, in each other reading
+        (`one_day_rows`), and a Warning names the first loss one of them files differently, or
+        the first where none can be walked (CA-ACB-RENAME; backlog TJ-6410). No figure moves."""
+        from taxjson.engine.ca.share_exchange import (loss_reading, one_day_losses, one_day_rows,
+                                                      warn_one_day_renames)
+        from taxjson.lib import once
+        near = one_day_losses(run, books)
+        if not near:
+            return
+        days = {h[1] for h in near}
+        booked = [transactions, *(list(kw.get(k) or []) for k in (
+            'sheltered_transactions', 'affiliated_transactions'))]
+        others = []
+        for two in (True, False):
+            rows = one_day_rows(booked, days, two)
+            if rows is None:
+                continue
+            reader = _TwoCompanies()
+            reader._assign_reading = self._assign_reading
+            try:
+                with once.nested(), contextlib.redirect_stderr(io.StringIO()):
+                    probe = reader._prepare(
+                        cost_timeline=None, detect_wash_sales=True, loss_overrides=loss_overrides,
+                        pool_words=False, trace=False, transactions=rows[0], **dict(
+                            kw, sheltered_transactions=rows[1], affiliated_transactions=rows[2]))
+                    _seed_memo(probe, rows[0], owed, gone)
+                    others.append(loss_reading(_ca_solve(run=probe), probe, days))
+            except ValueError:
+                continue
+        warn_one_day_renames(near, loss_reading(books, run, days), others)
 
     def _stock_dividends_owed(self, transactions: List[TaxTransaction], kw: Dict[str, Any],
                               registered_book: bool = False) -> Tuple[List[TaxTransaction], List[RowId],
@@ -456,7 +502,7 @@ class CanadaTaxRules(TaxRules):
         return SplitBooks(transactions, sheltered_transactions, affiliated_transactions,
                           _move_legs, {})
 
-    def _prepare(self, *, affiliated_transactions: Optional[List[TaxTransaction]], cost_timeline: Optional[str], detect_wash_sales: bool, loss_overrides: Sequence[Dict[str, Any]], option_buyback_loss_superficial: bool, option_grant_basis: str, option_grant_since: Optional[int], option_premium_timing: str, pool_words: bool, sheltered_transactions: Optional[List[TaxTransaction]], trace: bool, transactions: List[TaxTransaction], year_end: Optional[str], year_end_basis: Optional[str]) -> _CanadaRun:
+    def _prepare(self, *, affiliated_transactions: Optional[List[TaxTransaction]], cost_timeline: Optional[str], detect_wash_sales: bool, loss_overrides: Sequence[Dict[str, Any]], option_buyback_loss_superficial: bool, option_grant_basis: str, option_grant_since: Optional[int], option_premium_timing: str, pool_words: bool, sheltered_transactions: Optional[List[TaxTransaction]], trace: bool, transactions: List[TaxTransaction], year_end: Optional[str], year_end_basis: Optional[str], registered: bool = False) -> _CanadaRun:
         """The Canadian engine's preamble: the input contract, the books named, deduped and
         indexed (`TaxRules`' shared stages), the option legs paired, the futures pools, the
         rename ratios folded, the helpers bound; returns the run (`_CanadaRun`, what the
@@ -538,7 +584,7 @@ class CanadaTaxRules(TaxRules):
         # SPLITs, so the timeline is stable across solver iterations — the
         # per-loss unit conversions below all query it.
         split_timeline = SplitTimeline.from_transactions(
-            all_txs, date_of=get_sort_date)
+            all_txs, date_of=get_sort_date, handovers=self._one_day(sorted(all_txs, key=_ca_sort)))
         _warn_ticker_reused_after_rename(
             all_txs, lambda t: t.date,      # trade dates: a settle-lagged
             #                                 pre-rename sale is no reuse
@@ -683,7 +729,7 @@ class CanadaTaxRules(TaxRules):
             loss_to_triggers_multi=loss_to_triggers_multi,
             option_buyback_loss_superficial=option_buyback_loss_superficial,
             option_grant_since=option_grant_since,
-            permanent_by_loss=permanent_by_loss, pool_words=pool_words,
+            permanent_by_loss=permanent_by_loss, pool_words=pool_words, registered=registered,
             row_cls=row_cls,
             rules=rules,
             sheltered_ids=sheltered_ids,
@@ -948,11 +994,10 @@ class CanadaTaxRules(TaxRules):
                 statute_label="ITA s.54 ('a right to acquire')")
         option_replacement_warnings += detect_opening_lot_matches(
             _ca_losses, run.all_txs, date_of=run.get_sort_date,
-            canonical=run.alias_of, statute_label="ITA s.54")
+            canonical=run.alias_of, statute_label="ITA s.54") + older_call_flags(run, _ca_losses)
         self._emit_replacement_warnings(option_replacement_warnings)
 
-        # A short pool reports under its symbol, beside a long held in
-        # another account.
+        # A short pool reports under its symbol, beside another account's long.
         books.final_global_pools = _fold_short_futures_pools(books.final_global_pools)
         if books.final_year_end_pools is not None:
             books.final_year_end_pools = _fold_short_futures_pools(
@@ -1103,6 +1148,12 @@ class CanadaTaxRules(TaxRules):
                 'wash_solver_iterations': books.solver_iterations_used,
             }
         }
+
+
+class _TwoCompanies(CanadaTaxRules):
+    """The engine with each ticker renamed away and given in one day read as two
+    companies' (`_say_one_day_renames`)."""
+    _one_day = staticmethod(read_as_two)
 
 
 class _AssignReplay(CanadaTaxRules):

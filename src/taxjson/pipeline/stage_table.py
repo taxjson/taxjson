@@ -66,8 +66,10 @@ TJ-6145) is recorded with freshness `mark_built`, and a full run removes it
 before any stage runs (pipeline/run `_run_folders`), so none outlives the pass
 that wrote it and no sweep needs to know it.
 """
+import hashlib
 import json
 import os
+import re
 import stat
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -77,12 +79,13 @@ from typing import (
 )
 
 from taxjson.lib.pipeline import tt_json_path
-from taxjson.lib.safe_write import move_file, write_changed
+from taxjson.lib.safe_write import keep_yours, move_file, write_changed
 from taxjson.lib.project_layout import _GAINS_ALL_SUFFIX
 from taxjson.pipeline.config import CORP_ACTION_BROKERS, RATE_READING_BROKERS
 from taxjson.lib import project_layout as _PL
 from taxjson.pipeline import run_state
 from taxjson.lib import records as _R
+from taxjson.pipeline.dispatch import _use_subprocess
 from taxjson.pipeline.freshness import (
     PENDING, FolderInputError, commit_records, mark_built, needs_rebuild,
     record_now, record_written, timeline_beside, unmark,
@@ -127,6 +130,9 @@ class StageCtx:
     # a generic export -> its mapping choice (inputs._mapping_choice)
     choices: Mapping[Path, Any] = field(default_factory=dict)
     tt_files: Sequence[Path] = ()
+    # (account, .tt file) of the project's other taxable accounts: a share
+    # exchange may be booked by hand there (TJ-6644)
+    pooled_tts: Sequence[Tuple[str, Path]] = ()
     ticker_map: Optional[Path] = None
     overrides: Optional[Path] = None        # securities.map
     manifest: Optional[Path] = None         # the elections manifest
@@ -475,6 +481,9 @@ def execute(table: Mapping[str, Stage], ctx: StageCtx, *rows: str,
                 raise                       # not reached: _die_input exits
             built = stale
             if stale:
+                if _use_subprocess():       # (a tool there asks nobody: TJ-6240)
+                    for p in companions(row, out):
+                        keep_yours(p)
                 st.build(i, ready)
             elif st.grounds(i):
                 mark_built(out, *ready.inputs)
@@ -757,21 +766,22 @@ def stale_parse_fates(work: Path, account: str,
     return out
 
 
-def move_aside(work: Path, p: Path) -> Path:
-    """`p` (a file of work/, or a link: the link itself, still leading
-    where it led) moved to work/kept/ (KEPT_DIR), with the .diag beside
-    it, under its own name or, when that is taken, <stem>-<n><suffix>,
-    the record of each left behind removed; returns where it went. From
-    another file system, copied and then removed (lib/safe_write
-    `move_file`). OSError when work/kept/ is not a folder of its own (a
-    link, a file) or the move fails."""
+def move_aside(work: Path, p: Path, *, diag_too: bool = True) -> Path:
+    """`p` (a file of work/, a folder at a file's name, or a link: the link
+    itself, still leading where it led) moved to work/kept/ (KEPT_DIR), with
+    the .diag beside it (`diag_too`: not when the run has just written that
+    one, `keep_from_run`), under its own name or, when that is taken,
+    <stem>-<n><suffix>, the record of each left behind removed; returns where
+    it went. From another file system, copied and then removed (lib/
+    safe_write `move_file`). OSError when work/kept/ is not a folder of its
+    own (a link, a file) or the move fails."""
     kept = Path(os.path.abspath(work)) / KEPT_DIR
     if not os.path.lexists(kept):
         kept.mkdir(mode=0o700)
     if not stat.S_ISDIR(os.lstat(kept).st_mode):
         raise OSError(f"{KEPT_DIR}/ in work/ is not a folder")
     dest, n = kept / p.name, 1
-    while os.path.lexists(dest) or os.path.lexists(f"{dest}.diag"):
+    while os.path.lexists(dest) or (diag_too and os.path.lexists(f"{dest}.diag")):
         n += 1
         dest = kept / f"{p.stem}-{n}{p.suffix}"
     to = os.readlink(p) if os.path.islink(p) else None
@@ -785,7 +795,7 @@ def move_aside(work: Path, p: Path) -> Path:
     diag = p.with_name(p.name + ".diag")
     root = Path(os.path.abspath(work)).parent
     moved = [p]
-    if _sweepable(root, diag):
+    if diag_too and _sweepable(root, diag):
         move_file(diag, f"{dest}.diag")
         moved.append(diag)
     for q in moved:
@@ -797,6 +807,260 @@ def move_aside(work: Path, p: Path) -> Path:
             except OSError:
                 pass
     return dest
+
+
+# The run's mark (lib/fingerprint_record RUN_STARTED_FILE): how each release's
+# begins, and this one's, whose runs list what they write (lib/records
+# LIST_FILE): `_ran_unlisted`.
+MARK_BEGINS = "a `tjs run` began here"
+MARK_TEXT = (f"{MARK_BEGINS}; the full run that finishes removes this file\n"
+             f"the files taxjson wrote are listed in work/{_R.LIST_FILE}\n")
+
+# How a report a run writes begins (its first lines hold one; a JSON one's
+# keys: `_reads_as_ours`).
+_REPORT_SIGNS = ("# taxjson holdings snapshot", " DIAGNOSTICS — ", "WASH RADAR",
+                 "TRADING FEES BY BROKERAGE", "No trading fees found", "CROSS-LISTING LINT",
+                 "COVERED CALLS", "LONG OPTIONS")
+_JSON_SIGNS = ({"schema_version", "generated_at"},      # (a radar's; a run summary alone is none)
+               {"metadata", "transactions"}, {"by_ticker"})      # (a book of work/)
+
+
+def _reads_as_ours(p: Path) -> bool:
+    """`p` holds what a run writes in reports/, or a book of work/, by its
+    text: a sign that a run was there, where no list says so
+    (`_adopted`). Never whether `p` itself is as taxjson wrote it."""
+    data = _R.read_regular(p, keep=True).data
+    if data is None:
+        return False
+    if p.suffix != ".json":
+        return any(s in data[:1000].decode("utf-8", "replace") for s in _REPORT_SIGNS)
+    try:
+        doc = json.loads(data)
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(doc, dict) and any(keys <= set(doc) for keys in _JSON_SIGNS)
+
+
+def _adopted(work: Path) -> Dict[str, List[str]]:
+    """The list of the files taxjson has in `work` and reports/ (lib/records
+    LIST_FILE) where there is none: a first run's, an older taxjson's work/,
+    one whose list could not be kept, a project copied without its hidden
+    files, a work/ deleted and its reports/ left (TJ-6240). No list is no
+    proof that a file is yours: in a folder a run has written in, each file
+    is taken as taxjson's as it is now, as before (whatever its name: a run
+    alone knows all of its own, and one it does not write it never touches);
+    in one no run has, only what its own record holds the bytes of, and any
+    other there is yours. An edited run summary is not taken so
+    (`_summary_edited`)."""
+    from taxjson.lib.fingerprint_record import (FINGERPRINT_FILE, RUN_STARTED_FILE,
+                                                SET_ASIDE_FILE)
+    out: Dict[str, List[str]] = {}
+    for d in (work, work.parent / _R.REPORTS_DIR):
+        files = [p for p in _entries(d) if p.name != _R.LIST_FILE]
+        ran = any(_reads_as_ours(p) for p in files) or d == work and (
+            os.path.lexists(_run_file(work))
+            or any(_run_wrote_mark(work / n) for n in (FINGERPRINT_FILE, SET_ASIDE_FILE,
+                                                       RUN_STARTED_FILE))
+            or any(_R.read_strict(rp)[0] == _R.OK and not _R.note_only(rp)
+                   for f in (work / _R.DEPS_DIR, work / _R.DEPS_DIR / _R.REPORTS_DIR)
+                   for rp in _entries(f) if rp.suffix == ".json"))
+        for p in files:
+            got = _R.read_regular(p).digest
+            if got is not None and (ran and not _summary_edited(p, work)
+                                    or _R.vouched(p) == _R.OK):
+                out[f"{d.name}/{p.name}"] = [got]
+    return out
+
+
+def _summary_edited(p: Path, work: Path) -> bool:
+    """`p` is reports/run_summary.json and you edited it: the run then moves
+    it to work/kept/ (pipeline/run `_drop_unwritten`), list or none, as
+    releases before the list did (TJ-6194). Its record holds other bytes, and
+    either they are not laid out as every release writes the file, or the run
+    that wrote here last noted what it wrote: its marks and its holdings
+    snapshots are as their records say. An older release notes nothing, and a
+    work/ put back from an older copy has the records of another run: there a
+    summary in taxjson's own layout is taken as taxjson's."""
+    from taxjson.lib.fingerprint_record import (FINGERPRINT_FILE, RUN_STARTED_FILE,
+                                                SET_ASIDE_FILE)
+    from taxjson.lib.first_run import SUMMARY_FILE
+    if (p.name != SUMMARY_FILE or p.parent.name != _R.REPORTS_DIR
+            or _R.vouched(p) != _R.CHANGED):
+        return False
+    data = _R.read_regular(p, keep=True).data or b""
+    try:
+        if data != (json.dumps(json.loads(data), indent=2, sort_keys=True) + "\n").encode():
+            return True
+    except (ValueError, RecursionError):
+        return True
+    marks = [_R.vouched(work / n) for n in (FINGERPRINT_FILE, SET_ASIDE_FILE, RUN_STARTED_FILE)]
+    books = [_R.vouched(h) for h in _entries(p.parent) if h.name.endswith("_holdings.toml")]
+    return _R.OK in marks and set(marks + books) <= {_R.OK, _R.ABSENT}
+
+
+def _run_wrote_mark(p: Path) -> bool:
+    """`p`, a place of a run's own marks in work/ (its record of the inputs,
+    the one set aside, RUN_STARTED_FILE), holds one as some release writes it."""
+    data = _R.read_regular(p, keep=True).data or b""
+    if data.startswith(MARK_BEGINS.encode()):
+        return True
+    try:
+        doc = json.loads(data)
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(doc, dict) and {"version", "files"} <= set(doc)
+
+
+def _ran_unlisted(work: Path, listed: Dict[str, List[str]]) -> bool:
+    """A run wrote here since the list did, and is not in it: a taxjson that
+    keeps none (an older release, installed again: the marks a run leaves
+    hold bytes the list does not), or a work/ put back from a copy older than
+    reports/ (a holdings snapshot not as listed, taken after the list: a hand
+    edit keeps the time it was taken)."""
+    from taxjson.lib.fingerprint_record import (FINGERPRINT_FILE, RUN_STARTED_FILE,
+                                                SET_ASIDE_FILE)
+    if any(_run_wrote_mark(work / n) and _R.read_regular(work / n).digest
+           not in listed.get(f"{work.name}/{n}", ())
+           for n in (FINGERPRINT_FILE, SET_ASIDE_FILE, RUN_STARTED_FILE)):
+        return True
+    since = _R.list_written_at(work) or ""
+    for p in _entries(work.parent / _R.REPORTS_DIR):
+        got = _R.read_regular(p, keep=True) if p.name.endswith("_holdings.toml") else None
+        if got is not None and got.data and got.digest not in listed.get(
+                f"{_R.REPORTS_DIR}/{p.name}", ()):
+            m = re.search(rb"^generated_at = (\S+)", got.data, re.M)
+            if m and _reads_as_ours(p) and m.group(1).decode("ascii", "replace") > since:
+                return True
+    return False
+
+
+def _settled(work: Path) -> Dict[str, List[str]]:
+    """The list as a run that completed leaves it: a file gone is out of it,
+    one written several times has the bytes it holds alone (or all, when it
+    holds none of them), one its own record vouches for is in it."""
+    listed = _R.files_written(work)
+    if listed is None:                  # (a write that could not be listed)
+        return _adopted(work)
+    out: Dict[str, List[str]] = {}
+    for d in (work, work.parent / _R.REPORTS_DIR):
+        for p in _entries(d):
+            rel = f"{d.name}/{p.name}"
+            was = listed.get(rel, [])
+            if len(was) == 1:
+                out[rel] = was
+            elif was or _R.vouched(p) == _R.OK:
+                got = _R.read_regular(p).digest
+                out[rel] = [got] if got is not None and (not was or got in was) else was
+    return out
+
+
+def begin_keeping(work: Path) -> None:
+    """A run begins, before it writes: from here a file at one of its names
+    that is not taxjson's is moved aside (`keep_from_run`), as the list of
+    those it wrote says, begun here where there is none that is whole
+    (`_adopted`). Moved now, at a name lib/clean knows as taxjson's
+    (`work_ours`, `report_ours`): a folder, on which a step that reads the
+    file before one writes it would stop (TJ-6341), and what is at the place
+    of such a file's record, or of the list, and is none taxjson writes
+    (TJ-6248). OSError when one cannot be moved, or the list not written."""
+    from taxjson.lib.clean import known, report_ours, work_ours
+    work = Path(os.path.abspath(work))
+    reports, deps = work.parent / _R.REPORTS_DIR, work / _R.DEPS_DIR
+    run_state.current.keeps_in = work
+    found = [(p, p, aside_why(_R.SPECIAL)) for d in (work, reports) for p in _entries(d)
+             if p.is_dir() and not p.is_symlink()]
+    for d, place in ((deps, work), (deps / _R.REPORTS_DIR, reports)):
+        found += [(rp, out, "no record taxjson writes") for rp in _entries(d)
+                  if rp.name.endswith(".json") and rp != _run_file(work)
+                  for out in [place / rp.name[:-len(".json")]]
+                  if _R.read_strict(rp)[0] == _R.BAD and not _R.older_record(out)]
+    k = known(work.parent) if found else None
+    for p, out, why in found:
+        if k is not None and (work_ours(out.name, False, k) if out.parent == work
+                              else report_ours(out.name, k)):
+            _keep(work, p, why)
+    lst = work / _R.LIST_FILE
+    listed = _R.files_written(work)
+    if listed is None and os.path.lexists(lst):
+        _keep(work, lst, "not the list taxjson keeps there")
+    if listed is None or _ran_unlisted(work, listed):
+        try:
+            _R.write_list(work, _adopted(work))
+        except OSError as e:
+            raise _NotMoved(e.errno or 0, f"cannot write work/{_R.LIST_FILE}, the list of the "
+                            f"files taxjson wrote: {e.strerror or e}") from e
+
+
+class _NotMoved(OSError):
+    """What the run could not do for a file at its names (`_keep`,
+    `begin_keeping`), said in its own words."""
+
+    def __str__(self) -> str:
+        return str(self.strerror)
+
+
+def _entries(folder: Path) -> List[Path]:
+    """What is in `folder`, by name ([]: no folder of its own)."""
+    if not os.path.isdir(folder) or os.path.islink(folder) and folder.name == _R.DEPS_DIR:
+        return []
+    return sorted(folder.iterdir())
+
+
+def _keep(work: Path, p: Path, why: str) -> None:
+    """`p` moved to work/kept/ (`move_aside`), for the run to name."""
+    root = work.parent
+    rel = _inside(p, root) or str(p)
+    try:
+        to = move_aside(work, p, diag_too=False)
+    except OSError as e:
+        raise _NotMoved(e.errno or 0, f"cannot move {rel} to work/{KEPT_DIR}/ ({why}), and the "
+                        f"run writes over nothing of yours: {e.strerror or e}. Move it "
+                        f"yourself, then run again") from e
+    run_state.current.kept_yours.append((rel, _inside(to, root) or str(to), why))
+
+
+def keep_from_run(p: Path, digest: Optional[str] = None) -> None:
+    """The run is about to write over `p`, or to remove it (lib/safe_write
+    `keep_yours`, for the time of a `tjs run`: `begin_keeping`): when `p` is a
+    file straight in work/ or reports/ that taxjson did not write as it is
+    now, it is moved to work/kept/ first (`move_aside`), for the run to name
+    (run_state `kept_yours`; pipeline/run `_say_kept_yours`). The owner's
+    ruling of 2026-12-29: a file of yours, or a hand edit of a generated one,
+    at one of taxjson's names is never written over or removed in silence,
+    and never stops the run (TJ-6240, TJ-6241).
+
+    One rule says whose a file is: the list of all taxjson wrote there (lib/
+    records `files_written`) is there, so it is whole, and does not hold the
+    file's bytes; nor does its record (`vouched`). Without a list whatever
+    is no link and no folder is written over, as before: taxjson's own file
+    is never taken for yours. A file holding the bytes the writer has
+    (`digest`) and an empty one hold nothing to keep. OSError, naming `p`,
+    when a move fails: it stays."""
+    work = run_state.current.keeps_in
+    if (work is None or p.parent not in (work, work.parent / _R.REPORTS_DIR)
+            or p == work / _R.LIST_FILE):
+        return
+    got = _R.vouched(p)
+    if got in (_R.LINK, _R.SPECIAL):
+        _keep(work, p, aside_why(got))
+    elif got not in (_R.ABSENT, _R.OK):
+        listed = _R.files_written(work)
+        there = _R.read_regular(p)
+        own = (digest, hashlib.sha256(b"").hexdigest()) + tuple(
+            (listed or {}).get(f"{p.parent.name}/{p.name}", ()))
+        if listed is not None and (there.status == _R.UNREADABLE
+                                   or there.status == _R.OK and there.digest not in own):
+            _keep(work, p, aside_why(got, p))
+
+
+def listed_own(p: Path) -> bool:
+    """The list of what taxjson wrote (lib/records `files_written`) holds the
+    bytes `p` has."""
+    p = Path(os.path.abspath(p))
+    work = p.parent.parent / "work" if p.parent.name == _R.REPORTS_DIR else p.parent
+    got = _R.read_regular(p).digest
+    return got is not None and got in (_R.files_written(work) or {}).get(
+        f"{p.parent.name}/{p.name}", ())
 
 
 def aside_why(got: str, path: Optional[Path] = None) -> str:
@@ -818,8 +1082,9 @@ def moved_aside_text(rel: str, to: str, why: str, tail: str = "; this run writes
                      ) -> str:
     """The note of a file a run moved from a place it writes to work/kept/
     (`rel` and `to` as shown, `why` from `aside_why`; `tail` what the run
-    writes in its place)."""
-    return (f"moved {rel} ({why}) to {to}{tail}: taxjson reads nothing in work/{KEPT_DIR}/ "
+    writes in its place, "" for nothing). Where it went comes first: a narrow
+    console cuts the line's end."""
+    return (f"moved {rel} to {to} ({why}){tail}: taxjson reads nothing in work/{KEPT_DIR}/ "
             f"and deletes nothing there")
 
 
@@ -1152,12 +1417,14 @@ def commit_run(work: Path, *, full: bool) -> List[Path]:
     run's in place of the last run's (what vanished since swept first:
     `sweep_vanished`; what it cannot vouch for left where it is, unsaid: a
     run's own sweeps, `stage_sweep`, moved each such file aside and said
-    so), a partial run's added to them; the run's record of what checked
+    so), a partial run's added to them; the list of the files taxjson wrote
+    settled (`_settled`, TJ-6240); the run's record of what checked
     each account's gains (lib/report_model `record_loss_checks`) kept, and
     why this run kept an earlier run's rates (run_state `rates_kept`: in
     this run's list alone, never carried from the last one, TJ-6184), and
     the rows of its books dated after the last published rate (`rates_late`,
-    TJ-6213). An older taxjson's files (`_LEGACY`, the bumps) are moved to
+    TJ-6213) or converted for want of a noon rate (`rates_not_noon`,
+    TJ-6525). An older taxjson's files (`_LEGACY`, the bumps) are moved to
     work/kept/ (`move_aside`; run_state `older_files`, which the run says) by
     the first run that lists, never after a list that is rejected
     (`list_rejected`): no record can show taxjson wrote one (TJ-6194).
@@ -1193,7 +1460,8 @@ def commit_run(work: Path, *, full: bool) -> List[Path]:
     listed = now if full else {**last, **now}
     if not listed and not last:
         return unwritten
-    from taxjson.lib.report_model import LOSS_CHECKS_FIELD, RATES_KEPT_FIELD, RATES_LATE_FIELD
+    from taxjson.lib.report_model import (LOSS_CHECKS_FIELD, RATES_KEPT_FIELD, RATES_LATE_FIELD,
+                                          RATES_NOT_NOON_FIELD)
     # (read as every reader reads it, lib/records `run_doc`: a link at its
     # place, or JSON nested too deeply, carries none, TJ-6185)
     kept = _R.run_doc(work).get(LOSS_CHECKS_FIELD)
@@ -1204,11 +1472,17 @@ def commit_run(work: Path, *, full: bool) -> List[Path]:
         doc[RATES_KEPT_FIELD] = run_state.current.rates_kept
     if run_state.current.rates_late:
         doc[RATES_LATE_FIELD] = run_state.current.rates_late
+    if run_state.current.rates_not_noon:
+        doc[RATES_NOT_NOON_FIELD] = run_state.current.rates_not_noon
     try:
         _run_file(work).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         write_changed(_run_file(work), json.dumps(doc, indent=1, sort_keys=True) + "\n")
     except OSError:
         unwritten.append(_run_file(work))
+    try:
+        _R.write_list(work, _settled(work))
+    except OSError:                     # (as it was: whole still, only longer)
+        pass
     return unwritten
 
 
@@ -1343,6 +1617,16 @@ def _only(when: Pred, refs: Tuple[Ref, ...]) -> Tuple[Ref, ...]:
 def _venue_books(i: Inst) -> List[Path]:
     """A crypto account's per-venue books its holdings read (`--venue-book`)."""
     return sorted(i.ctx.work.glob(f"{i.account}_*_transfers.json"))
+
+
+def _checked_books(i: Inst) -> List[Path]:
+    """The parse and corporate-action outputs this run checked so far
+    (`--spellings-from`) and the transfers kept out of each: how many of the old
+    shares each account holds (a Questrade share exchange, TJ-6644)."""
+    found = [Path(p) for (work, _a), paths in run_state.current.broker_sources.items()
+             if work == i.ctx.work for p in paths]
+    beside = [p.with_name(p.stem + "_transfers.json") for p in found]
+    return found + [p for p in beside if p.is_file()]
 
 
 def _cross_gains(i: Inst) -> List[Path]:
@@ -1505,7 +1789,9 @@ TREES: Dict[str, Callable[[Inst], Sequence[Path]]] = {
     "csvs": lambda i: i.ctx.grouped[i.broker or ""],
     "mappings": _mappings,
     "tt_files": lambda i: i.ctx.tt_files,
+    "pooled_tts": lambda i: [p for _name, p in i.ctx.pooled_tts],
     "ib_statements": _ib_statements,
+    "checked_books": _checked_books,
     "sidecars": lambda i: _account_sidecars(i.ctx.work, i.account, i.ctx.siblings),
     "locks": lambda i: _lock_files(i.ctx.root, i.ctx.settings),
     "mh_maps": _mh_maps,
@@ -1597,7 +1883,8 @@ def _rates_grounds(i: Inst) -> bool:
     `_rates_coverage_stale`, `rates_need`: today while the project's year
     runs; a row dated after the last published rate is asked of the source,
     TJ-6213; a refresh that failed for one currency, S046-06), unless its
-    source answered within the hour (inputs `_rates_asked`), or the file was built from a later
+    source answered within the hour (inputs `_rates_asked`), or a rate there
+    stands in for a noon rate the run did not have (TJ-6525), or the file was built from a later
     start than the window the inputs need (lib/rates_window), or the file
     there is none a completed run's record holds as `tjs clean` and the
     filing commands read it (a link among them: lib/records `vouched`; the
@@ -1639,11 +1926,14 @@ ROWS: Tuple[Stage, ...] = (
     # renames is no longer warned about (S072-03). The Questrade codes: a
     # chain under an internal code books under the listing they resolve it
     # to (GitHub issue #4). The .tt files: a spin-off's fraction sold there
-    # by hand books its cash in lieu (workflow audit 2026-10-22 #14).
+    # by hand books its cash in lieu (workflow audit 2026-10-22 #14); those of
+    # the other taxable accounts: a Questrade exchange may be in the books there,
+    # or in the rows of their parses, or its old shares kept there.
     Stage("corp", BROKER, "{work}/{a}_{b}_corp.json", (
         Tree("csvs"), File("@manifest", keep=NOT_DIR), Out("sources"),
         Out("rates"), File("@ticker_map"), TOBASE, Out("codes", when=_questrade, keep=FILE),
-        Tree("tt_files")), when=_corp),
+        Tree("tt_files"), Tree("pooled_tts", when=_questrade),
+        Tree("checked_books", when=_questrade)), when=_corp),
     # 3: each .tt file
     Stage("tt", TT, _tt_out, (File("@tt"), Out("sources"), File(_markets_map))),
     # 4: the crypto chain. The sources list: deleting a whole broker group

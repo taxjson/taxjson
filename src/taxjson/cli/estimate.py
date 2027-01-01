@@ -20,7 +20,7 @@ from taxjson.cli.books_checks import (
     note_books,
 )
 from taxjson.cli.carry_ledger import (
-    _carry_back, CarryBack, _claims_back, _stale_opening, _typed_opening,
+    _carry_back, CarryBack, _claims_back, _lock_gap, _stale_opening, _typed_opening,
     LedgerUnavailable,
 )
 from taxjson.cli.common import (
@@ -562,20 +562,21 @@ def _fx_for_sum(root: Path, cache: Path, filing_rows: List[Dict[str, Any]], _is_
 
 
 def _book_checks(files: Dict[str, Path], taxable_accounts: Any, tainted_included: int,
-                 tainted_routed: int, _full_msgs: bool, _acts: List[str],
-                 _prog: str) -> Tuple[List[str], List[str], List[str], List[str], List[str]]:
+                 tainted_routed: int, _full_msgs: bool, _acts: List[str], _prog: str,
+                 year: Any) -> Tuple[List[str], List[str], List[str], List[str], List[str],
+                                     List[str]]:
     """`tjs sum`'s checks of the books: the engine's conservation lines,
     an assignment's premium in no gain, dividend compensation still
     inside its 45 days, and the sales with an unknown cost; each an `! `
     line in `_acts`, or with `_full_msgs` a warning on stderr. Returns
-    the first three's lines and the two kinds of advisories (the JSON's
+    the first three's lines and the three kinds of advisories (the JSON's
     readiness)."""
     from taxjson.lib import out as _out
     # The engine's conservation check (a cost or quantity the books lost
     # track of) reached only each account's .sum DIAGNOSTICS: said here
     # too, and carried in --json's readiness (2026-10 critique).
     from taxjson.lib import readiness as _RD
-    _conservation = _RD.conservation_lines(files.values(), taxable_accounts)
+    _conservation = _RD.conservation_lines(files.values(), taxable_accounts, year)
     # A US row the engine did not apply that moves no filing figure (TJ-6125).
     _unapplied = _RD.unapplied_advisories(files.values(), taxable_accounts)
     _una = _count_noun(len(_unapplied), "basis adjustment") + " not applied, in no filed figure"
@@ -592,11 +593,25 @@ def _book_checks(files: Dict[str, Path], taxable_accounts: Any, tainted_included
         _acts.append(_out.act(_str, "tjs sum --details"))
     elif _stranded:
         _out.warn(_str, prog=_prog, details=_stranded)
+    # A Canadian cost row whose purchase is missing, in no filed figure of
+    # the year (TJ-6541).
+    _cost_rows = _RD.cost_row_advisories(files.values(), taxable_accounts, year)
+    _may = [ln for ln in _cost_rows if _RD.COST_ROW_MAY_MOVE in ln]
+    for _rows, _end in ((_may, f" may move {year} figures"),
+                        ([ln for ln in _cost_rows if ln not in _may],
+                         f", in no filed {year} figure")):
+        _cst = (_count_noun(len(_rows), "return of capital or cost change",
+                            "returns of capital or cost changes")
+                + f" with no holding{_end}")
+        if _rows and not _full_msgs:
+            _acts.append(_out.act(_cst, "tjs sum --details"))
+        elif _rows:
+            _out.warn(_cst, prog=_prog, details=_rows)
     if _conservation and not _full_msgs:
         _acts.append(_out.act(
             f"{_count_noun(len(_conservation), 'conservation problem')} in "
             f"the books: a cost or quantity the totals do not account for",
-            "tjs audit"))
+            _RD.conservation_command(_conservation)))
     elif _conservation:
         _out.warn(f"{_count_noun(len(_conservation), 'conservation problem')}"
                   f" in the books: a cost or quantity the totals do not "
@@ -648,7 +663,7 @@ def _book_checks(files: Dict[str, Path], taxable_accounts: Any, tainted_included
                   f"reporting — these totals EXCLUDE them", prog=_prog,
                   details=["`tjs form-export` lists them in its MANUAL "
                            "REPORTING section; report them by hand."])
-    return _conservation, _unconsumed, _unsettled_comp, _unapplied, _stranded
+    return _conservation, _unconsumed, _unsettled_comp, _unapplied, _stranded, _cost_rows
 
 
 def _assumed_check(files: Dict[str, Path], taxable_accounts: Any, _full_msgs: bool,
@@ -863,6 +878,9 @@ class SumModel:
     unapplied_advisories: List[str] = field(default_factory=list)
     # A Canadian sheltered account's basis left on an empty pool (TJ-6239).
     stranded_advisories: List[str] = field(default_factory=list)
+    # The Canadian cost rows whose purchase is missing, in no filed figure of
+    # the year (TJ-6541).
+    cost_row_advisories: List[str] = field(default_factory=list)
     # Where the other reading of an option assignment's delivery gives other
     # figures than the books (the pass across accounts' lines; TJ-3223).
     assignment_reading: List[str] = field(default_factory=list)
@@ -922,8 +940,8 @@ def build_sum(args: argparse.Namespace, *, federal_only: bool = False) -> SumMod
     # Base currency is just a label here — soft-read, no hard config
     # dependency (the command works from the work/ gains files).
     base = _base_currency(root)
-    _conservation, _unconsumed, _unsettled_comp, _unapplied, _stranded = _book_checks(
-        files, taxable_accounts, tainted_included, tainted_routed, _full_msgs, _acts, _prog)
+    _conservation, _unconsumed, _unsettled_comp, _unapplied, _stranded, _cost_rows = _book_checks(
+        files, taxable_accounts, tainted_included, tainted_routed, _full_msgs, _acts, _prog, _fyear)
     _assign_reading = _assignment_reading_check(files, _full_msgs, _acts, _prog)
     _splits = _split_check(files, taxable_accounts, _full_msgs, _acts, _prog)
     # Scope: unlike the filing commands (carryover/t1135/form-export,
@@ -967,7 +985,7 @@ def build_sum(args: argparse.Namespace, *, federal_only: bool = False) -> SumMod
         sheltered_included=sheltered_included, filing_positions=_positions,
         federal_only=federal_only, assumed_withholding=_assumed,
         assumed_withholding_sheltered=_assumed_sheltered, unapplied_advisories=_unapplied,
-        stranded_advisories=_stranded, assignment_reading=_assign_reading,
+        stranded_advisories=_stranded, cost_row_advisories=_cost_rows, assignment_reading=_assign_reading,
         call_series_advisories=_call_series, questrade_splits=_splits, other_readings=_other)
 
 
@@ -1041,6 +1059,7 @@ def _sum_json(args: argparse.Namespace, m: SumModel) -> None:
             assumed_withholding=m.assumed_withholding,
             assumed_fix="usa" if _is_us else "canada",
             unapplied=m.unapplied_advisories, stranded=m.stranded_advisories,
+            cost_rows=m.cost_row_advisories,
             assignment_reading=m.assignment_reading,
             call_series=m.call_series_advisories,
             questrade_splits=m.questrade_splits,
@@ -1802,7 +1821,10 @@ def _estimate_doc(root: Path, *, other_income: Optional[float] = None,
                         deductions=deductions, carrying_charges=carrying_charges,
                         province=province, federal_only=federal_only)
     if res.returncode != 0:
-        raise EstimateFailed(res.returncode, _child_error(res.stderr))
+        # Not its notes (a balance it said something of): none is why it failed.
+        why = "\n".join("\n".join((m.headline, *m.details)) for m in child_messages(res.stderr)
+                        if not m.headline.startswith("tjs estimate: note:"))
+        raise EstimateFailed(res.returncode, _child_error(why or res.stderr))
     doc = ((res.documents[0] or {}) if len(res.documents) == 1 and not res.stdout.strip()
            else None)
     if not isinstance(doc, dict):
@@ -2103,6 +2125,13 @@ def _ca_losses_lines(r: Dict[str, Any], root: Optional[Path], cfg: Dict[str, Any
     if _ls and other_losses:
         _push(f"  Net capital losses carried in:{_g}"
               f"{money(other_losses)} — from {_ls}")
+        most = r.get("losses_applicable") or 0.0
+        if most > 0.005:
+            # Whose amount the gains above are net of (backlog TJ-6558).
+            _push(f"  Net capital losses applied:   {_g}{money(r['losses_applied'])} — "
+                  + (f"[carryover] claimed for {year}; up to {money(most)} could be"
+                     if r.get("losses_applied_from") == "claimed" else
+                     "the most the gain allows ([carryover] claimed sets less)"))
     elif not _ls and year:
         # No lock before the year carried one and none was entered:
         # the 0 is the default, said, and where the books' figure
@@ -2519,6 +2548,17 @@ def _carry_back_or_warn(root: Optional[Path], cfg: Dict[str, Any], year: Any,
         _out.warn(f"the net capital loss carried in is a stale lock's: {stale}",
                   prog=_cmd_prog())
         return CarryBack(unknown=stale)
+    gap, missed = (None, None) if root is None else _lock_gap(
+        root, year, (est.get("carry_sources") or {}).get("other_losses"),
+        asks=bool(unused) and _claims_back(cfg, year))
+    if gap:
+        _out.warn(gap, prog=_cmd_prog())
+        return CarryBack(unknown=gap)
+    if missed:
+        _out.note(missed, prog=_cmd_prog())
+    _later = _typed_later(cfg, year, est)
+    if _later:
+        _out.note(_later, prog=_cmd_prog())
     if not unused or root is None or not _claims_back(cfg, year):
         return CarryBack()
     try:
@@ -2551,9 +2591,26 @@ def _carry_back_or_warn(root: Optional[Path], cfg: Dict[str, Any], year: Any,
         _out.warn(f"the balance carried in and [carryover] carried_back differ "
                   f"on these books' nets (`tjs carryover`): "
                   f"{not_in_nets_text(_h)}", prog=_cmd_prog())
+    for _said in cb.grown or []:
+        _out.warn(f"{_said} (`tjs carryover`)", prog=_cmd_prog())
+    for _said in filter(None, (cb.whole, cb.empty, cb.from_lock)):
+        _out.note(_said, prog=_cmd_prog())
     from taxjson.lib.carry_back import trim_to
     back = min(cb.amount, unused)
     return cb._replace(amount=back, to=trim_to(cb.to, back) or None)
+
+
+def _typed_later(cfg: Dict[str, Any], year: Any, est: Dict[str, Any]) -> str:
+    """lib/carry_back `typed_later_text` of the project; "" where [carryover]
+    carried_back has the year's own entry."""
+    from taxjson.lib.carry_back import typed_later_text
+    from taxjson.lib.project_tables import carried_back_entries, claimed_losses
+    if year is None:
+        return ""
+    return typed_later_text(
+        claimed_losses(cfg)[0], int(year), (est.get("losses_applied") or 0.0) > 0.005,
+        (est.get("losses_created") or 0.0) > 0.005
+        and int(year) not in carried_back_entries(cfg)[0])
 
 
 def _left_out_shown(root: Optional[Path], cfg: Dict[str, Any], year: Any,
@@ -2598,6 +2655,8 @@ def _unused_losses_line(root: Optional[Path], cfg: Dict[str, Any], year: Any,
                 f"any carry-back; the carry-forward is unknown)\n"
                 + ("    The lock the loss carried in came from is stale: "
                    "`tjs carryover`" if "was not closed again" in cb.unknown
+                   else "    A year since the lock the loss carried in came from has "
+                        "none: `tjs carryover`" if "has no close-year lock" in cb.unknown
                    else "    The carryover ledger could not be used: `tjs "
                         "carryover`"))
     shown = _left_out_shown(root, cfg, year, cb)
@@ -2641,7 +2700,8 @@ def _add_carry_back_split(root: Optional[Path], cfg: Dict[str, Any],
     the ledger's proposal, another split open; "entry": [carryover]
     carried_back says it) and `carry_back_stated_to` (the earlier years'
     carry-backs whose years the person gave), which the lock records (backlog
-    TJ-4882)."""
+    TJ-4882); `claims_met` too (how much of each [carryover] claimed amount is
+    met, by a loss from before the books or of one of these years; TJ-6557)."""
     cb = _carry_back_or_warn(root, cfg, year, est)
     if cb.unknown:
         est["carry_back_unknown"] = cb.unknown
@@ -2659,6 +2719,8 @@ def _add_carry_back_split(root: Optional[Path], cfg: Dict[str, Any],
         est["carry_back_split"] = cb.to_split
     if cb.stated_to:
         est["carry_back_stated_to"] = cb.stated_to
+    if cb.claims_met:
+        est["claims_met"] = cb.claims_met
     if cb.not_in_nets:
         est["carried_in_not_in_nets"] = cb.not_in_nets
     ncl = _own_filed_lock(root, cfg, year)

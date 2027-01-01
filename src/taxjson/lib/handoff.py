@@ -1612,7 +1612,7 @@ def _exported(r: Dict[str, Any]) -> bool:
                 or a == "OPENING_BALANCE"
                 or t in ("opening_balance", RT.LOT_MOVE_TYPE,
                          RT.LISTING_JOURNAL_TYPE, RT.OWN_MOVE_TYPE,
-                         RT.TRANSFER_CUSTODY_TYPE, *RT.IN_KIND_TYPES)
+                         *RT.CUSTODY_TYPES, *RT.IN_KIND_TYPES)
                 or (r.get("corp_event_id") and not src))
 
 

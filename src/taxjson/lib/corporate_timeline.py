@@ -35,7 +35,9 @@ from taxjson.lib.stage_msg import emit_line
 import re
 from enum import IntEnum
 from math import isclose
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import (
+    Any, Callable, Dict, FrozenSet, Iterable, List, NamedTuple, Optional, Sequence, Set, Tuple,
+)
 from taxjson.model import money as M
 
 
@@ -1326,6 +1328,117 @@ def cumulative_factor(events: List[Tuple[str, float]],
     return 1.0 / f if f else 1.0
 
 
+class Handovers(NamedTuple):
+    """The tickers renamed away and given to another name on one day
+    (`same_day_handovers`): (ticker, trade date, its shares' new name, the
+    name whose shares took it)."""
+    sure: Tuple[Tuple[str, str, str, str], ...] = ()
+    unsure: Tuple[Tuple[str, str, str, str], ...] = ()
+
+    def days(self) -> FrozenSet[Tuple[str, str]]:
+        return frozenset((sym, day) for sym, day, _new, _old in self.sure)
+
+
+_HELD = 1e-6        # (units: more are shares held)
+
+
+def same_day_handovers(rows: Iterable[Any]) -> Handovers:
+    """The days a ticker is both renamed away (B to C) and another's new name
+    (A to B), from a book's rows in the order its walk applies them (backlog
+    TJ-6410). By the day alone that is one company renamed twice (A to B to
+    C) or two: B's shares now C, and another company's, A, now B.
+
+    `sure`, two companies: the walk takes B away before it gives it to A, and
+    an account held B through the rename's split window up to the day: shares
+    of its own, not A's new ticker booked early. B traded at some other time
+    says nothing of the day (one company's two rows may be listed the wrong
+    way round, B another company's the year before). Plain renames only: with
+    a split of B that day, an election on either row or an option on one of
+    the three (its reading goes by the day) it is `unsure`, as is a day whose
+    order and rows disagree; the books read that as one company, and the
+    engine names a loss it changes. Neither: A is given B first, and nothing
+    was B before."""
+    from taxjson.lib.option_symbols import is_option_symbol, parse_option_underlying
+
+    def root(sym: str) -> str:
+        return sym.split('.')[0]
+    away: Dict[Tuple[str, str], Tuple[int, str]] = {}
+    given: Dict[Tuple[str, str], Tuple[int, str]] = {}
+    booked: Dict[str, List[str]] = {}       # each ticker's days: traded, given,
+    left: Dict[str, List[str]] = {}         # and those it was renamed away on
+    units: Dict[str, Dict[str, Tuple[float, str]]] = {}     # {ticker: {account: (held, since)}}
+    kept: Set[Tuple[str, str]] = set()      # (ticker, day): held up to it
+    mixed: Set[Tuple[str, str]] = set()     # (ticker, day): split or elected
+    optioned: Set[str] = set()              # the option rows' roots
+    for i, t in enumerate(rows):
+        day = str(t.date or '')[:10]
+        qty = float(t.quantity or 0.0)
+        if t.action != 'SPLIT':
+            booked.setdefault(t.symbol, []).append(day)
+            if is_option_symbol(t.symbol):
+                optioned.add(root(parse_option_underlying(t.symbol) or ''))
+            elif t.action in ('BUYSELL', 'ASSIGN', 'TRANSFER', 'OPENING_BALANCE'):
+                _hold(units, t.symbol, t.account, qty, day)
+            continue
+        new = normalize_symbol_new(t.symbol, getattr(t, 'symbol_new', ''))
+        if not new or getattr(t, 'corp_election', '') or getattr(t, DELIVERED_ELECTIONS, None):
+            mixed |= {(t.symbol, day), (new, day)}
+        held = units.pop(t.symbol, {})
+        for account, (n, since) in held.items():
+            _hold(units, new or t.symbol, account, n * (qty or 1.0), since if not new else day)
+        if new:
+            away.setdefault((t.symbol, day), (i, new))
+            given.setdefault((new, day), (i, t.symbol))
+            left.setdefault(t.symbol, []).append(day)
+            booked.setdefault(new, []).append(day)
+            if any(n > _HELD and since < _split_window_start(day) for n, since in held.values()):
+                kept.add((t.symbol, day))
+
+    def before(sym: str, day: str) -> bool:
+        last = max((d for d in left.get(sym, ()) if d < day), default='')
+        return any(last < d < day for d in booked.get(sym, ()))
+    sure, unsure = [], []
+    for (sym, day), (i, new) in away.items():
+        if (sym, day) not in given:
+            continue
+        j, old = given[(sym, day)]
+        own = before(sym, day)
+        if old == new and not (own and before(new, day)):
+            continue                        # (renamed and back; two swapped are unsure)
+        if (i < j and old != new and (sym, day) in kept and (sym, day) not in mixed
+                and optioned.isdisjoint(map(root, (sym, new, old)))):
+            sure.append((sym, day, new, old))
+        elif i < j or own:
+            unsure.append((sym, day, new, old))
+    return Handovers(tuple(sure), tuple(unsure))
+
+
+def read_as_two(rows: Iterable[Any]) -> Handovers:
+    """`same_day_handovers` with each day it leaves open read as two companies':
+    the other reading, walked beside the books (engine/ca/share_exchange)."""
+    found = same_day_handovers(rows)
+    return Handovers(found.sure + found.unsure)
+
+
+def _hold(units: Dict[str, Dict[str, Tuple[float, str]]], sym: str, account: str,
+          qty: float, day: str) -> None:
+    """`qty` more of `sym` in `account`: (units, the day they were last none)."""
+    mine = units.setdefault(sym, {})
+    n, since = mine.get(account, (0.0, day))
+    mine[account] = (n + qty, since if n > _HELD else day)
+
+
+def _split_window_start(day: str) -> str:
+    """The first day of the split window before `day` (a broker books a
+    rename's new ticker up to that early); a day no date reads: itself."""
+    from datetime import datetime, timedelta
+    try:
+        return (datetime.strptime(day[:10], '%Y-%m-%d')
+                - timedelta(days=SPLIT_DATE_WINDOW_DAYS)).strftime('%Y-%m-%d')
+    except ValueError:
+        return day[:10]
+
+
 class SplitTimeline:
     """Split schedule + rename equivalence for one transaction universe."""
 
@@ -1355,6 +1468,13 @@ class SplitTimeline:
         # split window before the date)], for `identical` (a source
         # renamed into two targets on one date lists both: TJ-3296).
         self._target: Dict[Tuple[str, str], List[Tuple[str, str]]] = {}
+        # The tickers renamed away and given to another name on one day (the
+        # Canadian readings' alone, TJ-6410), and the sure ones' (ticker,
+        # trade date): the ticker is another company's from that day on.
+        self.handovers = Handovers()
+        self._handovers: FrozenSet[Tuple[str, str]] = frozenset()
+        # The same by the events' own date basis, for the lineage factors.
+        self._handover_events: Set[Tuple[str, str]] = set()
 
     # ------------------------------------------------------------ build
 
@@ -1362,14 +1482,19 @@ class SplitTimeline:
     def from_transactions(cls, txs: Iterable[Any], *,
                           date_of: Optional[Callable[[Any], str]] = None,
                           event_covers: Optional[Callable[
-                              [Any], Optional[Callable[[str], bool]]]] = None
+                              [Any], Optional[Callable[[str], bool]]]] = None,
+                          handovers: Handovers = Handovers()
                           ) -> "SplitTimeline":
         """Build from transactions IN THE GIVEN ORDER (migration semantics
         are positional). `date_of` selects the date basis per row — the US
         engine passes nothing (trade date), the Canada engine passes its
         settle-aware sort-date accessor. Assumes the caller already deduped
-        corporate events where required (both engines dedupe at entry)."""
+        corporate events where required (both engines dedupe at entry).
+        `handovers`: the tickers renamed away and given to another name on
+        one day (`same_day_handovers`), the sure ones read as two companies'."""
         tl = cls()
+        tl.handovers = handovers
+        tl._handovers = handovers.days()
         date_of = date_of or (lambda t: t.date)
         for t in txs:
             if getattr(t, 'action', None) != 'SPLIT':
@@ -1391,6 +1516,8 @@ class SplitTimeline:
                 tl._schedule.setdefault(sym, []).append(
                     (date_of(t), float(ratio)))
             target = (getattr(t, 'symbol_new', '') or '').strip()
+            if (sym, str(t.date or '')[:10]) in tl._handovers:
+                tl._handover_events.add((sym, date_of(t)))
             if target and target != sym:
                 tl._renames.append((str(t.date or date_of(t) or ''),
                                     sym, target))
@@ -1453,7 +1580,7 @@ class SplitTimeline:
     def _epoch_build(self) -> None:
         if self._away is not None:
             return
-        from datetime import datetime, timedelta
+        from datetime import datetime
         kept: List[Tuple[str, str, str]] = []
         last: Dict[Tuple[str, str], str] = {}
         # Copies of one rename (two brokers, two dates within the split
@@ -1479,17 +1606,12 @@ class SplitTimeline:
             away[k].sort()
         self._away = away
         for d, o, n in kept:
-            try:
-                early = (datetime.strptime(d[:10], '%Y-%m-%d')
-                         - timedelta(days=SPLIT_DATE_WINDOW_DAYS)
-                         ).strftime('%Y-%m-%d')
-            except ValueError:
-                early = d[:10]
+            early = _split_window_start(d)
             if (n, early) not in self._target.setdefault((o, d), []):
                 self._target[(o, d)].append((n, early))
         for d, o, n in kept:
             ra = self._efind(self._node(o, self._epoch(o, d, before=True)))
-            rb = self._efind(self._node(n, self._epoch(n, d, before=True)))
+            rb = self._efind(self._node(n, self._epoch(n, d)))
             if ra != rb:
                 self._eparent[ra] = rb
 
@@ -1505,9 +1627,12 @@ class SplitTimeline:
         # A row ON the rename date is still the renamed security (the
         # broker books the change on that day; a trade under the old
         # ticker the same day is no reuse — S069-14): only rows AFTER
-        # the date are a new identity. `before` is the same boundary,
-        # kept for callers that ask for the identity a SPLIT acts on.
-        del before
+        # the date are a new identity. Where another company took the
+        # ticker over that very day (`_handovers`), the day's rows are its
+        # own: a rename is applied before every row traded that day (the
+        # ladder's SPLIT phase). `before`: the identity a SPLIT acts on.
+        if not before and (sym, d) in self._handovers:
+            return bisect.bisect_right(dates, d)
         return bisect.bisect_left(dates, d)
 
     def _node(self, sym: str, epoch: int) -> str:
@@ -1525,8 +1650,9 @@ class SplitTimeline:
         """Identical-property class of `symbol` as of `date` (a TRADE
         date; None = now, after every event). A row ON a rename date is
         still the renamed security; only a row AFTER the date is a new
-        identity. `before=True` (the identity a SPLIT row dated `date`
-        acts on) is the same boundary. Equals the date-blind
+        identity, or one ON the date where another company took the
+        ticker over that day (`_handovers`). `before=True`: the identity a
+        SPLIT row dated `date` acts on, before either. Equals the date-blind
         canonical() class for every row of a book in which no renamed
         ticker trades again after its rename date."""
         self._epoch_build()
@@ -1550,7 +1676,6 @@ class SplitTimeline:
         (class_at's boundary); a chain (A to B, then B to C) is followed,
         a rename and back too (the guard is the step, a symbol and its
         rename date: TJ-3291)."""
-        import bisect
         self._epoch_build()
         out: List[Tuple[str, str, str]] = []
         seen: Set[Tuple[str, str]] = set()
@@ -1558,7 +1683,7 @@ class SplitTimeline:
         while todo:
             cur, since = todo.pop()
             dates = (self._away or {}).get(cur, [])
-            i = bisect.bisect_left(dates, since)
+            i = self._epoch(cur, since)
             if i >= len(dates) or (cur, dates[i]) in seen:
                 continue
             d = dates[i]
@@ -1662,7 +1787,9 @@ class SplitTimeline:
             # whichever row is listed first, as factor() and
             # alias_factor() already do (A2-0983 / S021-04). Each event
             # applies at most once; a plain split leaves the symbol, so
-            # it is applied on its own pass.
+            # it is applied on its own pass. A share given the ticker of
+            # another company's that left it that day stops there
+            # (`_handover_events`).
             used = [False] * len(day)
             moved = True
             while moved:
@@ -1676,6 +1803,7 @@ class SplitTimeline:
                         qty *= ratio
                     if new_sym:
                         sym = new_sym
+                        moved = (new_sym, d) not in self._handover_events
                         break
         return qty, sym
 

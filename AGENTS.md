@@ -30,70 +30,70 @@ user's own machine. Python 3.12+, `src/taxjson/`; the CLI is `tjs`.
    `src/taxjson/cli/` and the run in `src/taxjson/pipeline/`: search them for
    the `cmd_<command>` or `stage_` name the map gives.
 
-**Privacy.** Work from tjs command output. Never read the raw CSVs in a
-user's `inputs/`. Never put their amounts, account numbers or names anywhere
-(issues, commits, docs, chat logs) without asking. `tjs redact` copies
-`inputs/` to a redacted `inputs_redact/` (it keeps amounts): review it first.
+**Privacy.** Work from tjs command output. Never read the raw CSVs in a user's `inputs/`. Never put their amounts,
+account numbers or names anywhere (issues, commits, docs, chat logs) without asking. `tjs redact` copies `inputs/` to a
+redacted `inputs_redact/` (it keeps amounts): review it first.
 
 **No tax advice.** taxjson is a calculator that shows its work. Explain what
 it computed and which rule it applied; for what to file, point to the CRA or
 IRS guidance and a tax professional.
 
 **Reporting a bug** (`.github/ISSUE_TEMPLATE/bug_report.md`):
-- Include: `tjs --version`, Python, the OS, the command, its `Error:` /
-  `Warning:` lines, and the `tjs checklist` and `tjs sanity` summaries.
-- Never include real amounts, account or slip numbers, names, the raw CSVs
-  or anything copied from them.
-- Reproduce it on a made-up CSV: copy the broker's `examples/*_demo.csv`
-  (or `tjs init --demo DIR`), edit rows to the same shape (columns, actions,
-  wording; made-up values and ids), confirm it fails the same way, and
-  attach that file. A `tjs redact` copy is a fallback, attached only after
-  the person has read all of it.
-- Show the person the full report first; then file it with
-  `gh issue create --repo taxjson/taxjson`, or give them the text.
+- Include: `tjs --version`, Python, the OS, the command, its `Error:` / `Warning:` lines, and the `tjs checklist` and
+  `tjs sanity` summaries.
+- Never include real amounts, account or slip numbers, names, the raw CSVs or anything copied from them.
+- Reproduce it on a made-up CSV: copy the broker's `examples/*_demo.csv` (or `tjs init --demo DIR`), edit rows to the
+  same shape (columns, actions, wording; made-up values and ids), confirm it fails the same way, and attach that file. A
+  `tjs redact` copy is a fallback, attached only after the person has read all of it.
+- Show the person the full report first; then file it with `gh issue create --repo taxjson/taxjson`, or give them the
+  text.
 
 ## Changing the code
 
 - **Set up:** `scripts/dev-setup.sh` (venv, editable install, ruff, mypy, the
   pre-push hook), then `source setup.sh`; the shell stage needs `sudo apt install shellcheck`.
-- **The gate:** `scripts/ci.sh` (lint, types, shell, consistency, tax-rules, PII, architecture,
-  suite in parallel, no-extras, fuzzers; `--quick` skips the fuzzers). Read its last
-  line for PASS: a pipe hides the exit status. One module: `cd tests && TAXJSON_WIDTH=0
-  python -m unittest _hermetic test_x` (the runner's synthetic HOME first). Before pushing, in a fresh `git clone`
-  (it catches untracked files): `PYTHONPATH=$PWD/src PYTHON=<dev clone>/venv/bin/python3 scripts/ci.sh`,
-  then `python3 -I scripts/kit_checks.py` (CI's `kit-checks` job; a hit is fixed, or
-  excepted in `kit-checks.toml` with a reason and an expiry).
-- **Landing and releasing** (`docs/releasing.md`): `origin` is the private dev
-  repo; only the publisher changes the public one, two to three hours after a release tag (hourly runs, `wait_hours` 1).
-  Commit, then `scripts/land.sh` (PII gate, PR, merged on green CI; never
-  `--no-verify`). Release: `scripts/release.sh vX.Y.Z --prepare`, then, once
-  CI passed, `scripts/release.sh vX.Y.Z`; once published, `scripts/promote.sh`.
-  Known bugs and tasks: `backlog.md` (TJ ids; dev repo only, not published).
+- **Landing and releasing** (`docs/releasing.md`): `origin` is the private dev repo; only the publisher changes the
+  public one, two to three hours after a release tag (hourly runs, `wait_hours` 1). Commit, then `house land` (PII
+  gate, PR, merged on green CI; never `--no-verify`). Release: `scripts/release.sh vX.Y.Z --prepare`, then, once CI
+  passed, `scripts/release.sh vX.Y.Z`; once published, `scripts/promote.sh`. Known bugs and tasks: `backlog.md` (TJ ids;
+  dev repo only, not published).
 - **Conventions the tests and hooks enforce:**
   - Canadian and US law never mix. Read the country only through `src/taxjson/lib/country.py`
     (the parse, characterize, engine: its leaf, `src/taxjson/rules/country.py`). `tjs tax-logic` is the spec: a tax change
     edits its `Rule` in `src/taxjson/lib/tax_logic.py` (id: `R.CA_SL_02`, `src/taxjson/rules/ids.py`),
     and the test cites it with `@rule(R.CA_...)` (`tests/tax_rules/`; `scripts/check_tax_rules.py`).
-  - No personal data in the repo (pre-push: `scripts/check-pii.sh`). A money
-    amount with thousands separators and cents added to a doc, CHANGELOG or
-    comment stays under 1,000 or carries a `pii-ok` marker on its line.
-  - No hard-coded security data (coin ids, tickers, ratios): it goes in the
-    user's ticker.map or taxjson.toml, with an error naming the line to add.
-  - Output follows `docs/output-style.md`: the command is always `tjs`;
-    essentials first (a legend, the data, one-line `! ` items; the rest behind
-    `--details`; `--json` unchanged); `Info:` / `Warning:` / `Error:` labels,
-    `==>` steps; a message's later lines flush-left, one blank line after a
-    message of more than one line (`out.show` / `out.emit`, not a loop of
-    `print`); width 120 piped, the terminal's up to 160; captured `.diag` /
-    `.sum` / work/ bytes stay stable (`TAXJSON_WIDTH=0`).
+  - No personal data in the repo (pre-push: `scripts/check-pii.sh`). A money amount with thousands separators and cents
+    added to a doc, CHANGELOG or comment stays under 1,000 or carries a `pii-ok` marker on its line.
+  - No hard-coded security data (coin ids, tickers, ratios): it goes in the user's ticker.map or taxjson.toml, with an
+    error naming the line to add.
+  - Output follows `docs/output-style.md`: the command is always `tjs`; essentials first (a legend, the data, one-line
+    `! ` items; the rest behind `--details`; `--json` unchanged); `Info:` / `Warning:` / `Error:` labels, `==>` steps; a
+    message's later lines flush-left, one blank line after a message of more than one line (`out.show` / `out.emit`, not
+    a loop of `print`); width 120 piped, the terminal's up to 160; captured `.diag` / `.sum` / work/ bytes stay stable
+    (`TAXJSON_WIDTH=0`).
   - User files (taxjson.toml, ticker.map, .tt) go through `src/taxjson/lib/safe_write.py`.
-  - Child Python: `lib/dispatch.py` `python_module_argv` (`-P`), never
-    `[sys.executable, "-m", ...]` (imports a planted `json.py` from the
-    cwd); in a project run `tjs`, never `python -m taxjson...`.
+  - Child Python: `lib/dispatch.py` `python_module_argv` (`-P`), never `[sys.executable, "-m", ...]` (imports a planted
+    `json.py` from the cwd); in a project run `tjs`, never `python -m taxjson...`.
   - Synthetic test data only (ids like `U1234567` or `99900099`, made-up tickers). A test's
     temp file goes in a folder of its own (`tests/_tmpfiles.py` `private_tmpfile`), never the
     shared temp root: parsers read the broker CSVs beside a file. Folders: `tests/_paths.py`.
     Shared helpers: `tests/_support/` (a `SUPPORT_PREFIXES` prefix), never another test module (`CROSS_IMPORTS_MAX`).
+
+## Gate
+
+```sh
+scripts/dev-setup.sh
+scripts/ci.sh
+python3 -I scripts/kit_checks.py
+```
+
+`scripts/dev-setup.sh` can run again at any time. `scripts/ci.sh`: lint, types, shell, consistency, tax-rules, PII,
+architecture, suite in parallel, no-extras, fuzzers (`--quick` skips the fuzzers). Read its last line for PASS: a pipe
+hides the exit status. `scripts/kit_checks.py` is CI's `kit-checks` job: a hit is fixed, or excepted in
+`kit-checks.toml` with a reason and an expiry. One module:
+`cd tests && TAXJSON_WIDTH=0 python -m unittest _hermetic test_x` (the runner's synthetic HOME first). Before pushing,
+run the last two in a fresh `git clone` (it catches untracked files), the first of them as
+`PYTHONPATH=$PWD/src PYTHON=<dev clone>/venv/bin/python3 scripts/ci.sh`. `house check` runs the block, then `house doctor`.
 
 ## The knowledge pack
 

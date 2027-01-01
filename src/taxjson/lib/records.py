@@ -20,10 +20,11 @@ import json
 import os
 import re
 import stat
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, NamedTuple, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
-from taxjson.lib.safe_write import on_publish, write_changed
+from taxjson.lib.safe_write import keep_yours, on_publish, write_changed
 
 DEPS_DIR = ".deps"
 REPORTS_DIR = "reports"         # the project's reports/ (pipeline/run reports_dir)
@@ -40,9 +41,112 @@ RECORD_FIELDS = frozenset(("format", *_BUILT, PENDING, "wash", "loss_check"))
 # What the last run's list holds (pipeline/stage_table `commit_run`; lib/
 # report_model LOSS_CHECKS_FIELD, RATES_KEPT_FIELD: why that run kept an
 # earlier run's rates, TJ-6184; RATES_LATE_FIELD: the rows of its books dated
-# after the last published rate, TJ-6213): `run_list_shape`.
-RUN_FIELDS = frozenset(("format", "instances", "loss_checks", "rates_kept", "rates_late"))
+# after the last published rate, TJ-6213; RATES_NOT_NOON_FIELD: those
+# converted for want of a noon rate, TJ-6525): `run_list_shape`.
+RUN_FIELDS = frozenset(("format", "instances", "loss_checks", "rates_kept", "rates_late",
+                        "rates_not_noon"))
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
+
+
+# work/.files_written: every file taxjson has in work/ and reports/, a line
+# each (its folder and name, the sha256 of its bytes) under LIST_HEAD and the
+# time a run last wrote it whole (`generated_at`, UTC). The one word on which `tjs
+# run` takes a file that is not as listed for yours and moves it (pipeline/
+# stage_table `keep_from_run`, TJ-6240), so it is there only while it is whole:
+# a run begins it (`begin_keeping`), every writer adds to it before its file is
+# in place (`list_written`), and one that cannot removes it. Beside the records
+# and not among them: it outlives them, and holds what they could not.
+LIST_FILE = ".files_written"
+LIST_HEAD = ("The files taxjson wrote in work/ and reports/, as it wrote them: `tjs run` moves "
+             "any other at one of its names to work/kept/. taxjson keeps this list.")
+
+
+def _list_of(out: Path) -> Tuple[Path, str]:
+    """The list a file of work/ or reports/ is in, and its name there."""
+    if out.parent.name == REPORTS_DIR:
+        return out.parent.parent / "work" / LIST_FILE, f"{REPORTS_DIR}/{out.name}"
+    return out.parent / LIST_FILE, f"work/{out.name}"
+
+
+def files_written(work: Path) -> Optional[Dict[str, List[str]]]:
+    """The list of `work` (LIST_FILE): each file's hashes, the last one
+    written last (more than one: written again since the last run ended; a
+    write that was killed before its rename left the one before). None: no
+    list, or something there that is no list as taxjson writes it."""
+    got = read_regular(Path(work) / LIST_FILE, keep=True)
+    if got.status != OK or got.data is None:
+        return None
+    try:
+        head, *lines = [json.loads(ln) for ln in got.data.decode("ascii").splitlines()] or [None]
+    except (ValueError, RecursionError):
+        return None
+    if head != LIST_HEAD or not got.data.endswith(b"\n"):
+        return None
+    out: Dict[str, List[str]] = {}
+    for ln in lines:
+        if ln == lines[0] and _list_time(ln):
+            continue
+        if not (isinstance(ln, dict) and len(ln) == 1):
+            return None
+        (name, digest), = ln.items()
+        if not (isinstance(digest, str) and _HEX.match(digest)):
+            return None
+        out.setdefault(name, []).append(digest)
+    return out
+
+
+def _list_time(line: Any) -> Optional[str]:
+    return line["generated_at"] if (isinstance(line, dict) and set(line) == {"generated_at"}
+                                    and isinstance(line["generated_at"], str)) else None
+
+
+def list_written_at(work: Path) -> Optional[str]:
+    """When a run last wrote the list of `work` whole (UTC, as a holdings
+    snapshot's `generated_at`), None when it does not say."""
+    try:
+        lines = (Path(work) / LIST_FILE).read_text(encoding="ascii").splitlines()
+        return _list_time(json.loads(lines[1]))
+    except (OSError, ValueError, IndexError, RecursionError):
+        return None
+
+
+def write_list(work: Path, files: Dict[str, List[str]]) -> None:
+    """The list of `work` (`files_written`) written anew. OSError: it is not."""
+    write_changed(Path(work) / LIST_FILE, "".join(json.dumps(ln) + "\n" for ln in [
+        LIST_HEAD, {"generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")},
+        *({n: d} for n in sorted(files) for d in files[n])]))
+
+
+def list_written(out: Path, digest: str) -> None:
+    """`out`, about to be put in its place with the bytes `digest`, added to
+    the list (`files_written`), when there is one. A line that cannot be
+    written (a full disk) leaves a list that is not whole: it is removed, and
+    no file is taken for yours until a run begins another."""
+    lst, name = _list_of(Path(out))
+    head = (json.dumps(LIST_HEAD) + "\n").encode()
+    try:
+        fd = os.open(lst, os.O_RDWR | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
+    except FileNotFoundError:
+        return
+    except OSError:
+        fd = -1
+    line = (json.dumps({name: digest}) + "\n").encode()
+    try:
+        if fd >= 0:
+            if os.read(fd, len(head)) != head:
+                return                  # (a file of yours: the next run moves it)
+            if _HEX.match(digest) and os.write(fd, line) == len(line):
+                return
+    except OSError:
+        pass
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    try:
+        os.unlink(lst)
+    except OSError:
+        pass
 
 
 # What names a row instance in run.json: its row, account, export group, .tt
@@ -130,26 +234,48 @@ def note_written(out: Path, digest: Optional[str] = None) -> None:
     link, a folder) is left as it is: no note then; an older taxjson's
     record there is replaced (`_older_record`)."""
     out = Path(out)
+    if out.name == LIST_FILE:           # (it says what it is itself)
+        return
     if digest is None:
         got = read_regular(out)
         if got.status != OK or got.digest is None:
             return
         digest = got.digest
     rp = record_path(out)
+    rec: Dict[str, Any] = {}
+    status = BAD
     try:
-        if not _folders_ok(rp):
-            return
-        status, doc = read_strict(rp)
-        if status == BAD and _older_record(rp):
-            status, doc = OK, None      # (an older taxjson's record: replaced)
-        if status not in (OK, ABSENT):
-            return
-        rec = doc or {}
-        if rec.get(PENDING, rec.get("out")) == digest:
-            return
+        if _folders_ok(rp):
+            status, doc = read_strict(rp)
+            if status == BAD and _older_record(rp):
+                status, doc = OK, None      # (an older taxjson's record: replaced)
+            rec = doc or {}
+            if status == OK and rec.get(PENDING, rec.get("out")) == digest:
+                return
+    except OSError:
+        pass
+    # (listed whether or not its record can be written, TJ-6240)
+    list_written(out, digest)
+    if status not in (OK, ABSENT) or not digest:
+        return
+    try:
         write_record(out, {**rec, PENDING: digest})
     except OSError:
         pass
+
+
+def remove_written(path: Path) -> bool:
+    """`path`, a file of work/ or reports/ a step of the run no longer has a
+    use for, removed with its record: only as taxjson wrote it, a file of
+    yours there moved to work/kept/ first (lib/safe_write `keep_yours`,
+    TJ-6241). True when one was removed; False when nothing was there, or
+    nothing any more. OSError when it cannot be moved or removed."""
+    path = Path(path)
+    keep_yours(path)
+    there = os.path.lexists(path)
+    path.unlink(missing_ok=True)
+    drop_note(path)                     # (its writer's note goes with it: TJ-6186)
+    return there
 
 
 def note_only(rp: Path) -> bool:
@@ -160,32 +286,6 @@ def note_only(rp: Path) -> bool:
     saves its CSV at any name you give it (TJ-6186)."""
     status, doc = read_strict(rp)
     return status == OK and doc is not None and set(doc) <= {"format", PENDING}
-
-
-def older_records(work: Path) -> bool:
-    """`work` is one only an older taxjson wrote: its records' folders hold
-    a stage's record (of this format or an earlier one: `read_strict`,
-    `_older_record`) and no note alone of a file a writer published
-    (`note_only`), which every taxjson that notes what it writes leaves
-    (TJ-6186). False for a work/ with no records (none, a new project's,
-    after `tjs clean`): nothing there says an older taxjson wrote."""
-    deps = Path(work) / DEPS_DIR
-    found = False
-    for folder in (deps, deps / REPORTS_DIR):
-        try:
-            if not stat.S_ISDIR(os.lstat(folder).st_mode):
-                continue
-            names = sorted(os.listdir(folder))
-        except OSError:
-            continue
-        for n in names:
-            if not n.endswith(".json") or n == RUN_FILE:
-                continue
-            status, doc = read_strict(folder / n)
-            if status == OK and doc is not None and set(doc) <= {"format", PENDING}:
-                return False
-            found = found or status == OK or _older_record(folder / n)
-    return found
 
 
 def drop_note(out: Path) -> None:
@@ -343,10 +443,67 @@ def record_shape(doc: Any) -> bool:
         return False
     if PENDING in doc and not (isinstance(doc[PENDING], str) and _HEX.match(doc[PENDING])):
         return False
+    if not (_wash_shape(doc.get("wash")) and _check_shape(doc.get("loss_check"))
+            and None not in (doc.get("wash", ""), doc.get("loss_check", ""))):
+        return False
     built = [k for k in _BUILT if k in doc]
     if not built:
         return True
     return len(built) == len(_BUILT) and _built_shape(doc)
+
+
+def _fingerprint_shape(v: Any) -> bool:
+    """A file's size, time and hash as lib/report_model `_fingerprint` takes
+    them (null: no such file)."""
+    return v is None or (isinstance(v, dict) and set(v) == {"size", "mtime_ns", "sha256"}
+                         and type(v["size"]) is int and type(v["mtime_ns"]) is int
+                         and isinstance(v["sha256"], str) and bool(_HEX.match(v["sha256"])))
+
+
+def _wash_shape(v: Any) -> bool:
+    """What a wash pass read, as lib/report_model `record_wash_inputs` writes
+    it (`books`: none in an earlier release's), or none (TJ-6187)."""
+    return v is None or (
+        isinstance(v, dict) and set(v) | {"books"} == {"blend", "wash", "inputs", "books"}
+        and isinstance(v["blend"], str) and _fingerprint_shape(v["wash"])
+        and isinstance(v["inputs"], dict)
+        and all(isinstance(k, str) and _fingerprint_shape(f) for k, f in v["inputs"].items())
+        and isinstance(v.get("books", []), list)
+        and all(isinstance(b, str) for b in v.get("books", [])))
+
+
+def _check_shape(v: Any) -> bool:
+    """A full-history file's check, as lib/report_model
+    `record_full_history_check` writes it, or none (TJ-6187)."""
+    return v is None or (isinstance(v, dict) and set(v) == {"check", "of"}
+                         and isinstance(v["check"], str) and _fingerprint_shape(v["of"]))
+
+
+def _checks_shape(v: Any) -> bool:
+    """The checks of a run's passes, as lib/report_model `record_loss_checks`
+    writes them: taxjson.toml's hash, the accounts' kinds, and each account's
+    tax-year file with its check (TJ-6187)."""
+    if v == {}:
+        return True
+    if not (isinstance(v, dict) and set(v) == {"config", "kinds", "accounts"}
+            and (v["config"] is None or isinstance(v["config"], str))
+            and isinstance(v["kinds"], dict) and isinstance(v["accounts"], dict)):
+        return False
+    return (all(isinstance(k, dict) and set(k) <= {"taxable", "crypto", "country"}
+                for k in v["kinds"].values())
+            and all(isinstance(a, dict) and set(a) <= {"tax_year", "no_inputs_in"}
+                    and isinstance(a.get("tax_year"), dict)
+                    and set(a["tax_year"]) == {"file", "check"}
+                    for a in v["accounts"].values()))
+
+
+def _instance_shape(rel: Any, ident: Any) -> bool:
+    """An entry of the last run's list, as pipeline/stage_table `commit_run`
+    writes it: a file of the run's own (`run_listed`) and what names its
+    instance (RUN_ID, its row at least; TJ-6187)."""
+    return (run_listed(rel) and isinstance(ident, dict) and set(ident) <= set(RUN_ID)
+            and isinstance(ident.get("row"), str)
+            and all(x is None or isinstance(x, str) for x in ident.values()))
 
 
 def _built_shape(doc: Dict[str, Any]) -> bool:
@@ -370,18 +527,21 @@ def run_list_shape(doc: Any) -> bool:
     beside the list, why the run that wrote it kept an earlier run's rates
     (`rates_kept`: text, TJ-6184) and the rows of its books dated after the
     last published rate (`rates_late`: an object, lib/report_model
-    `rates_late`, TJ-6213)."""
+    `rates_late`, TJ-6213) or converted for want of a noon rate
+    (`rates_not_noon`: another, `rates_not_noon`, TJ-6525)."""
     if not (isinstance(doc, dict) and type(doc.get("format")) is int
             and doc["format"] == RECORD_FORMAT and set(doc) <= RUN_FIELDS
             and ("instances" in doc or "loss_checks" in doc)
-            and not ({"rates_kept", "rates_late"} & set(doc) and "instances" not in doc)):
+            and not ({"rates_kept", "rates_late", "rates_not_noon"} & set(doc)
+                     and "instances" not in doc)):
         return False
     listed = doc.get("instances", {})
     return (isinstance(listed, dict)
-            and all(isinstance(k, str) and isinstance(v, dict) for k, v in listed.items())
-            and isinstance(doc.get("loss_checks", {}), dict)
+            and all(_instance_shape(k, v) for k, v in listed.items())
+            and ("loss_checks" not in doc or _checks_shape(doc["loss_checks"]))
             and isinstance(doc.get("rates_kept", ""), str)
-            and isinstance(doc.get("rates_late", {}), dict))
+            and isinstance(doc.get("rates_late", {}), dict)
+            and isinstance(doc.get("rates_not_noon", {}), dict))
 
 
 def read_strict(rp: Path, shape: Any = record_shape) -> Tuple[str, Optional[Dict[str, Any]]]:

@@ -13,6 +13,7 @@ the result to stdout. Optionally deduplicates by transaction ID or synthetic UID
 
 from taxjson.lib.stage_msg import emit_line
 import argparse
+from collections import Counter
 import dataclasses
 import json
 import re
@@ -22,11 +23,16 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set,
 
 from taxjson.lib.brokerages.base import source_identity
 from taxjson.lib.cli_diag import InputContentError, guard_main
+from taxjson.lib.country import is_canada
+from taxjson.lib.download_order import (AGAINST, CLASH, INFERRED, MIXED, OLDEST,
+                                        UNSHOWN, Listing, moment_order)
 from taxjson.lib import out as _out
 from taxjson.model.transaction import TaxTransaction
+from taxjson.lib.ticker_map_rules import map_symbol
 from taxjson.lib.tx_load import load_transactions
 from taxjson.model import money as M
 from taxjson.lib.exit_codes import EXIT_FAILURE
+from taxjson.parsers.toolbox.descriptions import FILL_MARK_RE
 
 PROG = "taxjson-sort"
 
@@ -74,13 +80,56 @@ def validate_transactions(transactions: List[TaxTransaction]) -> Tuple[List[TaxT
 
 
 def sort_transactions(transactions: List[TaxTransaction]) -> List[TaxTransaction]:
-    """Sort transactions by date and time."""
+    """Sort transactions by date and time; rows of one local second whose
+    exports state their instants, by those (`_by_instant`)."""
     def sort_key(tx):
         date_str = getattr(tx, "date", "9999-99-99")
         time_str = getattr(tx, "time", "00:00:00")
         return (date_str, time_str)
-    
-    return sorted(transactions, key=sort_key)
+
+    rows = sorted(transactions, key=sort_key)
+    return [rows[i] for i in _by_instant(
+        list(range(len(rows))), [sort_key(t) for t in rows],
+        [str(getattr(t, "instant", "") or "") for t in rows])]
+
+
+# A row's `instant` up to its UTC second ("2025-11-02T05:00:01"): two
+# exports are compared by it. The fraction after it is read only where every
+# row of the second has one (Coinbase states none, a Kraken fill does).
+_SECOND = 19
+
+
+def _by_instant(order: List[int], moments: Sequence[Tuple[str, str]],
+                instants: Sequence[str]) -> List[int]:
+    """`order` (row numbers, in date and time order) with the rows of one
+    (date, time) that carry an instant put in its order, in the places they
+    held: a local second can hold two UTC seconds in the hour the clocks
+    repeat, and each broker's exports are parsed apart (backlog TJ-1270). A
+    row with no instant keeps its place; rows of one UTC second keep their
+    order unless each states its fraction."""
+    runs: Dict[Tuple[str, str], List[int]] = {}
+    for place, i in enumerate(order):
+        if instants[i]:
+            runs.setdefault(moments[i], []).append(place)
+    out = list(order)
+    for places in runs.values():
+        if len(places) < 2:
+            continue
+        mine = [order[p] for p in places]
+        coarse = {instants[i][:_SECOND] for i in mine if len(instants[i]) <= _SECOND}
+        mine.sort(key=lambda i: (instants[i][:_SECOND] if instants[i][:_SECOND] in coarse
+                                 else instants[i]))
+        for p, i in zip(places, mine):
+            out[p] = i
+    return out
+
+
+def drop_instants(transactions: List[TaxTransaction]) -> List[TaxTransaction]:
+    """The rows without their `instant`, which the sort alone reads: the
+    books are written without it."""
+    for t in transactions:
+        t.instant = ""
+    return transactions
 
 
 # --------------------------------------------------------------- dedup
@@ -276,6 +325,11 @@ class DedupPlan:
     def __init__(self):
         self.keep: List[int] = []
         self.drop: List[int] = []
+        # An exported row dropped -> the exported row kept for it.
+        self.copy_of: Dict[int, int] = {}
+        # Whether two exports overlap as copies (`_overlap_is_copy`): not by
+        # one row alike in both, nor where each has rows the other lacks.
+        self.copies: Callable[[str, str], bool] = lambda a, b: False
         self.relabel: Dict[int, str] = {}
         self.fill: Dict[int, Dict[str, Any]] = {}
         self.attention: List[str] = []
@@ -410,8 +464,8 @@ def plan_dedup(rows, source_accounts: Optional[Dict[str, Any]] = None,
             return ("copy", "")
         return verdict(srcs[k], srcs[i])
 
-    # (a, b, verdict) -> example rows
-    events: Dict[Tuple[str, str, str], List[int]] = {}
+    plan.copies = lambda a, b: verdict(a, b)[0] == "copy"
+    events: Dict[Tuple[str, str, str], List[int]] = {}   # (a, b, verdict) -> example rows
     keep_set: Set[int] = set()
     # Every id in the book, plus each replacement as it is given: a
     # replacement `<id>~2` that another row already carried (a row
@@ -442,11 +496,11 @@ def plan_dedup(rows, source_accounts: Optional[Dict[str, Any]] = None,
             s = srcs[i]
             if not is_tt(s):
                 found = [(k, row_verdict(k, i)) for k in kept]
-                copies = [(k, v) for k, v in found
-                          if v[0] in ("copy", "copy-ambiguous")]
+                copies = [(k, v) for k, v in found if v[0] in ("copy", "copy-ambiguous")]
                 if copies:
                     k, (v, _why) = copies[0]
                     plan.drop.append(i)
+                    plan.copy_of[i] = k
                     _fill_income_facts(plan, rows, k, i, shown.get(s, s))
                     if v == "copy-ambiguous":
                         events.setdefault((srcs[k], s, v), []).append(i)
@@ -517,6 +571,9 @@ def _dedup_messages(plan: DedupPlan, rows: Sequence[Any],
                     shown: Dict[str, str]) -> None:
     """The ATTENTION and note lines of `plan_dedup`'s file pairs: per
     (file, file, verdict), the rows it read so."""
+    # (each .tt file's row of an id, for what one of two such lines alone says)
+    of = {(source_identity(_row_get(t, "source", ""), _row_get(t, "source_key", "")), _row_uid(t)): i
+          for i, t in reversed(list(enumerate(rows)))} if events else {}
     for (ka, kb, v), ex in events.items():
         a, b = _pair_names(shown, ka, kb)
         sample = _examples(rows, ex)
@@ -533,7 +590,8 @@ def _dedup_messages(plan: DedupPlan, rows: Sequence[Any],
                 f"dedup: {a} and {b} both hold {n} identical line(s) "
                 f"({sample}). Hand-kept .tt files are separate "
                 f"records, so each line is booked. If it is one trade "
-                f"entered in both files, delete one line.")
+                f"entered in both files, delete one line."
+                + _facts_apart(rows, [(of[ka, _row_uid(rows[i])], i) for i in ex], (a, b)))
         else:
             plan.notes.append(
                 f"dedup: {a} and {b} are statements of different broker "
@@ -554,6 +612,46 @@ def _one_date_ids(t: Any, uid: Any) -> Set[str]:
     return {x for x in (_content_id(t, date=v, date_settle=v) for v in (d, sd)) if x}
 
 
+# What makes a row's id (model/transaction `compute_id`), and where the row
+# was read from: every other field is a fact a line adds to its row.
+_ID_AND_SOURCE = frozenset((
+    "id", "action", "date", "time", "symbol", "quantity", "currency", "price", "net_amount",
+    "gross_amount", "account", "type", "date_settle", "description",
+    "source", "source_key", "source_account"))
+
+
+def _line_facts(t: Any) -> Dict[str, Any]:
+    """The facts of a row its id leaves out (a record date, `exercise_of=`,
+    a corporate action's election ...), the empty ones left out: two lines
+    of one id can book two different figures (backlog TJ-6282)."""
+    fields = t if isinstance(t, dict) else vars(t)
+    return {k: v for k, v in fields.items()
+            if k not in _ID_AND_SOURCE and not k.startswith("_")
+            and (v or (k == "withholding_rate" and v is not None))}
+
+
+def _facts_apart(rows: Sequence[Any], pairs: Iterable[Tuple[int, int]],
+                 names: Tuple[str, str]) -> str:
+    """What to add to the ATTENTION of lines two .tt files share, as pairs
+    of rows (one of each of `names`), where one of a pair says more than
+    the other: deleting that one would lose it. '' where none does."""
+    from taxjson.lib.tt_format import FACT_TOKENS
+    apart = []
+    for pair in pairs:
+        facts = [_line_facts(rows[i]) for i in pair]
+        said = [f"`{FACT_TOKENS.get(k, k)}={mine[k]}` in {name}"
+                for name, mine, other in zip(names, facts, facts[::-1])
+                for k in sorted(mine) if other.get(k) != mine[k]]
+        if said:
+            apart.append(f"{_row_brief(rows[pair[0]])}: {', '.join(said)}")
+    if not apart:
+        return ""
+    more = f"; +{len(apart) - _DEDUP_EXAMPLES} more" if len(apart) > _DEDUP_EXAMPLES else ""
+    return (f" {len(apart)} of them say more in one file than in the other "
+            f"({'; '.join(apart[:_DEDUP_EXAMPLES])}{more}): keep the line that says it, or write it "
+            f"on the line you keep.")
+
+
 def _line_list(nums: Sequence[int]) -> str:
     """Line numbers as runs: `2-5, 8`."""
     runs: List[List[int]] = []
@@ -571,14 +669,19 @@ def tt_files_of(metadata_blocks: Iterable[Any]) -> Dict[str, Dict[str, Any]]:
     `lines`, its rows' lines ({id: line}); `other`, its lines that book
     no row (a RENAME, JOURNAL, ALLOWLOSS, NOTOWN, INKIND, unknown-cost
     OPENING or cash line: the .tt reader's), as (line, text); `texts`,
-    every line's text. Texts without a comment, each run of white space
+    every line's text, and how often it is there; `keys`, the lines' `row=`
+    keys ({line: key}); `dates`, its rows' lines' first dates ({line:
+    date}). Texts without a comment, each run of white space
     one space;
-    `other` and `texts` None when the file cannot be read now. What
-    `_older_tt_lines` tells to do with an older conversion (TJ-5214)."""
+    `other` and `texts` None when the file cannot be read now; `path`;
+    `generated`, a crypto_sends.tt taxjson wrote. What
+    `_older_tt_lines` tells to do with an older conversion (TJ-5214), and
+    `repeated_tt_files` refuses by (TJ-6282)."""
     import io
     from taxjson.lib.brokerages.base import shown_name, source_key
+    from taxjson.lib.crypto_sends import GENERATED_MARK
     from taxjson.lib.cli_diag import read_text_utf8
-    from taxjson.lib.tt_format import strip_tt_comment
+    from taxjson.lib.tt_format import strip_tt_comment, take_row_key
     out: Dict[str, Dict[str, Any]] = {}
     for meta in metadata_blocks:
         if not isinstance(meta, dict):
@@ -590,7 +693,8 @@ def tt_files_of(metadata_blocks: Iterable[Any]) -> Dict[str, Dict[str, Any]]:
         ident = source_identity(shown_name(path), source_key(path))
         rows = {str(k): v for k, v in lines.items()
                 if isinstance(v, int) and not isinstance(v, bool)}
-        info: Dict[str, Any] = {"lines": rows, "other": None, "texts": None}
+        info: Dict[str, Any] = {"lines": rows, "other": None, "texts": None, "path": path,
+                                "generated": False, "keys": {}, "dates": {}}
         try:
             text = read_text_utf8(path)
         except (OSError, ValueError):
@@ -598,15 +702,21 @@ def tt_files_of(metadata_blocks: Iterable[Any]) -> Dict[str, Dict[str, Any]]:
             continue
         held = set(rows.values())
         other: List[Tuple[int, str]] = []
-        texts: Set[str] = set()
+        texts: Counter[str] = Counter()
         with io.StringIO(text) as f:
             for n, line in enumerate(f, 1):
                 body = " ".join(strip_tt_comment(line).split())
                 if body:
-                    texts.add(body)
-                    if n not in held:
+                    texts[body] += 1
+                    key = take_row_key(line)[1] if n in held else None
+                    if key:
+                        info["keys"][n] = key
+                    if n in held:
+                        info["dates"][n] = body.split()[1]
+                    else:
                         other.append((n, body))
         info["other"], info["texts"] = other, texts
+        info["generated"] = text.lstrip("\ufeff").startswith(GENERATED_MARK)
         out.setdefault(ident, info)
     return out
 
@@ -623,16 +733,18 @@ def _older_tt_lines(rows: Sequence[Any], uids: Sequence[Any], srcs: Sequence[str
     still agree, and each row was booked twice (backlog TJ-5214). Both
     are booked, as two .tt files' identical lines are; the line names
     the rows (their lines, from `tt_files`). It says to delete the older
-    file, if each row is one trade in both, only where every line of it
-    is in the newer: its rows, and its other lines (a RENAME, a cash
-    line: `tt_files_of`), each named to copy over first; where its lines
-    cannot be read, or a row of it is not the newer file's, it says to
-    delete the rows' lines alone."""
+    file, if each row is one trade in both, only where every row of it is
+    in the newer: its other lines (a RENAME, a cash line: `tt_files_of`)
+    are each named to copy over first; where its lines cannot be read, or
+    a row of it is not the newer file's, it says to delete the rows'
+    lines alone. (A file whose other lines are the newer's too is refused
+    before this: `repeated_tt_files`.)"""
     by_uid: Dict[Any, List[int]] = {}
     for i in keep:
         if is_tt(srcs[i]) and uids[i] is not None:
             by_uid.setdefault(uids[i], []).append(i)
     pairs: Dict[Tuple[str, str], List[int]] = {}
+    newer: Dict[Tuple[str, str], List[Tuple[int, int]]] = {}
     for i in keep:
         if not is_tt(srcs[i]):
             continue
@@ -641,6 +753,7 @@ def _older_tt_lines(rows: Sequence[Any], uids: Sequence[Any], srcs: Sequence[str
                   for j in by_uid.get(alt, ()) if srcs[j] != srcs[i]):
             if j not in pairs.setdefault((srcs[i], srcs[j]), []):
                 pairs[(srcs[i], srcs[j])].append(j)
+                newer.setdefault((srcs[i], srcs[j]), []).append((i, j))
     out: List[str] = []
     for (ka, kb), olds in pairs.items():
         a, b = _pair_names(shown, ka, kb)
@@ -653,12 +766,22 @@ def _older_tt_lines(rows: Sequence[Any], uids: Sequence[Any], srcs: Sequence[str
         where = f" ({b}:{_line_list(nums)})" if nums and len(nums) == len(olds) else ""
         to_copy = None
         if old is not None and old["other"] is not None:
-            have = (new or {}).get("texts") or set()
-            to_copy = [(n, t) for n, t in old["other"] if t not in have]
-        if every and to_copy == []:
-            tail = (f"Every line of {b} is a row of {a}: if each is one trade written in both "
-                    f"files, delete {b}, the older conversion.")
-        elif every and to_copy:
+            have = (new or {}).get("texts") or {}
+            # (one written twice there and once here is to copy once: two INKIND
+            # lines alike are two moves)
+            seen: Counter[str] = Counter()
+            to_copy = []
+            for n, t in old["other"]:
+                seen[t] += 1
+                if seen[t] > have.get(t, 0):
+                    to_copy.append((n, t))
+        apart = _facts_apart(rows, newer[(ka, kb)], (a, b))
+        # (a line's one date is either date of a row of two: two lines can fit one row)
+        n_new = len({i for i, _j in newer[(ka, kb)]})
+        if n_new < len(olds):
+            tail = (f"{a} has {n_new} such row(s) for the {len(olds)} lines: delete from {b}{where} "
+                    f"only a line whose trade is in {a}.")
+        elif every and to_copy and not apart:
             # (every line to copy named: the first few with their text, TJ-5214)
             shown_lines = "; ".join(f"{b}:{n} `{t}`" for n, t in to_copy[:_DEDUP_EXAMPLES])
             more = (f"; and {b}:{_line_list([n for n, _t in to_copy[_DEDUP_EXAMPLES:]])}"
@@ -674,7 +797,137 @@ def _older_tt_lines(rows: Sequence[Any], uids: Sequence[Any], srcs: Sequence[str
             f"dedup: {len(olds)} line(s) of {b} ({_examples(rows, olds)}) are rows of {a} "
             f"as taxjson-convert-tt wrote them before a row's second date was written on "
             f"its line (`settled=` / `traded=`). Hand-kept .tt files are separate records, "
-            f"so both copies are booked: each of those rows twice. {tail}")
+            f"so both copies are booked: each of those rows twice. {tail}{apart}")
+    return out
+
+
+class RepeatedTtFile(InputContentError):
+    """A .tt file only repeats another .tt file of its account."""
+
+
+def _tt_file_order(name: str) -> Tuple[bool, int, str]:
+    """Which of two .tt files of the same lines is kept: one with no "copy"
+    in its name, then the one of the shorter name (a copy's name is its
+    file's and more: `trades (1).tt`, `trades_old.tt`), then the first in
+    order."""
+    return "copy" in name.lower(), len(name), name
+
+
+def repeated_tt_files(rows: Sequence[Any],
+                      tt_files: Dict[str, Dict[str, Any]]) -> List[str]:
+    """One line per .tt file of an account every line of which another of
+    its .tt files holds: its rows, identical or as taxjson-convert-tt
+    wrote them before a line gave a row its second date (the other's line
+    without its `settled=` / `traded=`), and its other lines
+    (`tt_files_of`), the comments aside. A line of one date that is the
+    row's other date may be another day's trade: no copy
+    (`_older_tt_lines` asks). A row whose line says more than the other's (`_line_facts`, a
+    `row=` key) is not in it: the file that says more is the one kept, and
+    where each does neither is a copy. Every line is there as often as it
+    is written: two alike are two trades, two cash moves, two moves in kind
+    (INKIND). Hand-kept .tt files are separate records, each booked, so a
+    copy left in the folder booked every trade and income row twice with
+    an ATTENTION only (backlog TJ-6282; the owner's ruling). One line is
+    enough: a file of one trade is as much a copy as a real second trade
+    alike, the two give different figures, and the message says how to
+    state two (both lines in one file: the second is another fill). Where
+    two files hold the same lines, `_tt_file_order` says which is named;
+    never the crypto_sends.tt the run writes again itself (`generated`).
+
+    Not a copy: a file with a line of its own (`_dedup_messages` and
+    `_older_tt_lines` name the lines shared), one that cannot be read
+    now, one that books nothing twice: no line but comments, or lines two
+    files state once all the same (a RENAME, a SPLIT, a cash balance)."""
+    from taxjson.lib.brokerages.base import shown_name
+    from taxjson.lib.crypto_sends import GENERATED_DIR
+    mine: Dict[str, List[int]] = {}
+    for i, t in enumerate(rows):
+        s = source_identity(_row_get(t, "source", ""), _row_get(t, "source_key", ""))
+        if s in tt_files:
+            mine.setdefault(s, []).append(i)
+    uids = [_row_uid(t) for t in rows]
+    known = {s: f for s, f in tt_files.items() if f["texts"] is not None}
+    facts = {i: dict(_line_facts(rows[i]), row=known[s]["keys"].get(
+                 known[s]["lines"].get(str(uids[i]))))
+             for s in known for i in mine.get(s, ())}
+    same = {s: {uids[i]: i for i in reversed(mine.get(s, ()))} for s in known}
+    older: Dict[str, Dict[str, List[int]]] = {s: {} for s in known}
+    for s in known:
+        for i in mine.get(s, ()):
+            day = known[s]["dates"].get(known[s]["lines"].get(str(uids[i])))
+            old = _content_id(rows[i], date=day, date_settle=day) if day else None
+            if old in _one_date_ids(rows[i], uids[i]):
+                older[s].setdefault(str(old), []).append(i)
+    accts = {s: {str(_row_get(rows[i], "account", "") or "") for i in mine.get(s, ())}
+             for s in known}
+
+    def doubles(s: str) -> bool:
+        return (any(str(_row_get(rows[i], "action", "") or "") != "SPLIT"
+                    for i in mine.get(s, ()))
+                or any(t.split()[0].upper() in ("FXCONV", "CASHMOVE") for _n, t in known[s]["other"]))
+
+    def says(j: int, i: int) -> bool:
+        """Row j's line says all that row i's does."""
+        return all(facts[j].get(k) == v for k, v in facts[i].items() if v is not None)
+
+    def within(a: str, b: str) -> bool:
+        """Every line of `a` is in `b`."""
+        have, its = known[b]["texts"], known[a]["texts"]
+        if not (accts[a] <= accts[b]
+                and all(have[t] >= its[t] for _n, t in known[a]["other"])):
+            return False
+        new, old = same[b], [i for i in mine.get(a, ()) if uids[i] not in same[b]]
+        if not all(says(new[uids[i]], i) for i in mine.get(a, ()) if uids[i] in new):
+            return False
+        used = {new[uids[i]] for i in mine.get(a, ()) if uids[i] in new}
+        # (two rows of one id and one file are none: no row answers for two lines)
+        return all(any(j not in used and says(j, i) for j in older[b].get(str(uids[i]), ())) for i in old)
+    order = sorted(known, key=lambda s: (not known[s]["generated"],
+                                         _tt_file_order(Path(str(known[s]["path"])).stem), s))
+    rank = {s: k for k, s in enumerate(order)}
+    holders = {a: [b for b in order if b != a and within(a, b)
+                   and (rank[b] < rank[a] or not within(b, a))]
+               for a in order if doubles(a) and not known[a]["generated"]}
+    copies = {a for a, bs in holders.items() if bs}
+    out: List[str] = []
+    for a in sorted(copies):
+        b = next((x for x in holders[a] if x not in copies), holders[a][0])
+        # (a file of cash lines alone has no row to say its account)
+        acct = next(iter(sorted(accts[a])), "") or Path(str(known[a]["path"])).parent.name
+        na, nb = shown_name(known[a]["path"]), shown_name(known[b]["path"])
+        if na == nb:            # (an account number masked in both)
+            size = {x: sum(known[x]["texts"].values()) for x in (a, b)}
+            alike = sorted(str(f["path"]) for f in known.values()
+                           if shown_name(f["path"]) == na
+                           and Path(str(f["path"])).parent == Path(str(known[a]["path"])).parent)
+            na, nb = (f"{x} (the file of {size[s]} line(s)"
+                      + (f", number {alike.index(str(known[s]['path'])) + 1} by name"
+                         if size[a] == size[b] else "") + ")" for x, s in ((na, a), (nb, b)))
+        fa, fb = f"inputs/{acct}/{na}", f"inputs/{acct}/{nb}"
+        ours = known[b]["generated"]
+        if ours and Path(str(known[b]["path"])).parent.parent.name == GENERATED_DIR:
+            fb = f"work/{GENERATED_DIR}/{acct}/{nb}"        # (shared exports)
+        idx = mine.get(a, [])
+        n = len(idx) + len(known[a]["other"])
+        sample = (_examples(rows, idx) if idx else
+                  known[a]["other"][0][1] + ("; ..." if n > 1 else ""))
+        its = "its one line is" if n == 1 else f"all its {n} lines are"
+        how = ((", as taxjson-convert-tt wrote them before a row's second date was on its line "
+                "(`settled=` / `traded=`)") if any(uids[i] not in same[b] for i in idx) else "")
+        either = (" The two hold the same lines (comments aside), so either can go: the one "
+                  "named has \"copy\" in its name, else the longer name, else the later in order."
+                  if within(b, a) and not ours else "")
+        keep = (f"taxjson writes {fb} from the sends you classified: to keep your own "
+                f"{'line' if n == 1 else 'lines'} instead, record "
+                f"{'the send' if n == 1 else 'each send'} as `self` (tjs crypto-sends {acct})."
+                if ours else
+                f"If they are other trades or payments that are alike in every figure, write "
+                f"{'it' if n == 1 else 'them'} into {fb} too (a line twice in one .tt file is two "
+                f"trades), then delete {fa}.")
+        out.append(
+            f"dedup: {fa} only repeats {fb}: delete {fa}, then tjs run. {its[0].upper()}{its[1:]} "
+            f"there too ({sample}){how}; two .tt files are separate records, so each would be "
+            f"booked twice, and the run stops.{either} {keep}")
     return out
 
 
@@ -985,13 +1238,372 @@ def _tt_near_duplicates(rows, srcs, keep, is_tt) -> List[str]:
     return out
 
 
+# ------------------------------------------- one moment, several downloads
+
+def _linked_exports(rows: Sequence[Any], plan: DedupPlan, srcs: Sequence[str],
+                    accounts: Dict[str, Set[str]], brokers: Dict[str, str]
+                    ) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """Each export -> its group's name: the downloads of one broker account.
+    Two are when the duplicate-rows rule found a copy of one's row in the
+    other, or when they name one broker account. Then the same of the links
+    that leave no doubt: a copy by the broker's own id, or the account they
+    name (two accounts can have one trade alike: `_one_account`)."""
+    def groups(pairs: Iterable[Tuple[str, str]]) -> Dict[str, str]:
+        group: Dict[str, str] = {}
+
+        def of(s: str) -> str:
+            while group.setdefault(s, s) != s:
+                s = group[s]
+            return s
+        for a, b in pairs:
+            group[of(a)] = of(b)
+        return {s: of(s) for s in list(group)}
+    copied = [(i, k) for i, k in plan.copy_of.items() if srcs[i] and srcs[k]]
+    holder: Dict[Tuple[str, str], str] = {}
+    named = [(s, holder.setdefault((a, brokers.get(s, "")), s))
+             for s in sorted(accounts) for a in accounts[s]]
+    return (groups([*((srcs[i], srcs[k]) for i, k in copied), *named]),
+            groups([*((srcs[i], srcs[k]) for i, k in copied
+                      if _content_id(rows[i]) != _row_uid(rows[i])), *named]))
+
+
+def _one_account(files: Iterable[str], sure: Dict[str, str], plan: DedupPlan) -> bool:
+    """Whether the downloads `files` are one broker account's for certain:
+    joined to each other by an account they name or a broker's id (`sure`),
+    or by overlapping as copies. Files that state no account and have one
+    trade alike may be two accounts' (backlog TJ-6290)."""
+    first, *rest = sorted(files)
+    met = [first]
+    for a in met:
+        near = [b for b in rest if sure.get(a, a) == sure.get(b, b) or plan.copies(a, b)]
+        rest = [b for b in rest if b not in near]
+        met += near
+    return not rest
+
+
+def _alike(t: Any, uid: Any) -> Tuple[Any, int]:
+    """(what row t's alike fills share, its number among them): its content
+    id without the parser's "[fill #N]" mark, and N (1 unmarked). A row that
+    keeps its broker's own id is alike no other."""
+    said = str(_row_get(t, "description", "") or "")
+    mark = FILL_MARK_RE.search(said)
+    if mark is None or _content_id(t) != uid:
+        return uid, 1
+    n = int(re.sub(r"\D", "", mark.group(0)))
+    return _content_id(t, description=said[:mark.start()]) or uid, n
+
+
+def _security(t: Any) -> str:
+    """The symbol without its listing's suffix, as the export gives it (a
+    ticker.map comes later, so two names it joins are two here:
+    `_joined_names`)."""
+    return _unlisted(_row_get(t, "symbol", ""))
+
+
+def _unlisted(symbol: Any) -> str:
+    return re.sub(r"\.[A-Za-z]+$", "", str(symbol or ""))
+
+
+def _joined_names(rows: Sequence[Any],
+                  renames: Optional[Sequence[Dict[str, str]]]) -> Dict[str, str]:
+    """Each security's name (`_security`) -> one name for all that the books
+    hold as one: joined by a rename of `renames` (ticker.map's, applied after
+    the duplicates are dropped) or by a row that renames one to the other.
+    `renames` None: the map is not known here, and any two may be one."""
+    if renames is None:
+        return {_security(t): "" for t in rows}
+    first: Dict[str, str] = {}
+
+    def of(name: str) -> str:
+        while first.setdefault(name, name) != name:
+            name = first[name]
+        return name
+    for symbol in sorted({str(_row_get(t, "symbol", "") or "") for t in rows}):
+        for mapping in ({}, *renames):
+            first[of(_unlisted(symbol))] = of(_unlisted(map_symbol(symbol, mapping)))
+    for t in rows:
+        if _row_get(t, "symbol_new", ""):
+            first[of(_security(t))] = of(_unlisted(_row_get(t, "symbol_new", "")))
+    return {name: of(name) for name in list(first)}
+
+
+def _under_two_names(beside: Iterable[Tuple[Tuple[str, str], str]],
+                     one_name: Dict[str, str]) -> Set[Tuple[Tuple[str, str], str]]:
+    """The (moment, security) pairs of `beside` whose security has rows at
+    that moment under another name too (`one_name`: `_joined_names`)."""
+    names: Dict[Tuple[Tuple[str, str], str], Set[str]] = {}
+    for at, name in beside:
+        names.setdefault((at, one_name[name]), set()).add(name)
+    return {(at, name) for (at, _one), held in names.items() if len(held) > 1 for name in held}
+
+
+class _Trade:
+    """What tells whether two trades' order can move a gain (`_order_tells`)."""
+    __slots__ = ("qty", "unit")
+
+    def __init__(self, t: Any):
+        self.qty = _num(_row_get(t, "quantity", 0))
+        self.unit = M.units(abs(_num(_row_get(t, "net_amount", 0)) / self.qty), 6) if self.qty else 0
+
+
+def _order_tells(a: _Trade, b: _Trade, one_side: bool) -> bool:
+    """Whether which of two trades of one security and moment came first can
+    move a gain: one buys and the other sells, or (`one_side`) their prices
+    differ."""
+    if (a.qty > 0) != (b.qty > 0) or not a.qty or not b.qty:
+        return True
+    return one_side and a.unit != b.unit
+
+
+# The rows that move neither units nor cost.
+_PAID = ("DIVIDEND", "TAX")
+# Units below this are none (a sum of fractions).
+_UNITS_EPS = 1e-6
+
+
+def _of_the_second(instant: str, second: str) -> bool:
+    """A row's `instant` can be of the UTC `second` ("" where unknown)."""
+    return not instant or not second or instant[:_SECOND] == second
+
+
+def _never_short(rows: Sequence[Any], keep: Sequence[int], when: Sequence[Tuple[str, str]],
+                 moment: Tuple[str, str], security: str) -> bool:
+    """The account holds enough of the security before the moment for every
+    sale in it, by its trades alone: False where any other row of it that
+    carries units (a split, a transfer) stands before the moment's end."""
+    held = sold = 0.0
+    for i in keep:
+        if when[i] > moment or _security(rows[i]) != security:
+            continue
+        qty = _num(_row_get(rows[i], "quantity", 0))
+        if str(_row_get(rows[i], "action", "") or "") != "BUYSELL":
+            if qty and str(_row_get(rows[i], "action", "") or "") not in _PAID:
+                return False
+        elif when[i] < moment:
+            held += qty
+            if held < -_UNITS_EPS:
+                return False
+        elif qty < 0:
+            sold -= qty
+    return held >= sold - _UNITS_EPS
+
+
+# (Not "take the file out": that drops its other days, and nothing would say
+# so afterwards.)
+_ONE_FOR_THEM = ("put one download from the broker that covers every day and every broker account of "
+                 "these files, and at least two days with trades, in their place (a file only taken "
+                 "out takes its other days with it).")
+_ADD_ONE = ("add one download that covers the whole day and at least one other day with trades, for "
+            "every broker account of these files (a row two files hold is booked once). If this line "
+            f"stays, {_ONE_FOR_THEM}")
+
+
+def _order_said(rows: Sequence[Any], doubts: Dict[Tuple[str, str, str], List[Tuple[int, int]]],
+                shown: Dict[str, str]) -> List[str]:
+    """The ATTENTION lines of the moments whose order the downloads do not
+    settle, one per two files and reason: (reason, file, file) -> the pairs
+    of rows, as booked."""
+    out: List[str] = []
+    for (why, ka, kb), pairs in sorted(doubts.items(), key=lambda d: d[0][0] == UNSHOWN):
+        a, b = _pair_names(shown, ka, kb)
+        ex = "; ".join(f"{_row_brief(rows[x])} at {_num(_row_get(rows[x], 'price', 0)):g}, then "
+                       f"{_row_get(rows[y], 'action', '?')} {_num(_row_get(rows[y], 'quantity', 0)):g} "
+                       f"at {_num(_row_get(rows[y], 'price', 0)):g}"
+                       for x, y in pairs[:_DEDUP_EXAMPLES])
+        more = f"; +{len(pairs) - _DEDUP_EXAMPLES} more" if len(pairs) > _DEDUP_EXAMPLES else ""
+        lacks = f"{a} and {b} each hold a trade of one moment that the other lacks, and "
+        head = (f"{a} and {b} list rows of one moment in two orders (one may have been sorted "
+                f"again in a spreadsheet)" if why == AGAINST else
+                f"{a} and {b} hold rows of one moment that the downloads give no one order for"
+                if why == CLASH else
+                f"{shown[ka]} holds rows of one moment, and its dates do not show whether it lists "
+                f"the newest first" if why == UNSHOWN else
+                f"{lacks}only the days each covers say which came first" if why == INFERRED else
+                f"{lacks}neither shows which came first")
+        cure = _ONE_FOR_THEM if why in (AGAINST, CLASH) else _ADD_ONE
+        out.append(f"dedup: {head}: booked as {ex}{more}. The other order can give another gain. "
+                   f"If the order booked is not the true one, {cure}")
+    return out
+
+
+def _doubt_files(why: str, words: Dict[str, List[int]], x: int, y: int,
+                 sides: Optional[Tuple[str, str]], unshown: Set[str]) -> Tuple[str, str]:
+    """The two files a doubt of rows x and y names; one twice where the
+    doubt is that file's own direction."""
+    if sides:
+        return min(sides), max(sides)
+    if why == UNSHOWN:
+        f = min((s for s in unshown if x in words[s] or y in words[s]), default=min(unshown))
+        return f, f
+    a = min(s for s, w in words.items() if x in w)
+    b = min((s for s, w in words.items() if y in w and s != a),
+            default=min(s for s in words if s != a))
+    return min(a, b), max(a, b)
+
+
+def order_downloads(rows: Sequence[Any], plan: DedupPlan,
+                    source_accounts: Optional[Dict[str, Any]] = None,
+                    source_brokers: Optional[Dict[str, str]] = None,
+                    listings: Optional[Dict[str, Listing]] = None,
+                    country: Optional[str] = None,
+                    renames: Optional[Sequence[Dict[str, str]]] = None
+                    ) -> Tuple[List[int], List[str]]:
+    """The rows `plan` keeps, in the order they are booked, and what is said
+    of it. The copies kept are the first-named file's, so the rows of one
+    date and time that several downloads of one account hold stood in an
+    order none of them gives (backlog TJ-6290): they take the order the
+    downloads give (lib/download_order `moment_order`), each security's in
+    the places its rows held. Every other row keeps its place: a .tt line, a
+    row of another broker account, a moment one download alone holds, one
+    with two accounts' rows that a file of one of them holds in part, one
+    whose files may be two accounts' (`_one_account`), and one the downloads
+    do not settle. A security another export has rows of at that moment, or
+    one that trades there under two names the books join (`_joined_names`),
+    keeps its order whole and nothing is said of it: the downloads cannot
+    place the other rows among its own. Where they leave open which of two
+    other trades came first, a line says so if it can move a gain.
+    `listings`: how each file lists its rows (`source_listings_of`); a file
+    it does not name shows its direction by holding two days."""
+    keep = list(plan.keep)
+    srcs = [source_identity(_row_get(t, "source", ""), _row_get(t, "source_key", ""))
+            for t in rows]
+    shown = {s: str(_row_get(t, "source", "") or "") for s, t in zip(srcs, rows)}
+    exports = {s for s in srcs if s and not shown[s].lower().endswith(TT_SUFFIX)}
+    if len(exports) < 2:
+        return keep, []
+    accounts = {s: set((source_accounts or {}).get(s) or ()) for s in exports}
+    for s, t in zip(srcs, rows):
+        if s in exports and _row_get(t, "source_account", ""):
+            accounts[s].add(str(_row_get(t, "source_account", "")))
+    group, sure = _linked_exports(rows, plan, srcs, accounts, source_brokers or {})
+    when = [(str(_row_get(t, "date", "") or ""), str(_row_get(t, "time", "") or ""))
+            for t in rows]
+    # Each kept row's instant, a copy's fraction where its own has none.
+    instants = [str(_row_get(t, "instant", "") or "") for t in rows]
+    for i, k in plan.copy_of.items():
+        if len(instants[k]) <= _SECOND and instants[i].startswith(instants[k] or "-"):
+            instants[k] = instants[i]
+    keep = _by_instant(keep, when, instants)
+
+    # Each group's moments: file -> its rows there, a copy as the row kept.
+    # An export that lists each security apart gives one for each.
+    known = listings or {}
+    lists: Dict[Tuple[str, str, str, str, str], Dict[str, Dict[int, None]]] = {}
+    span: Dict[str, Tuple[Tuple[str, str], Tuple[str, str]]] = {}
+    unread: Set[Tuple[str, str, str]] = set()
+    for i, s in enumerate(srcs):
+        if s not in group:
+            continue
+        lo, hi = span.get(s, (when[i], when[i]))
+        span[s] = (min(lo, when[i]), max(hi, when[i]))
+        k = plan.copy_of.get(i, i)
+        if when[k] != when[i]:
+            continue            # (one id, two times: the kept row's stands)
+        part = _security(rows[i]) if s in known and known[s].grouped else ""
+        lists.setdefault((group[s], *when[i], instants[k][:_SECOND], part), {}).setdefault(
+            s, {})[k] = None
+        if s in known and (f"{when[i][0]} {_row_get(rows[i], 'symbol', '')}" if part
+                           else when[i][0]) in known[s].unshown:
+            unread.add((s, when[i][0], part))
+    # The direction the group's downloads that show one share.
+    ways: Dict[str, Set[str]] = {}
+    for s in group:
+        way = known[s].way if s in known else OLDEST if span[s][0][0] != span[s][1][0] else ""
+        if way:
+            ways.setdefault(group[s], set()).add(way)
+    place = {i: p for p, i in enumerate(keep)}
+    # The rows of a security at one (date, time) that its gain can turn on,
+    # whatever file holds them.
+    beside: Dict[Tuple[Tuple[str, str], str], List[int]] = {}
+    for i in keep:
+        if str(_row_get(rows[i], "action", "") or "") not in _PAID:
+            beside.setdefault((when[i], _security(rows[i])), []).append(i)
+    two_names = _under_two_names(beside, _joined_names(rows, renames))
+    doubts: Dict[Tuple[str, str, str], List[Tuple[int, int]]] = {}
+    for (g, day, clock, _sec, part), held in lists.items():
+        if len(held) < 2:
+            continue
+        words = {s: list(w) for s, w in held.items()}
+        today = sorted({k for w in words.values() for k in w}, key=place.__getitem__)
+        # (Every download lists them all as booked: as one download would.)
+        if (len(today) < 2 or all(len(instants[k]) > _SECOND for k in today)
+                or all(w == today for w in words.values())):
+            continue
+        # (An export of one account cannot place another's trades among its
+        # own, though a third file of both links the two.)
+        held_for = {str(_row_get(rows[k], "source_account", "") or "") for k in today} - {""}
+        if len(held_for) > 1 and any(held_for - accounts[s] for s in words):
+            continue
+        # A download covers one stretch of time: the first and the last day
+        # it reaches tell which end of this moment it is cut at.
+        ends = frozenset(s for s in words if span[s][0][0] < day and span[s][1] == (day, clock))
+        starts = frozenset(s for s in words if span[s][1][0] > day and span[s][0] == (day, clock))
+        gaps = frozenset(s for s, w in words.items()
+                         if span[s][0][0] < day < span[s][1][0] and len(w) < len(today))
+        unshown = {s for s in words if (
+            (s, day, part) in unread if s in known else span[s][0][0] == span[s][1][0])}
+        security = {k: _security(rows[k]) for k in today}
+        # One of this day alone that lacks a row of it was taken during the day.
+        midday = frozenset(s for s, w in words.items() if len(w) < len(today)
+                           and span[s][0][0] == day and span[s][1] == (day, clock))
+        here = set(today)
+        # `apart`: securities these downloads alone cannot order; `shared`:
+        # those too that a row of another kind of file (.tt) stands among.
+        apart: Set[str] = set()
+        shared: Set[str] = set()
+        for name in set(security.values()):
+            places = [place[k] for k in today if security[k] == name]
+            others = [i for i in beside.get(((day, clock), name), ())
+                      if i not in here and _of_the_second(instants[i], _sec)]
+            if (any(srcs[i] in exports for i in others)
+                    or ((day, clock), name) in two_names):
+                apart.add(name)
+            if name in apart or any(places[0] < place[i] < places[-1] for i in others):
+                shared.add(name)
+        way = ways.get(g, set())
+        got = moment_order(today, words, {k: _alike(rows[k], _row_uid(rows[k])) for k in today},
+                           ends, starts, gaps, frozenset(unshown),
+                           MIXED if len(way) > 1 else next(iter(way), ""), security, midday, shared,
+                           _one_account(words, sure, plan))
+        for p, k in zip([place[k] for k in today], got.rows):
+            keep[p] = k
+        trades: Dict[str, List[int]] = {}
+        for k in got.rows:
+            if (str(_row_get(rows[k], "action", "") or "") == "BUYSELL"
+                    and security[k] not in apart):
+                trades.setdefault(security[k], []).append(k)
+        for name, mine in trades.items():
+            facts = {k: _Trade(rows[k]) for k in mine}
+            one_side: Optional[bool] = None
+            for n, x in enumerate(mine):
+                for y in mine[n + 1:]:
+                    why = got.doubt(x, y)
+                    if not why:
+                        continue
+                    if one_side is None:
+                        # Average cost: two sales in a row, or two purchases, give
+                        # one gain in either order unless the account goes short or
+                        # another file's row can stand between them.
+                        one_side = name in shared or not (
+                            country and is_canada(country) and _never_short(
+                                rows, plan.keep, when, (day, clock), name))
+                    if _order_tells(facts[x], facts[y], one_side):
+                        files = _doubt_files(why, words, x, y, got.sides(x, y), unshown)
+                        doubts.setdefault((why, *files), []).append((x, y))
+    return keep, _order_said(rows, doubts, shown)
+
+
 def deduplicate(transactions: List[TaxTransaction], return_dropped: bool = False,
                 *, source_accounts: Optional[Dict[str, Any]] = None,
                 source_brokers: Optional[Dict[str, str]] = None,
                 report=None, check_renames: bool = True,
                 lines: Optional[Dict[Tuple[str, str], int]] = None,
-                tt_files: Optional[Dict[str, Dict[str, Any]]] = None):
-    """Remove duplicate transactions (rules: `plan_dedup`).
+                tt_files: Optional[Dict[str, Dict[str, Any]]] = None,
+                listings: Optional[Dict[str, Listing]] = None,
+                country: Optional[str] = None,
+                renames: Optional[Sequence[Dict[str, str]]] = None):
+    """Remove duplicate transactions (rules: `plan_dedup`), a moment's rows
+    in the order the downloads that hold them give (`order_downloads`).
 
     With `return_dropped=True` returns `(kept, dropped)` so callers can
     report which rows collapsed (useful when --dedup removes more rows
@@ -1007,11 +1619,17 @@ def deduplicate(transactions: List[TaxTransaction], return_dropped: bool = False
     with its line for a .tt line: `lines`, `source_lines_of`), before
     any row is dropped — unless `check_renames` is False: taxjson-merge2
     refuses them after its ticker.map mapping instead (backlog TJ-5283).
+    So is a .tt file that only repeats another one of its account
+    (`repeated_tt_files`: RepeatedTtFile), where the files' lines are
+    given (`tt_files`).
     """
     if check_renames:
         conflicts = rename_conflicts(transactions, lines=lines)
         if conflicts:
             raise RenameDestinationConflict(" ".join(conflicts))
+    repeated = repeated_tt_files(transactions, tt_files or {})
+    if repeated:
+        raise RepeatedTtFile(" ".join(repeated))
     plan = plan_dedup(transactions, source_accounts, source_brokers, tt_files)
     for i, new_id in plan.relabel.items():
         transactions[i].id = new_id
@@ -1021,10 +1639,12 @@ def deduplicate(transactions: List[TaxTransaction], return_dropped: bool = False
                 transactions[i][f] = v
             else:
                 setattr(transactions[i], f, v)
-    kept = [transactions[i] for i in plan.keep]
+    order, order_said = order_downloads(transactions, plan, source_accounts, source_brokers,
+                                       listings, country, renames)
+    kept = [transactions[i] for i in order]
     dropped = [transactions[i] for i in plan.drop]
     if report is not None:
-        for line in plan.attention:
+        for line in plan.attention + order_said:
             emit_line(f"warning: ATTENTION: {line}", file=report)
         for line in plan.notes:
             emit_line(f"note: {line}", file=report)
@@ -1063,6 +1683,20 @@ def source_brokers_of(metadata_blocks) -> Dict[str, str]:
             for f, b in _dict_of(meta.get("source_brokers")).items():
                 if b:
                     out.setdefault(str(f), str(b))
+    return out
+
+
+def source_listings_of(metadata_blocks) -> Dict[str, Listing]:
+    """The `source_listings` maps (input file -> how it lists its rows,
+    lib/download_order `Listing`) of parsed-source metadata blocks."""
+    out: Dict[str, Listing] = {}
+    for meta in metadata_blocks:
+        if isinstance(meta, dict):
+            for f, said in _dict_of(meta.get("source_listings")).items():
+                if isinstance(said, dict):
+                    out[str(f)] = Listing(str(said.get("way") or ""),
+                                          frozenset(map(str, said.get("unshown") or ())),
+                                          bool(said.get("grouped")))
     return out
 
 
@@ -1113,6 +1747,7 @@ def main():
     meta_brokers: Dict[str, str] = {}
     meta_lines: Dict[Tuple[str, str], int] = {}
     meta_tt: Dict[str, Dict[str, Any]] = {}
+    meta_listings: Dict[str, Listing] = {}
     try:
         if args.input:
             transactions = load_transactions(Path(args.input))
@@ -1121,6 +1756,7 @@ def main():
             meta_brokers = source_brokers_of(_doc_metadata_blocks(_text))
             meta_lines = source_lines_of(_doc_metadata_blocks(_text))
             meta_tt = tt_files_of(_doc_metadata_blocks(_text))
+            meta_listings = source_listings_of(_doc_metadata_blocks(_text))
         else:
             import io
             from taxjson.lib.pipeline import load_stdin_transactions
@@ -1131,6 +1767,7 @@ def main():
             meta_brokers = source_brokers_of(_doc_metadata_blocks(_stdin))
             meta_lines = source_lines_of(_doc_metadata_blocks(_stdin))
             meta_tt = tt_files_of(_doc_metadata_blocks(_stdin))
+            meta_listings = source_listings_of(_doc_metadata_blocks(_stdin))
     except ValueError as e:
         emit_line(f"{PROG}: error: {e}")
         sys.exit(EXIT_FAILURE)
@@ -1169,11 +1806,12 @@ def main():
         transactions = deduplicate(transactions, report=sys.stderr,
                                    source_accounts=meta_accounts,
                                    source_brokers=meta_brokers,
-                                   lines=meta_lines, tt_files=meta_tt)
+                                   lines=meta_lines, tt_files=meta_tt,
+                                   listings=meta_listings)
 
     # Sort is a passthrough — preserve full input precision so downstream
     # calculations don't see truncated values.
-    output_data = {"transactions": [tx.to_dict() for tx in transactions]}
+    output_data = {"transactions": [tx.to_dict() for tx in drop_instants(transactions)]}
     if meta_accounts or meta_brokers:
         output_data["metadata"] = {k: v for k, v in (
             ("source_accounts", meta_accounts),

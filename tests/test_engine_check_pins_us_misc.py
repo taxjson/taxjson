@@ -194,6 +194,28 @@ class TestSettleYearEndClosesASaleSettlingDec31(unittest.TestCase):
         self.assertEqual((held['qty'], held['total_cost']), (6.0, 60.0))
 
 
+class TestSettleYearEndRestartsThePeriodAtADec31Delivery(unittest.TestCase):
+    """`_us_row_after`, a tax_date = "settle" year end: a cover that settles
+    ON Dec 31 closed the short that day, inside the year, so the shares held
+    a year or less when it was opened start their holding period again that
+    day in the year-end lots (§1233(b)(2); core: `... > day`)."""
+
+    @rule(R.US_RPT_13, R.US_HOLD_01)
+    def test_the_year_end_lot_starts_on_dec_31(self):
+        # b holds 10 bought 2025-06-02; c sells 10 short 2025-09-02 and
+        # buys them back 2025-12-30, delivered 2025-12-31.
+        book = [tx('BUYSELL', '2025-06-02', 'ZZQ', 10, 300.0, account='b'),
+                tx('BUYSELL', '2025-09-02', 'ZZQ', -10, 500.0, account='c'),
+                tx('BUYSELL', '2025-12-30', 'ZZQ', 10, 501.0, account='c',
+                   settle='2025-12-31')]
+        res = _engine(book, year_end='2025-12-31', year_end_basis='settle')
+        [held] = res['inventory_year_end']
+        self.assertEqual((held['account'], held['qty'], held['total_cost'],
+                          held['position_start_date'],
+                          held['holding_start_date']),
+                         ('b', 10.0, 300.0, '2025-06-02', '2025-12-31'))
+
+
 class TestCompensationOverASplitCountsPayDateShares(unittest.TestCase):
     """`_us_plan_paid_pil`, a short covered in two parts, a split between
     them: each cover's shares are counted in the pay date's units, so each

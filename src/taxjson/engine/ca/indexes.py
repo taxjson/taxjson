@@ -6,10 +6,17 @@ Moved from lib/core.py (PLAN step 10).
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Set, Tuple
+from typing import (
+    TYPE_CHECKING, Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Set, Tuple, TypeAlias,
+)
 from datetime import datetime, timedelta
 
-from taxjson.lib.row_types import LOT_MOVE_TYPE, OWN_MOVE_TYPE
+from taxjson.lib.row_types import (
+    IN_KIND_WITHDRAWAL_TYPE, LOT_MOVE_TYPE, OWN_MOVE_TYPE, TRANSFER_BOOK_VALUE_TYPE,
+    TRANSFER_CUSTODY_TYPE, open_close_codes,
+)
+from taxjson.lib.pool_eps import pool_qty_eps
+from taxjson.lib.unbacked_close import SHORT_WORDS_RE
 from taxjson.lib.transfer_windows import _TRANSFER_SEGMENT_MAX_SPAN_DAYS
 from taxjson.engine.rows import _iso_ordinal
 
@@ -70,96 +77,273 @@ class _DatedRows:
         return [self.rows[i] for i in sorted(self._order[lo:hi])]
 
 
-def _own_move_held(loss_date: datetime, end_window_date: str, rows: List[Tuple[TaxTransaction, float]],
+def _own_leg(t: TaxTransaction) -> bool:
+    """A leg of a move between two of your registered accounts."""
+    return t.action == 'TRANSFER' and getattr(t, 'type', '') == OWN_MOVE_TYPE
+
+
+def _leg(t: TaxTransaction) -> bool:
+    """A leg of a move of your own: between two registered accounts, or a taxable lot
+    move (LOT_MOVE_TYPE, one holder: its parts come back as they left)."""
+    return _own_leg(t) or (t.action == 'TRANSFER' and getattr(t, 'type', '') == LOT_MOVE_TYPE)
+
+
+def _custody_out(t: TaxTransaction) -> bool:
+    """A registered account's unmatched transfer out (CA-SL-16): a move to an account
+    the files do not show, never a disposition (backlog TJ-6492). One that an arrival
+    netted inside another account may answer is not (TRANSFER_ANSWERED_TYPE)."""
+    return (t.action == 'BUYSELL' and t.quantity < 0
+            and getattr(t, 'type', '') == TRANSFER_CUSTODY_TYPE)
+
+
+def _arrival(t: TaxTransaction) -> bool:
+    """A registered account's arrival the pipeline could not pair: it may be what a
+    `_custody_out` row sent."""
+    return (t.action == 'BUYSELL' and t.quantity > 0
+            and getattr(t, 'type', '') == TRANSFER_CUSTODY_TYPE)
+
+
+def _marks_short(t: TaxTransaction) -> bool:
+    """A trade the broker marks as one of a short position: a sale that opens it, or a
+    purchase that closes it."""
+    return t.action == 'BUYSELL' and (
+        bool(SHORT_WORDS_RE.search((t.description or '').upper()))
+        or ('O' if t.quantity < 0 else 'C') in open_close_codes(t))
+
+
+def _by_hand(t: TaxTransaction, run: _CanadaRun) -> bool:
+    """A taxable account's purchase, or opening, entered in a .tt file."""
+    return (t.action == 'BUYSELL' and t.quantity > 0
+            and t.id not in run.sheltered_ids and t.id not in run.affiliated_ids
+            and str(getattr(t, 'source', '') or '').lower().endswith('.tt'))
+
+
+def _rows_tell_all(walk: List[_WalkRow], rows: List[_WalkRow], run: _CanadaRun,
+                   since: str, until: str) -> bool:
+    """Whether a loss's rows say where each registered account's shares are at the end of
+    `walk`: none was withdrawn in kind (a taxable account's purchase, CA-INKIND-05, whose
+    departure from the plan is a transfer like any other) or may have been (a taxable
+    account's arrival at its book value, or its purchase in a .tt file: a withdrawal the
+    broker's export does not show can be entered only so), `since` to `until`, the days a
+    move of the window can have a leg on; and no registered account is short, in the broker's words or
+    by selling more than it holds. In any other book a transfer's shares cannot be told
+    from those the account sold, gave up or owes, so a move in transit and a transfer out
+    of the files are read as the balances alone show them (backlog TJ-6491, TJ-6492)."""
+    if any((getattr(t, 'type', '') in (IN_KIND_WITHDRAWAL_TYPE, TRANSFER_BOOK_VALUE_TYPE)
+            or _by_hand(t, run))
+           and since <= run.get_sort_date(t) <= until for t, _q in rows):
+        return False
+    held: Dict[str, float] = {}
+    for t, q in walk:
+        if t.id in run.sheltered_ids:
+            if _marks_short(t):
+                return False
+            held[t.account] = n = held.get(t.account, 0.0) + q
+            if n < -pool_qty_eps(t.symbol, q):
+                return False
+    return True
+
+
+# Units below this are none (what is left of a leg after its pairs).
+_DUST = 1e-9
+
+# A walked row and its units in the loss's; what moved between two legs, by the
+# legs' id().
+_WalkRow: TypeAlias = Tuple['TaxTransaction', float]
+_Links: TypeAlias = Dict[int, List[Tuple['TaxTransaction', float]]]
+
+
+def _link_legs(walk: List[_WalkRow], later: List[_WalkRow], sends: Set[int],
+               date_of: Callable[[TaxTransaction], str]
+               ) -> Tuple[_Links, List[_WalkRow], Dict[int, float]]:
+    """The legs of a loss's own-account moves paired: {a leg's id(): [(the other
+    leg, units)]}, and the arrivals dated after the window (among the legs of `later`) of
+    a move that left inside it, each with the units it shares with those.
+
+    The legs inside the window (`walk`) first: the same units, the closest date; then
+    what is left, in parts (a move that posts in parts, or gathers two senders' units
+    in one leg: the pipeline nets a whole segment that sums to zero, backlog TJ-1102),
+    as close as one segment's legs can be. What they leave of a departure pairs with a
+    later arrival in another account by the same two steps, unless a later departure is
+    closer to it: shares in transit when the window ends (backlog TJ-6491).
+    An unmatched transfer out of a registered account (`sends`, by id()) pairs with an
+    arrival of the same units that no departure answers (`_arrival`) at or after it. An
+    arrival of other units, or one up to a segment's span before it in another account,
+    may be part of what it sent, or none of it, and the same one may be part of what each
+    of two sent: the third result, {a send's id(): the units such arrivals could take},
+    which count as on neither side (backlog TJ-6492). So do the units of a departure that
+    its own account took back inside the window: they are not in transit."""
+    left = {id(t): abs(q) for t, q in (*walk, *later)}
+    at = {id(t): n for n, (t, _q) in enumerate((*walk, *later))}
+    # (each leg's day once: an account can hold hundreds)
+    day = {id(t): _iso_ordinal(date_of(t)) for t, _q in (*walk, *later)
+           if t.action == 'TRANSFER' or id(t) in sends or _arrival(t)}
+    links: _Links = {}
+    back_home: Dict[int, float] = {}
+
+    def _gap(o: TaxTransaction, i: TaxTransaction) -> int:
+        return day[id(i)] - day[id(o)]
+
+    def _fits(o: TaxTransaction, i: TaxTransaction, same: bool, near: bool) -> bool:
+        if same and abs(left[id(o)] - left[id(i)]) > _DUST * max(1.0, left[id(o)]):
+            return False
+        if id(o) in sends:
+            return at[id(i)] > at[id(o)] or (
+                not same and o.account != i.account
+                and -_gap(o, i) <= _TRANSFER_SEGMENT_MAX_SPAN_DAYS)
+        return (o.account != i.account and getattr(o, 'type', '') == getattr(i, 'type', '')
+                and (not near or abs(_gap(o, i)) <= _TRANSFER_SEGMENT_MAX_SPAN_DAYS))
+
+    def _pair(outs: List[TaxTransaction], ins: List[TaxTransaction], same: bool,
+              near: bool, into: _Links = links) -> None:
+        outs, ins = ([t for t in ts if left[id(t)] > _DUST] for ts in (outs, ins))
+        found = [(id(o) in sends and day[id(i)] < day[id(o)], abs(_gap(o, i)), n, m, o, i)
+                 for n, o in enumerate(outs)
+                 for m, i in enumerate(ins) if _fits(o, i, same, near)]
+        for *_rank, o, i in sorted(found, key=lambda e: e[:4]):
+            n = min(left[id(o)], left[id(i)])
+            if n > _DUST:
+                left[id(o)] -= n
+                left[id(i)] -= n
+                into.setdefault(id(o), []).append((i, n))
+                into.setdefault(id(i), []).append((o, n))
+
+    legs = [t for t, _q in walk if _leg(t)]
+    outs, ins = ([t for t in legs if t.quantity * sign > 0] for sign in (-1, 1))
+    for same in (True, False):
+        _pair(outs, ins, same, not same)
+    # A departure its own account took back in the window (a custody round trip, whichever
+    # legs the pipeline paired): those units are neither in transit nor outside the files.
+    gone = [t for t, _q in walk if t.quantity < 0 and (_own_leg(t) or id(t) in sends)]
+    back = [t for t, _q in walk if t.quantity > 0 and (_own_leg(t) or _arrival(t))]
+    for o in gone:
+        for i in back:
+            n = min(left[id(o)], left[id(i)])
+            if (n > _DUST and i.account == o.account and at[id(i)] > at[id(o)]
+                    and not (id(o) in sends and _arrival(i))
+                    and _gap(o, i) <= _TRANSFER_SEGMENT_MAX_SPAN_DAYS):
+                left[id(o)] -= n
+                left[id(i)] -= n
+                back_home[id(o)] = back_home.get(id(o), 0.0) + n
+    for same in (True, False):
+        _pair([t for t in outs if _own_leg(t)] + [t for t, _q in later if t.quantity < 0],
+              [t for t, _q in later if t.quantity > 0], same, True)
+    unsure = dict(back_home)
+    sent, came = [t for t, _q in walk if id(t) in sends], [t for t, _q in walk if _arrival(t)]
+    _pair(sent, came, True, True)
+    for o in sent:      # (each may have sent what came: an arrival counts against every one)
+        n = min(left[id(o)], sum(left[id(i)] for i in came if _fits(o, i, False, True)))
+        if n > _DUST:
+            unsure[id(o)] = unsure.get(id(o), 0.0) + n
+    left_here = {id(t) for t in outs}
+    transit = [(t, sum(n for o, n in links.get(id(t), ()) if id(o) in left_here)) for t, _q in later]
+    return links, [(t, n) for t, n in transit if n > 0.0], unsure
+
+
+def _sends_after_what_came(walk: List[_WalkRow], sends: Set[int],
+                           date_of: Callable[[TaxTransaction], str]) -> List[_WalkRow]:
+    """`walk` with each unmatched transfer out (`sends`, by id()) after what its account
+    bought or got that day, which was there for it, up to that account's next sale: a sale
+    the books put after the transfer sold what it left (backlog TJ-6492)."""
+    walk = list(walk)
+    for n in range(len(walk) - 1, -1, -1):
+        out = walk[n][0]
+        if id(out) not in sends:
+            continue
+        last = n
+        for m in range(n + 1, len(walk)):
+            t, q = walk[m]
+            if date_of(t) != date_of(out):
+                break
+            if t.account == out.account:
+                if q > 0:
+                    last = m
+                elif id(t) not in sends:
+                    break
+        walk.insert(last, walk.pop(n))
+    return walk
+
+
+class _Followed(NamedTuple):
+    """What `_own_move_held` found, by the holder that acquired the units: `held`, those
+    still held when the window ends; `outside`, those among them that an account outside
+    the files holds, by the row that sent them (backlog TJ-6492); `own_move`, a move
+    of your own lies in the window; `at`, {the holder that acquired them: {the holder that
+    has them: units}} of those in an account of the files; `sent`, {a row that sent units
+    outside: every unit it sent that is still there, the older ones too}."""
+    held: Dict[Any, float]
+    outside: Dict[Tuple[RowId, _Holder], float]
+    own_move: bool
+    at: Dict[_Holder, Dict[_Holder, float]]
+    sent: Dict[RowId, float]
+
+
+def _own_move_held(loss_date: datetime, end_window_date: str, rows: List[_WalkRow],
                    triggers: List[TaxTransaction], call_ids: Set[RowId],
                    gone_by_end: Callable[[TaxTransaction], bool],
                    units: Callable[[TaxTransaction, float], float], *, pas: _SLPass,
-                   run: _CanadaRun) -> Optional[Dict[Any, float]]:
+                   run: _CanadaRun, outside: bool = True
+                   ) -> Optional[_Followed]:
     """Per holder of the triggers (the account that ACQUIRED them), the
-    units it acquired in a loss's window that one of the holders still
-    holds at its end, when a move of your own between two of the
-    accounts (balance-only TRANSFER rows of type `own_account_move`,
-    lib/pipeline) lies in the window; else None (the caller's
-    min(acquired, held) per holder stands — the same figure without
-    such a move).
+    units it acquired in a loss's window that are still held at its end,
+    when a move of your own between two of the accounts (balance-only
+    TRANSFER rows of type `own_account_move`, lib/pipeline) or an
+    unmatched transfer out of a registered account (`_custody_out`) lies in
+    the window; else None (the caller's min(acquired, held) per holder
+    stands — the same figure without such a move). `_Followed` has the
+    figures it gives.
 
     The class's balance rows dated by day 30 are walked in date order,
     each holder's units in parts: older ones, and the ones acquired in
     the window (`triggers`, their opening units) by the holder that
     acquired them. A sale or a move out takes the older units first
-    (FIFO); a move in takes the parts its out legs moved (the other
-    account's leg of the same units, the closest date; else what is left
-    of the other accounts' legs, pro rata over each out leg's parts) —
-    so a replacement bought in one registered account and moved to
+    (FIFO); a move in takes the parts its out legs moved (`_link_legs`:
+    the other account's leg of the same units, the closest date; else what
+    is left of the other accounts' legs, pro rata over each out leg's
+    parts) — so a replacement bought in one registered account and moved to
     another is still held (backlog TJ-0654, TJ-1102), and older units
-    moved in back nothing. `rows`: (row, units) pairs in the loss's units
-    (`_sl_identical_units`); `units(t, q)`: q of trigger t in those
-    units; the holder and the opening quantity are the pass's
+    moved in back nothing. A move whose arrival is dated after the window
+    is in transit at its end: that leg is walked then, so its units are held
+    by the account they go to (backlog TJ-6491). What an
+    unmatched transfer out sent, and no arrival takes, is held outside the
+    files (CA-SL-16; `outside` False: it left like a sale,
+    as the other reading of a call has it, engine/ca/call_reading). Those two
+    only where the rows tell where the shares are (`_rows_tell_all`).
+    `rows`: (row, units) pairs in the
+    loss's units (`_sl_identical_units`); `units(t, q)`: q of trigger t in
+    those units; the holder and the opening quantity are the pass's
     (`_sl_holder`, `_sl_opening_qty`), the booking date the run's."""
-    def _sd(t: TaxTransaction) -> str:
-        return run.get_sort_date(t)
-
-    def _own(t: TaxTransaction) -> bool:
-        return (t.action == 'TRANSFER'
-                and getattr(t, 'type', '') == OWN_MOVE_TYPE)
-
-    def _leg(t: TaxTransaction) -> bool:
-        # A leg of a move of your own: between two registered accounts,
-        # or a taxable lot move (LOT_MOVE_TYPE, one holder: its parts
-        # come back as they left).
-        return _own(t) or (t.action == 'TRANSFER'
-                           and getattr(t, 'type', '') == LOT_MOVE_TYPE)
-
+    _sd = run.get_sort_date
     start = (loss_date - timedelta(days=30)).strftime('%Y-%m-%d')
-    if not any(_own(t) and start <= _sd(t) <= end_window_date
-               for t, _q in rows):
+    sends = {id(t) for t, _q in rows if outside and _custody_out(t)}
+    here = [t for t, _q in rows
+            if (_own_leg(t) or id(t) in sends) and start <= _sd(t) <= end_window_date]
+    own_move = any(map(_own_leg, here))
+    if not here:
         return None
     trig = {t.id: units(t, _sl_opening_qty(pas, t)) for t in triggers
             if t.id not in call_ids}
-    walk = sorted(((t, q) for t, q in rows
-                   if _sd(t) <= end_window_date and not gone_by_end(t)),
+    walk = sorted(((t, q) for t, q in rows if _sd(t) <= end_window_date and not gone_by_end(t)),
                   key=lambda p: _sd(p[0]))
+    later: List[_WalkRow] = []
+    placed = _sends_after_what_came(walk, sends, _sd)
+    span = timedelta(days=30 + _TRANSFER_SEGMENT_MAX_SPAN_DAYS)
+    if _rows_tell_all(placed, rows, run, *((loss_date + n * span).strftime('%Y-%m-%d') for n in (-1, 1))):
+        walk = placed
+        later = [(t, q) for t, q in rows if _sd(t) > end_window_date and _own_leg(t)]
+    elif own_move:
+        sends = set()
+    else:
+        return None
+    links, transit, unsure = _link_legs(walk, later, sends, _sd)
     old: Dict[_Holder, float] = {}
     # holder -> {the holder that acquired them: units acquired in the
     # window}
     new: Dict[_Holder, Dict[_Holder, float]] = {}
-    # The legs paired before the walk: the same units first, the closest
-    # date; then what is left, in parts (a move that posts in parts, or
-    # gathers two senders' units in one leg: the pipeline nets a whole
-    # segment that sums to zero, backlog TJ-1102), as close as one
-    # segment's legs can be.
-    legs = [t for t, _q in walk if _leg(t)]
-    left = {id(t): abs(q) for t, q in walk if _leg(t)}
-    links: Dict[int, List[Tuple[TaxTransaction, float]]] = {}
-
-    def _gap(x: TaxTransaction, y: TaxTransaction) -> int:
-        return abs((datetime.strptime(_sd(x), '%Y-%m-%d')
-                    - datetime.strptime(_sd(y), '%Y-%m-%d')).days)
-
-    def _pairs(same: bool) -> List[Tuple[TaxTransaction, TaxTransaction]]:
-        found = []
-        for n, o in enumerate(legs):
-            for m, i in enumerate(legs):
-                if (o.quantity < 0 < i.quantity and o.account != i.account
-                        and getattr(o, 'type', '') == getattr(i, 'type', '')
-                        and (not same or abs(left[id(o)] - left[id(i)])
-                             <= 1e-9 * max(1.0, left[id(o)]))
-                        and (same or _gap(o, i)
-                             <= _TRANSFER_SEGMENT_MAX_SPAN_DAYS)):
-                    found.append((_gap(o, i), n, m, o, i))
-        return [(o, i) for *_rank, o, i in sorted(found, key=lambda e: e[:3])]
-
-    o: Any      # a leg in the pairing, a holder in the walk below
-    for same in (True, False):
-        for o, i in _pairs(same):
-            n = min(left[id(o)], left[id(i)])
-            if n > 1e-9:
-                left[id(o)] -= n
-                left[id(i)] -= n
-                links.setdefault(id(o), []).append((i, n))
-                links.setdefault(id(i), []).append((o, n))
     landed: Set[int] = set()
     sent: Dict[Tuple[int, int], Dict[_Holder, float]] = {}
+    # What went outside the files: [the row, its units, those bought in the window].
+    away: List[Tuple[RowId, float, Dict[_Holder, float]]] = []
 
     def _add(h: _Holder, parts: Dict[_Holder, float]) -> None:
         mine = new.setdefault(h, {})
@@ -167,7 +351,7 @@ def _own_move_held(loss_date: datetime, end_window_date: str, rows: List[Tuple[T
             mine[o] = mine.get(o, 0.0) + n
             old[h] = old.get(h, 0.0) - n
 
-    for t, q in walk:
+    for t, q in (*walk, *transit):
         h = _sl_holder(run, t)
         if t.id in trig:
             n = min(max(0.0, trig[t.id]), max(0.0, q))
@@ -176,10 +360,9 @@ def _own_move_held(loss_date: datetime, end_window_date: str, rows: List[Tuple[T
             continue
         if q >= 0:
             old[h] = old.get(h, 0.0) + q
-            if _leg(t):
-                landed.add(id(t))
-                for o, _n in links.get(id(t), ()):
-                    _add(h, sent.pop((id(o), id(t)), {}))
+            landed.add(id(t))
+            for leg, _n in links.get(id(t), ()):
+                _add(h, sent.pop((id(leg), id(t)), {}))
             continue
         take = -q
         rest = take - min(take, max(0.0, old.get(h, 0.0)))
@@ -193,14 +376,19 @@ def _own_move_held(loss_date: datetime, end_window_date: str, rows: List[Tuple[T
                 moved[o] = n
                 rest -= n
         old[h] = old.get(h, 0.0) - (take - sum(moved.values()))
-        if _leg(t):
-            for i, n in links.get(id(t), ()):
-                share = {o: x * n / take for o, x in moved.items()}
-                if id(i) in landed:
-                    _add(_sl_holder(run, i), share)
-                else:
-                    sent[(id(t), id(i))] = share
+        linked = unsure.get(id(t), 0.0)
+        for i, n in links.get(id(t), ()):
+            linked += n
+            share = {o: x * n / take for o, x in moved.items()}
+            if id(i) in landed:
+                _add(_sl_holder(run, i), share)
+            else:
+                sent[(id(t), id(i))] = share
+        if id(t) in sends and take - linked > _DUST:
+            away.append((t.id, take - linked,
+                         {o: x * (take - linked) / take for o, x in moved.items()}))
     out: Dict[Any, float] = {}
+    at: Dict[_Holder, Dict[_Holder, float]] = {}
     for h, parts in new.items():
         total = sum(max(0.0, n) for n in parts.values())
         # A holder short of its older units holds less than its parts.
@@ -208,9 +396,15 @@ def _own_move_held(loss_date: datetime, end_window_date: str, rows: List[Tuple[T
         for o, n in parts.items():
             if total > 0.0 and n > 0.0:
                 out[o] = out.get(o, 0.0) + n * keep / total
+                at.setdefault(o, {})[h] = n * keep / total
+    for _id, _units, parts in away:
+        for o, n in parts.items():
+            out[o] = out.get(o, 0.0) + n
     for t in triggers:
         out.setdefault(_sl_holder(run, t), 0.0)
-    return out
+    return _Followed(out, {(i, o): n for i, _units, parts in away
+                           for o, n in parts.items() if n > _DUST}, own_move,
+                     at, {i: n for i, n, _parts in away})
 
 
 class _ClassBalances:

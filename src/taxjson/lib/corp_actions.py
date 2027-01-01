@@ -49,7 +49,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
 from pathlib import Path
-from typing import Mapping, Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Mapping, Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 from taxjson.lib.privacy import mask_id
 from taxjson.lib.ib_listing import (_IB_CURRENCY_TAGS, _ib_currency_ext,
                                     _ib_listing_ext)
@@ -170,6 +170,29 @@ class CorporateAction:
     # downloads: the same hash, another file and line), `cil_row_key`
     # among them: a .tt line may carry any (warn_unsold_spinoff_cil).
     cil_row_copies: Tuple[str, ...] = ()
+    # The cash in lieu by currency ("15.00 CAD and 10.00 USD") when the
+    # rows leave it paid in two: one sale cannot hold it, so no row of the
+    # event sells it (`fraction_in_lieu` 0) and it is said (`cil_standing`;
+    # TJ-6429, TJ-6430). NOT part of the event id.
+    cil_mixed: str = ''
+    # Broker accounts (masked) whose cash in lieu was all taken back, in a
+    # merger's event added from several (`_copies_added`): the ratio's
+    # fraction holds theirs too, sold for the others' cash (`_say_taken_back`).
+    cil_taken_back: str = ''
+    # Whether the export states a merger's ratio. False (RBC wording with
+    # no "NEW = OLD" phrase): `ratio_new` and `ratio_old` are 1 and 1 for
+    # the event id alone, and the fraction paid in cash is the one the
+    # cash-in-lieu rows state (`fraction_in_lieu`) or the election's
+    # `new_per_old` (`_merger_fraction`; TJ-6483). NOT part of the event id.
+    ratio_stated: bool = True
+    # The broker accounts whose holdings the event adds up
+    # (`combine_broker_copies`): each is paid cash for less than one share.
+    holdings: int = 1
+    # The export's rows of a share exchange, each what it moves and its row
+    # key in each export that holds it: the stage leaves them UNBOOKED where
+    # it must not book the event (lib/exchanges_by_hand, TJ-6644). NOT part
+    # of the event id.
+    exchange_rows: Tuple[Tuple[str, Tuple[str, ...]], ...] = ()
 
     def __post_init__(self):
         # The emitters date a second leg one second AFTER the event
@@ -197,6 +220,15 @@ class CorporateAction:
                     f"{self.source_symbol} -> {self.target_symbol} — "
                     f"taxjson cannot book it; record it by hand in a .tt "
                     f"file, then elect `ignore`")
+        if not self.ratio_stated:
+            # (The head as `_SUMMARY_RE` reads it.)
+            return (
+                f"{self.date} {self.action_type}: "
+                f"{self.source_symbol} → {self.target_symbol} "
+                f"({self.ratio_new}-for-{self.old_count} assumed: the export "
+                f"states no ratio; {self.qty_received:g} new for "
+                f"{self.qty_disposed:g} old, "
+                f"FMV {M.shown(self.fmv, 2):.2f} {self.currency})")
         return (
             f"{self.date} {self.action_type}: "
             f"{self.source_symbol} → {self.target_symbol} "
@@ -1587,12 +1619,12 @@ def parse_questrade_corporate_actions(
     from taxjson.lib.brokerages.questrade import (_QT_ON_SHS_RE,
                                                   _INTERNAL_CODE_RE,
                                                   QuestradeBrokerage,
+                                                  _read_qt_rows,
                                                   qt_ca_leg, qt_chain_groups,
                                                   qt_chain_parent,
                                                   qt_chain_target, qt_cil_row,
                                                   qt_parents,
                                                   qt_traded_listings)
-    import io
     # The parser's own symbol shape (market suffix; a dotted class share
     # or warrant keeps its dot, a Venture .VN is the canonical .TO line)
     # — the corp rows must land on the pools the trades are booked under
@@ -1607,19 +1639,14 @@ def parse_questrade_corporate_actions(
     where_read: Dict[int, Tuple[str, int]] = {}
 
     def _read(path: Path) -> List[Dict[str, str]]:
-        # Decoded and header-normalized exactly like the parser: a
-        # padded header (', ' between cells) or a UTF-16 export used to
-        # read as no rows here while the parser accepted it — the
-        # spin-off's election was silently never asked (audit S020-02).
-        raw = Path(path).read_bytes()
-        text = (raw.decode('utf-16') if raw[:2] in (b'\xff\xfe', b'\xfe\xff')
-                else raw.decode('utf-8-sig'))
-        reader = csv.DictReader(io.StringIO(text, newline=''))
-        reader.fieldnames = [h.strip() if h else h
-                             for h in (reader.fieldnames or [])]
-        rows = list(reader)
-        where_read.update({id(r): (str(path), n) for n, r in enumerate(rows, 2)})
-        return rows
+        # The parser's own reader: a padded header, a UTF-16 export, a second
+        # download pasted in with its columns in another order (`_read_qt_rows`).
+        # Read by one of its own, this stage saw no row of a file the parser
+        # took (audit S020-02), or a part's trades through the first header,
+        # so a spin-off's child was booked beside them (backlog TJ-6470).
+        numbered = _read_qt_rows(Path(path))
+        where_read.update({id(r): (str(path), n) for n, r in numbered})
+        return [r for _n, r in numbered]
     all_rows = _read(csv_path)
     # The parent is usually bought in an EARLIER export (last year's)
     # than the one holding the DIS row: its ticker is looked up in every
@@ -1653,8 +1680,7 @@ def parse_questrade_corporate_actions(
     # was one of them, and read here as none: TJ-5901).
     own_ids = {_qt_row_ident(r) for r in all_rows}
     dis_rows, places = _qt_union([all_rows] + others, qt_ca_leg, where_read)
-    # The same union of the CIL rows: a spin-off's cash in lieu of the
-    # fraction, which the s.86.1 rollover books as its sale (CA-CORP-05).
+    # The same union of the CIL rows: cash for a fraction (CA-CORP-05).
     cil_rows = [r for r, _i in _qt_union([all_rows] + others, qt_cil_row)[0]]
     cil_used: set = set()
 
@@ -1844,8 +1870,8 @@ def parse_questrade_corporate_actions(
                 break
 
         currency = rows[0]['currency']
-        cil_cash, cil_frac, cil_cur, cil_date, cil_parts = _qt_spinoff_cil(
-            rows, cil_rows, cil_used)
+        (cil_cash, cil_frac, cil_cur, cil_date, cil_parts,
+         mixed) = _qt_spinoff_cil(rows, cil_rows, cil_used)
         from taxjson.lib.brokerages.base import income_facts_from_description
 
         events.append(CorporateAction(
@@ -1871,7 +1897,7 @@ def parse_questrade_corporate_actions(
             cash_in_lieu_currency=cil_cur,
             fraction_in_lieu=cil_frac,
             cash_in_lieu_date=cil_date, cash_in_lieu_parts=cil_parts,
-            cil_broker_booked=cil_cash > 0,
+            cil_broker_booked=cil_cash > 0, cil_mixed=mixed,
             # Who is entitled: the parent lots held before it (a US
             # §355 allocation, TJ-0951).
             record_date=next((d for d in (
@@ -1886,6 +1912,74 @@ def parse_questrade_corporate_actions(
         # inference says); the rows book under the resolved listing.
         events[-1].target_symbol = symbol
 
+    return events + _qt_exchange_events(Path(csv_path), all_rows, context_files, account,
+                                        symbol_codes, (cil_rows, cil_used), booked)
+
+
+def _qt_exchange_events(csv_path: Path, own_rows: List[Dict[str, str]],
+                        context_files: Optional[List[Path]], account: str,
+                        symbol_codes: Optional[Path],
+                        cil: Tuple[List[Dict[str, str]], set],
+                        booked: Optional[Set[Tuple[str, str]]] = None
+                        ) -> List[CorporateAction]:
+    """The share exchanges of a Questrade export (`MGR` rows, backlog
+    TJ-6644), as the parse planned them over the account's exports
+    (lib/questrade_exchanges): the merger event RBC's rows give, once, from the
+    export that holds the removal. The cash in lieu of its fraction (`cil`: the
+    CIL rows and those a spin-off used) joins it when the fraction the row
+    states is the one the ratio leaves: the parser books that row as a pair of
+    its own, and the election's sale takes its place. An exchange a .tt line
+    books by a row key (`booked`) is no event (`booked_by_key`)."""
+    if not any((r.get('Action') or '').strip().upper() == 'MGR' for r in own_rows):
+        return []
+    from taxjson.lib.brokerages.questrade import qt_exchange_plan, qt_row_keys
+    from taxjson.lib.questrade_exchanges import booked_by_key
+    events = []
+    keys = qt_row_keys(context_files or [csv_path])
+    for ex in qt_exchange_plan(context_files or [csv_path], symbol_codes).exchanges:
+        out, into = ex.out.first, ex.into.first
+        if next(iter(out.places)) != str(csv_path.resolve()):
+            continue
+        rows = tuple((f"{r.day} action 'MGR' moves {r.qty:g} {r.listing}",
+                      tuple(keys[at] for at in r.places.items())) for r in ex.rows)
+        if booked_by_key(rows, booked):
+            continue
+        q_out, q_in = ex.out.qty, ex.into.qty
+        names = f"the exchange of {out.listing} for {into.listing} on {out.day}"
+        lots = max(len(ex.out.rows), len(ex.into.rows))
+        chain = [{'symbol': into.symbol, 'account': into.account, 'date': out.day}]
+        cash, frac, cur, paid, parts, mixed = _qt_spinoff_cil(chain, *cil, dry=True)
+        left = q_out * ex.ratio[0] / ex.ratio[1] - q_in if ex.ratio else frac
+        # (each row states its fraction cut to a few places)
+        if cash and (mixed or abs(left - frac) > 0.011 * lots or frac >= lots):
+            emit_line(f"note: Questrade: {names}: the cash in lieu of {frac:g} {into.listing} "
+                      f"is left as the parser books it (a fraction bought at 0 and sold): it "
+                      + ("is in two currencies." if mixed else
+                         f"is not the {left:.4g} the ratio leaves."))
+            cash = 0.0
+        if cash:
+            _qt_spinoff_cil(chain, *cil)
+        if not ex.ratio:
+            emit_line(f"note: Questrade: {names}: its rows do not settle the ratio; the shares "
+                      f"are read as they moved, {q_in:g} new for {q_out:g} old.")
+        if ex.held < q_out - 1e-6:
+            emit_line(f"note: Questrade: {names} takes {q_out:g} {out.listing}, and the exports' "
+                      f"rows before it hold {ex.held:g}: the rest is in an older export or an "
+                      f"opening balance.")
+        events.append(CorporateAction(
+            date=out.day, time='09:30:00', action_type='merger',
+            source_symbol=out.listing, source_isin=out.listing,
+            target_symbol=into.listing, target_isin=into.listing,
+            ratio_new=ex.ratio[0] if ex.ratio else 1.0,
+            ratio_old=ex.ratio[1] if ex.ratio else 1.0, ratio_stated=bool(ex.ratio),
+            qty_disposed=q_out, qty_received=q_in, fmv=0.0,
+            currency=out.currency, target_currency=into.currency, account=account,
+            cash_in_lieu=cash, cash_in_lieu_currency=cur if cash else '',
+            fraction_in_lieu=frac if cash else 0.0, cash_in_lieu_date=paid if cash else '',
+            cash_in_lieu_parts=parts if cash else [], cil_broker_booked=cash > 0,
+            holdings=lots, raw_descriptions=[r.words for r in ex.rows],
+            # (units the rows state: a part of a share in them was delivered)
+            fractional_delivery=True, broker_account=out.account, exchange_rows=rows))
     return events
 
 
@@ -1923,9 +2017,10 @@ def _qt_paid_on_all_accounts(rows: List[dict]) -> float:
 
 def _qt_row_ident(row) -> tuple:
     """A Questrade export row's cells as one value: the same row in two
-    exports (an overlapping re-download) is one row."""
+    exports (an overlapping re-download) is one row. A column with no name
+    (a trailing comma a spreadsheet adds) is no part of it."""
     return tuple(sorted((k, (v or '').strip()) for k, v in row.items()
-                        if k is not None and isinstance(v, str)))
+                        if k and isinstance(v, str)))
 
 
 def _qt_union(exports: List[List[Dict[str, str]]],
@@ -2115,12 +2210,13 @@ def _qt_split_chain(rows: List[dict], cil_rows=(),
         return [rows]
     rest = [r for rs in groups.values() if rs not in live for r in rs]
     if rest:
-        cash, _frac, cur, day, _parts = _qt_spinoff_cil(
+        cash, _frac, cur, day, _parts, mixed = _qt_spinoff_cil(
             rest, cil_rows, set(), dry=True)
         if cash:
             left = ', '.join(sorted({r['symbol'] for r in rest}))
             emit_line(f"warning: ATTENTION: Questrade cash in lieu of "
-                      f"{M.shown(cash, 2):.2f} {cur} on {day} under {left}: the "
+                      f"{mixed or f'{M.shown(cash, 2):.2f} {cur}'} on {day} "
+                      f"under {left}: the "
                       f"distribution chain on "
                       f"{min(r['date'] for r in rows)} reversed that "
                       f"symbol's units and books the other securities of "
@@ -2129,22 +2225,36 @@ def _qt_split_chain(rows: List[dict], cil_rows=(),
     return live
 
 
+def _say_mixed_qt_cil(symbol: str, day: str, mixed: str) -> None:
+    """The line of a Questrade spin-off's cash in lieu paid in two currencies
+    (`mixed`: the amounts; '' for one, nothing said)."""
+    if mixed:
+        emit_line(f"warning: ATTENTION: Questrade cash in lieu of the "
+                  f"{symbol} spin-off of {day} is paid in two currencies "
+                  f"({mixed}), which one sale cannot hold: the broker's own "
+                  f"rows book it, the fraction at $0 cost, and the spin-off's "
+                  f"election leaves it out. If one of the payments was taken "
+                  f"back, add the export that holds the reversal.")
+
+
 def _qt_spinoff_cil(chain: List[dict], cil_rows: List[Dict[str, str]],
                     used: set, dry: bool = False
-                    ) -> Tuple[float, float, str, str, list]:
-    """(cash, fraction, currency, date, parts) of the Questrade CIL rows
+                    ) -> Tuple[float, float, str, str, list, str]:
+    """(cash, fraction, currency, date, parts, mixed) of the Questrade CIL rows
     paying a spin-off chain's fraction ("CASH IN LIEU OF .5"): the chain's
     symbol, its broker account, paid from 3 days before to 45 days after
     the distribution (the RBC pairing's window). SIGNED: a reversal
     (negative Net Amount) cancels its posting, as in the parser. (0, 0,
-    '', '', []) when none. Each row pays one chain (`used`; untouched
+    '', '', [], '') when none. Each row pays one chain (`used`; untouched
     when `dry`). The date is the first day a payment that stands was
     made and `parts` the payments by day when they were made on more
     than one (`cash_in_lieu_parts`; the earliest row's date dated all of
     the cash, TJ-5057); with a reversal that cancels no payment, the
     earliest payment row's date and no parts, as before. A payment made
     again after a reversal keeps the reversed payment's day
-    (`cil_paid_days`)."""
+    (`cil_paid_days`). The cash is of one currency (`cil_standing`): when
+    the rows leave it paid in two, `mixed` gives the amounts, and the
+    fraction is 0, so no sale of the event takes the broker's own."""
     from types import SimpleNamespace
     from taxjson.lib.brokerages.base import desc_number, parse_strict_number
     from taxjson.lib.brokerages.questrade import _CIL_RE as _QT_CIL_RE
@@ -2155,8 +2265,7 @@ def _qt_spinoff_cil(chain: List[dict], cil_rows: List[Dict[str, str]],
     syms = {_bare(r['symbol']) for r in chain if r['symbol']}
     accts = {r['account'] for r in chain if r['account']}
     start = min(r['date'] for r in chain)
-    cash = frac = 0.0
-    cur, dates, took, posted = '', [], [], []
+    took, posted = [], []
     for row in cil_rows:
         if id(row) in used or _bare(row.get('Symbol')) not in syms:
             continue
@@ -2176,26 +2285,36 @@ def _qt_spinoff_cil(chain: List[dict], cil_rows: List[Dict[str, str]],
                                   where=where, allow_blank=True, blank=0.0)
         if f <= 0 or abs(net) < 0.005:
             continue
-        sign = 1.0 if net > 0 else -1.0
-        cash += net
-        frac += sign * f
-        cur = cur or (row.get('Currency') or '').strip().upper()
-        if net > 0:
-            dates.append(day)
-        posted.append(SimpleNamespace(value=net, date=day, frac=f,
-                                      account=acct))
+        posted.append(SimpleNamespace(
+            value=net, date=day, frac=f, account=acct,
+            currency=(row.get('Currency') or '').strip().upper()))
         took.append(id(row))
+    standing, mixed = cil_standing(posted)
+    dates = [c.date for c in posted if c.value > 0]
+    if mixed:
+        first = next((c.currency for c in posted if c.value > 0), '')
+        cash = sum(c.value for c in posted
+                   if c.currency == first and c.value > 0)
+        if not cash:
+            return 0.0, 0.0, '', '', [], ''
+        if not dry:
+            used.update(took)
+            _say_mixed_qt_cil(chain[0]['symbol'], start, mixed)
+        return cash, 0.0, first, min(dates), [], mixed
+    cash = sum(c.value for c in standing)
+    frac = sum(c.frac if c.value > 0 else -c.frac for c in standing)
+    cur = next((c.currency for c in standing if c.currency), '')
     if cash < 0.005 or frac <= 1e-9:
-        return 0.0, 0.0, '', '', []
+        return 0.0, 0.0, '', '', [], ''
     if not dry:
         used.update(took)
     paid = cil_paid_days(
         posted, lambda c: c.frac,
         None if dry else lambda text: emit_line(f"note: Questrade: {text}."))
     if not paid:
-        return cash, frac, cur, min(dates), []
+        return cash, frac, cur, min(dates), [], ''
     return (cash, frac, cur, min(day for day, _c in paid),
-            dated_cil_parts((day, c.frac, c.value) for day, c in paid))
+            dated_cil_parts((day, c.frac, c.value) for day, c in paid), '')
 
 
 parse_questrade_corporate_actions.accepts_context = True
@@ -2889,6 +3008,38 @@ def _rbc_cil_row_fraction(c) -> float:
     return q if 0 < q < 1 else 0.0
 
 
+def _same_currency(a, b) -> bool:
+    """Two cash-in-lieu rows in one currency (one that states none may be
+    of either)."""
+    x, y = getattr(a, 'currency', ''), getattr(b, 'currency', '')
+    return not x or not y or x.upper() == y.upper()
+
+
+def cil_standing(cils: List[Any]) -> Tuple[List[Any], str]:
+    """(the rows whose cash an event is paid, the amounts by currency when
+    it cannot be one sale) of its cash-in-lieu rows (`.value`,
+    `.currency`), a broker's reversal a negative value. Cash of two
+    currencies is never added together: a payment in CAD taken back and
+    made again in USD is the USD (its currency was the first row's, so
+    10 USD was booked as 10 CAD; TJ-6429, TJ-6430). The rows are those of
+    the one currency that does not net to nothing; every row where all do.
+    Where two do not, no one currency pays the event: all the rows, and
+    "15.00 CAD and 10.00 USD"."""
+    by: Dict[str, List[Any]] = {}
+    for c in cils:
+        by.setdefault((getattr(c, 'currency', '') or '').upper(),
+                      []).append(c)
+    if len([cur for cur in by if cur]) < 2:
+        return list(cils), ''
+    nets = {cur: sum(c.value for c in rows) for cur, rows in by.items()}
+    live = [cur for cur, net in nets.items() if abs(net) >= 0.005]
+    if len(live) > 1:
+        return list(cils), ' and '.join(
+            f"{M.shown(nets[cur], 2):,.2f} {cur or '(no currency)'}"
+            for cur in live)
+    return (by[live[0]] if live else list(cils)), ''
+
+
 def _rbc_cil_payments(cils: List[Any]) -> Tuple[List[Any], List[Any]]:
     """(the payments that stand, the reversals that cancel none) of an
     event's RBC cash-in-lieu rows: a reversal (a negative value) cancels
@@ -2915,9 +3066,9 @@ def cil_paid_days(cils: List[Any], frac: Optional[Callable[[Any], float]] = None
                   ) -> Optional[List[Tuple[str, Any]]]:
     """[(the day it counts as paid, the payment)] for the payments of an
     event's cash-in-lieu rows (`.value`, `.date`; `.account` when the
-    rows are of more than one broker account) that stand, in posting
-    order; None when a reversal cancels no payment of its amount (the
-    cash cannot be put on its days).
+    rows are of more than one broker account; `.currency`) that stand, in
+    posting order; None when a reversal cancels no payment of its amount
+    and currency (the cash cannot be put on its days).
 
     A reversal and the payment made again correct the AMOUNT, not the
     day (owner, 2026-11-23): the payment that replaces a reversed one
@@ -2951,7 +3102,8 @@ def cil_paid_days(cils: List[Any], frac: Optional[Callable[[Any], float]] = None
                     key=lambda c: getattr(c, 'date', '')):
         day, acct = getattr(c, 'date', ''), getattr(c, 'account', '')
         mine = [e for e in pays if getattr(e[1], 'account', '') == acct]
-        same = [e for e in mine if abs(e[1].value + c.value) < 0.005]
+        same = [e for e in mine if abs(e[1].value + c.value) < 0.005
+                and _same_currency(e[1], c)]
         if not same:
             return None
         before = [e for e in same if e[1].date < day]
@@ -3094,6 +3246,8 @@ def hint_value_problem(key: str, value: Any) -> Optional[str]:
     if f < 0:
         return (f"{key}={value!r} is negative — every election hint is "
                 f"an amount (enter it as a positive figure)")
+    if key == RATIO_HINT and f == 0:
+        return f"{key}={value!r} is no ratio (new shares per old share)"
     return None
 
 
@@ -3141,6 +3295,23 @@ def _summary_identifies(summary: str, ev: "CorporateAction",
     root = CorporateAction._sym_root
     return (root(src), root(tgt)) == (root(ev.source_symbol),
                                       root(ev.target_symbol))
+
+
+def _summary_of_class(summary: str, ev: "CorporateAction") -> bool:
+    """Whether a saved election's `summary` describes `ev` with a symbol of
+    it spelled as a class (`SAMP.R.US` for SAMPR.US): what a ticker.map
+    DISTINCT line made of a spelling ending in lower case
+    (lib/symbol_case `class_spelling`)."""
+    m = _SUMMARY_RE.match((summary or '').strip())
+    if not m or not _summary_identifies(summary, ev):
+        return False
+
+    def as_class(said: str, sym: str) -> bool:
+        root = sym.partition('.')[0]
+        return any(said == f"{sym[:i]}.{sym[i:]}" for i in range(1, len(root)))
+    pairs = ((m[3], ev.source_symbol), (m[4], ev.target_symbol))
+    return (any(as_class(a, b) for a, b in pairs)
+            and all(a == b or as_class(a, b) for a, b in pairs))
 
 
 def manifest_lock_path(path: Path) -> Path:
@@ -3523,8 +3694,9 @@ class Manifest:
         record under the event's id, saved for another spelling of its
         symbol (its `read_event_id` not the event's: an export once spelled
         it in upper case), and one saved for the spelling the event is read
-        in (`read_event_id` the event's) under an id no event of this run
-        has. Removing one security's exports and its ticker.map DISTINCT
+        in (`read_event_id` the event's; an entry saved before elections kept
+        that id, by the class spelling its summary names, TJ-6293) under an
+        id no event of this run has. Removing one security's exports and its ticker.map DISTINCT
         lines folds the other's spelling into the first's id: its merger
         was booked under the removed security's election, its own unused,
         with no note (backlog TJ-4622). Each such event is added to
@@ -3537,7 +3709,8 @@ class Manifest:
                 continue
             own = [(eid, r) for eid, r in sorted(self.records.items())
                    if eid not in current
-                   and r.read_event_id == ev.read_event_id]
+                   and (r.read_event_id == ev.read_event_id
+                        or (not r.read_event_id and _summary_of_class(r.summary, ev)))]
             other = [(eid, r) for eid, r in own
                      if (r.election, r.hints or {})
                      != (rec.election, rec.hints or {})]
@@ -3920,7 +4093,7 @@ def _emit_taxable_exchange(event: CorporateAction, hints: dict,
     warning.
     """
     value, value_cur, _src = _consideration(event, hints)
-    cil_amt = float(getattr(event, 'cash_in_lieu', 0.0) or 0.0)
+    cil_amt = float(event.cash_in_lieu or 0.0)
     cil_cur = (event.cash_in_lieu_currency or event.target_currency
                or event.currency)
     src_cur = event.currency
@@ -3982,6 +4155,17 @@ def _emit_taxable_exchange(event: CorporateAction, hints: dict,
         event.qty_received, cost,
     )
     price_acquired = fmv_acquired / whole_qty if whole_qty else 0.0
+    # Cash the brokerage parser books itself (Questrade): the fraction is
+    # received at the cash and sold for it, that sale in place of the
+    # parser's pair (`drop_broker_cil_pairs`), which would take a part of the
+    # new shares' cost at a fraction bought for 0 (TJ-6644). Not with no value
+    # for the shares: the cash would hide it from `zero_value_merger_rows`.
+    sold = event.fraction_in_lieu if event.cil_broker_booked and cil_amt and value > 0 else 0.0
+    if sold:
+        c, c_cur = _in(cil_amt, cil_cur, cost_cur, "the fraction's cost")
+        whole_qty += sold
+        fmv_acquired += c if c_cur == cost_cur else 0.0
+        price_acquired = fmv_acquired / whole_qty
     description = description_base
     if frac_qty > 0:
         description += f"; cash-in-lieu for {frac_qty:.6g} fractional share(s)"
@@ -4005,7 +4189,7 @@ def _emit_taxable_exchange(event: CorporateAction, hints: dict,
     # fraction's value.
     _cash = _corp_cash(*_fraction_cash(event, cil_amt, cil_cur, frac_qty,
                                        cost - fmv_acquired, cost_cur))
-    if _cash:
+    if _cash and not sold:
         rows[0]['corp_cash'] = _cash
     # Emit the target BUY only when at least one whole share was
     # received. A 100%-fractional merger (rare: tiny source holding
@@ -4029,6 +4213,11 @@ def _emit_taxable_exchange(event: CorporateAction, hints: dict,
             'account': event.account,
             'description': description,
         })
+    if sold:
+        rows += _fraction_sales(event, sold, cil_amt, cil_cur, same_day_bump=2,
+                                description=lambda part: (
+                                    f"{description_base}: cash in lieu of {part:.6g} "
+                                    f"fractional share(s)"))
     return rows
 
 
@@ -4041,6 +4230,67 @@ def _canada_merger_taxable(event: CorporateAction, option: str, hints: dict) -> 
             f"(taxable disposition; gain reported — no s. 85.1 rollover)"
         ),
     )
+
+
+# The hint of a merger's ratio, asked where the export's cannot size the
+# fraction paid in cash (`merger_ratio_needed`; TJ-6483).
+RATIO_HINT = 'new_per_old'
+
+
+def _merger_fraction(event: CorporateAction, hints: Optional[dict] = None
+                     ) -> float:
+    """The fraction of a new share a merger's cash in lieu paid for: what
+    the ratio gives over the shares delivered (the election's
+    `new_per_old`, else the export's), or the one the cash-in-lieu rows
+    state where the export states no ratio."""
+    ratio = float((hints or {}).get(RATIO_HINT) or 0.0)
+    if event.cil_broker_booked or not ratio and not event.ratio_stated:
+        # (the sale of cash the parser books too takes that booking's place,
+        # so it is of the same fraction: `drop_broker_cil_pairs`, TJ-6644)
+        return event.fraction_in_lieu or 0.0
+    return event.qty_disposed * (ratio or event.ratio) - event.qty_received
+
+
+def merger_ratio_needed(event: CorporateAction) -> bool:
+    """Whether a merger that carries the cost needs its ratio from the
+    person (`new_per_old`): cash was paid for a fraction the export does
+    not size, or its ratio leaves one share or more undelivered to a
+    holding, which is no fraction. A missing ratio read as 1 for 1 sold 60
+    of 100 new shares for the cash of half a one (TJ-6483)."""
+    if event.action_type != 'merger' or (event.cash_in_lieu or 0) < 0.005:
+        return False
+    frac = _merger_fraction(event)
+    if not event.ratio_stated and frac <= 1e-6:
+        return True
+    return frac >= event.holdings - 1e-9
+
+
+def _refuse_merger_ratio(event: CorporateAction, hints: Optional[dict],
+                         election: str) -> None:
+    """ValueError, naming the line to write, where the election's or the
+    export's ratio does not size the fraction paid in cash."""
+    given = float((hints or {}).get(RATIO_HINT) or 0.0)
+    frac = _merger_fraction(event, hints)
+    if (event.action_type != 'merger' or (event.cash_in_lieu or 0) < 0.005
+            or (1e-6 < frac < event.holdings - 1e-9 if given
+                else not merger_ratio_needed(event))):
+        return
+    got = (f"{event.qty_disposed:g} {event.source_symbol} became "
+           f"{event.qty_received:g} {event.target_symbol} and "
+           f"{M.shown(event.cash_in_lieu, 2):,.2f} "
+           f"{event.cash_in_lieu_currency or ''} in cash for a fraction")
+    if given or event.ratio_stated:
+        ratio = given or event.ratio
+        why = (f"{'its new_per_old of' if given else 'the stated ratio of'} "
+               f"{ratio:.10g} gives {event.qty_disposed * ratio:.10g} new "
+               f"shares, {frac:.6g} more than delivered: not a fraction")
+    else:
+        why = "the export states neither the ratio nor the fraction's size"
+    raise ValueError(
+        f"merger {event.event_id} on {event.date}: {got}, but {why}. Save "
+        f"the ratio of the merger's terms (new shares per old share): tjs "
+        f"elections {event.account} --set {event.event_id}={election} "
+        f"--hint {RATIO_HINT}=<ratio>")
 
 
 def _emit_basis_carryover_rename(event: CorporateAction, hints: dict,
@@ -4067,16 +4317,28 @@ def _emit_basis_carryover_rename(event: CorporateAction, hints: dict,
     lieu proceeds — a small boot gain, with the remaining whole-share
     basis apportioned by the ACB engine. Both legs share the merger date
     so the position nets to the broker's whole-share count.
+
+    The fraction is `_merger_fraction`'s, never the gap a missing or a
+    wrong ratio leaves (`_refuse_merger_ratio`, TJ-6483).
     """
     disposed = event.qty_disposed
-    entitlement = disposed * event.ratio
-    frac = entitlement - event.qty_received
+    given = float((hints or {}).get(RATIO_HINT) or 0.0)
+    frac = _merger_fraction(event, hints)
     cash_in_lieu = event.cash_in_lieu
     settle_frac = cash_in_lieu > 0 and frac > 1e-6
 
     if settle_frac:
         # Keep the fractional so the cash-in-lieu SELL can retire it.
-        split_qty = event.ratio
+        split_qty = (given or event.ratio
+                     if (given or event.ratio_stated) and not event.cil_broker_booked
+                     else (event.qty_received + frac) / disposed)
+        if not given and not event.ratio_stated:
+            emit_line(f"note: merger {event.source_symbol}→"
+                      f"{event.target_symbol} on {event.date}: the export "
+                      f"states no ratio; the {frac:.6g} share(s) its "
+                      f"cash-in-lieu row states are the fraction "
+                      f"({disposed:g} old for {event.qty_received + frac:g} "
+                      f"new).")
     elif disposed:
         # Land on the broker's actual delivered share count (kills dust).
         split_qty = event.qty_received / disposed
@@ -4122,6 +4384,7 @@ def _emit_basis_carryover_rename(event: CorporateAction, hints: dict,
                 'net_amount': cash,
                 'fee': 0.0,
                 'corp_cash': _corp_cash((cash, cil_currency)),
+                **({'type': CIL_TAKEOVER_TYPE} if event.cil_broker_booked else {}),
                 'account': event.account,
                 'description': (
                     f"Merger {event.source_symbol}→{event.target_symbol}: "
@@ -4850,6 +5113,21 @@ def _cil_keys(event: CorporateAction) -> List[str]:
     return [k for k in (key, *getattr(event, 'cil_row_copies', ())) if k]
 
 
+def tt_sales_for(event: CorporateAction, events: List[CorporateAction],
+                 tt_sales: Optional[List[dict]]) -> List[dict]:
+    """`tt_sales` without the lines that name the cash-in-lieu row of
+    another copy of `event` among `events` (two broker accounts' copies kept
+    apart): they book that holding's fraction, not this one's. Read for both,
+    the other's stated fraction was no longer sold (TJ-6430)."""
+    own = _cil_keys(event)
+    others = [k for o in events
+              if o is not event and o.event_id == event.event_id
+              for k in _cil_keys(o)]
+    return [r for r in tt_sales or ()
+            if any(_same_row(r.get('row'), k) for k in own)
+            or not any(_same_row(r.get('row'), k) for k in others)]
+
+
 def _tt_key_line(event: CorporateAction,
                  tt_sales: List[dict]) -> Optional[dict]:
     """The .tt line of the account that carries a key of the spin-off's
@@ -4888,28 +5166,17 @@ def warn_unsold_spinoff_cil(event: CorporateAction, election_key: str,
     key = str(getattr(event, 'cil_row_key', '') or '')
     sold = _tt_fraction_sale(event, tt_sales or [])
     holder = _tt_key_line(event, tt_sales or [])
+    paid = event.cil_mixed or (f"{M.shown(cash, 2):,.2f} "
+                               f"{event.cash_in_lieu_currency or ''}")
     head = (f"spin-off {event.source_symbol}→{event.target_symbol} on "
-            f"{event.date}: the {M.shown(cash, 2):,.2f} "
-            f"{event.cash_in_lieu_currency or ''} cash in lieu is booked by "
+            f"{event.date}: the {paid} cash in lieu is booked by "
             f"hand")
     if holder is not None:
-        # A line carries the row's key: booked by hand as a parse's row
-        # is, whichever line it is and whatever its date, so the run finds
-        # the key (lib/booked_rows `matched_in`, TJ-5663).
-        from taxjson.lib.booked_rows import BOOKED_PREFIX
-        from taxjson.lib.brokerages.base import row_token
-        sale = holder if float(holder.get('quantity') or 0) < 0 else sold
-        what = ("" if sale is None else
-                f": a sale of {-float(sale['quantity']):g} "
-                f"{event.target_symbol} on {sale['date']}"
-                + ("" if sale is holder else f" ({sale['source']})"))
-        emit_line(f"{BOOKED_PREFIX} ({row_token(holder['row'])} at "
-                  f"{holder['source']}): {head}{what}.")
+        _say_cil_by_hand(event, holder, sold, head)
         return
     facts = (f"{event.cash_in_lieu_date or event.date} spin-off "
              f"{event.source_symbol}→{event.target_symbol} (on {event.date}) "
-             f"cash in lieu {M.shown(cash, 2):,.2f} "
-             f"{event.cash_in_lieu_currency or ''} of a fractional share")
+             f"cash in lieu {paid} of a fractional share")
     stale = (_tt_stale_key(event, tt_sales or []) if key else None)
     if stale is not None:
         # The line that books it names another key: the row changed (or
@@ -4929,15 +5196,20 @@ def warn_unsold_spinoff_cil(event: CorporateAction, election_key: str,
     last = _tt_fraction_last_day(event)
     when = (f"dated from the spin-off to {last}" if last
             else "dated on or after the spin-off")
-    if election_key == 'rollover_s_86_1':
-        why = ("the export does not state the fraction's size, so its "
+    if election_key in ('rollover_s_86_1', SHELTERED_DEFAULT):
+        why = (_MIXED_WHY if event.cil_mixed else
+               "the export does not state the fraction's size, so its "
                "cost stays on the whole shares")
         fix = (f"book it in a .tt file {when}: a BUY of the fraction at "
                f"0 and its SELL for the cash")
     else:
-        why = f"the {election_key} election books no sale of it"
-        fix = (f"add the fractional disposition by hand in a .tt file "
-               f"({when}), a SELL line")
+        why = (_MIXED_WHY if event.cil_mixed else
+               f"the {election_key} election books no sale of it")
+        fix = (f"book it in a .tt file {when}: a BUY of the fraction at "
+               f"its value and its SELL for the cash")
+    if election_key == SHELTERED_DEFAULT:
+        emit_line(f"note: {facts}: not booked ({why}). {_SHELTERED_CIL} {fix}.")
+        return
     # The facts first (the day the cash was paid, the spin-off, the
     # cash), then why and what to do; named by its cash-in-lieu row's key
     # when the extractor gives one (TJ-5663).
@@ -4945,6 +5217,94 @@ def warn_unsold_spinoff_cil(event: CorporateAction, election_key: str,
            + (", the SELL line ending with this row= key." if key else "."))
     from taxjson.lib.brokerages.base import UNBOOKED_PREFIX, unbooked_text
     emit_line(unbooked_text(key, msg) if key else f"{UNBOOKED_PREFIX} {msg}")
+
+
+# Why a cash in lieu paid in two currencies is not booked (`cil_mixed`).
+_MIXED_WHY = ("paid in two currencies, which one sale cannot hold: its cost "
+              "stays on the whole shares, unless an export not here holds "
+              "the reversal of one")
+
+
+# A registered account's cash in lieu that no sale holds changes no figure
+# but this one, so it is a note there and the books stay complete.
+_SHELTERED_CIL = ("Nothing in a registered account is taxed: it counts only "
+                  "beside a loss on the same shares in a taxable account "
+                  "within 30 days. For one,")
+
+
+def _say_cil_by_hand(event: CorporateAction, holder: dict,
+                     sold: Optional[dict], head: str) -> None:
+    """The note of a cash in lieu a .tt line (`holder`) books by its row's
+    key: booked by hand as a parse's row is, whichever line it is and
+    whatever its date, so the run finds the key (lib/booked_rows
+    `matched_in`, TJ-5663). `sold`: the line that sells the fraction."""
+    from taxjson.lib.booked_rows import BOOKED_PREFIX
+    from taxjson.lib.brokerages.base import row_token
+    sale = holder if float(holder.get('quantity') or 0) < 0 else sold
+    what = ("" if sale is None else
+            f": a sale of {-float(sale['quantity']):g} "
+            f"{event.target_symbol} on {sale['date']}"
+            + ("" if sale is holder else f" ({sale['source']})"))
+    emit_line(f"{BOOKED_PREFIX} ({row_token(holder['row'])} at "
+              f"{holder['source']}): {head}{what}.")
+
+
+def warn_mixed_merger_cil(event: CorporateAction,
+                          tt_sales: Optional[List[dict]] = None, *,
+                          sheltered: bool = False) -> None:
+    """A merger's cash in lieu paid in two currencies (`cil_mixed`): no row
+    of the election holds it, so it is UNBOOKED, named by its row's key
+    like a spin-off's (`warn_unsold_spinoff_cil`; TJ-6430); a note where a
+    registered account's event was booked without asking (`sheltered`)."""
+    if event.action_type != 'merger' or not event.cil_mixed:
+        return
+    names = f"merger {event.source_symbol}→{event.target_symbol}"
+    holder = _tt_key_line(event, tt_sales or [])
+    if holder is not None:
+        _say_cil_by_hand(event, holder, None, (
+            f"{names} on {event.date}: the {event.cil_mixed} cash in lieu "
+            f"is booked by hand"))
+        return
+    from taxjson.lib.brokerages.base import UNBOOKED_PREFIX, unbooked_text
+    key = event.cil_row_key
+    facts = (f"{event.cash_in_lieu_date or event.date} {names} (on "
+             f"{event.date}) cash in lieu {event.cil_mixed} of a fractional "
+             f"share")
+    fix = ("book it in a .tt file: a BUY of the fraction at 0 and its SELL "
+           "for the cash")
+    if sheltered:
+        emit_line(f"note: {facts}: not booked ({_MIXED_WHY}). "
+                  f"{_SHELTERED_CIL} {fix}.")
+        return
+    msg = (f"{facts}: NOT booked ({_MIXED_WHY}) — {fix}"
+           + (", the SELL line ending with this row= key." if key else "."))
+    emit_line(unbooked_text(key, msg) if key else f"{UNBOOKED_PREFIX} {msg}")
+
+
+def _say_taken_back(event: CorporateAction, election_key: str, hints: dict,
+                    rows: List[dict]) -> None:
+    """The line of a merger that two broker accounts hold, where one's cash in
+    lieu was taken back and the other's stands: the ratio's fraction is both
+    accounts', sold for the cash of one. It may have been paid again in the
+    other account or in an export not here, so the sale is kept and said.
+    With the two cashes in two currencies an older release said it as
+    conflicting splits (TJ-6430)."""
+    sold = sum(-float(r.get('quantity') or 0.0) for r in rows
+               if r.get('action') == 'BUYSELL'
+               and r.get('symbol') == event.target_symbol
+               and float(r.get('quantity') or 0.0) < 0)
+    if (not event.cil_taken_back or election_key not in RATIO_ELECTIONS
+            or not (event.ratio_stated or hints.get(RATIO_HINT))
+            or sold <= 1e-6):
+        return
+    emit_line(f"warning: ATTENTION: merger {event.source_symbol}→"
+              f"{event.target_symbol} on {event.date}: the cash in lieu of "
+              f"broker account {event.cil_taken_back} was taken back, and its "
+              f"fraction is sold for another account's: {sold:.6g} for "
+              f"{M.shown(event.cash_in_lieu, 2):,.2f} "
+              f"{event.cash_in_lieu_currency}. Add the export that pays it "
+              f"again: without one, the sale's cost holds that fraction's "
+              f"too, which belongs to the shares still held.")
 
 
 def _tt_stale_key(event: CorporateAction,
@@ -5030,12 +5390,20 @@ def drop_broker_cil_pairs(txs: List[Any]) -> List[Any]:
                     buys.remove(b)
                     pairs.append((days(g(m, 'date'), day), b, i, -q,
                                   num(txs[i], 'net_amount')))
-        took, f, c = [], 0.0, 0.0
-        for _lag, b, i, q, amt in sorted(pairs):
-            if f + q <= frac + 1e-9 and c + amt <= cash + 0.005:
-                took.append((b, i))
-                f, c = f + q, c + amt
-        what = (f"{g(m, 'symbol')}: the spin-off's sale of the "
+        # The pairs in the sale's currency; every pair where those do not
+        # make it (the parser takes a reversal off the posting of its
+        # number, whatever its currency; TJ-6429).
+        own = [p for p in pairs if (g(txs[p[2]], 'currency') or '').upper()
+               == (g(m, 'currency') or '').upper()]
+        for pool in (own, pairs):
+            took, f, c = [], 0.0, 0.0
+            for _lag, b, i, q, amt in sorted(pool):
+                if f + q <= frac + 1e-9 and c + amt <= cash + 0.005:
+                    took.append((b, i))
+                    f, c = f + q, c + amt
+            if took and abs(f - frac) < 1e-6 and abs(c - cash) < 0.01:
+                break
+        what = (f"{g(m, 'symbol')}: the sale of the "
                 f"{frac:g} fractional share paid {M.shown(cash, 2):,.2f} "
                 f"{g(m, 'currency') or ''} in cash on {g(m, 'date')}")
         if took and abs(f - frac) < 1e-6 and abs(c - cash) < 0.01:
@@ -5286,6 +5654,60 @@ def _spinoff_parent_qty(event: CorporateAction) -> float:
             * old / new)
 
 
+def share_allocated_basis(events: List[CorporateAction], election_key: str,
+                          hints: dict) -> List[dict]:
+    """The hints of each of `events`, one spin-off held in two listings
+    (`combine_broker_copies` keeps a CAD and a USD holding apart, under one
+    id and so one election). The election's amount is the cost moved for the
+    whole spin-off: each listing moves its part by the parent shares held
+    there, the last one the rest, so it is moved once in all, not once per
+    listing (TJ-6478). The parts are said.
+
+    An amount that no part can be taken of is refused: the legacy s.86.1
+    `allocated_acb`, in the currency of an event that has two."""
+    key = ALLOCATED_BASIS_HINT.get(election_key)
+    given = dict(hints or {})
+    if key is None or len(events) < 2:
+        return [given for _ in events]
+    if key not in given and 'allocated_acb' in given:
+        key = 'allocated_acb'
+        if len({(ev.currency or '').upper() for ev in events}) > 1:
+            ev = events[0]
+            raise ValueError(
+                f"election {election_key!r} for event {ev.event_id} moves "
+                f"{M.shown(float(given[key] or 0), 2):,.2f} without saying "
+                f"in which currency, and the shares are held in two: give "
+                f"the CAD cost moved for all of them: tjs elections "
+                f"{ev.account} --set {ev.event_id}={election_key} --hint "
+                f"{ALLOCATED_BASIS_HINT[election_key]}=<amount>")
+    total = float(given.get(key) or 0.0)
+    if total <= 0:
+        return [given for _ in events]
+    held = [ev.parent_qty_all_accounts or _spinoff_parent_qty(ev)
+            for ev in events]
+    unit = events[0].source_symbol
+    if min(held) <= 0:
+        held = [ev.qty_received + (ev.fraction_in_lieu or 0.0)
+                for ev in events]
+        unit = events[0].target_symbol
+    left, out, parts = total, [], []
+    for i, ev in enumerate(events):
+        part = M.units(left if i == len(events) - 1
+                       else total * held[i] / sum(held), 2)
+        left -= part
+        out.append({**given, key: part})
+        parts.append(f"{M.shown(part, 2):,.2f} for {held[i]:g} held in "
+                     f"{ev.currency or '?'}")
+    cur = 'USD' if election_key == 'tax_free_355' else (
+        'CAD' if key == 'allocated_acb_cad' else events[0].currency)
+    emit_line(f"note: spin-off {events[0].source_symbol}→"
+              f"{events[0].target_symbol} on {events[0].date}: the one "
+              f"election's {M.shown(total, 2):,.2f} {cur} is moved once, "
+              f"shared by the {unit} each listing holds: "
+              f"{', '.join(parts)}.")
+    return out
+
+
 def _canada_spinoff_rollover_s_86_1(event: CorporateAction, option: str, hints: dict) -> List[dict]:
     """Canada wrapper: s. 86.1 foreign-spinoff rollover. Only valid for
     an "eligible distribution" under ITA s. 86.1(2) — among other
@@ -5461,6 +5883,17 @@ NAME_CHANGE = RuleSpec(
 # extra input (FMV, allocated ACB, etc). Keys are (election_key,) and
 # values are list of (hint_key, prompt_text). The resolver formats the
 # numeric input and stores it on the manifest record's `hints` dict.
+_RATIO_HINT_SPEC = (
+    RATIO_HINT,
+    "New shares received per old share, from the merger's terms (0.405, "
+    "never the delivered shares divided by the old): the export pays cash "
+    "for a fraction of a new share without the ratio that sizes it, or "
+    "states a ratio that leaves a whole share or more undelivered.",
+    merger_ratio_needed)
+# The elections that carry a merger's cost and sell its fraction: Canada's,
+# the US's.
+RATIO_ELECTIONS = ('rollover_s_85_1_5', 'reorg_368')
+
 HINTS_BY_ELECTION: Dict[str, List[tuple]] = {
     # Each hint is (key, prompt) or (key, prompt, needed(event) -> bool).
     # The optional predicate suppresses the prompt when the event already
@@ -5485,6 +5918,7 @@ HINTS_BY_ELECTION: Dict[str, List[tuple]] = {
          "as an Info.",
          lambda ev: spinoff_broker_value(ev)[0] <= 0),
     ],
+    'rollover_s_85_1_5': [_RATIO_HINT_SPEC],
     'rollover_s_86_1': [
         ('allocated_acb_cad',
          "Cost (in CAD) moved from the parent to the spun-off shares, per "
@@ -5504,6 +5938,7 @@ HINTS_BY_ELECTION: Dict[str, List[tuple]] = {
          lambda ev: (getattr(ev, 'fmv', 0.0) or 0.0) <= 0
          and (getattr(ev, 'target_fmv', 0.0) or 0.0) <= 0),
     ],
+    'reorg_368': [_RATIO_HINT_SPEC],
     'reorg_368_boot': [
         ('cash_boot',
          "Total CASH (boot) you received in the exchange, in the NEW "
@@ -5627,13 +6062,18 @@ def sheltered_default_applies(event: CorporateAction) -> bool:
     return False
 
 
-def sheltered_default_rows(event: CorporateAction,
-                           country: str) -> List[dict]:
+def sheltered_default_rows(event: CorporateAction, country: str,
+                           tt_sales: Optional[List[dict]] = None
+                           ) -> List[dict]:
     """The rows of a sheltered account's event booked without asking
     (see SHELTERED_DEFAULT): a spin-off books the new shares at $0 cost
     and leaves the parent's cost alone; a merger carries the old shares'
     cost to the new ones (the share-for-share booking). The same share
-    quantities and dates as any election. Whether the spun-off shares
+    quantities and dates as any election: in Canada the stated fraction of
+    a spin-off paid in cash is received with the whole shares and sold when
+    the cash is paid, so the units held at day 30 count it (TJ-6482), but
+    where the account's .tt files book it (`tt_sales`), and one the export
+    does not size is said. Whether the spun-off shares
     are a purchase for the loss rules is each country's own: Canada —
     acquired on the distribution date, as under every spin-off election
     (CA-CORP-11); USA — not a purchase for the wash-sale rule, as under
@@ -5641,25 +6081,48 @@ def sheltered_default_rows(event: CorporateAction,
     taxable treatment), the BUY typed like a §355 spin-off's (US-CORP-12)."""
     from taxjson.lib.country import is_usa
     from taxjson.lib.row_types import SPINOFF_355_TYPE
+    usa = is_usa(country)
     if event.action_type == 'spinoff':
+        by_hand = (not event.cil_broker_booked and _tt_fraction_booking(
+            event, tt_sales or []) is not None)
         rows = _emit_allocated_basis_spinoff(
             event, {},
             description_base=(
                 f"Spinoff {event.source_symbol}→{event.target_symbol} "
                 f"(sheltered account: new shares at $0 cost, the parent "
                 f"keeps its cost; no tax in the account)"),
-            allocated_acb=0.0, zero_is_intended=True)
-        if is_usa(country):
+            allocated_acb=0.0, zero_is_intended=True,
+            sell_fraction=not usa and not by_hand)
+        if not usa:
+            warn_unsold_spinoff_cil(event, SHELTERED_DEFAULT, rows, tt_sales)
+        if usa:
             for r in rows:
                 if r.get('action') == 'BUYSELL':
                     r['type'] = SPINOFF_355_TYPE
     else:
+        if merger_ratio_needed(event):
+            # Nothing here is taxed, so the ratio is not asked for: the old
+            # shares become the ones delivered, and the cash is said (TJ-6483).
+            import dataclasses
+            emit_line(f"note: {event.cash_in_lieu_date or event.date} merger "
+                      f"{event.source_symbol}→{event.target_symbol} (on "
+                      f"{event.date}) cash in lieu "
+                      f"{M.shown(event.cash_in_lieu, 2):,.2f} "
+                      f"{event.cash_in_lieu_currency or ''} of a fractional "
+                      f"share: not booked (the export does not size the "
+                      f"fraction); {event.qty_disposed:g} became the "
+                      f"{event.qty_received:g} delivered. {_SHELTERED_CIL} "
+                      f"save the ratio: tjs elections {event.account} --set "
+                      f"{event.event_id}={RATIO_ELECTIONS[usa]} --hint "
+                      f"{RATIO_HINT}=<new shares per old share>.")
+            event = dataclasses.replace(event, cash_in_lieu=0.0)
         rows = _emit_basis_carryover_rename(
             event, {},
             statute_note=("sheltered account: the old shares' cost "
                           "carried to the new shares; no tax in the "
                           "account"),
             cil_note="sheltered account")
+        warn_mixed_merger_cil(event, tt_sales, sheltered=True)
     for r in rows:
         r.setdefault('corp_event_id', event.event_id)
         r.setdefault('corp_election', SHELTERED_DEFAULT)
@@ -5721,7 +6184,8 @@ def check_hints(event: CorporateAction, election_key: str,
             f"elections file or re-elect with `tjs elections --set`.")
     have = given | {legacy[k] for k in given if k in legacy}
     missing = [h[0] for h in specs
-               if h[0] not in have and (len(h) < 3 or h[2](event))]
+               if h[0] not in have and (len(h) < 3 or h[2](event))
+               and h[0] != RATIO_HINT]      # (`_refuse_merger_ratio`)
     if missing:
         # Loud, not fatal: a missing value books the documented $0
         # "deferred" rows, which `tjs run` keeps warning about.
@@ -5764,6 +6228,8 @@ def resolve_event(
             f"valid: {sorted(valid | {IGNORE_ELECTION[0]})}"
         )
     check_hints(event, election_key, hints)
+    if election_key in RATIO_ELECTIONS:
+        _refuse_merger_ratio(event, hints, election_key)
     hints = dict(hints or {})
     if fx is not None:
         hints[FX_HINT] = fx
@@ -5773,6 +6239,8 @@ def resolve_event(
         hints[HAND_FRACTION_HINT] = True
     rows = rule.apply(event, election_key, hints)
     warn_unsold_spinoff_cil(event, election_key, rows, tt_sales)
+    warn_mixed_merger_cil(event, tt_sales)
+    _say_taken_back(event, election_key, hints, rows)
     # Traceability: every emitted row names the event (and choice) it
     # came from, so reports can join a gains row back to the manifest
     # record instead of grepping prose descriptions.
@@ -5908,6 +6376,27 @@ def _carry_read_id(copies: List[CorporateAction]) -> None:
         c.read_event_id = c.read_event_id or read
 
 
+def _cil_currency(e: CorporateAction) -> str:
+    """The currency a copy's cash in lieu is to be sold in; '' with no cash
+    that stands (none paid, all of it taken back) or cash no one sale holds
+    (`cil_mixed`): such a copy joins another whatever that one was paid in.
+    Kept apart, each copy of a merger wrote a SPLIT of its own ratio, and both
+    were applied."""
+    if (e.cash_in_lieu or 0.0) < 0.005 or e.cil_mixed:
+        return ''
+    return e.cash_in_lieu_currency or ''
+
+
+def _sizes_differ(a: CorporateAction, b: CorporateAction) -> bool:
+    """Whether one of two copies of a spin-off states the fraction its cash
+    in lieu paid for and the other's cash has none: added, the stated
+    fraction was sold for the cash of both, and nothing said."""
+    return (a.action_type == 'spinoff'
+            and min(a.cash_in_lieu or 0.0, b.cash_in_lieu or 0.0) >= 0.005
+            and ((a.fraction_in_lieu or 0.0) > 1e-9)
+            != ((b.fraction_in_lieu or 0.0) > 1e-9))
+
+
 def combine_broker_copies(events: List[CorporateAction], *,
                           stream=None) -> List[CorporateAction]:
     """One corporate event per event id, covering every broker account.
@@ -6007,12 +6496,13 @@ def combine_broker_copies(events: List[CorporateAction], *,
                         and m.target_currency == h.target_currency
                         and (m.target_fmv_currency or m.target_currency)
                         == (h.target_fmv_currency or h.target_currency)
+                        and not (h.action_type == 'spinoff'
+                                 and (m.cil_mixed or h.cil_mixed))
+                        and not _sizes_differ(m, h)
                         # (A copy with no cash in lieu has no currency:
                         # it joins either way round, TJ-1136.)
-                        and (not m.cash_in_lieu_currency
-                             or not h.cash_in_lieu_currency
-                             or m.cash_in_lieu_currency
-                             == h.cash_in_lieu_currency)), None)
+                        and (not _cil_currency(m) or not _cil_currency(h)
+                             or _cil_currency(m) == _cil_currency(h))), None)
             if tgt is None:
                 merged.append(h)
                 continue
@@ -6036,16 +6526,49 @@ def _copies_added(tgt: CorporateAction, h: CorporateAction) -> CorporateAction:
     # Each account's cash on the day it was paid: the first day
     # alone sold a January fraction in December (TJ-5057).
     parts = dated_cil_parts(_own_cil_parts(tgt) + _own_cil_parts(h))
+    # (A merger's copy whose export states no fraction for its cash leaves
+    # the sum unsized; cash in two currencies, one copy's or the two copies',
+    # leaves the cash of both unsold.)
+    merger = tgt.action_type == 'merger'
+    unsized = (merger and not (tgt.ratio_stated and h.ratio_stated)
+               and any(c.cash_in_lieu >= 0.005 and c.fraction_in_lieu <= 1e-9
+                       for c in (tgt, h)))
+    mixed = ' and '.join(filter(None, (c.cil_mixed or (
+        f"{M.shown(c.cash_in_lieu, 2):,.2f} {c.cash_in_lieu_currency}"
+        if c.cash_in_lieu >= 0.005 else '') for c in (tgt, h)))
+        ) if (tgt.cil_mixed or h.cil_mixed
+              or len({_cil_currency(c) for c in (tgt, h)} - {''}) > 1) else ''
+    if mixed:
+        parts = []
+    back = ', '.join(filter(None, (c.cil_taken_back or (
+        _mask_account(c.broker_account) or '(unnamed)'
+        if merger and c.cil_row_key and (c.cash_in_lieu or 0.0) < 0.005
+        and not c.cil_mixed else '') for c in (tgt, h))))
+    # Named by the rows of the copy whose cash it is (one in two currencies
+    # first); the other's keys stay good on a .tt line.
+    keyed = max((tgt, h), key=lambda c: (bool(c.cil_mixed),
+                                         (c.cash_in_lieu or 0.0) >= 0.005))
     return dataclasses.replace(
         tgt,
         qty_disposed=tgt.qty_disposed + h.qty_disposed,
         qty_received=tgt.qty_received + h.qty_received,
         fmv=tgt.fmv + h.fmv,
         target_fmv=tgt.target_fmv + h.target_fmv,
-        cash_in_lieu=tgt.cash_in_lieu + h.cash_in_lieu,
-        cash_in_lieu_currency=(tgt.cash_in_lieu_currency
+        cash_in_lieu=(0.0 if mixed
+                      else tgt.cash_in_lieu + h.cash_in_lieu),
+        cil_mixed=mixed,
+        cil_taken_back=back,
+        cil_row_key=keyed.cil_row_key,
+        cil_row_copies=(tgt.cil_row_copies if keyed is tgt else
+                        h.cil_row_copies + tgt.cil_row_copies),
+        cash_in_lieu_currency=(_cil_currency(tgt) or _cil_currency(h)
+                               or tgt.cash_in_lieu_currency
                                or h.cash_in_lieu_currency),
-        fraction_in_lieu=tgt.fraction_in_lieu + h.fraction_in_lieu,
+        fraction_in_lieu=0.0 if unsized else (
+            tgt.fraction_in_lieu + h.fraction_in_lieu),
+        holdings=tgt.holdings + h.holdings,
+        exchange_rows=tgt.exchange_rows + h.exchange_rows,
+        ratio_stated=tgt.ratio_stated and h.ratio_stated,
         # (With parts, the first part's day, always.)
         cash_in_lieu_date=parts[0][0] if parts else min(
             (d for d in (tgt.cash_in_lieu_date, h.cash_in_lieu_date)
@@ -6070,6 +6593,27 @@ def _copies_added(tgt: CorporateAction, h: CorporateAction) -> CorporateAction:
         broker_account='+'.join(
             x for x in (tgt.broker_account, h.broker_account) if x),
         event_id=tgt.event_id)
+
+
+def join_unasked_mergers(events: List[CorporateAction],
+                         unasked: Iterable[str]) -> List[CorporateAction]:
+    """`events` with the copies of a merger that `combine_broker_copies` keeps
+    apart by their cash's currency added into one, where the event is booked
+    without asking (`unasked`, a registered account's) and a copy does not
+    size its fraction: no row sells that cash (`sheltered_default_rows`), so
+    each copy's SPLIT was of the shares it was delivered, two ratios for one
+    merger, and both were applied."""
+    out = list(events)
+    for eid in {ev.event_id for ev in events if ev.event_id in unasked
+                and merger_ratio_needed(ev)}:
+        for ev in [e for e in out if e.event_id == eid]:
+            tgt = next(e for e in out if e.event_id == eid
+                       and (e.currency, e.target_currency)
+                       == (ev.currency, ev.target_currency))
+            if tgt is not ev:
+                out[out.index(tgt)] = _copies_added(tgt, ev)
+                out = [e for e in out if e is not ev]
+    return out
 
 
 def _mask_account(acct: str) -> str:

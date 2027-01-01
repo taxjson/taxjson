@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# The `land` hook of house.toml: `house land` (the maintainer's shared
+# command; docs/releasing.md, "main takes pull requests only") runs it from
+# the repository's root before it pushes anything, and stops when it fails.
+# It is the pre-push PII gate on exactly what the landing publishes: the
+# commits, their patches, messages and identities, and the branch's name.
+# Through bash, so a lost executable bit does not skip it, and whether or
+# not this clone has the pre-push hook installed (where it has, git runs it
+# again on the push itself).
+#
+# house says what it is about to push in the environment: HOUSE_LAND_BASE
+# (main on GitHub), HOUSE_LAND_HEAD (the newest commit) and
+# HOUSE_LAND_BRANCH (the branch it will push). Without one of them nothing
+# can be scanned for certain, so that is refused.
+#
+# Exit: 0 clean; 1 refused, or the gate is not there.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+die() { echo "✗ $1" >&2; exit 1; }
+for v in HOUSE_LAND_BASE HOUSE_LAND_HEAD HOUSE_LAND_BRANCH; do
+  [ -n "${!v:-}" ] || die "$v is not set: house land runs this hook (house.toml), and says there what it pushes."
+done
+for f in scripts/hooks/pre-push scripts/check-pii.sh; do
+  [ -f "$f" ] || die "$f is missing from this checkout — the pre-push PII gate cannot run, so nothing is landed."
+done
+# A new branch (no commit of it on origin): everything up to the head that
+# origin's branches do not have, which is what the landing publishes.
+printf 'refs/heads/main %s refs/heads/%s %s\n' \
+    "$HOUSE_LAND_HEAD" "$HOUSE_LAND_BRANCH" 0000000000000000000000000000000000000000 \
+  | bash scripts/hooks/pre-push origin "$(git remote get-url origin)" \
+  || die "pre-push gate refused — nothing pushed (the commits stay on local main)."

@@ -26,11 +26,11 @@ from typing import (
     Set, Tuple,
 )
 
-from taxjson.model import money as M
 from taxjson.lib.option_symbols import (
     exercise_target, is_option_symbol, parse_option_expiry, parse_option_strike,
     parse_option_underlying,
 )
+from taxjson.lib.strike_price import Made, StrikeCurrencies, at_strike, made, strike_price
 from taxjson.engine.assign import (
     _ASSIGN_LEG_LEAD_DAYS, _MARKED_LEG_MAX_LAG_DAYS, _AssignCand, _AssignPairs,
     _assign_delivery_shares, _assign_direction, _assign_trade_rows, _day_gap, _pro_rata,
@@ -235,14 +235,16 @@ def _sweep_fill(cands: Sequence[_AssignCand], pairs: _SweptPairs) -> _SweptPairs
 
 def _swept_pairs(stream: Iterable[TaxTransaction],
                  in_scope: Callable[[TaxTransaction], bool],
-                 underlying_of: Callable[[TaxTransaction], Optional[str]]) -> _SweptPairs:
+                 underlying_of: Callable[[TaxTransaction], Optional[str]],
+                 as_booked: bool = False) -> _SweptPairs:
     """Each option ASSIGN in `stream` paired with its own stock legs under
     this reading: the competition among the exercises with no strike or no
     stated size (a warrant, a right: TJ-0954; the candidates with no `tie`),
     then the sweep of every other assignment (`_sweep_fill`), which reads no
     row's place among the day's rows. {option id: [leg id, ...]} with each
-    pair's shares and class."""
-    cands = _swept_candidates(stream, in_scope, underlying_of)
+    pair's shares and class. A strike is compared with a price in its own
+    currency; `as_booked`, with the converted price (`booked_swept`)."""
+    cands = _swept_candidates(stream, in_scope, underlying_of, as_booked)
     first = _run_passes([c for c in cands if c.tie is None])
     pairs = _SweptPairs(first)
     pairs.qty = dict(first.qty)
@@ -251,20 +253,22 @@ def _swept_pairs(stream: Iterable[TaxTransaction],
 
 class _SweptOpt(NamedTuple):
     """A sized assignment with a strike, for the sweep: the option row, its
-    underlying, strike, share direction (+1 buys), the shares it delivers and
-    its account's rows of the underlying."""
+    underlying, strike, share direction (+1 buys), the shares it delivers,
+    its account's rows of the underlying and its strike's currency ('': the
+    price is read as it stands, converted)."""
     opt: TaxTransaction
     und: str
     strike: float
     d: int
     size: float
     legs: List[TaxTransaction]
+    cur: str
 
 
 def _swept_candidates(stream: Iterable[TaxTransaction],
                       in_scope: Callable[[TaxTransaction], bool],
-                      underlying_of: Callable[[TaxTransaction], Optional[str]]
-                      ) -> List[_AssignCand]:
+                      underlying_of: Callable[[TaxTransaction], Optional[str]],
+                      as_booked: bool = False) -> List[_AssignCand]:
     """The pairs that may pair under this reading: a candidate leg is a stock
     BUYSELL or marked ASSIGN row on the option's own (account, underlying),
     in the assignment's share direction, dated 3 days before to 7 days after
@@ -279,7 +283,9 @@ def _swept_candidates(stream: Iterable[TaxTransaction],
     pos: Dict[RowId, int] = {}
     legs: Dict[Tuple[str, str], List[TaxTransaction]] = {}
     opts = []
+    curs = StrikeCurrencies(())
     for i, t in enumerate(stream):
+        curs.see(t)
         if not in_scope(t) or t.action not in ('BUYSELL', 'ASSIGN'):
             continue
         if is_option_symbol(t.symbol) or exercise_target(t):
@@ -298,23 +304,24 @@ def _swept_candidates(stream: Iterable[TaxTransaction],
         und = underlying_of(o)
         strike = (None if exercise_target(o)
                   else parse_option_strike(o.symbol))
+        cur = '' if as_booked else curs.of(o)
         lst = legs.get((o.account, und)) if und else None
         if not lst:
             continue
         d = _assign_direction(o)
         size = _assign_delivery_shares(o)
         if und and size is not None and d is not None and strike and strike > 0:
-            swept.append(_SweptOpt(o, und, strike, d, size, lst))
+            swept.append(_SweptOpt(o, und, strike, d, size, lst, cur))
         else:
-            rest.append((o, strike, d, size, lst))
-    for o, strike, d, size, lst in rest:
-        found += _competed(o, strike, d, size, lst, pos, swept)
+            rest.append((o, (strike, cur), d, size, lst))
+    for o, priced, d, size, lst in rest:
+        found += _competed(o, priced, d, size, lst, pos, swept)
     if swept:
         found += _ca_sweep_candidates(swept, pos)
     return found
 
 
-def _competed(o: TaxTransaction, strike: Optional[float], d: Optional[int],
+def _competed(o: TaxTransaction, priced: Tuple[Optional[float], str], d: Optional[int],
               size: Optional[float], lst: List[TaxTransaction], pos: Dict[RowId, int],
               swept: List[_SweptOpt]) -> List[_AssignCand]:
     """An exercise's competition candidates (`_swept_candidates`): a leg that
@@ -323,7 +330,9 @@ def _competed(o: TaxTransaction, strike: Optional[float], d: Optional[int],
     row of exactly an unsized exercise's units is of its quantity, one share
     a unit; a row at a swept assignment's strike is a warrant's or a right's
     only when it is exactly its quantity after its exercise row, and only
-    when it has no other row."""
+    when it has no other row. `priced`: its strike and its currency (as
+    `_SweptOpt.cur`)."""
+    strike, cur = priced
     rank = (_swept_series_rank(o.symbol), pos[o.id])
     mine: List[_AssignCand] = []
     spare: List[_AssignCand] = []
@@ -337,7 +346,7 @@ def _competed(o: TaxTransaction, strike: Optional[float], d: Optional[int],
             continue
         after = pos[leg.id] > pos[o.id]
         marked = leg.action == 'ASSIGN'
-        at_strike = bool(strike and strike > 0 and _sw_at_price(leg.price, strike))
+        at_strike = bool(strike and strike > 0 and _sw_at_strike(leg, strike, cur))
         want = size if size is not None else abs(float(o.quantity or 0.0))
         sized = abs(abs(q) - want) < _SW_EPS
         spared = bool(swept) and _at_swept_strike(swept, leg)
@@ -362,7 +371,7 @@ def _at_swept_strike(swept: List[_SweptOpt], leg: TaxTransaction) -> bool:
     underlying and direction whose window holds it?"""
     sign = 1 if float(leg.quantity or 0.0) > 0 else -1
     return any(s.opt.account == leg.account and s.und == leg.symbol and s.d == sign
-               and _sw_at_price(leg.price, s.strike)
+               and _sw_at_strike(leg, s.strike, s.cur)
                and _sw_in_window(s.opt.date or '', leg.date or '') is not None for s in swept)
 
 
@@ -373,10 +382,16 @@ def _at_swept_strike(swept: List[_SweptOpt], leg: TaxTransaction) -> bool:
 _SW_MEMO = 1 << 16
 
 
+def _sw_at_strike(leg: TaxTransaction, strike: float, cur: str) -> bool:
+    """Is a share row's price the strike, within half a cent, in the strike's
+    currency `cur` ('': as it stands, converted; TJ-6417)?"""
+    return _sw_at_price(leg.price or 0.0, made(leg), strike, cur)
+
+
 @functools.lru_cache(maxsize=_SW_MEMO)
-def _sw_at_price(price: Optional[float], strike: float) -> bool:
-    """Is a share row's price the strike, within half a cent?"""
-    return abs(M.of(price or 0.0) - M.of(strike)) <= M.of(max(0.005, _SW_EPS * strike))
+def _sw_at_price(price: float, leg: Made, strike: float, cur: str) -> bool:
+    """`_sw_at_strike`, once a set of values."""
+    return at_strike(strike_price(price, leg, cur), strike)
 
 
 @functools.lru_cache(maxsize=_SW_MEMO)
@@ -401,11 +416,14 @@ def _ca_sweep_candidates(swept: Sequence[_SweptOpt], pos: Dict[RowId, int]) -> L
     of the other direction from its day on, class (e). Its group is
     (account, underlying, strike, share direction, day): an exercise and an
     assignment of one strike that buy (or sell) on one day are one group.
-    Its candidates never read its row's place among the day's rows."""
-    strikes: Dict[Tuple[str, str, int], List[Tuple[float, str]]] = {}
+    Its candidates never read its row's place among the day's rows. A row
+    marked ASSIGN whose price the books cannot compare with the strike (one
+    settled in Canadian dollars, the strike in US ones) ranks as at it: the
+    mark is the broker's word (TJ-6417)."""
+    strikes: Dict[Tuple[str, str, int], List[Tuple[float, str, str]]] = {}
     for s in swept:
         strikes.setdefault((s.opt.account, s.und, s.d), []).append(
-            (s.strike, (s.opt.date or '')[:10]))
+            (s.strike, (s.opt.date or '')[:10], s.cur))
     found = []
     for s in swept:
         o = s.opt
@@ -425,13 +443,14 @@ def _ca_sweep_candidates(swept: Sequence[_SweptOpt], pos: Dict[RowId, int]) -> L
                 continue
             own = True
             marked = leg.action == 'ASSIGN'
-            at_strike = _sw_at_price(leg.price, s.strike)
-            at_other = not at_strike and any(
-                k != s.strike and _sw_at_price(leg.price, k)
+            at_own = _sw_at_strike(leg, s.strike, s.cur) or (
+                marked and strike_price(leg.price or 0.0, made(leg), s.cur) is None)
+            at_other = not at_own and any(
+                k != s.strike and _sw_at_strike(leg, k, cur)
                 and _sw_in_window(when, leg.date or '') is not None
-                for k, when in strikes[(o.account, s.und, s.d)])
+                for k, when, cur in strikes[(o.account, s.und, s.d)])
             sized = abs(abs(q) - s.size) < _SW_EPS
-            k = _sweep_class(gap, marked, at_strike, at_other, sized)
+            k = _sweep_class(gap, marked, at_own, at_other, sized)
             if k is not None:
                 found.append(_sweep_cand(o.id, leg.id, abs(q), s.size, rank, group,
                                          (day, s.strike), pos[leg.id], gap, k, marked, sized))
@@ -521,12 +540,14 @@ class _SweptLedger(_AssignPremiumLedger):
     direction only when no row of its own direction is dated 3 days before to
     7 after it (`_later_legs`). `cls` (the pairs' classes) and `carried`
     ({row id: the option row's id} of the rows `_carried_series` moved) are
-    the pass's, for the check's words."""
+    the pass's, for the check's words; `apart`, whether the reading by the
+    converted price (`booked_swept`) may give other figures than this one."""
 
     def __init__(self, stream: Iterable[TaxTransaction],
                  is_leg: Callable[[TaxTransaction], bool],
-                 pairs: _SweptPairs, carried: Dict[RowId, RowId]) -> None:
+                 pairs: _SweptPairs, carried: Dict[RowId, RowId], apart: bool = False) -> None:
         super().__init__(stream, is_leg, pairs)
+        self.apart = apart
         self.cls: Dict[Tuple[RowId, RowId], str] = dict(pairs.cls)
         self.carried = carried
         # The share direction of the row `take` is taking for (`_later_legs`).
@@ -601,14 +622,18 @@ class _SweptLedger(_AssignPremiumLedger):
 
 
 def swept(stream: List[TaxTransaction], in_scope: Callable[[TaxTransaction], bool],
-          is_leg: Callable[[TaxTransaction], bool], run: _CanadaRun
+          is_leg: Callable[[TaxTransaction], bool], run: _CanadaRun, as_booked: bool = False
           ) -> Tuple[_SweptPairs, Dict[RowId, TaxTransaction], List[TaxTransaction], _SweptLedger]:
     """The reading `_ca_solve` calls in place of the books' pairing, each
     pass (`_CanadaRun.assign_reading`): the pairs (`_swept_pairs`), the moved
     legs (the books' `_assign_moved_legs`, and each carried row's leg), the
     stream placed (`_swept_place`) and its ledger (`_SweptLedger`)."""
     year_of = _tax_year_of(run)
-    pairs = _swept_pairs(stream, in_scope, run._assign_underlying)
+    pairs = _swept_pairs(stream, in_scope, run._assign_underlying, as_booked)
+    apart = False
+    if not as_booked:
+        booked = _swept_pairs(stream, in_scope, run._assign_underlying, True)
+        apart = (pairs, pairs.qty, pairs.cls) != (booked, booked.qty, booked.cls)
     moved = _assign_moved_legs(stream, pairs)
     trade = _assign_trade_rows(stream)
     carried: Dict[RowId, RowId] = {}
@@ -616,7 +641,17 @@ def swept(stream: List[TaxTransaction], in_scope: Callable[[TaxTransaction], boo
         moved.setdefault(t.id, leg)
         carried[t.id] = leg.id
     placed = _swept_place(stream, pairs, year_of)
-    return pairs, moved, placed, _SweptLedger(placed, is_leg, pairs, carried)
+    return pairs, moved, placed, _SweptLedger(placed, is_leg, pairs, carried, apart)
+
+
+def booked_swept(stream: List[TaxTransaction], in_scope: Callable[[TaxTransaction], bool],
+                 is_leg: Callable[[TaxTransaction], bool], run: _CanadaRun
+                 ) -> Tuple[_SweptPairs, Dict[RowId, TaxTransaction], List[TaxTransaction],
+                            _SweptLedger]:
+    """`swept` by the converted price, as the books' own pairing reads it and
+    as this reading did before TJ-6417: walked where its pairs are not
+    `swept`'s, so an option in another currency has both said."""
+    return swept(stream, in_scope, is_leg, run, as_booked=True)
 
 
 def underlying_name(opt: TaxTransaction) -> str:

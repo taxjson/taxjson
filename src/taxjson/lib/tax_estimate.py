@@ -1291,6 +1291,24 @@ FEDERAL_ONLY_PROVINCE: Dict[str, Any] = {
     "surtax": [], "amt_factor": 0.0}
 
 
+def _ca_losses_used(realized: float, other_losses: float, claimed: Optional[float]
+                    ) -> Tuple[float, float, Dict[str, Any]]:
+    """The net capital losses of other years a Canadian return applies to the
+    gain `realized`, what it keeps of the most it could, and the result's fields.
+    `claimed`: the return's own claim (line 25300, full dollars; [carryover]
+    claimed's entry for the year). Below what the gain and `other_losses` allow,
+    that much is applied and the rest is kept: the claim is the person's to
+    choose, 0 too (s.111(1)(b); backlog TJ-6558). None, or more: the most."""
+    most = applied = min(max(0.0, realized), max(0.0, other_losses))
+    by_claim = claimed is not None and claimed < most - 0.005
+    if claimed is not None and by_claim:
+        applied = max(0.0, claimed)
+    return applied, most - applied, {
+        "losses_applied": M.shown(applied, 2),
+        "losses_applied_from": "claimed" if by_claim else "most",
+        "losses_applicable": M.shown(most, 2)}
+
+
 def estimate_canada(*, realized: float, eligible_div: float,
                     year=None,
                     foreign_div: float, pil: float,
@@ -1305,8 +1323,8 @@ def estimate_canada(*, realized: float, eligible_div: float,
                     amt_carryover_source: Optional[str] = None,
                     withheld_assumed: float = 0.0,
                     foreign_div_noncash: float = 0.0,
-                    withholding_by_security=None, withheld_inferred: Optional[float] = None
-                    ) -> Dict[str, Any]:
+                    withholding_by_security=None, withheld_inferred: Optional[float] = None,
+                    losses_claimed: Optional[float] = None) -> Dict[str, Any]:
     """`actual_withheld`: the foreign tax withheld (the books' TAX rows,
     plus the 15% assumption for an account whose books carry none);
     None: no account has a TAX row, 15% is assumed on all of
@@ -1330,7 +1348,7 @@ def estimate_canada(*, realized: float, eligible_div: float,
     `capital_gains_dividends`: T5 box 18 (line 17400) — a capital gain
     of the shareholder (ITA s.130.1(4)/s.131(1); tax-logic CA-INC-06),
     taxed with `realized` at the inclusion rate; the caller has already
-    taken it OUT of `eligible_div`."""
+    taken it OUT of `eligible_div`. `losses_claimed`: `_ca_losses_used`."""
     import math
     cg_div = float(capital_gains_dividends or 0.0)
     realized = float(realized) + cg_div
@@ -1366,10 +1384,10 @@ def estimate_canada(*, realized: float, eligible_div: float,
                 f"(supported: {', '.join(sorted(CA_PROVINCES))})")
         prov = CA_PROVINCES[prov_key]
 
+    losses_applied, kept, losses_doc = _ca_losses_used(realized, other_losses, losses_claimed)
     net_gain = realized - other_losses
-    losses_unused = max(0.0, -net_gain)
-    taxable_gain = max(0.0, net_gain) * CA_INCLUSION
-    losses_applied = min(max(0.0, realized), max(0.0, other_losses))
+    losses_unused = max(0.0, -net_gain) + kept
+    taxable_gain = (max(0.0, net_gain) + kept) * CA_INCLUSION
     # Staking rewards are ordinary income (like PIL): no gross-up,
     # no withholding, no FTC.
     staking = max(0.0, float(staking or 0.0))
@@ -1462,7 +1480,7 @@ def estimate_canada(*, realized: float, eligible_div: float,
     amt = _amt_canada(realized=realized, eligible_div=eligible_div,
                       foreign_div=foreign_div, pil=pil + staking,
                       other_income=other_income,
-                      other_losses=other_losses, ftc=ftc,
+                      other_losses=losses_applied, ftc=ftc,
                       regular_fed=with_inv["federal"], prov=prov,
                       fed_bpa_amount=with_inv["detail"]["fed_bpa_amount"],
                       prov_basic=with_inv["detail"]["prov_basic"],
@@ -1624,7 +1642,7 @@ def estimate_canada(*, realized: float, eligible_div: float,
         "assumptions": CA_ASSUMPTIONS,
         "taxable_gain": M.shown(taxable_gain, 2),
         "capital_gains_dividends": M.shown(cg_div, 2),
-        "losses_applied": M.shown(losses_applied, 2),
+        **losses_doc,
         "losses_unused": M.shown(losses_unused, 2),
         "grossed_eligible": M.shown(grossed, 2),
         # The eligible dividends taxed (net of compensation paid, at

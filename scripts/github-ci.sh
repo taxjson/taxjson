@@ -101,7 +101,7 @@ if [ "${st%% *}" != completed ]; then
   echo "$WHAT for $LABEL is still running — waiting for it, up to $WAIT_MINS min: https://github.com/$SLUG/actions/runs/$id"
   # Polled through `gh api`, not `gh run watch`: watch reads check-run
   # annotations, which a fine-grained token may not, and so called every
-  # run still going "failed". Bounded, as land.sh's wait is: a run queued
+  # run still going "failed". Bounded, as house land's wait is: a run queued
   # for an offline self-hosted runner would otherwise hold the cut (or the
   # promote) for ever.
   deadline=$(( $(date +%s) + WAIT_MINS * 60 )); errors=0

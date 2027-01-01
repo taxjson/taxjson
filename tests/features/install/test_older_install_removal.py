@@ -54,13 +54,15 @@ class TestRemoval(_Converted):
         # verdict; and what the look cannot see, on the page itself.
         flat = " ".join(out.split())
         # The made-up release's tracked files (tests/_support/
-        # release_channel_repos.py _Repos): f.txt, CHANGELOG.md, install.sh
-        # and the scripts promote.sh runs with (promote.sh, check-pii.sh,
-        # hooks/pre-push, land.sh, github-ci.sh, release-versions.sh). 9:
+        # release_channel_repos.py _Repos): f.txt, CHANGELOG.md, install.sh,
+        # house.toml and the scripts promote.sh runs with (promote.sh,
+        # check-pii.sh, hooks/pre-push, hooks/land, github-ci.sh,
+        # release-versions.sh). 10: house land's hook and the house.toml
+        # that names it took the place of land.sh (backlog TJ-6405);
         # scripts/release-versions.sh is among them again, since promote.sh
         # sources it for the tripwire's read (backlog TJ-5884; it left with
         # TJ-5863); a real release's count is its own git's.
-        self.assertIn("Compared: 9 files of the release against git (0 "
+        self.assertIn("Compared: 10 files of the release against git (0 "
                       "changed), 0 other files outside venv/;", flat)
         self.assertIn("against 1 package list(s).", flat)
         self.assertIn("Among what was compared, nothing was found beside "

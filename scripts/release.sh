@@ -42,7 +42,7 @@
 #      those lines (scripts/ci.sh --release-edits). --fresh-gate always
 #      runs the full gate;
 #   6. commits "release vX.Y.Z" and publishes main through publish_main
-#      (scripts/land.sh: a pull request, rebase-merged once its checks
+#      (house land: a pull request, rebase-merged once its checks
 #      pass; the pre-push PII gate runs first). GitHub CI then runs on the
 #      push of the version commit to main.
 #
@@ -136,11 +136,14 @@ PUBLIC_REMOTE="${TAXJSON_PUBLIC_REMOTE:-public}"
 
 [ "$(git rev-parse --abbrev-ref HEAD)" = main ] || { echo "release from main only"; exit 1; }
 # The pre-push PII gate must run, and main is published only through
-# land.sh: a checkout without them (or without the scanner the gate
-# calls) is refused before anything is changed.
-for f in scripts/hooks/pre-push scripts/check-pii.sh scripts/land.sh scripts/github-ci.sh scripts/release-notes.sh; do
+# house land, whose `land` hook in house.toml runs that gate: a checkout
+# without them (or without the scanner the gate calls), or a machine
+# without the command, is refused before anything is changed.
+for f in scripts/hooks/pre-push scripts/check-pii.sh scripts/hooks/land house.toml scripts/github-ci.sh scripts/release-notes.sh; do
   [ -f "$f" ] || { echo "$f is missing from this checkout — the pre-push PII gate cannot run, so nothing is released"; exit 1; }
 done
+command -v house >/dev/null 2>&1 \
+  || { echo "no house command on PATH: main is published through house land, the maintainer's shared command (docs/releasing.md, 'main takes pull requests only') — nothing is released"; exit 1; }
 # The version rules, in a file of their own: num_newer, says_version,
 # version_commit, cancelled_versions, next_version; and the tripwire's read of
 # the public releases the cut makes, kit_evidence (TRIPWIRE_AFTER).
@@ -273,7 +276,7 @@ channels_known() {
   if [ "$ref" = HEAD ] || [ "$(lane_entry refs/remotes/origin/main)" = "$mine" ]; then
     if [ "$mine" != nofile ] && [ "$kept" != nofile ] && [ "${mine#* }" = "${kept#* }" ]; then
       chmod="+x"; [ "${mine%% *}" != 100755 ] || chmod="-x"
-      way="main's channels.json is the public file with another mode (${mine%% *}, the public one ${kept%% *}), which no fast-lane tag carries (scripts/promote.sh sees the same object): put the mode back, git update-index --chmod=$chmod channels.json, landed with scripts/land.sh"
+      way="main's channels.json is the public file with another mode (${mine%% *}, the public one ${kept%% *}), which no fast-lane tag carries (scripts/promote.sh sees the same object): put the mode back, git update-index --chmod=$chmod channels.json, landed with house land"
       if [ "$ref" = HEAD ]; then way="$way, then prepare again."
       else way="$way; then cancel the prepared $TAG (scripts/release.sh $TAG --cancel) and prepare the next version: scripts/release.sh $(next_free) --prepare."; fi
     else
@@ -352,7 +355,7 @@ landed_unlanded() {
   says_version "$V" refs/remotes/origin/main || return 0
   lc="$(version_commit "$V" refs/remotes/origin/main)"
   { [ -n "$lc" ] && [ "$(version_commit "$V" HEAD)" = "$lc" ]; } || return 0
-  echo "$TAG is prepared: its version commit ${lc:0:9} is on main, and local main has $(git rev-list --count refs/remotes/origin/main..HEAD) commit(s) on top of origin/main that have not landed — nothing changed. A prepare cannot make the version commit anew over them here: it would fold their notes into $TAG's while the cut still tags ${lc:0:9}, which does not hold them. Land them first (scripts/land.sh); their notes stay under '## Unreleased'. Then, once GitHub CI has passed on the version commit: scripts/release.sh $TAG (they go to the next release)."
+  echo "$TAG is prepared: its version commit ${lc:0:9} is on main, and local main has $(git rev-list --count refs/remotes/origin/main..HEAD) commit(s) on top of origin/main that have not landed — nothing changed. A prepare cannot make the version commit anew over them here: it would fold their notes into $TAG's while the cut still tags ${lc:0:9}, which does not hold them. Land them first (house land); their notes stay under '## Unreleased'. Then, once GitHub CI has passed on the version commit: scripts/release.sh $TAG (they go to the next release)."
   exit 1
 }
 # The two merges of a version's notes with the unreleased ones: a --prepare
@@ -578,7 +581,7 @@ drop_cancelled_tags() {
       || { echo "could not read the public repo's tags ($PUBLIC_REMOTE), to tell whether $t published after all — nothing changed (the local tag $t is kept)"; drop_notes; exit 1; }
     if [ -n "$pub" ]; then
       rec="$(git log -1 --format=%h -F --grep="Cancel $t: " refs/remotes/origin/main 2>/dev/null || true)"
-      echo "$t is recorded as cancelled (CHANGELOG.md: '## $t (cancelled)'), but the public repo has its tag: it published after all (a publisher run in flight at the cancel's delete) — nothing changed, and the local tag $t ($obj) is kept. Take the cancel's record back: git revert ${rec:-<the commit \"Cancel $t: …\">} on main, landed with scripts/land.sh; and put its tag back on origin: scripts/release.sh $t --cancel finds the publish, pushes the tag from this clone's and names that revert."
+      echo "$t is recorded as cancelled (CHANGELOG.md: '## $t (cancelled)'), but the public repo has its tag: it published after all (a publisher run in flight at the cancel's delete) — nothing changed, and the local tag $t ($obj) is kept. Take the cancel's record back: git revert ${rec:-<the commit \"Cancel $t: …\">} on main, landed with house land; and put its tag back on origin: scripts/release.sh $t --cancel finds the publish, pushes the tag from this clone's and names that revert."
       drop_notes; exit 1
     fi
     git update-ref "refs/taxjson/cancelled/$t" "$obj"
@@ -691,7 +694,7 @@ cancel_lost() {
   fi
   if grep -qxF "## $TAG (cancelled)" <<< "$(git show refs/remotes/origin/main:CHANGELOG.md 2>/dev/null || true)"; then
     rec="$(git log -1 --format=%h -F --grep="$CANCEL_SUBJECT" refs/remotes/origin/main || true)"
-    take="; the record of its cancel has landed on main and is wrong now: take it back with git revert --no-edit ${rec:-<the commit that cancels $TAG>}, then scripts/land.sh"
+    take="; the record of its cancel has landed on main and is wrong now: take it back with git revert --no-edit ${rec:-<the commit that cancels $TAG>}, then house land"
   elif grep -qxF "## $TAG (cancelled)" CHANGELOG.md 2>/dev/null; then
     rec="$(git log -1 --format=%h -F --grep="$CANCEL_SUBJECT" refs/remotes/origin/main..HEAD || true)"
     take="; the record of its cancel is on local main, not landed, and is wrong now: take it back with git reset --keep ${rec:-<the commit that cancels $TAG>}~1 (it drops that commit and any on top of it)"
@@ -792,7 +795,7 @@ cancel_release() {
   n="$(git rev-list --count refs/remotes/origin/main..HEAD)"
   if ! grep -qxF "## $TAG (cancelled)" CHANGELOG.md; then
     if [ "$n" != 0 ]; then
-      echo "local main has $n commit(s) that have not landed — nothing changed: a cancel lands its record alone. Land them first (scripts/land.sh), or take them off main, then cancel:"
+      echo "local main has $n commit(s) that have not landed — nothing changed: a cancel lands its record alone. Land them first (house land), or take them off main, then cancel:"
       git log --format='    %h %s' refs/remotes/origin/main..HEAD
       exit 1
     fi
@@ -861,7 +864,7 @@ scan_notes() {
 }
 
 # ---- publishing main: the ONE place ----------------------------------------
-# main takes pull requests only: scripts/land.sh pushes the new commits as
+# main takes pull requests only: house land pushes the new commits as
 # a branch, opens the pull request, has it rebase-merged once its checks
 # pass and brings local main to what landed (it runs the pre-push PII gate
 # first). Every push of main this script makes goes through here. Those
@@ -869,7 +872,7 @@ scan_notes() {
 # cut tags), so --prepare runs no scripts/kit_checks.py of its own
 # (docs/releasing.md, "Dependency and code checks").
 publish_main() {
-  bash scripts/land.sh
+  house land
 }
 
 if [ -n "$CANCEL" ]; then cancel_release; exit 0; fi
@@ -1066,7 +1069,7 @@ if [ -n "$PREPARE" ]; then
   # An earlier run may already have committed the bump: publish it then.
   git diff --cached --quiet || git commit -q -m "release $TAG"
   if ! publish_main; then
-    echo "the version commit of $TAG is made here but NOT on main (above). A flaky check: land it as it is (scripts/land.sh), then, once GitHub CI has passed on it: scripts/release.sh $TAG. A check that needs a fix: take the version commit back first (git reset --keep HEAD~1), commit the fix and land it, then scripts/release.sh $TAG --prepare again — the version commit must be the last commit of its push, the one GitHub CI runs on."
+    echo "the version commit of $TAG is made here but NOT on main (above). A flaky check: land it as it is (house land), then, once GitHub CI has passed on it: scripts/release.sh $TAG. A check that needs a fix: take the version commit back first (git reset --keep HEAD~1), commit the fix and land it, then scripts/release.sh $TAG --prepare again — the version commit must be the last commit of its push, the one GitHub CI runs on."
     exit 1
   fi
   echo "prepared $TAG: the version commit $(git rev-parse --short HEAD) is on main; GitHub CI runs on it now (https://github.com/${SLUG:-taxjson/taxjson}/actions/workflows/tests.yml)."
@@ -1161,7 +1164,7 @@ if ! public_main; then
 fi
 TRIP="$(kit_evidence "$PUBC")"
 if [ -n "$TRIP" ]; then
-  echo "The public repo's ${TRIP#* } commit (${TRIP:0:9}) changed channels.json against the commit before it: the publisher ran a publish kit older than kit-v15, whose release publish copies its tag's channels.json over the public one (B-019; backlog TJ-5666), so $TAG's publish could put back a channel the fast lane moved — nothing tagged or pushed. Update the publisher's kit_ref to kit-v15 or later (the publish kit's kit update, its publisher step); then set TRIPWIRE_AFTER=${TRIP#* Release } in scripts/release-versions.sh, landed with scripts/land.sh, so this publish is read as answered, and cut again: scripts/release.sh $TAG."
+  echo "The public repo's ${TRIP#* } commit (${TRIP:0:9}) changed channels.json against the commit before it: the publisher ran a publish kit older than kit-v15, whose release publish copies its tag's channels.json over the public one (B-019; backlog TJ-5666), so $TAG's publish could put back a channel the fast lane moved — nothing tagged or pushed. Update the publisher's kit_ref to kit-v15 or later (the publish kit's kit update, its publisher step); then set TRIPWIRE_AFTER=${TRIP#* Release } in scripts/release-versions.sh, landed with house land, so this publish is read as answered, and cut again: scripts/release.sh $TAG."
   drop_notes; exit 1
 fi
 # GitHub CI on the push of exactly this commit to main (waits for a run

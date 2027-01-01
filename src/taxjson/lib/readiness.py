@@ -19,6 +19,8 @@ assumed withholding rate (lib/assumed_withholding; backlog TJ-5548), or a
 US basis adjustment the engine did not apply where no filing figure moves
 (a sheltered account's, or one only an account's own pass leaves unapplied
 where the pass across accounts is the one filed: TJ-6125), or a Canadian
+cost row whose purchase is missing where the year's filed figures do not
+hold it (`cost_row_advisories`, TJ-6541), or a Canadian
 sheltered account's basis left on an empty pool (TJ-6239), where the
 other reading of an option assignment's delivery gives another figure than
 the books (TJ-3223), a Questrade split row the books read one way and
@@ -31,6 +33,7 @@ import re
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from taxjson.lib import empty_pool as EP
 from taxjson.lib.assumed_withholding import READINESS_FIX
 from taxjson.lib.out import END_OF_RUN_MARK
 
@@ -66,12 +69,11 @@ ASSIGNMENT_READING_FIX = ("no filing figure waits on it; check on the broker's s
 # (`assignment_reading_not_run`), and that advisory's fix.
 ASSIGNMENT_NOT_COMPARED = "so the figures are not compared"
 ASSIGNMENT_NOT_RUN_FIX = "the check could not run; the books are as computed: report it"
-# The Canadian engine's lines of a cost row that finds no holding
-# (engine/ca/walk.py _warn_adjust_on_empty_pool) and of basis left on a
-# pool that holds no units (engine/ca/pools.py _warn_stranded_basis).
-_ROW_LINE = re.compile(r"^warning: (?P<sym>.+?) (?P<kind>ADJUST|return of capital) of "
-                       r"(?P<amt>-?[0-9.,]+) on (?P<day>\S+) hits an EMPTY pool")
-_STRANDED_LINE = re.compile(r"^warning: conservation: (?P<sym>.+?) pool is EMPTY but carries "
+# The Canadian engine's line of basis left on a pool that holds no units, or
+# beside a short (engine/ca/pools.py _warn_stranded_basis). Its line of a
+# cost row that finds no holding is lib/empty_pool's (`read_line`).
+_STRANDED_LINE = re.compile(r"^warning: conservation: (?P<sym>.+?) pool is "
+                            r"(?P<state>EMPTY but|SHORT and) carries "
                             r"(?P<amt>-?[0-9.,]+) of stranded basis")
 # The US engine's line of a cost row it did not apply (engine/us/walk.py: a
 # return of capital or a basis increase that finds no open long lot, or none
@@ -100,6 +102,28 @@ UNAPPLIED_ADVISORY_FIX = {
 # (`stranded_advisories`, said with UNAPPLIED_SHELTERED; TJ-6239).
 STRANDED_SHELTERED_FIX = ("no filing figure moves; to keep the account's books right, re-date "
                           "the ADJUST that posted after the sale (tjs audit), then tjs run")
+# The words of a cost row whose purchase is missing from the files, or that
+# is on a ticker its units left (`_cost_rows`; TJ-6541), and its fixes.
+COST_ROW_SAID = ", and the figures filed book it"
+COST_ROW_MOVED = ", and the row belongs there"
+COST_ROW_FIX = ("tjs find-missing-history: add the older export, or the purchase as a .tt "
+                "BUYSELL line, then tjs run")
+COST_ROW_MOVED_FIX = "tjs run --details: its Cost adjustment line says what to enter; then tjs run"
+COST_ROW_OTHER_YEAR = ", in another year than "
+# An earlier year's gain on a security with no purchase, which the files trade
+# in the year or hold into it: that year's figures may hold the hole.
+COST_ROW_MAY_MOVE = ", and may move its figures: the files hold the security in it"
+COST_ROW_OWN_ONLY = (": its own pass, which is not the one filed (the gains pass across accounts "
+                     "is, and pools every account's shares)")
+COST_ROW_ADVISORY_FIX = {
+    COST_ROW_OTHER_YEAR: "it is that year's return, and a later sale of the same shares, it "
+                         "changes: add the older export, or the purchase as a .tt BUYSELL line, "
+                         "then tjs run",
+    COST_ROW_OWN_ONLY: "if the account held the security, its purchase is missing from the "
+                       "files, and the shares pooled across accounts are short by it: add the "
+                       "older export, then tjs run; else nothing to do",
+    UNAPPLIED_SHELTERED: "no filing figure moves; to keep the account's books right, add the "
+                         "older export, or the purchase as a .tt BUYSELL line, then tjs run"}
 # The fix of a Questrade split row read two ways (`questrade_split_advisories`,
 # TJ-5947).
 QUESTRADE_SPLIT_FIX = ("Check the broker's statement for the units on each line after the split; "
@@ -142,7 +166,8 @@ def _diag_lines(gains_paths: Iterable[Any], keep) -> List[str]:
     return out
 
 
-def conservation_lines(gains_paths: Iterable[Any], taxable: Any = None) -> List[str]:
+def conservation_lines(gains_paths: Iterable[Any], taxable: Any = None,
+                       year: Any = None) -> List[str]:
     """The engine's conservation warnings (engine/ca/pools.py
     _warn_stranded_basis, engine/rows.py _verify_share_conservation)
     captured beside each gains file, each once; and for wash-adjusted files
@@ -155,14 +180,144 @@ def conservation_lines(gains_paths: Iterable[Any], taxable: Any = None) -> List[
     accounts' names, None for every account taxable). A Canadian account's
     basis left on an empty pool (_STRANDED_LINE) is one only where the
     account is taxable: a sheltered account's is an advisory
-    (`stranded_advisories`; backlog TJ-6239)."""
+    (`stranded_advisories`; backlog TJ-6239). A Canadian cost row whose
+    purchase is missing is one in the `year` its gain is of (None: any;
+    `_cost_rows`, TJ-6541), and the same amount left on its pool is not
+    counted beside it; an amount an own pass leaves beside its short is what
+    the pass filed says of it (TJ-6414): none where another account's
+    purchase takes it there, and one on a pool with no units where one
+    covers the short."""
+    paths = [Path(p) for p in gains_paths]
+    rows, said, _advisories = _cost_rows(paths, taxable, year)
+
     def keep(ln: str, p: Path) -> str:
         if not ln.startswith(CONSERVATION_PREFIX) or _sheltered_stranded(ln, p, taxable):
             return ""
+        x = _STRANDED_LINE.match(ln)
+        if x and x.group("state").startswith("SHORT"):
+            ln = _filed_basis_line(ln, x.group("sym"), p)
+        if not ln or (x and (x.group("sym"), x.group("amt")) in said):
+            return ""
         return ln[len(CONSERVATION_PREFIX):].strip()
-    paths = [Path(p) for p in gains_paths]
-    return (_diag_lines(paths, keep) + _filed_pass_lines(paths)
+    return (_diag_lines(paths, keep) + rows + _filed_pass_lines(paths, said)
             + _unapplied_lines(paths, taxable)[0])
+
+
+def cost_row_fix(detail: str) -> str:
+    """What to do on a cost row's issue or advisory (`_cost_rows`)."""
+    if COST_ROW_MOVED in detail:
+        return COST_ROW_MOVED_FIX
+    return next((f for w, f in COST_ROW_ADVISORY_FIX.items() if w in detail), COST_ROW_FIX)
+
+
+def conservation_command(lines: Iterable[str]) -> str:
+    """The command that names what the `conservation_lines` need: the
+    one each cost row's own fix starts with where they are one command
+    (`_cost_rows`: the missing purchases', the run's own line of a row on an
+    old ticker), else the audit."""
+    fixes = {cost_row_fix(ln) if COST_ROW_SAID in ln else "" for ln in lines}
+    return ("tjs find-missing-history" if fixes == {COST_ROW_FIX}
+            else "tjs run --details" if fixes == {COST_ROW_MOVED_FIX} else "tjs audit")
+
+
+def cost_row_advisories(gains_paths: Iterable[Any], taxable: Any = None,
+                        year: Any = None) -> List[str]:
+    """Canada: the cost rows whose purchase is missing from the files that
+    are in no filed figure of `year` (`_cost_rows`): `readiness`' advisories,
+    never issues (TJ-6541)."""
+    return _cost_rows([Path(p) for p in gains_paths], taxable, year)[2]
+
+
+def _cost_rows(paths: List[Path], taxable: Any, year: Any
+               ) -> Tuple[List[str], set, List[str]]:
+    """(issues, the issues' (symbol, amount) of basis increases, advisories)
+    of Canada's cost rows on an empty pool whose purchase is missing from
+    the files, or whose units are under another ticker (lib/empty_pool; a
+    row after the position's sale is neither: its gain stands). An issue
+    where the filed pass (the pass across accounts that wrote the account's
+    wash file, else the account's own) books it in `year` (None: any), or an
+    earlier one moves the year's figures (lib/empty_pool `Row.moves`). An
+    advisory for any other year's row (COST_ROW_MAY_MOVE where it may move
+    them), for one an account's own pass alone finds a purchase missing for,
+    and for one of an account outside `taxable` (None: every account
+    taxable). One an own pass placed and the filed one did not is
+    `_filed_pass_lines`', whatever its year (TJ-6232)."""
+    issues: List[str] = []
+    said: set = set()
+    advisories: List[str] = []
+    seen: set = set()
+
+    def note(e: EP.Row, rep: str, sheltered: bool) -> None:
+        if e.key in seen or not (e.missing or e.how in EP.MOVED):
+            return
+        seen.add(e.key)
+        why = ("a purchase is missing from the files" if e.missing else
+               f"its units are {e.now} by then{COST_ROW_MOVED}")
+        head = f"{e.symbol}: {e.what} hits an EMPTY pool: {why}"
+        if sheltered:
+            advisories.append(f"{head} (reports/{rep}.sum){UNAPPLIED_SHELTERED}")
+        elif not e.moves(year):
+            may = COST_ROW_MAY_MOVE if e.reaches(year) else ""
+            advisories.append(f"{head}{COST_ROW_OTHER_YEAR}{year}{may} (reports/{rep}.sum)")
+        else:
+            held = ("" if e.in_year(year) else
+                    f", and units in the {year} books have a cost it makes wrong")
+            issues.append(f"{head}{COST_ROW_SAID}{held} (reports/{rep}.sum)")
+            if e.kind == EP.ADJUST:
+                said.add((e.symbol, e.amount))
+    own_of = [(a, p, EP.rows_of(p.with_name(a + "_gains.json.diag")))
+              for p, a in ((p, _account_of(p)) for p in paths) if a]
+    filed: Dict[Path, List[EP.Row]] = {}
+    for a, p, own in own_of:
+        if not p.name.endswith(WASH_SUFFIX):
+            continue
+        for tag in PASS_ACROSS_MIRRORS:
+            rows = EP.rows_of(p.with_name(a + tag))
+            if not rows:
+                continue
+            members = sorted(m.name[:-len(tag)] for m in p.parent.glob("*" + tag))
+            only = {e.key for e in _only_filed(p.parent, members, rows)}
+            filed.setdefault(p, []).extend(rows)
+            for e in rows:
+                if e.key not in only:
+                    note(e, f"{e.account if e.account in members else a}_wash", False)
+    for a, p, own in own_of:
+        sheltered = taxable is not None and a not in taxable
+        if not p.name.endswith(WASH_SUFFIX):
+            for e in own:
+                note(e, a, sheltered)
+            continue
+        for e in EP.own_missing_unsaid(own, filed.get(p, ())):
+            if e.key not in seen:
+                seen.add(e.key)
+                advisories.append(f"{e.symbol}: {e.what} hits an EMPTY pool in {a}'s own books "
+                                  f"(reports/{a}.sum){COST_ROW_OWN_ONLY}")
+    return issues, said, advisories
+
+
+def _only_filed(work: Path, members: Iterable[str], rows: List[EP.Row]) -> List[EP.Row]:
+    """The rows of a pass across accounts (`rows`) that no own pass of its
+    `members` says."""
+    return EP.only_in(rows, [e for m in members
+                             for e in EP.rows_of(work / f"{m}_gains.json.diag")])
+
+
+def _filed_basis_line(ln: str, symbol: str, p: Path) -> str:
+    """What the pass filed says of basis left on `symbol`'s pool, for the
+    line `ln` an account's own pass says of it: the pass across accounts'
+    that wrote the wash file `p` (its mirror beside the account; '' where it
+    leaves none there), `ln` itself for an account's own gains file."""
+    if not p.name.endswith(WASH_SUFFIX):
+        return ln
+    for tag in PASS_ACROSS_MIRRORS:
+        try:
+            text = p.with_name(_account_of(p) + tag).read_text(errors="replace")
+        except OSError:
+            continue
+        for x in filter(None, map(_STRANDED_LINE.match, text.splitlines())):
+            if x.group("sym") == symbol:
+                return x.string
+    return ""
 
 
 def _account_of(p: Path) -> str:
@@ -183,6 +338,11 @@ def _sheltered_stranded(ln: str, p: Path, taxable: Any):
     return _STRANDED_LINE.match(ln)
 
 
+def _pool_said(x) -> str:
+    """The pool a _STRANDED_LINE match's basis is left on."""
+    return "an EMPTY pool" if x.group("state").startswith("EMPTY") else "a SHORT pool"
+
+
 def stranded_advisories(gains_paths: Iterable[Any], taxable: Any = None) -> List[str]:
     """Canada: each sheltered account's basis left on an empty pool (the
     engine's conservation line, _STRANDED_LINE: a cost row posted after
@@ -196,7 +356,7 @@ def stranded_advisories(gains_paths: Iterable[Any], taxable: Any = None) -> List
         if not x:
             return ""
         a = _account_of(p)
-        return (f"{x.group('sym')}: {a}'s basis of {x.group('amt')} is left on an EMPTY pool "
+        return (f"{x.group('sym')}: {a}'s basis of {x.group('amt')} is left on {_pool_said(x)} "
                 f"(reports/{a}.sum){UNAPPLIED_SHELTERED}")
     return _diag_lines(gains_paths, keep)
 
@@ -451,16 +611,19 @@ def _filed_rows(rows: Dict[tuple, Dict[str, Any]], row, x, said: int, members: L
         row((), x, filed=True, at=acct)
 
 
-def _filed_pass_lines(paths: List[Path]) -> List[str]:
+def _filed_pass_lines(paths: List[Path], counted: Iterable[Tuple[str, str]] = ()) -> List[str]:
     """For each wash-adjusted file among `paths`, what the pass across
     accounts that wrote it says (its mirror beside the account,
     PASS_ACROSS_MIRRORS) and no own pass of its accounts does (their
     `<acct>_gains.json.diag`): a cost row that hits an empty pool
-    (_ROW_LINE), each of the own passes' lines taking one of the pass's
+    (lib/empty_pool), each of the own passes' lines taking one of the pass's
     alike (a return of capital after one account's sale stays out, and
     another account's row of the same text stays in), or basis left on one
-    (_STRANDED_LINE) of a symbol no own pass names (one problem, counted
-    once). One per symbol, saying whose rows (`_whose_rows`, less the
+    (_STRANDED_LINE) of a symbol no own pass leaves any on (one problem,
+    counted once; an own pass that names the row alone gave its amount to a
+    later purchase of its own, and the pass filed to none: TJ-6414) and that
+    is not in `counted` ((symbol, amount): said by its row, `_cost_rows`).
+    One per symbol, saying whose rows (`_whose_rows`, less the
     accounts whose own pass says the line), FILED_PASS_ONLY and the
     account's report. That pass's share-count lines are not read: the US
     one counts a merger's per-account ratios symbol-wide (backlog
@@ -480,32 +643,44 @@ def _filed_pass_lines(paths: List[Path]) -> List[str]:
             own_of: Dict[str, Counter] = {}
             for m in members:
                 try:
-                    own_of[m] = Counter(p.with_name(m + "_gains.json.diag")
-                                        .read_text(errors="replace").splitlines())
+                    own_of[m] = Counter(map(_event, p.with_name(m + "_gains.json.diag")
+                                            .read_text(errors="replace").splitlines()))
                 except OSError:
                     own_of[m] = Counter()
             own = sum(own_of.values(), Counter())
             # Counted, not compared as a set: two accounts' rows of one text,
             # one an own pass places and one it cannot, are two lines in
-            # this pass and one in the own passes (backlog TJ-6086).
-            left = Counter(text.splitlines()) - own
-            own_syms = {x.group("sym") for x in map(_empty_pool_line, own) if x}
+            # this pass and one in the own passes (backlog TJ-6086). By the
+            # event, not the text: an own pass words the row's reason as its
+            # own books' (TJ-6541).
+            left = Counter(map(_event, text.splitlines())) - own
+            own_syms = {k[1] for k in own if k[0] == "basis"}
             for ln in text.splitlines():
-                x = _empty_pool_line(ln)
-                if not x or (tag, x.group("sym")) in said or not left[ln] \
-                        or (x.re is _STRANDED_LINE and x.group("sym") in own_syms):
+                key = _event(ln)
+                row = EP.read_line(ln)
+                if not key[0] or (tag, key[1]) in said or not left[key] \
+                        or (row is None and (key[1] in own_syms or key[1:] in counted)):
                     continue
-                said.add((tag, x.group("sym")))
-                whose = _whose_rows(p.parent, members, x)
-                out.append(_filed_pass_text(x, [m for m in whose if not own_of[m][ln]] or whose,
+                said.add((tag, key[1]))
+                x = _STRANDED_LINE.match(ln)
+                whose = (_whose_rows(p.parent, members, x) if row is None
+                         else [row.account] if row.account in members
+                         else _whose_rows(p.parent, members, row))
+                out.append(_filed_pass_text(row or x,
+                                            [m for m in whose if not own_of[m][key]] or whose,
                                             p.name[:-len(WASH_SUFFIX)]))
     return out
 
 
-def _empty_pool_line(ln: str):
-    """The match of an engine line of a row on an empty pool, or of basis
-    left on one (_ROW_LINE, _STRANDED_LINE), or None."""
-    return _ROW_LINE.match(ln) or _STRANDED_LINE.match(ln)
+def _event(ln: str) -> Tuple[str, ...]:
+    """What an engine line of a row on an empty pool ("row", its event:
+    lib/empty_pool `Row.key`), or of basis left on one ("basis", its symbol
+    and amount), says, whichever pass says it; ("",) for another line."""
+    row = EP.read_line(ln)
+    if row:
+        return ("row",) + row.key
+    x = _STRANDED_LINE.match(ln)
+    return ("basis", x.group("sym"), x.group("amt")) if x else ("",)
 
 
 def _whose_rows(work: Path, members: List[str], x) -> List[str]:
@@ -515,8 +690,9 @@ def _whose_rows(work: Path, members: List[str], x) -> List[str]:
     import json
     from decimal import Decimal
     from taxjson.model import money as M
-    sym, day = x.group("sym"), x.groupdict().get("day")
-    amt, half_cent = abs(M.text_decimal(x.group("amt").replace(",", ""))), Decimal("0.005")
+    sym, day, said = ((x.symbol, x.day, x.amount) if isinstance(x, EP.Row)
+                      else (x.group("sym"), x.groupdict().get("day"), x.group("amt")))
+    amt, half_cent = abs(M.text_decimal(said.replace(",", ""))), Decimal("0.005")
     def held(t: Any) -> bool:
         return (isinstance(t, dict) and t.get("action") == "ADJUST" and t.get("symbol") == sym
                 and (day is None or (day in (str(t.get("date") or "")[:10],
@@ -535,15 +711,16 @@ def _whose_rows(work: Path, members: List[str], x) -> List[str]:
 
 
 def _filed_pass_text(x, whose: List[str], account: str) -> str:
-    """The issue's detail of an empty-pool line only the filed pass says,
-    the report of `account` that shows it."""
+    """The issue's detail of an empty-pool line only the filed pass says (a
+    lib/empty_pool `Row`, or a _STRANDED_LINE match), the report of
+    `account` that shows it."""
     who = (" and ".join(whose) + "'s ") if whose else ""
     where = f"{FILED_PASS_ONLY} (reports/{account}_wash.sum)"
-    if x.re is _ROW_LINE:
-        return (f"{x.group('sym')}: {who}{x.group('kind')} of {x.group('amt')} on "
-                f"{x.group('day')} hits an EMPTY pool {where}: that pass holds no "
-                f"{x.group('sym')} then, where an account's own rows do")
-    return f"{x.group('sym')}: {who}basis of {x.group('amt')} is left on an EMPTY pool {where}"
+    if isinstance(x, EP.Row):
+        return (f"{x.symbol}: {who}{x.kind} of {x.amount} on "
+                f"{x.day} hits an EMPTY pool {where}: that pass holds no "
+                f"{x.symbol} then, where an account's own rows do")
+    return f"{x.group('sym')}: {who}basis of {x.group('amt')} is left on {_pool_said(x)} {where}"
 
 
 def unconsumed_premium_lines(gains_paths: Iterable[Any]) -> List[str]:
@@ -607,6 +784,7 @@ def build(*, run_state: Iterable[Any] = (), unknown_cost: int = 0,
           assumed_fix: str = "",
           unapplied: Iterable[str] = (),
           stranded: Iterable[str] = (),
+          cost_rows: Iterable[str] = (),
           assignment_reading: Iterable[str] = (),
           call_series: Iterable[Tuple[str, str]] = (),
           questrade_splits: Iterable[str] = (),
@@ -620,7 +798,8 @@ def build(*, run_state: Iterable[Any] = (), unknown_cost: int = 0,
     slip-audit; TJ-5548); an `unapplied-adjustment` entry for each of
     `unapplied` (`unapplied_advisories`, its fix by its words; TJ-6125);
     a `stranded-basis` entry for each of `stranded`
-    (`stranded_advisories`; TJ-6239); an `assignment-reading` entry for
+    (`stranded_advisories`; TJ-6239); a `cost-adjustment` entry for each of
+    `cost_rows` (`cost_row_advisories`; TJ-6541); an `assignment-reading` entry for
     each of `assignment_reading` (`assignment_reading_lines`; TJ-3223); a
     `call-series-reading` entry for each of `call_series`
     (`call_series_advisories`; TJ-6246); and a `questrade-split-reading` entry for
@@ -673,6 +852,7 @@ def build(*, run_state: Iterable[Any] = (), unknown_cost: int = 0,
         issues.append({"kind": "conservation", "detail": str(ln),
                        "fix": FILED_PASS_FIX if FILED_PASS_ONLY in str(ln)
                        else UNAPPLIED_FIX if UNAPPLIED_SAID in str(ln)
+                       else cost_row_fix(str(ln)) if COST_ROW_SAID in str(ln)
                        else "tjs audit; check the account's rows for the symbol"})
     for ln in unconsumed_premium:
         # An assignment's premium no stock leg took: in no gain or
@@ -709,6 +889,10 @@ def build(*, run_state: Iterable[Any] = (), unknown_cost: int = 0,
     # taxable total (`stranded_advisories`, backlog TJ-6239).
     advisories += [{"kind": "stranded-basis", "detail": str(ln), "fix": STRANDED_SHELTERED_FIX}
                    for ln in stranded]
+    # A Canadian cost row whose purchase is missing, in no filed figure of the
+    # year (`cost_row_advisories`, backlog TJ-6541).
+    advisories += [{"kind": "cost-adjustment", "detail": str(ln), "fix": cost_row_fix(str(ln))}
+                   for ln in cost_rows]
     # Where the other reading of an option assignment's delivery gives another
     # figure than the books, which are the ones filed (`assignment_reading_lines`,
     # TJ-3223).
