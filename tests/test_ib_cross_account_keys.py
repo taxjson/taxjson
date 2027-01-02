@@ -130,6 +130,29 @@ class TestHeldTransferCancellations(_Brokerage):
         kept, err = self._kept({'old.csv': old, 'new.csv': new})
         self.assertEqual(kept, [-36.0, -36.0], err)
 
+    def test_a_lone_statements_cancellation_takes_the_transfer_of_its_day(self):
+        # No statement holds the original (TJ-4560 (3)): the cancellation
+        # of 5 March takes the transfer of that day, whichever is listed
+        # first; the one of 3 March stays.
+        early = self._OUT
+        late = _xfer('QZB', '2025-03-05', -36, -1440, typ='ATON', cur='CAD')
+        ca = _xfer('QZB', '2025-03-05', 36, 1440, typ='ATON', cur='CAD', code='Ca')
+        for name, rows in (('early first', early + late), ('late first', late + early)):
+            with self.subTest(name):
+                side = self.dir / 'transfers.json'
+                _rows, err = self._run({'new.csv': HEAD + _H2 + XFER_H + rows + ca},
+                                       '--transfers-out', str(side))
+                doc = json.loads(side.read_text(encoding='utf-8'))
+                kept = doc['transactions'] if isinstance(doc, dict) else doc
+                self.assertEqual([t['date'] for t in kept], ['2025-03-03'], err)
+
+    def test_a_lone_statements_cancellation_dated_after_its_transfer(self):
+        # None is dated the cancellation's day: it takes the one before it.
+        ca = _xfer('QZB', '2025-03-05', 36, 1440, typ='ATON', cur='CAD', code='Ca')
+        kept, err = self._kept({'new.csv': HEAD + _H2 + XFER_H + self._OUT + ca})
+        self.assertEqual(kept, [], err)
+        self.assertIn('the transfer and its cancellation are both dropped', err)
+
     def test_the_combined_statements_copy_is_the_accounts(self):
         early = (HEAD + _H1 + TRADES_H + _buy(_A, '2025-02-03, 10:00:00')
                  + XFER_H + self._OUT)

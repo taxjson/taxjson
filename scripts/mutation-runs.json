@@ -385,6 +385,43 @@
     "triage": "TJ-5625"
   },
   {
+    "parser": "ib",
+    "commit": "86154830ce",
+    "tree": "6d7d032e34287512b619f4ded5ed5fa6c5ec4603",
+    "sites": 1761,
+    "n": 30,
+    "seed": 0,
+    "sampled": 30,
+    "killed": 25,
+    "timeouts": 0,
+    "cut_misses": 0,
+    "survived": 5,
+    "equivalent": 0,
+    "set_aside": [
+      "features.repo_checks.test_mutation_parser_targets"
+    ],
+    "set_aside_per_mutant": [
+      "features.parsers.test_ib_cancelled_and_undone_rows_across_statements",
+      "features.parsers.test_importers_slip_amounts_and_symbol_matching"
+    ],
+    "flagged": [
+      "src/taxjson/lib/brokerages/ib_extractor.py:1636"
+    ],
+    "lost": 0,
+    "unflushed": 8,
+    "torn": 4,
+    "whole_cut": [
+      "features.output.test_command_logs_keep_what_each_command_showed"
+    ],
+    "retraced": [
+      "features.repo_checks.test_mutation_parser_targets"
+    ],
+    "trace": "acece406edef6266e2f9c5c04d3e24d30d8f0308f311dde0cc4958e335d72958",
+    "trace_jobs": 8,
+    "control_jobs": 8,
+    "triage": "TJ-6779"
+  },
+  {
     "parser": "kraken",
     "commit": "7385e509f5",
     "tree": "f30c3355a0bab092362c0d0d67ecf77d2e8dfefe",

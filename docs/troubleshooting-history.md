@@ -1,6 +1,6 @@
 # Troubleshooting: fixed in older releases
 
-<!-- cut at: v5.1.0 -->
+<!-- cut at: v5.2.0 -->
 
 The entries of `docs/troubleshooting.md` fixed in the stable release or
 an older one whose **Fix** starts with "upgrade", each kept whole as it
@@ -240,6 +240,27 @@ it); the line above records the stable release it last cut at.
 - **Fix:** upgrade the installer: a worktree is an existing install (the channel does not go back from the release it is on). On an older one, point `TAXJSON_DIR` at a normal clone. From the release that has `tjs upgrade`, such a folder is converted like any install of the old layout and never removed.
 - **Fixed in:** `v0.39.0`
 - **Code:** `install.sh` — `old_found`, `old_look`; `src/taxjson/lib/channels.py` — `is_checkout`
+
+### A claim met by an earlier year's T1A is carried back again by a later year, whose project no longer holds the loss year's exports; "[carryover] carried_back says 2023 carried back 100.00, but the books and the lock after it show 0.00 ... remove that entry"
+- **Check:** `filed/2024.json`'s net capital loss has `carry_back_stated` (`{"2023": 100.0}`), and `filed/2025.json`'s has `carried_back` to the same `[carryover] claimed` year.
+- **Cause:** up to v5.1.0 an answer a close recorded was read only for a year the later project still had rows for. With the older exports gone the claim looked unmet, and the new loss met it a second time. The same line kept in taxjson.toml was refused.
+- **Fix:** upgrade, `tjs run`, and compare `tjs carryover` with the lock; if it differs, close the year again (`tjs close-year --force`), then each year closed after it. The line can stay in taxjson.toml.
+- **Fixed in:** `v5.2.0`
+- **Code:** `src/taxjson/bin/taxjson_carryover.py` — `_unasked_records`, `_as_recorded`, `met_elsewhere`
+
+### `tjs estimate` or `tjs close-year` applies more of the losses carried in than your `[carryover] claimed` entry for the year
+- **Check:** `tjs estimate`: "Net capital losses applied: 300.00" beside `claimed = { 2025 = 100 }`; `filed/2025.json`'s `applied` is 300.00 and `tjs carryover`'s APPLIED 100.00.
+- **Cause:** up to v5.1.0 the estimate and the lock always applied the most the gain allowed, and only the ledger read the entry. How much to claim is your choice.
+- **Fix:** upgrade, then `tjs estimate` (its line says "[carryover] claimed for 2025; up to 300.00 could be"). A year already closed: compare its lock's `applied` with line 25300 of the return as filed (x2) and close it again with `--force` if it differs.
+- **Fixed in:** `v5.2.0`
+- **Code:** `src/taxjson/lib/tax_estimate.py` — `losses_claimed`, `losses_applied_from`; `src/taxjson/cli/file.py` — `_as_filed`; `src/taxjson/bin/taxjson_carryover.py` — `_year_figures`
+
+### `tjs sum` and `tjs form-export` refuse the books as stale after every clean `tjs run` (one crypto account, an in-kind contribution)
+- **Check:** the error names `work/<crypto account>_gains_wash.json` as built before `sheltered_base.json`, and a new full `tjs run` does not clear it; the project has one taxable crypto account, a registered account, and an in-kind contribution (`tjs transfers`, or an `INKIND` line in a `.tt` file).
+- **Cause:** the crypto account's superficial-loss pass ran in the account's own stage, before the run marked the contribution in the registered accounts' book it reads; the marking made that book newer than the pass's file.
+- **Fix:** upgrade, then `tjs run`. The figures are the same.
+- **Fixed in:** `v5.2.0`
+- **Code:** `src/taxjson/pipeline/run.py` — `_run_crypto_pass`, `_run_taxable`, `wash_deferred`; `src/taxjson/pipeline/stages.py` — `stage_in_kind_context`, `stage_wash_pass`
 
 ## Setting up a project
 
@@ -1953,6 +1974,14 @@ it); the line above records the stable release it last cut at.
 - **Fixed in:** `v5.0.0`
 - **Code:** `src/taxjson/engine/ca/router.py` — `_MarkedShortRouter`, `_moved_out`, `_pays_owed`, `owed`, `fold_state`, `_drain_move_legs`, `_leave_waiting_out_legs`
 
+### Canada: a loss is allowed although a registered account bought the shares in the window and moved them to another registered account
+- **Symptom:** the move's two rows are on either side of day 30 (sent on February 14, received on the 21st, with day 30 on the 19th). `tjs wash-sales` shows no denial for the loss (400.00 in that book); with the arrival on the 19th it was denied.
+- **Check:** `tjs wash-sales --explain`, and `tjs transfers` for the two dates. Your version (`tjs --version`) is older than the fix.
+- **Cause:** only rows dated by day 30 were read, so the shares were in neither account on that day (backlog TJ-6491).
+- **Fix:** upgrade, then `tjs run`; `tjs check-filed` for a filed year. A book where a registered account was ever short by day 30, or where a taxable account got shares by a transfer, or by a purchase or an `OPENING` line you entered in a `.tt` file, within 75 days of the loss, is read as before (CA-SL-16), and such a loss can still be allowed: decide that one with a tax professional.
+- **Fixed in:** `v5.2.0`
+- **Code:** `src/taxjson/engine/ca/indexes.py` — `_link_legs`, `_own_move_held`
+
 ## Holdings
 
 ### A holdings or positions `.toml` saved with a byte-order mark is skipped, or "is not valid TOML"
@@ -2542,6 +2571,13 @@ it); the line above records the stable release it last cut at.
 - **Fix:** upgrade, then `tjs sanity` again. An opening written by an older release with such a line: `tjs opening <account> <file> --force` writes it again (the old file kept as `.bak`), then `tjs run`.
 - **Fixed in:** `v5.1.0`
 - **Code:** `src/taxjson/lib/positions_reports.py` — `read_positions`, `_Spellings`, `_holding_symbol`, `_read_ib`, `_read_rbc`; `src/taxjson/lib/map_file.py` — `case_spellings`; `src/taxjson/pipeline/sanity.py` — `_renames`, `_ext_book`, `_file_symbol`; `src/taxjson/cli/books.py` — `cmd_opening`, `_opening_case`
+
+### `reports/<account>_holdings.toml` holds another cost than the books for shares of a Canadian listing bought by a reinvestment paid in US dollars (Questrade REI), and a project opened from it another gain
+- **Check:** the reinvestment settles on another day than it trades, and the two days have different rates. 100 of cost and 10 US dollars reinvested, at 1.30 on the trade day and 1.40 on the settlement day: the gains use 114, the holdings file had 113.
+- **Cause:** the holdings file restated the purchase in the listing's currency at the trade date's rate; the filed books convert it at the settlement date's (backlog TJ-6431).
+- **Fix:** upgrade, then run `tjs run`: the file has the books' cost. In a project that was opened from an older file (`tjs opening`), correct the `OPENING` line's cost.
+- **Fixed in:** `v5.2.0`
+- **Code:** `src/taxjson/pipeline/inputs.py` — `_raw_align_adjust_currency`; `src/taxjson/lib/exchange_rates.py` — `rate_date`
 
 ## Staking reward evidence
 
@@ -3190,6 +3226,111 @@ it); the line above records the stable release it last cut at.
 - **Fix:** upgrade, then `tjs run`: a bucket of older units moves only with a rename applied after its first row; the late purchase stays OLD's. The denied amount and the replacement's cost move (docs/upgrading.md). A loss after the rename can still take the late purchase as its replacement (backlog TJ-6307).
 - **Fixed in:** `v5.1.0`
 - **Code:** `src/taxjson/engine/ca/denial.py` — `_sl_identical_units`; `src/taxjson/engine/ca/run_helpers.py` — `_sl_symbol_asof`
+
+### `tjs run`: "Warning: ZXQ.TO: return of capital of 30.00, its purchase is missing" ("Cost adjustment: ZXQ.TO return of capital of 30.00 on 2025-06-30 hits an EMPTY pool — the books never held ZXQ.TO before it"); `tjs sum`: "1 conservation problem in the books"; an older release: the row is a gain, in a `.sum` file only
+- **Check:** a Canadian project; the words after "hits an EMPTY pool —" (`tjs run --details`) say which case it is. "the books never held …" or "the books never held more than 10 …, and it was paid on 100": a purchase is missing. "its units are ZXR.TO since the rename of …": the row is on the old ticker. "the position was fully sold before it posted": nothing is missing. `tjs sum --json`'s `readiness` has a `conservation` issue for the first two in the year of the row, and in a later year whose units it reaches ("units in the 2025 books have a cost it makes wrong"), none for the third, and `tjs find-missing-history` lists the first ("a return of capital or cost adjustment, and no purchase in your files"). `tjs sum`'s "! 1 return of capital or cost change with no holding, in no filed 2025 figure" is an advisory (kind `cost-adjustment`; "with no holding may move 2025 figures" for a return of capital on a security the files trade in 2025 or hold into it): another year's row, a registered account's, or one only the account's own books find no shares for while another account holds them.
+- **Cause:** a return of capital with no shares to reduce is booked as a capital gain (s.40(3), CA-ACB-07), and a basis increase waits for the next purchase (CA-ACB-13). That is right after a sale. It is wrong where the purchase is not in the files: the shares have a cost the books do not know. The line was in `reports/<account>.sum` alone and said "fully sold" for both, and the books read ready (backlog TJ-6541).
+- **Fix:** upgrade, then `tjs run`. Purchase missing: add the older export that holds it to `inputs/<account>/`, or enter it as a `.tt` BUYSELL line with its real date and cost. Old ticker: do what the message says: add its `RENAME … late=fold` line (one for each rename, where there were several), or change the RENAME line it names (yours says `late=separate`, or nothing: a second line against it is refused), or for a `[[distributions]]` row the `SPLIT` line of the run's "count leaves out" warning; where the account's own copy of the rename is dated after the row, no line moves it, and that year's gain and the later sale's cost are corrected by hand. Sold before it: nothing to do; if the payment belongs to the sale's year, re-date the row before the sale. Another year's row: that year's return, and a later sale of the same shares, are what it changes. Then `tjs run`.
+- **Fixed in:** `v5.2.0`
+- **Code:** `src/taxjson/engine/ca/empty_pool.py` — `_held_before`, `_warn_adjust_on_empty_pool`; `src/taxjson/lib/empty_pool.py` — `line_text`, `read_line`, `own_lines_to_show`, `missing_rows`; `src/taxjson/lib/readiness.py` — `_cost_rows`, `cost_row_advisories`, `COST_ROW_FIX`; `src/taxjson/pipeline/stages.py` — `stage_blended_wash_pass`; `src/taxjson/pipeline/diagnostics.py` — `echo_own_cost_rows`; `src/taxjson/bin/taxjson_missing_history.py` — `_mh_cost_rows`
+
+### Canada: a short's cover shows a gain too large by an ADJUST entered after the position was sold; "pool is SHORT and carries 50.00 of stranded basis"
+- **Check:** `reports/<account>.sum` says "ADJUST of 50.00 on … hits an EMPTY pool", and the next trade of the security after that day is a short sale. On an older release the cover's gain is too large by the 50.00. Now `tjs sum` says a conservation problem while the amount waits beside an open short, or on a pool nothing was bought into since.
+- **Cause:** a basis increase posted while nothing is held waits for the next purchase (CA-ACB-13), but the engine kept it as the empty pool's cost, and a short opened on that pool took it as proceeds (backlog TJ-6414).
+- **Fix:** upgrade, then `tjs run`: the cover's gain falls by the amount, and the next purchase has it in its cost. If the amount belongs to the sold position, re-date the ADJUST before that sale.
+- **Fixed in:** `v5.2.0`
+- **Code:** `src/taxjson/engine/ca/pool.py` — `set_cost_aside`, `_join_pending`, `drain`; `src/taxjson/engine/ca/pools.py` — `_warn_stranded_basis`
+
+### Canada or the US: a merger of a security kept apart by a `DISTINCT` line is booked under the other security's election once the line and that security's exports are gone, and nothing is said
+- **Check:** `inputs/<account>/elections.json` has two entries for one event, one of them with a class in its `summary` ("SAMP.R.US → SAMP.T.US") and no `read_event_id` (a file saved before the elections kept that id), and `tjs elections <account>` shows the event with the other entry's election.
+- **Cause:** the run told the class's entry by its `read_event_id` alone. Without one, the refusal above was not reached and the other security's election applied: a taxable disposition gave a gain of 8.10 in the year of the merger where the class's own rollover gives none (backlog TJ-6293).
+- **Fix:** upgrade, then `tjs run`: the run reads the class in the summary, stops, and names both elections (the entry above says how to answer).
+- **Fixed in:** `v5.2.0`
+- **Code:** `src/taxjson/lib/corp_actions.py` — `_spelling_conflicts`, `_summary_of_class`
+
+### Canada: a denied loss is added to the cost of another company's shares, which took the ticker after a rename
+- **Check:** the tickers' SPLIT rows or RENAME lines show one ticker renamed, traded by another company after it, and then that ticker, or the first company's new one, renamed again later; a superficial loss near the first one, its replacement bought under the old ticker before it (`tjs wash-sales`); the second company's cost in `tjs list` is above what was paid by the denied amount, and a later sale of the first company's shares gains as much too much (300.00 where a loss of 200.00, 900.00 where 400.00).
+- **Cause:** one rename was kept per old ticker, the last one, and was read by the ticker alone, so the addition did not follow its own shares: it stayed on the old ticker's pool, which the next company's shares joined, or went on with the first company's when it was the second's (backlog TJ-6410).
+- **Fix:** upgrade, then `tjs run`: an addition follows the first rename after its purchase, then the next one after that. The later sale's gain and the two costs move (docs/upgrading.md).
+- **Fixed in:** `v5.2.0`
+- **Code:** `src/taxjson/engine/ca/run_helpers.py` — `_sl_rename_chain`, `_sl_next_rename`, `_sl_pool_asof`, `_sl_symbol_asof`; `src/taxjson/engine/ca/denial.py` — `_superficial_loss_pass`, `_sl_pool_rows`, `_sl_identical_units`
+
+### Canada: one company leaves a ticker and another takes it on the same day, and a superficial loss reads the two as one
+- **Check:** two renames on one day share a ticker: ZWQ.TO becomes ZYQ.TO, and ZXQ.TO becomes ZWQ.TO. A loss on ZWQ.TO after the day is allowed though a registered account bought ZXQ.TO within 30 days (200.00 where none is); or a loss on ZYQ.TO is denied for a purchase of the other company, or its denied amount is in the other company's cost. The same books with the second rename a day later give other figures.
+- **Cause:** the two renames were read by the day, so the shares of ZXQ.TO went on through ZWQ.TO to ZYQ.TO as one company renamed twice would (backlog TJ-6410).
+- **Fix:** upgrade, then `tjs run`: the ticker is the second company's from that day, for the losses, the units held at day 30 and `tjs wash-radar` (docs/upgrading.md), where an account held ZWQ.TO from more than a week before the day up to it. Elsewhere the rows leave it open, and the run names a loss that turns on it: the next entry.
+- **Fixed in:** `v5.2.0`
+- **Code:** `src/taxjson/lib/corporate_timeline.py` — `same_day_handovers`, `Handovers`, `identical`, `_lineage_end_state`; `src/taxjson/engine/ca/taxrules.py` — `CanadaTaxRules`; `src/taxjson/bin/taxjson_wash_radar.py` — `alias_of`
+
+### Canada: a sale in two fills has more denied for good than its registered replacement took, and the shares held cost less than they should
+- **Check:** an earlier superficial loss whose denied amount is in the cost of the shares sold; then a sale in several fills on one day, one of them near its cost; a registered account's purchase in the window. The first fill's part lost for good is its whole denied amount (300.00 of 300.00) while the units denied are shared with shares you still hold in a taxable account.
+- **Cause:** the second fill became a loss only on a later pass, once the earlier denial was in its cost, and the sale's units were then shared over both fills. The first fill's denied amount was the same as before, and it was left as it was: its units, its additions and its part lost for good were those of the first pass (backlog TJ-6409).
+- **Fix:** upgrade, then `tjs run`: a denial is updated when its units or any replacement's part has moved, not only its amount. The part lost for good and the cost of the shares held move (300.00 to 200.00, 562.50 to 662.50; docs/upgrading.md).
+- **Fixed in:** `v5.2.0`
+- **Code:** `src/taxjson/engine/ca/denial.py` — `_sl_allocate`, `_sl_restate_denial`, `_sl_window_trace`
+
+### Canada: a written option's premium is missing after the option was split and part of it assigned
+- **Check:** `option_premium_timing` is `grant` (the default); the option's series was split (a SPLIT row into a series of another strike) between the write and an assignment; `tjs gains` has no row for the write, or the total is below the one with `option_premium_timing = "close"` though every contract is closed.
+- **Cause:** an assignment takes its contracts' premium out of the write's gain. The write's record holds the contracts as written, and the contracts assigned after the split were counted against it as they stood: 1 assigned of the 2 that 1 had become took out all of it (backlog TJ-6412).
+- **Fix:** upgrade, then `tjs run`: the contracts assigned are counted in the contracts written. The premium of the ones not assigned is a gain of the write's year again (docs/upgrading.md).
+- **Fixed in:** `v5.2.0`
+- **Code:** `src/taxjson/engine/ca/pool.py` — `close_lots`, `split`, `per_written`
+
+### Canada: a sale's gain changes when an unrelated superficial loss is added to or removed from the books
+- **Check:** an order the broker codes `C;O` in two fills that sells an account's shares and then sells short, with the same stock in another account: a second line of the stock appears in the holdings and the other account's shares are short. Or two puts of one stock assigned on one day beside one purchase, the stock renamed and given an `OPENING` line within days: one premium is in no record though a note says cash-settled. The same books without the later denied loss give other figures.
+- **Cause:** a denied loss makes the gains pass walk the books again, from a state kept part way. Where an order began, and which delivery an assignment had already claimed, were not in it, so a walk resumed between the two rows read the second as the first (backlog TJ-6411, TJ-6416).
+- **Fix:** upgrade, then `tjs run`: the kept state holds both. The figures are those of a walk from the start (docs/upgrading.md).
+- **Fixed in:** `v5.2.0`
+- **Code:** `src/taxjson/engine/ca/router.py` — `fold_state`, `restore`; `src/taxjson/engine/premium_ledger.py` — `fold_state`, `restore`; `src/taxjson/lib/unbacked_close.py` — `OrderStarts`; `src/taxjson/engine/ca/fold.py` — `_WalkFold`
+
+### RBC: after a share-for-share merger, a sale of many whole new shares for a few dollars at a large loss, and too few shares held; or `tjs run` asks for `new_per_old` ("the export states neither the ratio nor the fraction's size")
+- **Check:** the merger's rows ("MGR - … MERGER TO …") have no "0.405 NEW = 1 OLD", and a "CASH IN LIEU OF FRAC SHARES" row follows. `tjs elections --pending` says "(1.0-for-1.0 assumed: the export states no ratio; 40 new for 100 old …)". On an older release `tjs gains` has a sale of 60 new shares for the 12.00 of cash.
+- **Cause:** the missing ratio was read as 1 for 1, and all the shares it left undelivered were sold as the fraction (backlog TJ-6483). The fraction is now the one the cash-in-lieu row states ("CASH IN LIEU OF 0.5 SHS"), with a note. Where no row states it, or a ratio (stated, or yours) leaves a whole share or more undelivered, nothing is booked until the ratio is right. The run asks even where 1 for 1 would leave less than one share (100.5 old for 100 new), because another ratio can give that too. A registered account is not asked (unless `sheltered_elections = "ask"`): its old shares become the ones delivered, with a note.
+- **Fix:** upgrade, then `tjs run`. Asked for the ratio: take the new shares per old share from the merger's terms (the company's circular, or the broker's notice), never the delivered shares divided by the old, and save it: `tjs elections margin --set <event>=rollover_s_85_1_5 --hint new_per_old=0.405` (`new_per_old=1` for a merger of 1 for 1). Then `tjs run`.
+- **Fixed in:** `v5.2.0`
+- **Code:** `src/taxjson/lib/corp_actions.py` — `merger_ratio_needed`, `_merger_fraction`, `_refuse_merger_ratio`, `RATIO_HINT`; `src/taxjson/lib/rbc_corp_actions.py` — `_merger_cil`
+
+### "… cash in lieu 10.00 USD and 15.00 CAD of a fractional share: NOT booked (paid in two currencies …)" (RBC), or "Questrade cash in lieu of the … spin-off … is paid in two currencies"; on an older release, a fraction's proceeds in the wrong currency
+- **Check:** the export's "CASH IN LIEU" rows for the new shares are in CAD and in USD. Add them by currency: each currency whose rows do not cancel is named.
+- **Cause:** a broker can take a cash in lieu back and pay it again in the other currency. The rows were added across the currencies under the first row's, so 15.00 CAD taken back and 10.00 USD paid was 10.00 CAD (backlog TJ-6429, TJ-6430). The payment that stands is now the sale. Where the rows leave both standing, taxjson cannot tell one payment in two parts from a reversal in an export it does not have.
+- **Fix:** upgrade, then `tjs run`. Still named: add the export that holds the reversal. If both payments are real, RBC's go in a `.tt` file: a purchase of the fraction at 0 on the spin-off's day (at its value under `taxable_deemed_dividend`) and its sale for the cash, the sale line ending with the `row=` key the message gives; Questrade's rows are booked as the broker books them (the fraction at no cost).
+- **Fixed in:** `v5.2.0`
+- **Code:** `src/taxjson/lib/corp_actions.py` — `cil_standing`, `cil_paid_days`, `_say_mixed_qt_cil`, `warn_mixed_merger_cil`, `warn_unsold_spinoff_cil`, `drop_broker_cil_pairs`; `src/taxjson/lib/rbc_corp_actions.py` — `_cil_fields`
+
+### One taxjson account with the same number of shares at Questrade and at RBC holds only one broker's spin-off shares; now the note "the corporate action of 2026-06-15 (ZYQ.TO, ZYR.TO) has the same rows at two brokers: both are booked", or "Warning: Duplicates: .tt lines may count a holding twice"
+- **Check:** `tjs list` gives half the new shares the two brokers report (`tjs sanity` lists the difference where it has their holdings), and `reports/<account>.sum` has "--dedup removed 2 duplicate row(s)" with the spin-off's rows. Under `taxable_deemed_dividend` the income is half as well.
+- **Cause:** each broker's export gives the spin-off's rows, equal in every field when the two holdings are, and the second broker's were taken for the first's reported twice. Two holdings of different sizes were never affected. Two accounts at one broker with the same number of shares, one's cash in lieu paid in CAD and the other's in USD, had the same fault ("has the same rows in two broker accounts").
+- **Fix:** upgrade, then `tjs run`. If you had added the missing shares in a `.tt` file, take every line of theirs out (the BUYSELL of the new shares, the ADJUST lines of the parent's cost and of theirs): they count the holding twice now. The warning names those it finds by their shares or amount; with the lines gone it stops, and `tjs list` has the shares the two brokers report. A line that is another trade stays. The two holdings share one saved election: under `rollover_s_86_1`, `allocated_acb_cad` is the amount for one of them, moved at each broker; if you had entered the amount for both, save half: `tjs elections margin --set <event>=rollover_s_86_1 --hint allocated_acb_cad=45`. Two accounts at one broker share the amount instead: it is the one for both.
+- **Fixed in:** `v5.2.0`
+- **Code:** `src/taxjson/bin/taxjson_merge2.py` — `_two_brokers_rows`, `_two_accounts_rows`, `_say_two_brokers_rows`, `_same_by_hand`; `src/taxjson/bin/taxjson_corp_actions.py` — `_tell_holdings_apart`; `src/taxjson/bin/taxjson_sort.py` — `plan_dedup`
+
+### RBC: two accounts in one taxjson account, and a spin-off's fraction sold for both accounts' cash in lieu
+- **Check:** one account's row says "CASH IN LIEU OF 0.5 SHS", the other's "CASH IN LIEU OF FRAC SHARES". On an older release `tjs gains` has one sale of 0.5 for the sum of the two, with a gain too large; now that sale has its own cash, and an UNBOOKED line names the other.
+- **Cause:** the two accounts' copies were added into one event, whose only fraction was the stated one.
+- **Fix:** upgrade, then `tjs run`. Book the cash the UNBOOKED line names as it says: a purchase of that account's fraction and its sale for the cash in a `.tt` file, the sale line ending with the `row=` key. The key says whose cash the line books: without it, under `taxable_deemed_dividend`, the line stands for the other account's stated fraction too, and that sale is gone.
+- **Fixed in:** `v5.2.0`
+- **Code:** `src/taxjson/lib/corp_actions.py` — `combine_broker_copies`, `_sizes_differ`, `warn_unsold_spinoff_cil`, `tt_sales_for`
+
+### RBC: "ATTENTION: merger … the cash in lieu of broker account … was taken back, and its fraction is sold for another account's"
+- **Check:** two RBC accounts in one taxjson account held the merged security. One's "CASH IN LIEU" rows cancel (12.00 CAD and -12.00 CAD), the other's cash stands. `tjs gains` has one sale of both accounts' fractions for that cash alone. An older release said nothing where the two payments were in one currency, and "conflicting splits" where they were in two.
+- **Cause:** the two accounts' copies are one merger, and its ratio gives the fraction of both. Whether the account whose cash was taken back was paid again, in the other account or in an export not here, no row says, so the sale is kept as it is and named (backlog TJ-6430).
+- **Fix:** upgrade, then `tjs run`. Still named: add the export with the payment made again. If it was never made, the sale's cost is too high by that fraction's, and the cost of the shares still held too low by as much: the gain is off by the cost of less than one share.
+- **Fixed in:** `v5.2.0`
+- **Code:** `src/taxjson/lib/corp_actions.py` — `_say_taken_back`, `_copies_added`
+
+### An s.86.1 spin-off of a parent held in CAD and in USD takes the elected cost off the parent twice; now "the one election's 60.00 CAD is moved once, shared by the ZYQ.TO each listing holds"
+- **Check:** `tjs spinoffs` lists the event once and `tjs list` gives the parent's cost: on an older release it fell by twice `allocated_acb_cad`, and each listing's new shares cost the whole amount. The note is in `reports/<account>.sum`.
+- **Cause:** a CAD and a USD holding of one account are two events under one id, so one election answers both, and each moved the whole amount (backlog TJ-6478). It is now shared by the parent shares each holds.
+- **Fix:** upgrade, then `tjs run`. The amount to enter is the cost moved for all the shares, in CAD. If you had halved it, enter the whole: `tjs elections margin --set <event>=rollover_s_86_1 --hint allocated_acb_cad=60`. "moves 60.00 without saying in which currency": an old election's `allocated_acb`; the same line answers it.
+- **Fixed in:** `v5.2.0`
+- **Code:** `src/taxjson/lib/corp_actions.py` — `share_allocated_basis`; `src/taxjson/bin/taxjson_corp_actions.py` — `_emit_resolved`
+
+### Canada: a loss beside a registered account's spin-off shares is denied for the whole shares only, not the fraction still unpaid on day 30
+- **Check:** a registered account received a spin-off of a security you sold at a loss within 30 days, and its cash in lieu came more than 30 days after the sale. `tjs wash-sales` gives the units denied.
+- **Cause:** booked without asking (`sheltered_elections = "zero"`), the spin-off had the delivered shares only; an election's booking has the fraction too, until the cash is paid (backlog TJ-6482). `tjs list` on a day between the two now shows it, and `tjs sanity` does not count it as a difference.
+- **Fix:** upgrade, then `tjs run`. The denied loss can rise by the fraction. Where the export does not size the fraction, or pays it in two currencies, a note in `reports/<account>.sum` says so and the books stay complete: book it in a `.tt` file, as the note says, only for a loss on the same shares in a taxable account within 30 days.
+- **Fixed in:** `v5.2.0`
+- **Code:** `src/taxjson/lib/corp_actions.py` — `sheltered_default_rows`; `src/taxjson/lib/positions_check.py` — `fractions_awaiting_cash`
 
 ## Interactive Brokers
 
@@ -3935,6 +4076,13 @@ it); the line above records the stable release it last cut at.
 - **Fixed in:** `v0.39.0`
 - **Code:** `src/taxjson/lib/brokerages/rbc_direct.py` — `_build_reinvest_in_kind`, `income_facts_from_description`
 
+### Questrade: "Warning: UNBOOKED: … action 'MGR' moves -100 QQEX.TO (…)": a share exchange is not in the books, and the new shares go short when sold; or, now, `tjs run` stops for an election on it
+- **Check:** the Questrade export has two `MGR` rows of the exchange: the old shares out (a negative Quantity, "PLAN OF ARRANGEMENT @ 1:1 FROM … TO …") and the new ones in ("SHRS RECEIVED THRU MERGER"). `tjs elections --pending` offers it ("QQEX.TO → QQE.TO"). A row still UNBOOKED says why at its end: no row of the other side within 7 days, units that do not fit the stated ratio, several exchanges the names do not tell apart, cash beside the shares, shares held short, two names with no company word in common, a trade between the receipt and a later removal. One that ends its election's run UNBOOKED ("NOT booked: inputs/margin/hand.tt:1 (…) may have its shares in the books by hand", "NOT booked: QQEX.TO was traded on …", "NOT booked: inputs/margin/hand.tt:1 (SPLIT …) leaves it not known how many more QQEX.TO are held on …", "NOT booked: 60 more QQEX.TO are held on …", "NOT booked: joint holds QQEX.TO on …" (or "may hold"), "NOT booked: ticker.map makes QQEX.TO and QQE.TO one security" (or a `.tt` line does, a RENAME with `late=fold`), "NOT booked: the election taxes it, and gives no value for a new share", "NOT booked: 100 QQEX.TO were exchanged, and this account's exports and .tt lines hold 40 fewer on …", "NOT booked: its row names the old shares by Questrade's internal code …") is an event taxjson read and did not book.
+- **Cause:** taxjson did not read `MGR` rows: the old shares stayed in the books, the new ones were never received, and a sale of them was a short sale with no gain (TJ-6644). An exchange is a disposition unless a rollover is elected, so a taxable account is asked; a registered one moves its cost. Booked beside a purchase, a sale or an opening balance you entered for it, its shares would count twice; taxjson cannot tell such a line from another trade of yours, so any line without a key, in this account's `.tt` files or another taxable account's, and any row of a CSV read by a column mapping there, that adds shares of the new ticker, or takes out the old one's from 50 days before the exchange on, leaves it UNBOOKED. So does a pair of trades in an export, a sale of just the shares exchanged and a purchase of just those received, in any lots, within 50 days of it. So does a RENAME of the old ticker to a third one within a week of it, or through a third one to the new, a RENAME to the new one before a taxed exchange where the shares held are not known (a split you entered, a transfer), and a later RENAME to the new one, or one with `late=fold`, while a taxable account keeps old shares. A carried cost is booked as a ticker change of every share held at the start of the day, so it would move the shares kept too (where a split you entered, a transfer, or an earlier exchange into the old ticker is in the files, taxjson does not count how many that is), and cannot tell a trade of the old ticker made that day (or before it and settled after it) from the shares exchanged. Where more shares were exchanged than the files hold, the cost of the rest is not known, and a carried cost would be too low.
+- **Fix:** upgrade, then `tjs run`. A taxable account asks: `tjs elections --pending` shows the choices, `tjs elections ACCOUNT --set EVENT=ELECTION` makes one, then `tjs run` again. Where the message says to delete them, delete the `.tt` lines and CSV rows that booked the exchange by hand: "the exchange would be booked twice" and "may have its shares in the books by hand" name them, each one. To keep your own figures, or where one named is another trade, book the exchange by hand in place of those you entered for it: a line for each of its UNBOOKED rows, ending with the row's `row=` key (it is then no event, and not asked about). Do not elect it `ignore` where another broker's export in the account has the same exchange: the election is of both. Where a line of yours makes the two tickers one (an undated ticker.map line, or a RENAME with `late=fold`), a taxed exchange is never booked beside it, as its loss would be denied, nor one whose cost is carried where other shares of either would be scaled or averaged with it: remove the line the message gives. Where the broker gives both sides one ticker, "ATTENTION: Questrade: the exchange of … has one ticker on both sides" says that a loss on it, or on an earlier sale, may be denied, or old shares kept averaged with the new: it is booked, and where the shares received are another company's those figures are not right, so check them by hand. Where that ticker was traded that day, book a taxed exchange by hand with the keys, dated the day that trade settled where it was of old shares. Where old shares are kept, or may be, in this account or another of yours, or the old ticker was traded that day, book the exchange by hand, in place of any line or CSV row you entered for it: the sale and the purchase at cost of docs/limits.md "A partial share-for-share exchange moves the whole position", in a `.tt` file of the account whose export has the rows, each line ending with the `row=` key of its row. Where the election gives no value (0 was entered, or IB's export in the account has the exchange too, whose election asks for none), run the `tjs elections` command the message gives, with the value of one new share that day. Where the files hold fewer old shares than were exchanged, add the older export that has their purchase, or an `OPENING` line with their cost (`tjs opening ACCOUNT FILE`); where the row names them by an internal code, add the `GLOBAL` line the message gives to ticker.map. Then `tjs run`. For any other row still UNBOOKED: add the export that holds the other row; else book it by hand, as the Warning says.
+- **Fixed in:** `v5.2.0`
+- **Code:** `src/taxjson/lib/questrade_exchanges.py` — `plan_exchanges`, `WINDOW_DAYS`; `src/taxjson/lib/brokerages/questrade.py` — `qt_exchange_plan`, `_classify_mgr`; `src/taxjson/lib/corp_actions.py` — `_qt_exchange_events`; `src/taxjson/lib/exchanges_by_hand.py` — `left_unbooked`, `warn_one_ticker`, `refuse_carried_by_hand`
+
 ## Crypto
 
 ### Kraken: `tjs run`'s parse summary counted a dust leg twice, or `tjs parser-check` said rows were "neither consumed nor counted" with a negative count
@@ -4503,6 +4651,48 @@ it); the line above records the stable release it last cut at.
 - **Fix:** upgrade and `tjs run`: the fee rides on the legs (`swap_fee`). With a joined ledger, a fee in the received coin is valued with it, as `amountusd` does, and one in the spent coin is unchanged (neither adds it). With no ledger, a buy's fee in the quote coin counts, as a fiat-quoted buy's does; a sell is net of it, as a fiat-quoted sell is.
 - **Fixed in:** `v0.39.0`
 - **Code:** `src/taxjson/lib/brokerages/kraken.py` — `swap_fee`, `_ledger_trade_legs`; `src/taxjson/bin/fill_crypto_prices.py` — `_swap_fee_factor`
+
+### Coinbase: the same trades counted twice from two exports of one account, one with no ID column (or a blank ID); or "Error: 1 row(s) of two exports are one event stated two ways, or two events one export lacks"
+- **Check:** on an older release, `tjs trades` shows a trade twice, and `tjs sanity` shows twice the units: one export of the account has an ID column and the other none, or neither has IDs and their columns, header words or timestamps are written differently. The Error names both rows, each with its file, line and amounts.
+- **Cause:** a row with no ID got an id made from its cells as written, and rows are read once across exports by their ids: the same trade in another layout was a second trade (TJ-6376; a Convert, TJ-6462). Now a row with no ID is the copy of the row of the other export that states the same time, kind, coins, quantities and money. Two that agree in all but an amount, or but for seconds, are refused: nothing says whether they are one trade.
+- **Fix:** upgrade, then `tjs run`. For the Error: if the two rows are one trade, delete the wrong copy's row from its export and keep both files; if they are two trades, do what the message says to keep both (a `.tt` line for one of them). Then `tjs run`. Two exports with their ID column need none of this.
+- **Fixed in:** `v5.2.0`
+- **Code:** `src/taxjson/lib/export_rows.py` — `pair_rows`, `one_identity`, `_doubtful`; `src/taxjson/lib/brokerages/coinbase.py` — `reconcile_files`, `_note_facts`; `src/taxjson/lib/crypto_sends.py` — `_coinbase_events`
+
+### Coinbase: a Convert into USDC or USDT booked a fee short, a false "USDC traded at 0.97.. USD" line; or "1 Convert row(s) with a stablecoin (line 2) do not show whether the stablecoins in the Notes are before or after the fee"
+- **Check:** compare the row's Notes quantity with its Subtotal and its Total. On an older release a sale into a stablecoin was always booked at the Subtotal less the fee and the peg was always tested on the Subtotal, so 97.5 USDC received with a Subtotal of 97.50 and a fee of 2.50 was a sale at 95.00, and 100 USDC spent at the same Subtotal was a "de-peg".
+- **Cause:** the stablecoins received are the Subtotal in some exports and the Subtotal less the fee in others (spent: the Total, or the Subtotal). Now the quantity in the Notes, at a US dollar each (at the day's rate in another currency), tells which where the row's own price does not say the other, and the sale, the peg test and the cash ledger read the row that one way (TJ-6461; CA-CRYPTO-02).
+- **Fix:** upgrade, then `tjs run`. For the ATTENTION line, the row does not tell: its price says one amount and the quantity the other, it has no price or its day no rate, the stablecoin was off its peg, or the fee is too small to tell (up to about 1% of a row in Canadian dollars, 0.2% of one in US dollars). The figure booked is the one older releases booked. Compare the row with its Coinbase receipt. If the figure booked is not what you received or spent, the gain is off by the fee: take the row out of the export and write the trade as a `.tt` BUYSELL line.
+- **Fixed in:** `v5.2.0`
+- **Code:** `src/taxjson/lib/brokerages/coinbase.py` — `_cash_convert`, `_stable_side`, `_say_fee_unclear`
+
+### Coinbase: a holding named CAD (or another currency) after a Convert; or "1 Convert row(s) (line 2) into or out of a currency name an amount of it in the Notes that the row's own amounts do not give"
+- **Check:** `tjs list` shows a position with a currency's code, bought on the day of a Coinbase Convert into it. `tjs t1135` lists it too, and `tjs fx-cash` has no conversion that day.
+- **Cause:** the currency's side of a Convert was booked as a coin (TJ-6463; CA-CRYPTO-02). Now it is cash: a stablecoin against it is a currency conversion, a coin against it is sold or bought for the money in the Notes.
+- **Fix:** upgrade, then `tjs run`. For the ATTENTION line, compare the row with its Coinbase receipt: money received is its Subtotal, or the Subtotal less the fee, and money spent its Subtotal or its Total; the Notes say another amount. A coin sold is booked at the Subtotal, a coin bought at the Subtotal plus the fee the row states, the cash at the Notes. Correct the one that is wrong in the export, then `tjs run`.
+- **Fixed in:** `v5.2.0`
+- **Code:** `src/taxjson/lib/brokerages/coinbase.py` — `_cash_convert`, `_convert_cash_leg`, `_say_convert_doubts`
+
+### Coinbase: "1 Convert row(s) (line 2) state no fee, and their Total and price do not tell it"; or, on an older release, a Convert whose Total holds a fee the books do not
+- **Check:** the row's fee cell is blank, or its layout has no fee column, and its Total is not its Subtotal.
+- **Cause:** a fee not stated was read as none, and the Total was not read (TJ-6464). Now the Total less the Subtotal is the fee where it is of a fee's size and the row's quantity x price makes the Subtotal. Where one side is cash (a currency, a stablecoin) that side tells the fee, one of any size where the cash paid is worth the Total, or the cash received the Subtotal less the gap. Any other row keeps its Subtotal with no fee.
+- **Fix:** upgrade, then `tjs run`. For the ATTENTION line, compare the row with its Coinbase receipt and fill in its fee (0 if there was none; add a `Fees` column where there is none), then `tjs run`.
+- **Fixed in:** `v5.2.0`
+- **Code:** `src/taxjson/lib/brokerages/coinbase.py` — `_unstated_fee`, `_say_convert_doubts`
+
+### `tjs crypto-sends`: a payment or gift is taken as your own move, because the Coinbase export lists the arrival twice
+- **Check:** one Receive is on two rows of one Coinbase file with the same ID, and two sends of that coin and size are close before it.
+- **Cause:** the books read such a row once, the transfer evidence read it twice, so each copy matched a send (TJ-6533; CA-CRYPTO-06). Now it is read once there too, and the `.sum` notes the repeats.
+- **Fix:** upgrade, then `tjs run` and `tjs crypto-sends`: the send with no arrival is listed for you to decide.
+- **Fixed in:** `v5.2.0`
+- **Code:** `src/taxjson/lib/brokerages/_crypto_common.py` — `RowIds`; `src/taxjson/lib/brokerages/coinbase.py` — `_REPEATED_OK`
+
+### Kraken: the books hold a little more of a coin than Kraken after a trade between its two codes (DOT28.S for DOT); or "trades fee 1 DOT but the ledger charged 0 DOT"
+- **Check:** the trades export has a fill between two codes of one coin (a pair such as `DOT28.S/DOT`) with a fee.
+- **Cause:** the swap moves nothing, and its fee was dropped with it (TJ-6468; CA-CRYPTO-03). Now the fee's coins are sold.
+- **Fix:** upgrade, then `tjs run`. For the Error, the trades and the ledgers export give two fees for one fill: check that both are of this account and cover the day, and download them again.
+- **Fixed in:** `v5.2.0`
+- **Code:** `src/taxjson/lib/brokerages/kraken.py` — `_relabel_fee`
 
 ## Currency rates
 
@@ -5089,6 +5279,13 @@ it); the line above records the stable release it last cut at.
 - **Fix:** upgrade: the shares an unknown-cost option delivers (and the sale an exercised put or an assigned call makes) carry its unknown cost, also the part of them a US wash-sale loss takes as its replacement: the sale is listed for manual reporting until the shares are all sold. To report it as a gain, give the option's purchase (a `BUYSELL` row, or the older export) instead of the `cost=unknown` line.
 - **Fixed in:** `v0.39.0`
 - **Code:** `src/taxjson/engine/premium_ledger.py` — `_AssignPremiumLedger`, `Taken`, `tainted`; `src/taxjson/engine/ca/walk.py` — `internal_tainted`; `src/taxjson/engine/us/trades.py` — `option_tainted`
+
+### An assigned option in US dollars in Canadian books: "warning: 1 unconsumed option-assignment adjustment(s)" with the shares in the files, or its premium in the cost of another purchase
+- **Check:** the broker does not mark the share row as the assignment's (a plain purchase or sale), and it is dated before the option's row, or is in parts. A put at a strike of US$5.00 with a premium of 100, the shares bought at US$5.00 three days before the option row, at 1.40: they cost 700, not 560, and `tjs sum` says the premium is in no gain. Or a later purchase whose price in Canadian dollars happens to be the strike's number (US$4.00 at 1.25) took the premium.
+- **Cause:** the books compare the share row's price with the strike after its conversion to Canadian dollars: 7.00 against 5 (backlog TJ-6417). A share row from the option row on is found by its size, and a marked one by its mark. The strike in US dollars does not tell a delivery from another trade at that price, and the delivery itself can be in no row of the account (the export ends before it, or the shares are in another account or under another symbol), so the books do not take a row by it.
+- **Fix:** upgrade, then run `tjs run`: no figure moves, and the Warning `Assignment delivery:` now gives the books' figure and the one by the strike in US dollars, where they differ. Check on the broker's statement which trade delivered the shares (that Warning's own entry is below). Where the delivery is in no file, add the export that holds it, then run `tjs run`. In a US project nothing is said of a Canadian-dollar option.
+- **Fixed in:** `v5.2.0`
+- **Code:** `src/taxjson/lib/strike_price.py` — `strike_price`, `at_strike`, `StrikeCurrencies`; `src/taxjson/engine/assign.py` — `_assign_candidates`; `src/taxjson/engine/ca/assign_check.py` — `reading_lines`; `src/taxjson/engine/ca/assign_reading.py` — `booked_swept`; `src/taxjson/bin/taxjson_convert_currency.py` — `trade_rate`
 
 ## Planning views (rebuy, div-estimate)
 
@@ -8373,6 +8570,50 @@ it); the line above records the stable release it last cut at.
 - **Fixed in:** `v5.1.0`
 - **Code:** `src/taxjson/engine/us/prepare.py` — `_us_override_sales`; `src/taxjson/engine/us/taxrules.py` — `USATaxRules`; `src/taxjson/lib/loss_overrides.py` — `plan`, `part`, `_part_how`, `_parts`, `_part_message`, `some_fills`, `problems`
 
+### `tjs t1135`: shares or options of a Canadian issuer at a broker outside Canada are missing, or counted at too few or too many units
+- **Check:** taxjson.toml gives the account a `custodian_country` outside Canada. An option on a Canadian issuer held there has no row; or the row's cost is below the units held times the cost per unit, where the account was also short of the shares, or had sold (marked CLOSE) shares bought before the files; or above it, where it had covered (marked CLOSE) a short from before the files.
+- **Cause:** options were left out, and the account's units were taken net of its own short and of the trades that closed a position the books never had (backlog TJ-6509, TJ-6507, TJ-6520).
+- **Fix:** upgrade, then `tjs run` and `tjs t1135`; compare the verdict with what was filed for each year.
+- **Fixed in:** `v5.2.0`
+- **Code:** `src/taxjson/bin/taxjson_t1135.py` — `Custody`, `long_at`, `canadian`, `_less_unbacked`
+
+### `tjs t1135`: two rows for one security after a ticker change, one of them at no cost; or no row for shares merged into others you held
+- **Check:** `tjs t1135 --json` `properties`: the old ticker has `max_cost` 0.00 and the year's earlier income or gain. After a merger, the old security has no row and the partner's `max_cost` is more than it cost.
+- **Cause:** the cost followed the change to the new symbol while the income and gain stayed under the old one, and a merger was read as a ticker change (backlog TJ-6511, TJ-6512).
+- **Fix:** upgrade, then `tjs t1135`. The year's maximum total cost, and so the verdict, was right.
+- **Fixed in:** `v5.2.0`
+- **Code:** `src/taxjson/lib/t1135_rows.py` — `Rows`, `merges`, `changed`, `row_of`; `src/taxjson/bin/taxjson_t1135.py` — `walk_costs`
+
+### `tjs t1135`: the year's maximum is off while foreign cash moves between two of your accounts
+- **Check:** a move of foreign cash between two accounts counted on the form, across December 31, with other cash of that currency bought or received after it left; or, with `tax_date = "trade"`, a trade in that currency that settled while the cash was on its way.
+- **Cause:** the cash on its way was costed at the closing average from the day it left, or at the settled average, where the accounts' own cash had each day's (backlog TJ-6506, TJ-1129).
+- **Fix:** upgrade, then `tjs t1135`; where the maximum is near the threshold, compare the verdict with what was filed.
+- **Fixed in:** `v5.2.0`
+- **Code:** `src/taxjson/lib/fx_cash_v2.py` — `_transit_where`, `_held_points`, `_trade_averages`, `_lagged_pool`; `src/taxjson/lib/t1135_cash.py` — `_transit`
+
+### `tjs fx-cash --ledger v2`: currency brought in with `cost=` into an account that owes that currency shows one gain, on the debt; or, since the fix, NOT COMPUTED for want of a rate that day
+- **Check:** a `CASHMOVE <date> USD <amount> cost=<CAD>` line (or an answer that gives a cost) comes into an account whose balance in that currency is below zero. 200 US dollars that cost 240, brought in on a day at 1.50 to repay 200 owed since a day at 1.30: the debt lost 40.00 and the currency gained 60.00; older releases showed 20.00 on the debt and nothing on the currency.
+- **Cause:** the declared cost was read as the currency's value on the day, so its own gain was inside the debt's: the two were one figure, and the $200 exemption, which is the currency's alone, was not applied to its part (backlog TJ-6524).
+- **Fix:** upgrade, then run `tjs run` and `tjs fx-cash`; for a filed year, `tjs check-filed`. Where the rates have no rate for that day, the ledger names it and is NOT COMPUTED: run `tjs run` online.
+- **Fixed in:** `v5.2.0`
+- **Code:** `src/taxjson/lib/fx_cash_v2.py` — `_brought`, `arrive`
+
+### Canada: a loss is denied for good although nothing bought in the window replaced it (a call on the common shares, a plan outside the project)
+- **Symptom:** `tjs wash-sales` shows a loss "permanently disallowed" in one of these books. (a) The loss is on a preferred share, a warrant, a right, a debenture or a note (ZYQ.PR.A.TO, ZYQ.WT.TO), and what was bought is a call on the company's common shares. (b) An `INKIND` line sent an option contract of fewer than 100 shares to a plan that is not in the project, and the loss is denied on 100. (c) An `INKIND` line sent shares to such a plan, they split, and a second line brought all of them back.
+- **Check:** `tjs wash-sales --explain` names the replacement: the call in (a), a row of an account called `tfsa-outside` (or another plan's name) in (b) and (c).
+- **Cause:** (a) an option root was matched to the only line of that root in the books, whatever it was (backlog TJ-6496); (b) the plan's row did not carry the contract size the transfer stated (TJ-6497); (c) the withdrawal was capped at the number of shares from before the split (TJ-6498).
+- **Fix:** upgrade, then `tjs run`; `tjs check-filed` for a filed year. In (b), where no transfer row states the size, add `MULT <root> <size>` to ticker.map.
+- **Fixed in:** `v5.2.0`
+- **Code:** `src/taxjson/engine/assign.py` — `class_root_aliases`; `src/taxjson/lib/in_kind.py` — `mark_sheltered`, `_plan_size`
+
+### Canada: the gain on covering a short is too high, or nil, although each trade is in the books
+- **Symptom:** either the account that is short paid a dividend on the borrowed shares (a positive `ADJUST`), another taxable account holds the shares, and the cover's gain does not fall by the payment (500.00 where 470.00) while the other account's cost rises by it; or an order IB codes `C;O` was filled in parts at one time, the first fill took the position past zero, and the next closing trade has no gain (0.00 where 25.00).
+- **Check:** for the first, the account's own `reports/<account>.sum` says "booked as the short seller's compensation payment" and `tjs sum` has the higher gain. For the second, `tjs trades` shows two or more rows of one time coded `C;O`.
+- **Cause:** a payment went to the shares' pool whenever any account held some (backlog TJ-6526); once the first fill was split into its closing and its opening part, the later fills no longer knew where their order began, and were read as closing a position from before the files (TJ-6591).
+- **Fix:** upgrade, then `tjs run`; `tjs check-filed` for a filed year.
+- **Fixed in:** `v5.2.0`
+- **Code:** `src/taxjson/engine/ca/run_helpers.py` — `_ca_stock_short_key`; `src/taxjson/engine/ca/router.py` — `_cut_rows`, `only_opens`
+
 ## Stand-alone tools and hand-written JSON books
 
 ### `taxjson-gains book.json`: "impossible date='2025-02-30' (not a real calendar date written YYYY-MM-DD) — fix the input data", or a hand-written book whose gains change when a date is written `2025-2-01` instead of `2025-02-01`
@@ -9218,3 +9459,17 @@ it); the line above records the stable release it last cut at.
 - **Fix:** upgrade, then `tjs run`: a sale's ACB is never below 0.00, OUTLAYS giving what it lacks (1.00 / 0.00 / 1.00 / 0.00); GAIN is always its own cut, and a row that cannot foot says so ("rounding: the cells do not foot by -0.01"; 1.00 / 0.00 / 0.00 / 1.01; a row adding a deemed gain and a sale names the deemed gain's ACB it is held at); `tjs form-export` counts such rows and names them under `--details`, `tjs gains-base` marks the GAIN `‡` (`--json`: the row's `unfooted`), and the return tables of `tjs sum --details`, `tjs estimate --details` and `tjs gains-cra` except the line from their GAIN = PROCEEDS − TOTAL COST.
 - **Fixed in:** `v5.0.0`
 - **Code:** `src/taxjson/lib/tax_forms.py` — `_foot_cells`, `_unfooted`, `disposition_cells`, `deemed_acb`; `src/taxjson/lib/gains_cra.py` — `_row`, `render`; `src/taxjson/bin/taxjson_form_export.py` — `_unfooted_rows`, `render_schedule3`; `src/taxjson/lib/gains_base.py` — `row_ca`, `_UNFOOTED`; `src/taxjson/lib/gain_columns.py` — `unfooted`; `src/taxjson/cli/estimate.py` — `_sum_return_ca`
+
+### Coinbase or Kraken: a deposit in two exports, a second apart and at two amounts, one copy with no ID, is counted twice in `tjs cash`
+- **Check:** each of the two exports holds one row (or their times part between the two rows); one has no `ID` (Coinbase) or a blank `txid` (Kraken). `tjs cash` lists both amounts on one day. `tjs --version`.
+- **Cause:** two such rows are compared only where the times the two exports cover meet, and an export of one row covers that second alone (backlog TJ-6286). Rows a second apart or less on one UTC day are now compared too.
+- **Fix:** upgrade, then `tjs run`: the message "a row with no broker's id, is one CASHMOVE of ..." names both rows, and says what to do if they are one and if they are two. Copies two seconds or more apart in exports whose times do not meet are still booked as two: delete the wrong copy's row from its export.
+- **Fixed in:** `v5.2.0`
+- **Code:** `src/taxjson/lib/cash_events.py` — `_restamped`, `_bare_conflicts`
+
+### Two crypto exchanges: a sale at one and a purchase at the other in one second of the hour the clocks repeat are booked in the wrong order
+- **Check:** `tjs trades` shows the two rows of the coin with one date and time in the autumn hour the clocks go back, one from Coinbase and one from Kraken; the exports give them UTC times a second apart. `tjs --version`.
+- **Cause:** that hour's times are compressed, so two UTC seconds can be one local second. One exchange's exports were ordered by their UTC times, but the rows of two exchanges by the exchanges' names (backlog TJ-1270).
+- **Fix:** upgrade, then `tjs run`: each row carries its UTC instant to the sort. The ids and times of the rows do not change. Two trades of one UTC second at two exchanges keep the old order: Coinbase states no fraction of a second.
+- **Fixed in:** `v5.2.0`
+- **Code:** `src/taxjson/bin/taxjson_sort.py` — `_by_instant`; `src/taxjson/lib/brokerages/_crypto_common.py` — `instant_text`

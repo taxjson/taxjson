@@ -348,6 +348,17 @@ _CONCISE = [
     # the command first, the dates and the reason in --details (TJ-6541).
     (re.compile(r"warning: ATTENTION: cost adjustment: \S+ .+ hits an EMPTY pool — .+"),
      lambda m: empty_pool.concise(m[0]) or out.relabel(m[0])),
+    # Interactive Brokers' line of an order that two statements may each
+    # book (lib/brokerages/ib_extractor `_ib_two_listings`): the files, the
+    # security and the day come before the dash, so the headline said
+    # nothing of what is doubted. The security, the day and the doubt
+    # first, within 80 columns beside the command; the files last. The
+    # rest is in --details.
+    (re.compile(r"(?:[\w./-]+: )?warning: ATTENTION: (?P<f>.+?): (?P<s>\S+) "
+                r"on (?P<d>\d{4}-\d\d-\d\d)(?P<n> \(and \d+ more of the "
+                r"kind\))? — the same order may be booked twice\. .*"),
+     lambda m: f"Warning: {m['s']} on {m['d']} may be booked twice: the same "
+               f"order{m['n'] or ''} ({m['f']}) — `tjs sanity`"),
     (re.compile(r"(?:[\w./-]+: )?warning: opening-balance lot \(warn-only, "
                 r"numbers unchanged\): (?P<l>\S+) loss \S+ on (?P<d>\S+): "
                 r"the opening balance dates \S+ (?P<o>\S+) as bought .*"),

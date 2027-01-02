@@ -3,6 +3,7 @@ from taxjson.lib.out import END_OF_RUN_MARK
 import csv
 import io
 import re
+from collections import Counter
 from pathlib import Path
 from dataclasses import dataclass, field
 from functools import partial
@@ -728,6 +729,7 @@ def get_ib_settlement(date_str: str, asset_cat: str,
 from taxjson.lib.row_types import STOCK_DIVIDEND
 from taxjson.lib.dates import settlement_calendar
 from taxjson.lib.brokerages.base import (BaseBrokerage, BrokerageParseError,
+                                         fill_identity,
                                          warrant_exercise_tt_hint,
                                          pair_warrant_legs,
                                          combined_accounts_note,
@@ -3210,6 +3212,32 @@ def _ib_trade_meta(ex, t: Dict[str, Any]) -> Dict[str, Any]:
     return e
 
 
+def _ib_note_parts(ex, partials, pairs) -> None:
+    """The fills a statement's cancellations took part of, kept for the
+    account's pass (`trade_parts`, TJ-6149): each as read, the keys of its
+    cancellations and the row they left of it (None: the rest was
+    cancelled too), which has the fill's Account cell and detail level.
+    From lib/trade_cancel `pair_cancellations`' lists."""
+    st = ex._ib
+    of: Dict[int, Dict[str, Any]] = {}      # by the id() of the fill, or its row
+    for before, ca, red in partials:
+        e = of.get(id(before))
+        if e is None:
+            e = of[id(before)] = {'fill': before, 'cas': []}
+            st.trade_parts.append(e)
+        e['cas'].append(_ib_trade_key(ca))
+        e['row'] = red
+        of[id(red)] = e
+        if st.row_accts.get(id(before), (None,))[0] is before:
+            st.row_accts[id(red)] = (red, st.row_accts[id(before)][1])
+        if st.unlevelled.get(id(before)) is before:
+            st.unlevelled[id(red)] = red
+    for fill, ca in pairs:
+        if id(fill) in of:
+            of[id(fill)]['cas'].append(_ib_trade_key(ca))
+            of[id(fill)]['row'] = None
+
+
 def _ib_level_made(ex, made) -> None:
     """Give each row a statement's cancellations made (`made`: (the row as
     it stood, the cancellation, the row made: a fill reduced, a FEE row of
@@ -3273,6 +3301,184 @@ def _ib_share_stated_settle(parsed) -> None:
                 t['date_settle'] = hit[2]
 
 
+def _ib_alike_key(t: Dict[str, Any]) -> tuple:
+    """What rows alike to the books share: every field of the row's id
+    (base `fill_identity`), its description without a fill mark."""
+    return fill_identity(dict(t, description=FILL_MARK_RE.sub(
+        '', t.get('description') or '')))
+
+
+def _ib_set_mark(t: Dict[str, Any], n: int) -> None:
+    """Give row `t` the fill mark of number `n` (none for 1), as base
+    `disambiguate_split_fills` writes it."""
+    base = FILL_MARK_RE.sub('', t.get('description') or '')
+    t['description'] = f"{base} [fill #{n}]".strip() if n > 1 else base
+
+
+def _ib_given_acct(ex, t: Dict[str, Any]) -> str:
+    """The broker account `ex`'s statement gives its row `t`: the Account
+    cell of the row it was booked from (`row_accts`), else the statement's
+    only account; '' when the statement does not say (a blank cell or no
+    Account column in a statement of several accounts, or of none)."""
+    e = ex._ib.row_accts.get(id(t))
+    if e is not None and e[0] is t and e[1]:
+        return e[1]
+    accts = ex.statement_accounts()
+    return next(iter(accts)) if len(accts) == 1 else ''
+
+
+def _ib_execs(ex, t: Dict[str, Any]) -> Dict[str, str]:
+    """The execution ids `ex`'s parse read on trade row `t`, by column
+    ({} for a row with none)."""
+    e = ex._ib.trade_meta.get(id(t))
+    return (e.get('execs') or {}) if e is not None and e['t'] is t else {}
+
+
+def _ib_settled_counts(files, rows: List[tuple]) -> Dict[str, int]:
+    """{broker account: how many of `rows` are its} where the statements
+    settle it ({} where they do not): `rows` are the rows alike to the
+    books that the label's statements list, as (row, statement, account,
+    number among the account's). Settled: two accounts or more, each two
+    of them listed side by side in one statement (two numbers that no
+    statement lists together may be one account that IB gave a new
+    number); every statement that names an account and covers the day, or
+    lists a row of it, lists as many of its rows, with no other execution
+    ids; and no row of a statement that names no account. A statement
+    naming several that leaves the account of some rows out lists as many
+    as the accounts it names have together: its rows are theirs."""
+    count: Dict[Tuple[int, str], int] = {}
+    for _t, n, acct, _no in rows:
+        count[n, acct] = count.get((n, acct), 0) + 1
+    known = sorted({a for _n, a in count} - {''})
+    if len(known) < 2:
+        return {}
+    most = {a: max(c for (_n, b), c in count.items() if b == a) for a in known}
+    day = rows[0][0].get('date') or ''
+    beside = set()                      # accounts one statement lists together
+    for n, (_p, ex, _txs) in enumerate(files):
+        names, st = ex.statement_accounts(), ex._ib
+        away = st.period_start and st.period_end and not (
+            st.period_start <= day <= st.period_end)
+        mine = {a: count.get((n, a), 0) for a in known}
+        blank = count.get((n, ''), 0)
+        if blank and (not names or any(
+                _ib_execs(ex, t) for t, m, acct, _no in rows
+                if m == n and not acct)):
+            return {}
+        lists = [a for a in known if mine[a] or a in names]
+        if blank:
+            if (sum(mine.values()) + blank != sum(most[a] for a in lists)
+                    or any(mine[a] > most[a] for a in lists)):
+                return {}
+        elif any(mine[a] != most[a] for a in lists if mine[a] or not away):
+            return {}
+        beside.update((a, b) for a in lists for b in lists
+                      if blank or mine[a] and mine[b])
+    if any((a, b) not in beside for a in known for b in known):
+        return {}
+    for a in known:
+        ids: Dict[str, set] = {}        # by column: each statement's ids
+        for n, (_p, ex, _txs) in enumerate(files):
+            xs = [_ib_execs(ex, t) for t, m, b, _no in rows if (m, b) == (n, a)]
+            for ns in {k for x in xs for k in x}:
+                if all(ns in x for x in xs):
+                    ids.setdefault(ns, set()).add(
+                        tuple(sorted(x[ns] for x in xs)))
+                else:
+                    return {}
+        if any(len(v) > 1 for v in ids.values()):
+            return {}
+    return most
+
+
+def _ib_booked_security(key: tuple) -> tuple:
+    """The first two fields of a Trades or Transfers row's key (the symbol,
+    and a trade's currency: `_ib_trade_key`) as the books spell them: a key
+    the parse kept has the export's spelling, its lower-case letters too,
+    and the rows the account's pass reads do not (base
+    `upper_case_symbols`). Compared as written, a symbol with such a letter
+    passed for one with no cancellation."""
+    from taxjson.lib.brokerages import base
+    row = {'symbol': key[0]}
+    base.upper_case_symbols([row], base._TICKER_CASE)
+    return row['symbol'], key[1]
+
+
+def _ib_cancelled_trades(files) -> set:
+    """The (symbol, currency) of every Trades `Ca` of `files`."""
+    return {_ib_booked_security(k) for _p, ex, _t in files
+            for k, _a in ex._ib.trade_ca_keys}
+
+
+def _ib_number_by_account(files) -> None:
+    """The end of the account's pass: rows alike to the books that the
+    label's statements show to be two accounts' or more
+    (`_ib_settled_counts`) take numbers apart, each account's own past
+    those of the accounts before it, the same in every statement. The
+    parse's marks number a statement's alike rows across its accounts, in
+    row order: B's fill was "[fill #2]" beside A's in a statement of both
+    and unmarked in B's own, so the two were booked as two rows
+    (TJ-6116), dividends too (TJ-6275); and where the account's pass took
+    A's row, B's was read as a copy of A's in A's own statement
+    (TJ-6274). A statement's rows that do not say whose they are take, in
+    its order, the numbers of the accounts' rows it does not list under
+    an Account cell (TJ-6276).
+
+    Every other row keeps the number it has: where two statements do not
+    agree how many such rows an account has, a statement names no
+    account, or one holds a cancelled trade or transfer (`Ca`) of the
+    security or a cancelled corporate action of the day, which row is
+    whose is a guess, and a wrong one books a trade twice or loses it."""
+    cancelled = _ib_cancelled_trades(files)
+    # The days of a Corporate Actions `Ca` and of the rows it may undo
+    # (those of its description: it can be dated after them). It names no
+    # symbol, and the undo takes either account's alike row out of a
+    # statement of both.
+    told = {c['desc'] for _p, ex, _t in files for c in ex._ib.ca_seen}
+    undone = {(e['date'], e.get('currency')) for _p, ex, _t in files
+              for e in (*ex._ib.ca_seen, *ex._ib.ca_effects)
+              if e['desc'] in told}
+    # A Transfers `Ca`'s securities: it takes either account's transfer too.
+    moved = {_ib_booked_security(k)[0] for _p, ex, _t in files
+             for k in ex._ib.xfer_ca_keys}
+    listed: Dict[tuple, list] = {}
+    for n, (_p, ex, _txs) in enumerate(files):
+        for t, key, acct, no in ex._ib.listed:
+            listed.setdefault(key, []).append((t, n, acct, no))
+    now: Dict[tuple, list] = {}         # the rows alike that the passes left
+    for _p, _ex, txs in files:
+        for t in txs:
+            now.setdefault(_ib_alike_key(t), []).append(id(t))
+    for key, rows in listed.items():
+        first = rows[0][0]
+        if (len({n for _t, n, _a, _no in rows}) < 2
+                or (first.get('symbol'), first.get('currency')) in cancelled
+                or (first.get('date'), first.get('currency')) in undone
+                or first.get('action') == 'TRANSFER' and first.get('symbol') in moved
+                or set(now.get(key[:-1], ())) - {id(r[0]) for r in rows}
+                or any(_ib_alike_key(t) != key[:-1] for t, *_r in rows)):
+            continue
+        most = _ib_settled_counts(files, rows)
+        before, end = {}, 0
+        for a in sorted(most):
+            before[a], end = end, end + most[a]
+        for n, (_p, ex, _txs) in enumerate(files if most else ()):
+            mine = [r for r in rows if r[1] == n]
+            here = {(a, no) for _t, _n, a, no in mine}
+            free = [(a, k) for a in sorted(most) for k in range(1, most[a] + 1)
+                    if a in ex.statement_accounts() and (a, k) not in here]
+            for t, _n, a, no in mine:
+                a, no = (a, no) if a else free.pop(0)
+                _ib_set_mark(t, before[a] + no)
+
+
+def _ib_owner(ex, t: Dict[str, Any]) -> str:
+    """Whose `ex`'s row `t` is, as far as its statement says: its broker
+    account (`_ib_given_acct`); else, in a statement naming several, the
+    accounts it may be, joined with "+"; '' in a statement naming none."""
+    return _ib_given_acct(ex, t) or '+'.join(sorted(ex.statement_accounts()))
+
+
 def _ib_number_executions(parsed) -> None:
     """Number the fills of one account's statements that look alike in
     every booked field by IB's execution id (backlog TJ-0966). A parse
@@ -3288,6 +3494,8 @@ def _ib_number_executions(parsed) -> None:
     namespaces (backlog TJ-1165), and two broker accounts are numbered
     apart unless one statement lists both (backlog TJ-1198)
     (_ib_number_group)."""
+    cancelled = _ib_cancelled_trades(
+        [f for f in parsed if isinstance(f[1], IbBrokerage)])
     groups: Dict[tuple, list] = {}
     for n, (_p, ex, txs) in enumerate(parsed):
         if not isinstance(ex, IbBrokerage):
@@ -3321,14 +3529,17 @@ def _ib_number_executions(parsed) -> None:
         if any('' in part for part in parts):
             parts = [set().union(*parts)]
         for part in parts:
-            _ib_number_group([r for r in rows if r[3] in part])
+            _ib_number_group([r for r in rows if r[3] in part], (
+                rows[0][0].get('symbol'), rows[0][0].get('currency'))
+                in cancelled)
 
 
-def _ib_number_group(rows: List[tuple]) -> None:
+def _ib_number_group(rows: List[tuple], cancelled: bool = False) -> None:
     """Number alike rows (t, ids by namespace, description without a mark,
     ...) by the first namespace in which they carry two or more ids: a
     row with only another namespace's id takes the number of the row
-    that lists both ids, else keeps its statement's own mark."""
+    that lists both ids, else keeps its statement's own mark. `cancelled`:
+    a statement holds a cancelled trade (`Ca`) of the security."""
     for ns in ('exec', 'trade'):
         ids = sorted({r[1][ns] for r in rows if ns in r[1]})
         if len(ids) >= 2:
@@ -3339,12 +3550,12 @@ def _ib_number_group(rows: List[tuple]) -> None:
     alias = {(o, v): r[1][ns] for r in rows if ns in r[1]
              for o, v in r[1].items() if o != ns}
     rest: List[tuple] = []
-    numbered = set()
+    numbered: Dict[int, set] = {}       # by statement: the numbers given
     for t, xids, base, _acct, n in rows:
         x = xids.get(ns) or next((alias[kv] for kv in xids.items()
                                   if kv in alias), '')
         if x:
-            numbered.add(n)
+            numbered.setdefault(n, set()).add(rank[x])
             t['description'] = (f"{base} [fill #{rank[x]}]".strip()
                                 if rank[x] > 1 else base)
         else:
@@ -3353,11 +3564,29 @@ def _ib_number_group(rows: List[tuple]) -> None:
     # could share a number with one of them, and alike rows of one statement
     # are separate fills: it takes the next number past the ids (backlog
     # TJ-1269). Elsewhere it keeps its statement's own mark.
+    # Not past the ids where the rows are one known account's and another
+    # statement lists as many of them with ids as this one lists in all:
+    # every row here is then one of those executions, and the row with no
+    # id takes a number of the ids its statement does not list (IB left
+    # the id out of one export). Numbered past them, it was booked beside
+    # the copy that names its id (TJ-6629). Not beside a cancelled trade of
+    # the security: the account's pass may have taken the copy away, and
+    # then the row was the only one left of its fill.
+    total = Counter(r[4] for r in rows)
+    with_id = total - Counter(n for _t, _b, n in rest)
+    one = (not cancelled and len({r[3] for r in rows}) == 1
+           and bool(rows[0][3]))
     spare: Dict[int, int] = {}
     for t, base, n in rest:
-        if n in numbered:
+        if n not in numbered:
+            continue
+        free = sorted(set(rank.values()) - numbered[n]) if one and any(
+            m != n and k >= total[n] for m, k in with_id.items()) else []
+        if free:
+            numbered[n].add(free[0])
+        else:
             spare[n] = spare.get(n, len(ids)) + 1
-            t['description'] = f"{base} [fill #{spare[n]}]".strip()
+        _ib_set_mark(t, free[0] if free else spare[n])
 
 
 def _ib_trade_acct(ex, t: Dict[str, Any]) -> str:
@@ -3610,6 +3839,23 @@ class _IbParse:
     # `_ib_before_period`); the pass reads both (TJ-2464).
     trade_meta: Dict[int, Dict[str, Any]] = field(default_factory=dict)
     period_start: str = ''
+    period_end: str = ''        # its last day (`_ib_settled_counts`)
+    # Each row's Account cell, by the row's id() ((the row, the cell)), and
+    # the rows as the statement lists them, before the account's pass looks
+    # at another: (the row, what rows alike to it share, its broker account
+    # or '', its number among that account's alike rows), for
+    # `_ib_number_by_account` (TJ-6116, TJ-6275).
+    row_accts: Dict[int, tuple] = field(default_factory=dict)
+    listed: List[tuple] = field(default_factory=list)
+    # The rows booked from a Trades row naming no detail level (no
+    # DataDiscriminator column, or a blank cell), by the row's id(): no
+    # pass matches them to another statement's level (`_ib_two_listings`,
+    # TJ-6128).
+    unlevelled: Dict[int, Dict[str, Any]] = field(default_factory=dict)
+    # The fills this statement's cancellations took part of
+    # (`_ib_note_parts`), for an older copy of one in another statement
+    # (`_ib_cross_part_cas`, TJ-6149).
+    trade_parts: List[Dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(eq=False)
@@ -4207,6 +4453,179 @@ def _ib_cross_trade_cas(files) -> None:
                   f"{k[5]:g} on {k[2]} was cancelled (Ca) by IB in "
                   f"{_ib_nm(files, owners[0])} — dropped from this overlapping "
                   f"statement too.")
+
+
+def _ib_cross_part_cas(files) -> None:
+    """Trades `Ca` cancellations of part of a fill (pass 5b, TJ-6149): a
+    statement nets its own cancellations, so one holding a cancellation
+    of 2 of a fill of 10 books 8, and an overlapping statement of the
+    account taken before IB posted it holds the 10: both were booked, the
+    dedup matching copies row by row. The statement holding the most of
+    the fill's cancellations books what is left of it; the others' row of
+    it goes.
+
+    Only where nothing else can be meant: every statement of the label
+    names one and the same account, and none lists two trades of the
+    fill's size, second and price, one cancelled whole, a cancellation the
+    first lacks or a commission refund for the row that would go; and no
+    statement holds a cancellation of the security that it matched to no
+    trade or that is dated before its period, or one of a larger order
+    alike but for its size or second, cancelled whole beside the part (the
+    part may be one of that order's executions). Nor for a symbol the
+    export writes with a lower-case letter: the fills kept have its
+    spelling, the other statements' rows the books'. Elsewhere the rows
+    are left as read."""
+    accts = [ex.statement_accounts() for _p, ex, _t in files]
+    if len(accts[0]) != 1 or any(a != accts[0] for a in accts):
+        return
+    loose = {(c.get('symbol'), c.get('currency')) for _p, ex, txs in files
+             for c in (*ex._ib.held_trade_cas, *(
+                 t for t in txs if t.get('type') == TRADE_CANCEL_TYPE))}
+    keys = {_ib_trade_key(e['fill']) for _p, ex, _t in files
+            for e in ex._ib.trade_parts}
+    for key in sorted((k for k in keys if k[:2] not in loose
+                       and k[:2] == _ib_booked_security(k)), key=repr):
+        # {statement: the fill's cancellations it holds, its row of it}
+        per: Dict[int, Tuple[Counter, Optional[Dict[str, Any]]]] = {}
+        # {statement: the cancellations it matched to another trade}
+        away: Dict[int, Counter] = {}
+        clear = True
+        for n, (_p, ex, txs) in enumerate(files):
+            made = {id(e['row']) for e in ex._ib.trade_parts}
+            mine = [(Counter(e['cas']), e['row']) for e in ex._ib.trade_parts
+                    if _ib_trade_key(e['fill']) == key]
+            whole = (sum(1 for o, _c in ex._ib.trade_pairs
+                         if _ib_trade_key(o) == key)
+                     - sum(1 for _cas, row in mine if row is None))
+            mine += [(Counter(), t) for t in txs if id(t) not in made
+                     and t.get('action') in ('BUYSELL', 'ASSIGN')
+                     and _ib_trade_key(t) == key]
+            # An order larger than the part, cancelled whole here.
+            other = any(
+                o[:3] == key[:3] and o[5] == key[5] and o != key
+                and o[4] * key[4] > 0
+                and any(abs(o[4]) > abs(c[4]) for cas, _row in mine for c in cas)
+                for o in (_ib_trade_key(t) for t, _c in ex._ib.trade_pairs))
+            away[n] = Counter(
+                [_ib_trade_key(c) for o, c in ex._ib.trade_pairs if _ib_trade_key(o) != key]
+                + [c for e in ex._ib.trade_parts if _ib_trade_key(e['fill']) != key
+                   for c in e['cas']])
+            if other or whole or len(mine) > 1 or any(
+                    row is not None and not any(t is row for t in txs)
+                    for _cas, row in mine):
+                clear = False
+            elif mine:
+                per[n] = mine[0]
+        top = max(per, key=lambda n: (sum(per[n][0].values()), -n), default=-1)
+        old = [(n, row) for n, (cas, row) in per.items()
+               if row is not None and cas != per[top][0]]
+        # The statements do not agree whose a cancellation is where the first
+        # counts it for the fill, and one whose row would go matched it to
+        # another trade (the first may lack that trade): their rows stay.
+        if any(away[n][c] > away[top][c] for n, _row in old
+               for c in per[top][0] - per[n][0]):
+            continue
+        if (not clear or any(cas - per[top][0] for cas, _row in per.values())
+                or any(_ib_trade_meta(files[n][1], t)['applied']
+                       or _ib_trade_meta(files[n][1], t).get('refunds_kept')
+                       for n, t in old)):
+            continue
+        for n, row in old:
+            txs = files[n][2]
+            txs[:] = [t for t in txs if t is not row]
+            emit_line(f"note: {_ib_nm(files, n)}: part of the {key[0]} trade "
+                      f"of {key[4]:g} @ {key[5]:g} on {key[2]} was cancelled "
+                      f"(Ca) by IB in {_ib_nm(files, top)}, which books what "
+                      f"is left of it — dropped from this overlapping "
+                      f"statement.")
+
+
+def _ib_two_listings(files) -> None:
+    """Say, changing no row, where two statements may each book one
+    order (TJ-6128, TJ-6277): one lists a broker account's purchases (or
+    sales) of a security on a day at no named detail level (no
+    DataDiscriminator column, or a blank cell), and another lists that
+    account's as different rows adding up to the same units and money —
+    an order's row in one, its executions in the other. No pass reads
+    them as one fill (two levels are matched where both are named,
+    `_ib_cross_levels`), and the books' dedup, which matches copies row
+    by row, books both. One ATTENTION line for each two statements,
+    naming them, the security and the day; which rows are right is not
+    said. Read from the rows the passes left, so rows alike in both
+    statements (the dedup's copies) say nothing, whatever a third
+    statement lists. A row whose statement does not give its account
+    may be any account's. The two listings are compared as booked and,
+    where they differ so, as listed: a row that a cancellation (`Ca`)
+    of its own statement took part of counts at its whole size, since
+    a listing taken before the cancellation, or at the other level,
+    lacks it (the order's row of 10 less 2 beside its executions of 5
+    and 5: 18 booked where 8; TJ-6630)."""
+    days: Dict[tuple, Dict[int, Dict[str, list]]] = {}
+    listed: Dict[int, Dict[int, Any]] = {}
+    for n, (_p, ex, txs) in enumerate(files):
+        listed[n] = {id(e['row']): e['fill'] for e in ex._ib.trade_parts
+                     if e['row'] is not None}
+        for t in txs:
+            if (t.get('action') in ('BUYSELL', 'ASSIGN')
+                    and t.get('type') != TRADE_CANCEL_TYPE):
+                q = float(t.get('quantity') or 0.0)
+                days.setdefault(
+                    (t.get('symbol'), t.get('currency'), t.get('date'), q > 0),
+                    {}).setdefault(n, {}).setdefault(
+                        _ib_owner(ex, t), []).append(t)
+
+    def total(rows, field: str) -> float:
+        return sum(float(t.get(field) or 0.0) for t in rows)
+
+    def bare(n: int, rows) -> bool:
+        return any(files[n][1]._ib.unlevelled.get(id(t)) is t for t in rows)
+
+    def twice(a, b) -> bool:
+        return (sorted(map(_ib_alike_key, a), key=repr)
+                != sorted(map(_ib_alike_key, b), key=repr)
+                and abs(total(a, 'quantity') - total(b, 'quantity')) < 1e-9
+                and abs(total(a, 'net_amount') - total(b, 'net_amount'))
+                <= 0.005 * max(len(a), len(b)))
+
+    def as_listed(n: int, rows) -> list:
+        return [listed[n].get(id(t), t) for t in rows]
+
+    found: Dict[tuple, list] = {}
+    for (sym, _cur, day, _side), per in sorted(days.items(), key=repr):
+        for n in sorted(per):
+            for m in sorted(x for x in per if x > n):
+                for o, a in per[n].items():
+                    for w, b in per[m].items():
+                        if not ((not o or not w
+                                 or set(o.split('+')) & set(w.split('+')))
+                                and (bare(n, a) or bare(m, b))):
+                            continue
+                        before = not twice(a, b) and twice(
+                            as_listed(n, a), as_listed(m, b))
+                        if before or twice(a, b):
+                            found.setdefault((n, m), []).append(
+                                (sym, day, bare(n, a), bare(m, b), before))
+    for (n, m), hits in sorted(found.items()):
+        sym, day = hits[0][:2]
+        more = len({h[:2] for h in hits}) - 1
+        who = [_ib_nm(files, x) for x, i in ((n, 2), (m, 3))
+               if any(h[i] for h in hits)]
+        emit_line(
+            f"{ATTENTION_PREFIX} {_ib_nm(files, n)} and {_ib_nm(files, m)}: "
+            f"{sym} on {day}"
+            + (f" (and {more} more of the kind)" if more else "")
+            + " — the same order may be booked twice. "
+            + (f"{who[0]} lists" if len(who) == 1 else "Both list")
+            + " these Trades rows at no named detail level (no "
+            "DataDiscriminator), and the two statements list that day's "
+            "trades of the security as different rows of the same units and "
+            "amount"
+            + (", before the cancellations (Ca) that one of them holds"
+               if hits[0][4] else "")
+            + " (an order's row in one, its executions in the other): "
+            "both listings are booked. Check the holding (`tjs sanity`); if "
+            "it is doubled, export both statements again at one named "
+            "detail level (Order).")
 
 
 def _ib_cross_held_cas(files) -> None:
@@ -6135,6 +6554,8 @@ class IbBrokerage(BaseBrokerage):
                      if isinstance(ex, IbBrokerage)]
             _ib_finish_dated_income(files)
             _ib_cross_income_listings(files)
+            _ib_number_by_account(files)
+            _ib_two_listings(files)
         finally:
             for _p, ex, _t in parsed:
                 flush = getattr(ex, 'ca_side_effects', None)
@@ -6196,6 +6617,7 @@ class IbBrokerage(BaseBrokerage):
         _ib_cross_held_cas(files)                # 3b / 4b. the Ca rows a parse held
         _ib_cross_xfer_cas(files)                # 4. Transfers `Ca` cancellations
         _ib_cross_levels(files)                  # 5. one fill at two detail levels
+        _ib_cross_part_cas(files)                # 5b. a fill cancelled in part
         _ib_cross_refunds(files)                 # 6. commission refunds
 
     # ------------------------------------------------------------ helpers
@@ -9011,6 +9433,7 @@ class IbBrokerage(BaseBrokerage):
                 _span = _ib_period(_r[3])
                 if _span:
                     st.period_start = _span[0].isoformat()
+                    st.period_end = _span[1].isoformat()
                 break
 
         if ctx:
@@ -9218,8 +9641,41 @@ class IbBrokerage(BaseBrokerage):
         """The row's section method (`_ROW_METHODS`): it books into the statement's
         list (`new_transactions`) and answers what the row is (a parsers.protocol
         Outcome, the template's to count)."""
-        return getattr(self, self._ROW_METHODS[r.section])(
+        out = getattr(self, self._ROW_METHODS[r.section])(
             self._ib_rows, r.cells, r.header_map, r.line, r.section)
+        # Whose rows these are, as the statement says it: the Account cell
+        # of the row they were booked from (TJ-6116, TJ-6275). The rows a
+        # build booked are the list's last ones not yet noted.
+        st = self._ib
+        cell = (self._cell(r.cells, r.header_map, 'Account')
+                if 'Account' in r.header_map else '')
+        no_level = r.section == 'Trades' and not (
+            'DataDiscriminator' in r.header_map
+            and self._cell(r.cells, r.header_map, 'DataDiscriminator'))
+        for t in reversed(st.transactions):
+            if id(t) in st.row_accts:
+                break
+            st.row_accts[id(t)] = (t, '' if 'Total' in cell else cell)
+            if no_level:
+                st.unlevelled[id(t)] = t
+        return out
+
+    def after_marks(self, transactions: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """After the template's marks, which number a statement's alike rows
+        across its broker accounts: each row with its account and its number
+        among that account's alike rows, kept for the account's pass
+        (`listed`, `_ib_number_by_account`). Taken here, from the statement
+        alone, so that nothing another statement does to one account's rows
+        moves another account's number (TJ-6116, TJ-6274). The marks
+        themselves stay the template's."""
+        seen: Dict[tuple, int] = {}
+        for t in transactions:
+            if not t.get('id'):
+                key = (*_ib_alike_key(t), bool(t.get(ISSUER_ROC_KEY)))
+                acct = _ib_given_acct(self, t)
+                seen[key, acct] = seen.get((key, acct), 0) + 1
+                self._ib.listed.append((t, key, acct, seen[key, acct]))
+        return transactions
 
     @builds("transfer")
     def finish(self, transactions: List[Dict[str, Any]], path: Path
@@ -9417,6 +9873,7 @@ class IbBrokerage(BaseBrokerage):
                 partials=_partials, overlaps=_overlaps,
                 acct_of=lambda t: _ib_trade_acct(self, t), fees=_made)
             _ib_level_made(self, [*_partials, *_made])
+            _ib_note_parts(self, _partials, _pairs)
             _kept += [t for t in st.transactions if id(t) in _held]
             # `_acct`: the row's broker Account (the copies lose its
             # trade_meta entry); never written out.

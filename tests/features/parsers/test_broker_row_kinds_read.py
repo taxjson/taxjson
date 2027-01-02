@@ -414,6 +414,7 @@ class TestIbTenderOffers(unittest.TestCase):
             f"(zero proceeds)"), 4)
         self.assertEqual(_unaccounted(parser), 0)
         self.assertIn("recognized no-op", err)
+        self.assertNotIn("settled for cash", err)
         self.assertNotIn("unhandled Corporate Action", err,
                          "must not land in the generic unhandled tally")
 
@@ -446,6 +447,7 @@ class TestIbTenderOffers(unittest.TestCase):
         _, txs, err = _parse(IbBrokerage, csv)
         self.assertEqual(txs, [])
         self.assertIn("still sit on the tender placeholder", err)
+        self.assertNotIn("settled for cash", err)
 
 
 # ------------------------------------------------ 7. Kraken p2p transfer
@@ -657,6 +659,27 @@ class TestIbRowAccounting(unittest.TestCase):
         msft = next(t for t in txs if t["action"] == "BUYSELL")
         self.assertAlmostEqual(msft["fee"], 0.50)
         self.assertAlmostEqual(msft["net_amount"], 20000.50)
+
+    def test_roll_up_and_footnote_rows_are_no_rows_of_the_statement(self):
+        # IB's own SubTotal, Total and Notes rows, and a row of a section's
+        # name alone, repeat what the Data rows say: nothing is counted,
+        # booked or warned of, though a roll-up has a symbol and an amount.
+        rows = (IB_HEAD + IB_TRADES_H
+                + 'Trades,Data,Order,Stocks,USD,U1,ZYQ,"2026-02-05, 09:31:00",'
+                  '50,4.00,0,-200,-1,0,0,0,O\n')
+        rolled = (rows
+                  + 'Trades,SubTotal,,Stocks,USD,U1,ZYQ,,50,,,-200,-1,0,0,0,\n'
+                  + 'Trades,Total,,Stocks,USD,,,,,,,-200,-1,0,0,0,\n'
+                  + 'Trades,Notes,"Trades of 2026-02-05, 50 at 4.00"\n'
+                  + 'Trades\n')
+        plain, txs, said = _parse(IbBrokerage, rows)
+        parser, got, err = _parse(IbBrokerage, rolled)
+        self.assertEqual([t["quantity"] for t in got], [50.0])
+        self.assertEqual(got, txs)
+        self.assertEqual((parser._rows_seen, parser._skip_counts),
+                         (plain._rows_seen, plain._skip_counts))
+        self.assertNotIn("UNBOOKED", err)
+        self.assertEqual(len(err.splitlines()), len(said.splitlines()), err)
 
     def test_fees_subtotals_excluded_from_dateless_warning(self):
         csv = IB_HEAD + (

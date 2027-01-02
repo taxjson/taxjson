@@ -167,6 +167,48 @@ class IbAlikeRowWithoutAnExecutionId(unittest.TestCase):
             self.assertAlmostEqual(sum(t["proceeds"] for t in gains(root)),
                                    600.0)
 
+    # An id IB left out of one export (TJ-6629): where another statement
+    # lists as many of the alike rows with ids as this one lists in all,
+    # the row with no id is one of those executions, not a further fill.
+    def _marks(self, *statements):
+        return sorted(set(self._sales(*(
+            _IDS_H + (_OPEN if n == 0 else "")
+            + "".join(self._sale(i) for i in ids)
+            for n, ids in enumerate(statements)))))
+
+    def test_an_id_left_out_of_one_export(self):
+        # X and Y in one statement; the other lists the two with one id
+        # blank: two sales (three were booked).
+        for other in (("", "Y"), ("Y", ""), ("", "X"), ("X", "")):
+            with self.subTest(other=other):
+                self.assertEqual(self._marks(("X", "Y"), other),
+                                 ["SYN", "SYN [fill #2]"])
+                self.assertEqual(self._marks(other, ("X", "Y")),
+                                 ["SYN", "SYN [fill #2]"])
+
+    def test_two_ids_left_out(self):
+        self.assertEqual(self._marks(("X", "Y", "Z"), ("", "Y", "")),
+                         ["SYN", "SYN [fill #2]", "SYN [fill #3]"])
+
+    def test_more_rows_than_the_other_statement_has_ids(self):
+        # Three here, two ids there: the row with no id is a third fill,
+        # as before (TJ-1269).
+        self.assertEqual(self._marks(("X", "Y"), ("", "X", "Y")),
+                         ["SYN", "SYN [fill #2]", "SYN [fill #3]"])
+        self.assertEqual(self._marks(("X", "Y", "Z"), ("X", "Y", "", "")),
+                         ["SYN", "SYN [fill #2]", "SYN [fill #3]",
+                          "SYN [fill #4]", "SYN [fill #5]"])
+
+    def test_a_statement_with_no_id_at_all_keeps_its_own_marks(self):
+        self.assertEqual(self._marks(("X", "Y"), ("", "")),
+                         ["SYN", "SYN [fill #2]"])
+
+    def test_the_other_statement_lists_the_third_id(self):
+        # X, Y and Z there; X, Y and one with no id here: it is Z's row
+        # (it took a fourth number).
+        self.assertEqual(self._marks(("X", "Y", "Z"), ("X", "Y", "")),
+                         ["SYN", "SYN [fill #2]", "SYN [fill #3]"])
+
     # The neighbours, unchanged (TJ-0966).
     def test_ids_alone(self):
         self.assertEqual(self._sales(_IDS_H + _OPEN + self._sale("X")

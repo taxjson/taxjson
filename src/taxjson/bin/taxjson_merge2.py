@@ -62,6 +62,7 @@ from taxjson.lib.trade_cancel import (pair_cancellations, retained_fee,
                                       trade_cancel_what)
 from taxjson.lib.corp_actions import drop_broker_cil_pairs
 from taxjson.model import money as M
+from taxjson.parsers.toolbox.descriptions import FILL_MARK_RE
 from taxjson.lib import out as _out
 from taxjson.lib.exit_codes import EXIT_FAILURE, EXIT_INPUT
 
@@ -246,7 +247,9 @@ def _pairing_core(description: str) -> str:
     trailing " (<qualifier>)" leaves a shared core, so a regular dividend
     and a Payment-in-Lieu on the same ticker/date don't cross-match.
     """
-    s = description or ''
+    # The parse's number of a row alike to another ("[fill #2]") first: it
+    # ends the line, after the qualifier (TJ-6116).
+    s = FILL_MARK_RE.sub('', description or '')
     s = re.sub(r'\([A-Z0-9]+\)', '', s, count=1)      # drop "(ISIN)"
     s = re.split(r'\s+-\s+', s)[0]                     # drop " - US Tax"
     s = re.sub(r'\s*\([^)]*\)\s*$', '', s)             # drop "(Ordinary Dividend)"

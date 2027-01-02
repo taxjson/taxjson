@@ -24,13 +24,14 @@ date is keyed to its pay date there.
 All data synthetic (the made-up ticker QZRX, the account U1234567).
 """
 import contextlib
+import csv
 import io
 import tempfile
 import unittest
 from pathlib import Path
 
 from taxjson.lib.brokerages.base import BrokerageParseError
-from taxjson.lib.brokerages.ib_extractor import IbBrokerage
+from taxjson.lib.brokerages.ib_extractor import IbBrokerage, _ib_accrual_facts
 from _support.ib_income import _ACC_H, _DIV_H
 from _support.ib_statement_rows import HEAD, TRADES_H, _parse_ib, _trade
 
@@ -78,6 +79,40 @@ def _refused(test, text):
     with test.assertRaises(BrokerageParseError) as cm:
         _parse_ib(text)
     return str(cm.exception)
+
+
+class TestTheAccrualSectionIsReadLeniently(unittest.TestCase):
+    """TJ-6779, TJ-4565 (1): `_ib_accrual_facts` reads the accruals as
+    evidence for another statement's postings, and leaves a malformed row
+    to the statement's own parse."""
+
+    def _read(self, text):
+        return [(m['symbol'], m['account'], m['currency'], m.get('ex_date'),
+                 m['pay_date'], m.get('po_rate'), m.get('po_qty'))
+                for m in _ib_accrual_facts(list(csv.reader(io.StringIO(text))))]
+
+    def test_blank_short_and_other_sections_rows(self):
+        whole = _accrual(100, 0.40, 40)
+        fact = [('QZRX', _ACCT, 'USD', EX_A, _DAY, 0.4, 100.0)]
+        self.assertEqual(self._read(_ACC_H + whole), fact)
+        # A blank line, a row of one cell, a row that ends before its Code
+        # (the last column) and one that ends before its Pay Date.
+        cells = whole.rstrip('\n').split(',')
+        short = ''.join(','.join(cells[:n]) + '\n' for n in (len(cells) - 1, 8, 1))
+        self.assertEqual(self._read('\n' + _ACC_H + '\n' + short + whole), fact)
+        # Another section's rows, whatever its columns are called.
+        other = (_ACC_H + _accrual(50, 0.90, 45, ex=EX_B)).replace(
+            'Change in Dividend Accruals', 'Interest Accruals')
+        self.assertEqual(self._read(other), [])
+        self.assertEqual(self._read(other + _ACC_H + whole), fact)
+
+    def test_no_account_column(self):
+        # IB leaves the column out of a single-account statement.
+        text = (_ACC_H + _accrual(100, 0.40, 40)).replace(
+            'Currency,Account,', 'Currency,').replace(f'USD,{_ACCT},', 'USD,')
+        self.assertNotIn(_ACCT, text)
+        self.assertEqual(self._read(text),
+                         [('QZRX', '', 'USD', EX_A, _DAY, 0.4, 100.0)])
 
 
 class TestTwoDividendsOfOnePayDate(unittest.TestCase):
@@ -374,6 +409,30 @@ class TestAmountsThatFitByCoincidence(unittest.TestCase):
         # (the same shares and rates, another ex date: not said either)
         _, err = _facts(_statement(_row(ORD, '10.00'), _row(ROC, '30.00'),
                                    accrual=self.PARTS))
+        self.assertNotIn('more than one way', err)
+
+    def test_a_fraction_of_a_share_counts_where_an_accrual_has_one(self):
+        # 0.40 and 0.50 on 90 held and 10 lent, or one distribution of 0.90
+        # with 4.44 and 5.56 shares lent. The second is out only where every
+        # accrual is of whole shares: beside one of 12.5 (its rate not
+        # stated yet) it stays a reading, and it is said.
+        rows = (_row(ORD, '36.00'), _row(SPECIAL, '45.00'), _row(PIL, '4.00'),
+                _row(PIL, '5.00'))
+        for qty, said in ((12, False), (12.5, True)):
+            with self.subTest(qty=qty):
+                got, err = _facts(_statement(
+                    *rows, accrual=TWO + _accrual(qty, 0, 0, ex='2026-06-17')))
+                self.assertEqual(got, [(90.0, 0.4, EX_A), (90.0, 0.5, EX_B),
+                                       (10.0, 0.4, EX_A), (10.0, 0.5, EX_B)])
+                self.assertEqual('more than one way' in err, said, err)
+
+    def test_a_row_that_states_its_rate_makes_no_second_reading(self):
+        # The regular dividend's row states 0.40; the special is 50.00, 100
+        # shares at 0.50, whether the two are read apart or as one
+        # distribution of 0.90: one count and rate either way, so nothing
+        # is asked of the user (TJ-5749).
+        got, err = _facts(_statement(_row(ORD_40, '40.00'), _row(SPECIAL, '50.00')))
+        self.assertEqual(got, [(100.0, 0.4, EX_A), (100.0, 0.5, EX_B)])
         self.assertNotIn('more than one way', err)
 
     def test_a_special_dividend_beside_a_distribution_in_parts(self):

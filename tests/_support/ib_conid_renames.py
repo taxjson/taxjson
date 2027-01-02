@@ -204,6 +204,26 @@ class CorporateActionRenamesCases(_Layout):
             self.assertEqual(r.returncode, 0, _out(r)[-3000:])
             self.assertEqual([e[3] for e in _events(root)], ["tt"])
 
+    @rule(R.US_BASIS_RENAME)
+    def test_tt_split_row_to_a_third_symbol_is_another_change(self):
+        # The .tt line moves QZNB on to QZNC: it books nothing of QZOA to
+        # QZNB, which the contract id still books (60 sold: 720 - 600).
+        body = (HEAD + TRADES_H
+                + _trade('QZOA', '2025-01-10, 10:00:00', 100, 10, -1000)
+                + _trade('QZNB', '2025-05-12, 10:00:00', -60, 12, 720,
+                         code='C')
+                + FII_H + _ONE_ID)
+        td, root, r = self._run({
+            "inputs/margin/ib.csv": body,
+            "inputs/margin/x.tt":
+                "SPLIT 2025-09-02 09:30:00 QZNB.US QZNC.US 1\n"}, "usa")
+        with td:
+            self.assertEqual(r.returncode, 0, _out(r)[-3000:])
+            self.assertEqual(sorted(_events(root)),
+                             [("QZNB.US", "QZNC.US", "2025-09-02", "tt"),
+                              ("QZOA.US", "QZNB.US", "2025-05-12", "ib-conid")])
+            self.assertAlmostEqual(_gain(root), 120.0, places=2)
+
 
 def _m1(split_statements):
     """Another company traded QZNB (its own contract id) in 2024; ours
@@ -319,6 +339,35 @@ class DeclarationsAndPlaceholdersCases(_Layout):
             self.assertFalse(_booked(out), out[-2000:])
             self.assertEqual([(e[1], e[3]) for e in _events(root)],
                              [("QZC.US", "tt")])
+
+    def _one_change(self, ticker_map):
+        """QZOA bought and QZNB, the same contract id, sold, in a project
+        whose ticker.map says `ticker_map`: (output, events)."""
+        body = (HEAD + TRADES_H
+                + _trade('QZOA', '2025-02-05, 10:00:00', 100, 10, -1000)
+                + _trade('QZNB', '2025-05-12, 10:00:00', -100, 12, 1200,
+                         code='C')
+                + FII_H + _ONE_ID)
+        td, root, r = self._run({"inputs/margin/ib.csv": body,
+                                 "ticker.map": ticker_map}, "canada")
+        with td:
+            return _out(r), _events(root)
+
+    @rule(R.CA_ACB_RENAME)
+    def test_ticker_map_rename_of_old_elsewhere_decides(self):
+        out, events = self._one_change("GLOBAL QZOA.US QZC.US\n")
+        self.assertIn("a ticker.map line renames QZOA.US", out)
+        self.assertFalse(_booked(out), out[-2000:])
+        self.assertEqual(events, [])
+
+    @rule(R.CA_ACB_RENAME)
+    def test_ticker_map_naming_other_listings_leaves_the_change_booked(self):
+        # TJ-6779: a ticker.map that says nothing of OLD decides nothing.
+        out, events = self._one_change("GLOBAL QZX1.US QZX2.US\n")
+        self.assertNotIn("a ticker.map line renames", out)
+        self.assertTrue(_booked(out), out[-2000:])
+        self.assertEqual(events, [("QZOA.US", "QZNB.US", "2025-05-12",
+                                   "ib-conid")])
 
     @rule(R.CA_ACB_RENAME)
     def test_old_placeholder_is_no_rename_target(self):
